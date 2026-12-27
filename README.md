@@ -20,9 +20,8 @@ blood run bloodtable.main
 | Path | Contents |
 |---|---|
 | `app/` | The application |
-| `packages/datagrid/layout.blood` | Row and column positions, visibility, hit testing |
-| `packages/datagrid/grid.blood` | Grid state and the actions that change it |
-| `packages/datagrid/view.blood` | Painting and input |
+| `packages/sqlite/` | SQLite, using the library that ships with macOS |
 
-Tests sit beside each file as `*_tests.blood`. Packages under `packages/` must not depend on
-`app/`, so that each can be published as its own repository.
+The grid is its own package: [k11q/datagrid](https://github.com/k11q/datagrid). Other base packages
+start in `packages/`, must not depend on `app/`, and move to their own repository once the app uses
+them.
