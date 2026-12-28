@@ -7,7 +7,7 @@ const ITEM_BYTES: u64 = 64
 const FIND_ROW_H: f32 = 36.0
 const FIND_STEP: f32 = FIND_ROW_H + 1.0
 
-@derive(Copy, Eq, Show) pub enum Scope { Everything, Tables, Queries, History }
+@derive(Copy, Eq, Show) pub enum Scope { Everything, Tables, Queries, History, Databases, Connections }
 
 /// `found` is kept while nothing changes, so that scrolling does not search again. See `App.refind`.
 pub struct Find {
@@ -18,10 +18,19 @@ pub struct Find {
     /// The chosen one of the found.
     pub at: u64 = 0
     pub scroll: f32 = 0.0
+    /// The server was asked for its databases.
+    pub asked: bool = false
 }
 
-/// A place in the tables of the shown connection, in the saved queries, or in the history.
-@derive(Copy, Eq, Show) pub enum What { Table(u64), Saved(u64), Past(u64) }
+/// A place in the list with such things. A schema is the place of its first table, `Open` that of an open connection,
+/// and `Connection` that of a saved one.
+@derive(Copy, Eq, Show) pub enum What { Table(u64), Saved(u64), Past(u64), Database(u64), Schema(u64), Open(u64), Connection(u64) }
+
+/// A table or a saved query that was opened, by its `id`.
+@derive(Eq, Show, std.Json) pub enum Opened { Table { schema: str, name: str }, Query(str) }
+
+/// How many of them are kept.
+const OPENED: u64 = 20
 
 /// What is on one line: the title of a group, or one of the found.
 @derive(Eq, Show) pub enum FindRow { Title(str), Item(u64) }
@@ -51,19 +60,30 @@ pub struct Saving { pub id: str, pub name: str, pub keyword: str = "", pub every
 
 pub enum SaveMsg { Open, Close, Name(str), Keyword(str), Everywhere(bool), Keep }
 
-pub fn Scope.label(s: Scope) -> str { match s { .Everything => "Everything", .Tables => "Tables", .Queries => "Queries", .History => "History" } }
+pub fn Scope.label(s: Scope) -> str { match s { .Everything => "Everything", .Tables => "Tables", .Queries => "Queries", .History => "History", .Databases => "Databases", .Connections => "Connections" } }
 
-pub fn scopes() -> Vec<Scope> { [.Everything, .Tables, .Queries, .History] }
+/// Where the shown connection has something to find.
+pub fn App.scopes(app: App) -> Vec<Scope> {
+    let all: Vec<Scope> = [.Everything, .Tables, .Queries, .History, .Databases, .Connections]
+    let server = app.is_open() && app.works[app.current].is_server()
+    [s for s in all if s != .Databases || server]
+}
 
 fn App.on_find(mut app: App, move msg: FindMsg) {
     if !app.is_open() || app.home.shown { return }
-    if msg is .Open(scope) { app.find = .Some(Find { scope }); app.focus = .Some(.Find); app.refind(); return }
+    if msg is .Open(scope) {
+        // A file has no other databases.
+        app.find = .Some(Find { scope: if app.scopes().contains(scope) { scope } else { .Connections } })
+        app.focus = .Some(.Find)
+        app.refind()
+        return
+    }
     let .Some(f) = std.mem.replace(mut app.find, .None) else { return }
     match move msg {
         .Open(_) => {}
         .Close => { app.focus = .Some(.Editor); return }
         .In(scope) => { app.find = .Some(Find { scope, text: f.text.clone() }); app.focus = .Some(.Find); app.refind(); return }
-        .Type(text) => { app.find = .Some(Find { scope: f.scope, text }); app.refind(); return }
+        .Type(text) => { app.find = .Some(Find { scope: f.scope, text, asked: f.asked }); app.refind(); return }
         .Move { down, room } => f.move_to(if down { f.at + 1 } else { f.at.saturating_sub(1) }, room)
         .Scroll { dy, room } => { f.scroll = f.top(room) + dy; f.scroll = f.top(room) }
         .Pick => if f.at < f.found.len() { app.open_found(f.found[f.at]); return }
@@ -72,7 +92,7 @@ fn App.on_find(mut app: App, move msg: FindMsg) {
             match f.found[i] {
                 .Saved(q) => app.wishes.push(.RemoveQuery(app.papers.queries[q].id.clone()))
                 .Past(p) => app.wishes.push(.Forget(app.papers.history[p].clone()))
-                .Table(_) => {}
+                _ => {}
             }
         }
         .ClearHistory => app.wishes.push(.ClearHistory(app.works[app.current].connection.id.clone()))
@@ -99,6 +119,15 @@ priv fn App.open_found(mut app: App, what: What) {
         .Table(table) => app.on(.Work(.PickTable(table)))
         .Saved(i) => { let q = app.papers.queries[i].clone(); app.works[app.current].open_query(Kept { sql: q.sql.clone(), name: q.name.clone(), query: q.id.clone() }) }
         .Past(i) => app.works[app.current].open_query(Kept { sql: app.papers.history[i].sql.clone() })
+        .Database(i) => app.on(.OpenDatabase(app.works[app.current].databases[i].clone()))
+        // What it has, because there is no schema that a connection is in.
+        .Schema(i) => { app.on_find(.Open(.Tables)); app.on_find(.Type("${app.works[app.current].tables[i].schema}.")) }
+        .Open(i) => app.switch(i)
+        .Connection(i) => {
+            app.failed = false
+            app.start(app.connections[i].clone())
+            if app.failed { app.works[app.current].warn(app.status) }
+        }
     }
     app.collect(app.current)
 }
@@ -107,15 +136,27 @@ priv fn App.open_found(mut app: App, what: What) {
 pub fn App.refind(mut app: App) {
     let .Some(f) = std.mem.replace(mut app.find, .None) else { return }
     if !app.is_open() { return }
-    let (all, texts) = app.findable(f)
+    if f.scope == .Databases && !f.asked && app.works[app.current].state == .Ready && !app.works[app.current].busy {
+        f.asked = true
+        app.works[app.current].on(.ShowDatabases)
+        app.collect(app.current)
+    }
+    let Findable { all, texts, opened, dated } = app.findable(f)
+    let blank = std.text.trim(f.text) == ""
     let groups: Vec<(str, Vec<What>)> = []
-    for i in queries.best(texts, f.text) {
-        let title = all[i].title()
+    let order = if blank { opened.clone() } else { opened.append_copy(dated); queries.best(texts, f.text, opened) }
+    if blank { for i in 0..all.len() { if !opened.contains(i) { order.push(i) } } }
+    // Someone who types a name mostly means what has it, and not one of many queries about it.
+    let past = [i for i in order if all[i] is .Past(_)]
+    order = [i for i in order if !(all[i] is .Past(_))]
+    order.append_copy(past)
+    for k in 0..order.len() {
+        let title = if blank && k < opened.len() { "Opened last" } else { all[order[k]].title() }
         let at: u64 = 0
         while at < groups.len() && groups[at].0 != title { at += 1 }
         // The group of the best one comes first.
         if at == groups.len() { groups.push((title, [])) }
-        groups[at].1.push(all[i])
+        groups[at].1.push(all[order[k]])
     }
     f.found = []
     f.rows = []
@@ -127,38 +168,83 @@ pub fn App.refind(mut app: App) {
     app.find = .Some(f)
 }
 
-priv fn What.title(w: What) -> str { match w { .Table(_) => "Tables", .Saved(_) => "Saved queries", .Past(_) => "History" } }
+priv fn What.title(w: What) -> str {
+    match w { .Table(_) => "Tables", .Saved(_) => "Saved queries", .Past(_) => "History", .Database(_) => "Databases", .Schema(_) => "Schemas", .Open(_) => "Open", .Connection(_) => "Saved connections" }
+}
 
-/// All that is in the scope, the newest history first, and the text to search for each.
-priv fn App.findable(app: App, f: Find) -> (Vec<What>, Vec<str>) {
+/// All that is in the scope, and the text to search for each. The others are places in `all`: what was `opened` last, and
+/// what is `dated`, both the newest first.
+priv struct Findable { priv all: Vec<What> = [], priv texts: Vec<str> = [], priv opened: Vec<u64> = [], priv dated: Vec<u64> = [] }
+
+priv fn Findable.add(mut f: Findable, what: What, text: str) { f.all.push(what); f.texts.push(text.clone()) }
+
+priv fn App.findable(app: App, f: Find) -> Findable {
     let w = app.works[app.current]
-    let all: Vec<What> = []
-    let texts: Vec<str> = []
+    let out = Findable {}
     if f.scope == .Everything || f.scope == .Tables {
         // With its schema, also where that is not shown.
         let dotted = f.text.contains(".")
-        for i in 0..w.tables.len() {
-            all.push(.Table(i))
-            texts.push(if dotted && w.tables[i].schema != "" { "${w.tables[i].schema}.${w.tables[i].name}" } else { w.tables[i].name.clone() })
-        }
+        for i in 0..w.tables.len() { out.add(.Table(i), if dotted && w.tables[i].schema != "" { "${w.tables[i].schema}.${w.tables[i].name}" } else { w.tables[i].name.clone() }) }
     }
     if f.scope == .Everything || f.scope == .Queries {
         for i in 0..app.papers.queries.len() {
             let q = app.papers.queries[i]
-            if q.connection != "" && q.connection != w.connection.id { continue }
-            all.push(.Saved(i))
-            texts.push(q.name.clone())
+            if q.connection == "" || q.connection == w.connection.id { out.add(.Saved(i), q.name) }
         }
     }
+    // Return on an empty search goes back to the one before, so what is shown now is not among them.
+    let now: Option<Opened> = if std.text.trim(f.text) == "" { w.showing() } else { .None }
+    for it in w.recent {
+        if now == .Some(it.clone()) { continue }
+        for k in 0..out.all.len() { if w.is_opened(out.all[k], it, app.papers.queries) { out.opened.push(k); break } }
+    }
+    let undated = out.all.len()
     if f.scope == .Everything || f.scope == .History {
         for k in 0..app.papers.history.len() {
             let i = app.papers.history.len() - 1 - k
-            if app.papers.history[i].connection != w.connection.id { continue }
-            all.push(.Past(i))
-            texts.push(app.papers.history[i].sql.clone())
+            if app.papers.history[i].connection == w.connection.id { out.add(.Past(i), app.papers.history[i].sql) }
         }
     }
-    (all, texts)
+    if f.scope == .Connections {
+        for i in 0..app.works.len() { out.add(.Open(i), connection_text(app.works[i].connection)) }
+        let rest = [i for i in 0..app.connections.len() if ![o.connection.id == app.connections[i].id && o.connection.database == app.connections[i].database for o in app.works].contains(true)]
+        rest.sort_by({ a, b => app.connections[b].used_at.cmp(app.connections[a].used_at) })
+        for i in rest { out.add(.Connection(i), connection_text(app.connections[i])) }
+    }
+    for k in undated..out.all.len() { out.dated.push(k) }
+    if f.scope == .Databases {
+        for i in 0..w.databases.len() { out.add(.Database(i), w.databases[i]) }
+        let schemas: Vec<(str, u64)> = []
+        for i in 0..w.tables.len() { if ![s.0 == w.tables[i].schema for s in schemas].contains(true) { schemas.push((w.tables[i].schema.clone(), i)) } }
+        if schemas.len() > 1 { for (name, i) in schemas { out.add(.Schema(i), name) } }
+    }
+    out
+}
+
+/// The name comes first, because a fit at the start counts more.
+priv fn connection_text(c: connections.Connection) -> str { "${c.title()} ${c.summary()} ${c.group} ${std.text.join(c.tags, " ")}" }
+
+/// Whether this is what was opened.
+priv fn Workspace.is_opened(w: Workspace, what: What, it: Opened, all: [queries.Saved]) -> bool {
+    match (what, it) {
+        (.Table(i), .Table { schema, name }) => w.tables[i].name == name && w.tables[i].schema == schema
+        (.Saved(i), .Query(id)) => all[i].id == id
+        _ => false
+    }
+}
+
+/// The table or the saved query in the shown tab.
+priv fn Workspace.showing(w: Workspace) -> Option<Opened> {
+    if w.tab.page is .Some(p) { .Some(.Table { schema: w.tables[p.table].schema.clone(), name: w.tables[p.table].name.clone() }) }
+    else if w.tab.query != "" { .Some(.Query(w.tab.query.clone())) } else { .None }
+}
+
+fn Workspace.note_opened(mut w: Workspace) {
+    let .Some(it) = w.showing() else { return }
+    if !w.recent.is_empty() && w.recent[0] == it { return }
+    let all = [it.clone()].to_vec()
+    for old in w.recent { if old != it && all.len() < OPENED { all.push(old.clone()) } }
+    w.recent = all
 }
 
 /// How one of the found looks in the list.
@@ -170,7 +256,26 @@ pub fn App.item(app: App, what: What) -> Item {
             let p = app.papers.history[i]
             Item { name: shortened(one_line(p.sql), ITEM_BYTES), detail: "${if p.failed { "Failed" } else { queries.ago(p.at, app.now) }}${if p.failed { " · ${queries.ago(p.at, app.now)}" } else { time_text(p.ms, 1) }}", symbol: "clock" }
         }
+        .Database(i) => { let w = app.works[app.current]; Item { name: w.databases[i].clone(), detail: if w.databases[i] == w.connection.database { "Current" } else { "" }, symbol: "cylinder" } }
+        .Schema(i) => Item { name: app.works[app.current].tables[i].schema.clone(), detail: "Show its tables", symbol: "folder" }
+        .Open(i) => connection_item(app.works[i].connection, if i == app.current { "Current" } else { "" })
+        .Connection(i) => connection_item(app.connections[i], "")
     }
+}
+
+priv fn connection_item(c: connections.Connection, note: str) -> Item {
+    let parts = [note.clone(), if c.environment == .None { "" } else { c.environment.label() }, c.summary()]
+    Item { name: c.title(), detail: std.text.join([p.clone() for p in parts if p != ""], " · "), symbol: if c.engine == .Sqlite { "doc" } else { "server.rack" } }
+}
+
+/// What is said instead of an empty list.
+pub fn App.found_nothing(app: App) -> str {
+    let w = app.works[app.current]
+    if app.find is .Some(f) && f.scope == .Databases && w.databases.is_empty() {
+        if w.busy { return "Waiting for the server…" }
+        if w.tab.failed { return w.tab.status.clone() }
+    }
+    "Nothing found"
 }
 
 priv fn one_line(text: str) -> str { std.text.join([w.clone() for w in text.replace("\n", " ").replace("\t", " ").split(" ") if w != ""], " ") }
@@ -235,7 +340,7 @@ fn App.keep_desk(mut app: App, i: u64) {
     if key == "" { return }
     let desk = app.works[i].desk(key)
     let old = [d.clone() for d in app.papers.desks if d.key == key]
-    if old == [desk.clone()] || old.is_empty() && desk.tabs.is_empty() && desk.hidden.is_empty() { return }
+    if old == [desk.clone()] || old.is_empty() && desk.is_empty() { return }
     app.papers.desks = bloodtable.papers.with_desk(app.papers.desks, desk)
     app.wishes.push(.SaveDesk(desk))
 }

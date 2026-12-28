@@ -92,6 +92,8 @@ into the app instead.
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |
 | Shift-Command-O | Find a table, a saved query or an earlier one |
+| Command-K | Switch to another database of this server |
+| Control-Command-C | Switch to another connection, open or saved |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
