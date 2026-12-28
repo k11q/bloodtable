@@ -17,6 +17,20 @@ priv fn titles(app: bloodtable.App) -> str {
     out
 }
 
+/// The job of the last worker that was started.
+priv fn started(app: bloodtable.App) -> Option<bloodtable.session.Job> {
+    let out: Option<bloodtable.session.Job> = .None
+    for call in app.calls { if call is .Start { job, .. } { out = .Some(job.clone()) } }
+    out
+}
+
+/// Answers the last worker that was started.
+priv fn answer(mut app: bloodtable.App, move reply: bloodtable.session.Reply) {
+    let link = bloodtable.session.Link { work: 0, attempt: 0 }
+    for call in app.calls { if call is .Start { link: last, .. } { link = last } }
+    app.receive(bloodtable.session.Answer { link, reply: move reply })
+}
+
 test "connections are sorted by name, and found by any of their words" {
     let app = with_connections()
     assert titles(app) == "Audit, notes.db, Shop, "
@@ -29,12 +43,12 @@ test "connections are sorted by name, and found by any of their words" {
 test "opening a saved connection asks main for its password, and then connects" {
     let app = with_connections()
     app.on(.Home(.Open("shop")))
-    assert app.wishes == [.Open(shop())] && app.outbox.is_empty()
+    assert app.wishes == [.Open(shop())] && app.calls.is_empty()
     app.connect(shop(), "p@ss")
-    assert app.outbox == [.Open { target: .Postgres("postgres://me:p%40ss@db.example/main"), writable: true }]
+    assert started(app) == .Some(.Open { target: .Postgres("postgres://me:p%40ss@db.example/main"), writable: true })
     assert app.home.shown && app.status.contains("Shop")
-    app.receive(.Tables([]))
-    assert !app.home.shown && app.title() == "Shop"
+    answer(mut app, .Tables([]))
+    assert !app.home.shown && app.works[0].connection.title() == "Shop"
 }
 
 test "a password that is not saved is asked for" {
@@ -44,18 +58,18 @@ test "a password that is not saved is asked for" {
     app.on(.Home(.Password(ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "x" })))
     app.on(.Home(.Answer))
     assert app.question is .None
-    assert app.outbox == [.Open { target: .Postgres("postgres://me:x@db.example/main"), writable: true }]
+    assert started(app) == .Some(.Open { target: .Postgres("postgres://me:x@db.example/main"), writable: true })
     let other = with_connections()
     other.on(.Home(.Open("ask")))
     other.on(.Home(.CancelAnswer))
-    assert other.question is .None && other.outbox.is_empty()
+    assert other.question is .None && other.calls.is_empty()
 }
 
 test "a failed connection leads back to the list" {
     let app = with_connections()
     app.connect(shop(), "")
-    app.receive(.Failed("wrong password"))
-    assert app.home.shown && app.failed && app.status == "wrong password" && app.target == .None
+    answer(mut app, .Failed("wrong password"))
+    assert app.home.shown && app.failed && app.status == "wrong password" && app.home.broken == .Some("shop") && app.works.is_empty()
     app.on(.Home(.Close))
     assert app.home.shown
 }
@@ -65,7 +79,7 @@ test "the list covers an open database, and can be left again" {
     app.on(.Home(.Show))
     assert app.home.shown
     app.on(.Home(.Close))
-    assert !app.home.shown && app.tables.len() == 2
+    assert !app.home.shown && app.works[0].tables.len() == 2
 }
 
 test "removing a connection needs a confirmation" {
@@ -103,7 +117,7 @@ test "a form is saved only when nothing is wrong with it" {
     app.on(.Form(.Save))
     assert app.wishes == [.Save { connect: true }, .Save { connect: false }]
     app.saved_form(shop(), false)
-    assert app.form is .None && app.outbox.is_empty()
+    assert app.form is .None && started(app) is .None
 }
 
 test "pasting an address also fills in the password" {
@@ -120,12 +134,12 @@ test "a test shows how it went, and anything typed clears that" {
     app.on(.Form(.Test))
     assert app.wishes == [.Test]
     app.try_target(.Postgres("postgres://me@localhost"))
-    assert app.outbox == [.Test(.Postgres("postgres://me@localhost"))] && app.busy
-    app.receive(.Tested { server: "PostgreSQL 16.4", ms: 38 })
+    assert started(app) == .Some(.Test(.Postgres("postgres://me@localhost"))) && app.is_waiting()
+    answer(mut app, .Tested { server: "PostgreSQL 16.4", ms: 38 })
     assert form(app).trial is .Passed(text) && text == "Connected to PostgreSQL 16.4 in 38 ms"
-    assert !app.busy && !app.failed && app.home.shown
+    assert !app.is_waiting() && !app.failed && app.home.shown
     app.try_target(.Postgres("x"))
-    app.receive(.Failed("no"))
+    answer(mut app, .Failed("no"))
     assert form(app).trial is .Failed(why) && why == "no"
     set(mut app, .Port, "1")
     assert form(app).trial is .None
@@ -136,8 +150,9 @@ test "a test that ends after the form was closed changes nothing" {
     app.on(.Home(.New))
     app.try_target(.Postgres("x"))
     app.on(.Form(.Cancel))
-    app.receive(.Failed("no"))
-    assert !app.busy && !app.failed && app.tables.len() == 2 && app.form is .None
+    assert app.calls.len() == 2 && app.calls[1] is .Cut(_)
+    answer(mut app, .Failed("no"))
+    assert !app.is_waiting() && !app.failed && app.form is .None
 }
 
 test "editing and copying start from the saved connection" {
@@ -153,7 +168,7 @@ test "an opened file can be saved, and keeps its name" {
     app.on(.SaveConnection)
     assert form(app).draft.file == "/data/shop.db" && form(app).draft.saved == .None
     app.saved_form(connections.Connection { id: "7", name: "Mine", ..connections.at_file("/data/shop.db") }, false)
-    assert app.title() == "Mine" && app.connection is .Some(c) && c.id == "7"
+    assert app.works[0].connection.name == "Mine" && app.works[0].connection.id == "7"
 }
 
 priv fn in_form(key: str) -> ui.Id { bloodtable.dialog_id("form").child(key) }
@@ -201,22 +216,24 @@ test "a click opens a connection, and its menu can copy or delete it" {
     assert app.wishes.len() == 2 && app.wishes[1] == .Remove("local")
 }
 
-test "losing the database while it opens again leads to the list" {
-    let app = bloodtable.app_tests.opened()
-    app.on(.SetSafety(.ReadOnly))
-    assert !app.home.shown
-    app.receive(.Failed("gone"))
-    assert app.home.shown && app.target == .None
-}
-
-test "nothing is opened, tested or saved while waiting" {
+test "a form can be used while something else connects" {
     let app = with_connections()
     app.connect(shop(), "")
-    app.on(.Home(.Open("local")))
     app.on(.Home(.Edit("shop")))
     app.on(.Form(.Test))
-    app.on(.Form(.Save))
-    assert app.wishes.is_empty() && app.outbox.len() == 1
+    app.on(.Form(.Test))
+    assert app.wishes == [.Test]
+    app.try_target(.Postgres("x"))
+    assert app.is_testing() && app.attempt is .Some(_)
+}
+
+test "changing the form does not mix up two tests" {
+    let app = with_connections()
+    app.on(.Home(.Edit("shop")))
+    app.try_target(.Postgres("x"))
+    set(mut app, .Port, "1")
+    answer(mut app, .Failed("old"))
+    assert form(app).trial is .None
 }
 
 test "the list starts with favourites, then groups, then the rest" {
@@ -272,4 +289,16 @@ test "how a connection looks and what it allows is saved with it" {
     app.on(.Form(.Color(.Red)))
     let d = form(app).draft
     assert d.safety == .ReadOnly && d.environment == .Production && d.color == .Red
+}
+
+test "only the last test of the form counts" {
+    let app = with_connections()
+    app.on(.Home(.Edit("shop")))
+    app.try_target(.Postgres("a"))
+    let first = bloodtable.session.Link { work: 0, attempt: app.trials }
+    app.try_target(.Postgres("b"))
+    app.receive(bloodtable.session.Answer { link: first, reply: .Failed("old") })
+    assert app.is_testing()
+    answer(mut app, .Tested { server: "PostgreSQL 16.4", ms: 1 })
+    assert form(app).trial is .Passed(_)
 }

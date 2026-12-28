@@ -1,18 +1,21 @@
 namespace bloodtable.session_tests
 
-/// The replies to `requests`, from a worker that stops after the last one.
-fn ask(move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+/// The replies to `job` and then to `requests`, from a worker that stops after the last one.
+fn ask(job: bloodtable.session.Job, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let stop = stop()?
     let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
     defer to.release()
-    let from = std.sync.Channel.unbounded<bloodtable.session.Reply>()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
     for request in requests { let _ = to.send(request.clone()) }
     to.close()
-    bloodtable.session.work(to, from, stop)
+    bloodtable.session.work(bloodtable.session.Talk { link: LINK, requests: to, replies: from, stop }, job)
     from.close()
-    from.into_vec()
+    [a.reply.clone() for a in from.into_vec()]
 }
+
+/// Names the only worker of a test.
+const LINK: bloodtable.session.Link = bloodtable.session.Link { work: 1, attempt: 1 }
 
 /// A way to stop statements that nobody uses.
 fn stop() -> bloodtable.session.Stop needs { sqlite.Sys } fails { sqlite.Error } {
@@ -27,7 +30,7 @@ priv fn make(path: str, sql: [str]) needs { sqlite.Sys } fails { sqlite.Error } 
     for statement in sql { db.run(statement)? }
 }
 
-priv fn open(path: str, writable: bool) -> bloodtable.session.Request { .Open { target: .Sqlite(path.clone()), writable } }
+fn open(path: str, writable: bool) -> bloodtable.session.Job { .Open { target: .Sqlite(path.clone()), writable } }
 
 test "opening a file lists its tables and views by name" {
     provide { std.sys.Host, sqlite.Sys } {
@@ -35,7 +38,7 @@ test "opening a file lists its tables and views by name" {
         defer dir.close_quiet()
         let path = dir.join("a.db")?
         make(path, ["create table b(x)", "create table A(x integer primary key autoincrement)", "create table both(a, b, primary key (b, a))", "create view c as select 1", "create view d as select * from missing"])?
-        assert ask([open(path, false)])? == [.Tables([
+        assert ask(open(path, false), [])? == [.Tables([
             bloodtable.session.Table { name: "A", key: ["x"] }
             bloodtable.session.Table { name: "b" }
             bloodtable.session.Table { name: "both", key: ["b", "a"] }
@@ -52,7 +55,7 @@ test "browsing returns a page of rows and says if there are more" {
         let path = dir.join("a.db")?
         make(path, ["create table \"odd \"\" name\"(n)", "with recursive c(n) as (select 1 union all select n + 1 from c where n < 1500) insert into \"odd \"\" name\" select n from c"])?
         let table = bloodtable.session.Table { name: "odd \" name" }
-        let replies = ask([open(path, false), .Browse { table: table.clone(), offset: 0 }, .Browse { table, offset: 1000 }])?
+        let replies = ask(open(path, false), [.Browse { table: table.clone(), offset: 0 }, .Browse { table, offset: 1000 }])?
         let .Rows(first) = replies[1].clone() else { assert false; return }
         assert first.columns == ["n"] && first.rows.len() == 1000 && first.more
         assert first.rows[999] == [.Text("1000")]
@@ -64,7 +67,7 @@ test "browsing returns a page of rows and says if there are more" {
 
 test "values are shown as text, and long ones are cut" {
     provide { std.sys.Host, sqlite.Sys } {
-        let replies = ask([open(":memory:", true), .Run(["select null, 1, 1.5, 'é', x'0001', printf('%.*c', 5000, 'x'), printf('%.*c', 1000, 'x'), 'x' || replace(printf('%.*c', 600, 'x'), 'x', 'é')"])])?
+        let replies = ask(open(":memory:", true), [.Run(["select null, 1, 1.5, 'é', x'0001', printf('%.*c', 5000, 'x'), printf('%.*c', 1000, 'x'), 'x' || replace(printf('%.*c', 600, 'x'), 'x', 'é')"])])?
         let .Rows(found) = replies[1].clone() else { assert false; return }
         let row = found.rows[0].clone()
         assert row[0..5] == [.Null, .Text("1"), .Text("1.5"), .Text("é"), .Partial("blob, 2 bytes")]
@@ -76,8 +79,7 @@ test "values are shown as text, and long ones are cut" {
 
 test "running statements returns the last result and stops at an error" {
     provide { std.sys.Host, sqlite.Sys } {
-        let replies = ask([
-            open(":memory:", true)
+        let replies = ask(open(":memory:", true), [
             .Run(["create table t(x)", "insert into t values (1), (2)"])
             .Run(["create table u(x)"])
             .Run(["delete from t where x = 1", "select * from missing", "delete from t"])
@@ -98,21 +100,28 @@ test "a read-only connection refuses changes" {
         defer dir.close_quiet()
         let path = dir.join("a.db")?
         make(path, ["create table t(x)"])?
-        let replies = ask([open(path, false), .Run(["insert into t values (1)"]), open(path, true), .Run(["insert into t values (1)"])])?
-        assert replies[1] == .Failed("attempt to write a readonly database")
-        assert replies[3] == .Done(1)
+        for (writable, reply) in [(false, bloodtable.session.Reply.Failed("attempt to write a readonly database")), (true, .Done(1))] {
+            assert ask(open(path, writable), [.Run(["insert into t values (1)"])])?[1] == reply
+        }
     }
 }
 
-test "every request gets one reply, even after a failed open" {
+test "a worker that could not connect answers nothing else" {
     provide { std.sys.Host, sqlite.Sys } {
-        let replies = ask([.Tables, open("/missing/a.db", false), .Tables, .Open { target: .Postgres("nonsense"), writable: false }, open(":memory:", false)])?
-        assert replies.len() == 5
-        assert replies[0] == .Failed("Open a database first.")
-        assert replies[1] is .Failed(_)
-        assert replies[2] == .Failed("Open a database first.")
-        assert replies[3] is .Failed(_)
-        assert replies[4] == .Tables([])
+        for job in [open("/missing/a.db", false), .Open { target: .Postgres("nonsense"), writable: false }, .Open { target: .Mysql("nonsense"), writable: false }] {
+            let replies = ask(job, [.Tables])?
+            assert replies.len() == 1 && replies[0] is .Failed(_)
+        }
+    }
+}
+
+test "a server that cannot be reached is not one that says no" {
+    provide { std.sys.Host, sqlite.Sys } {
+        // Nothing listens on port 1.
+        for target in [bloodtable.session.Target.Postgres("postgres://me@127.0.0.1:1/d"), .Mysql("mysql://me@127.0.0.1:1/d")] {
+            assert ask(.Open { target: target.clone(), writable: false }, [])?[0] is .Lost(_)
+            assert ask(.Test(target.clone()), [])?[0] is .Lost(_)
+        }
     }
 }
 
@@ -123,8 +132,7 @@ test "saving applies all changes or none" {
         let good = change("update t set x = $$1 where id = $$2", ["b", "1"])
         let gone = change("delete from t where id = $$1", ["9"])
         let wide = change("update t set x = $$1", ["z"])
-        let replies = ask([
-            open(":memory:", true)
+        let replies = ask(open(":memory:", true), [
             .Run(["create table t(id integer primary key, x)", "create table log(x)", "create trigger seen after update on t begin insert into log values (1); insert into log values (2); end", "insert into t values (1, 'a'), (2, 'a')"])
             .Save([good.clone(), gone])
             .Save([good.clone(), wide])
@@ -144,8 +152,7 @@ test "saving applies all changes or none" {
 test "saving inside an open transaction leaves it open" {
     provide { std.sys.Host, sqlite.Sys } {
         let add = change("insert into t values ($$1)", ["2"])
-        let replies = ask([
-            open(":memory:", true)
+        let replies = ask(open(":memory:", true), [
             .Run(["create table t(x)", "begin", "insert into t values (1)"])
             .Save([add.clone(), change("delete from t where x = $$1", ["9"])])
             .Run(["select x from t"])
@@ -166,8 +173,7 @@ test "edits made in the grid are saved" {
         e.set(loaded, 0, 2, .Some("it's"))
         e.set(loaded, 2, 0, .Some("8"))
         let changes = e.changes(table, loaded, .Sqlite)
-        let replies = ask([
-            open(":memory:", true)
+        let replies = ask(open(":memory:", true), [
             .Run(["create table t(id integer primary key, n real, x text)", "insert into t values (1, 1.5, null), (2, 7, 'é')"])
             .Save(changes.clone())
             .Run(["select * from t"])
@@ -180,35 +186,12 @@ test "edits made in the grid are saved" {
     }
 }
 
-test "a stopped statement says so, and the next one runs" {
-    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
-        let stop = stop()?
-        let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
-        defer to.release()
-        let from = std.sync.Channel.unbounded<bloodtable.session.Reply>()
-        defer from.release()
-        scope {
-            let worker = fork { bloodtable.session.work(to, from, stop) }
-            let _ = to.send(open(":memory:", false))
-            assert (from.recv() ?? .Done(-1)) == .Tables([])
-            stop.sqlite.stop()
-            let _ = to.send(.Run(["with recursive c(n) as (select 1 union all select n + 1 from c) select count(*) from c"]))
-            assert (from.recv() ?? .Done(-1)) == .Failed("Stopped.")
-            stop.sqlite.reset()
-            let _ = to.send(.Run(["select 1"]))
-            assert (from.recv() ?? .Done(-1)) is .Rows(_)
-            to.close()
-            worker.join_ok()
-        }
-    }
-}
-
 /// The first column.
 fn cells(reply: bloodtable.session.Reply) -> Vec<bloodtable.session.Cell> {
     if reply is .Rows(found) { [row[0].clone() for row in found.rows] } else { [] }
 }
 
-test "a test says what answered, and the open file stays open" {
+test "a test says what answered" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
@@ -217,9 +200,7 @@ test "a test says what answered, and the open file stays open" {
         let missing = dir.join("missing.db")?
         let text = dir.join("text.db")?
         std.sys.Fs.write_atomic(text, "this is not a database, only some text")?
-        let replies = ask([.Test(.Sqlite(path.clone())), open(path, false), .Test(.Sqlite(missing)), .Test(.Sqlite(text)), .Tables])?
-        assert replies[0] is .Tested { server, .. } && server.starts_with("SQLite 3.")
-        assert replies[2] is .Failed(_) && replies[3] is .Failed(_)
-        assert replies[4] == replies[1]
+        assert ask(.Test(.Sqlite(path)), [])?[0] is .Tested { server, .. } && server.starts_with("SQLite 3.")
+        for file in [missing, text] { assert ask(.Test(.Sqlite(file.clone())), [])?[0] is .Failed(_) }
     }
 }

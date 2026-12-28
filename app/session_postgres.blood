@@ -1,20 +1,17 @@
 /// Answers requests from a PostgreSQL server.
 namespace bloodtable.session
 
-priv fn postgres_session(url: str, writable: bool, stop: Stop, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
+priv fn postgres_session(talk: Talk, url: str, writable: bool)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
-        let conn = postgres_connect(url, app_name(stop))?
+        let conn = postgres_connect(url, app_name(talk.stop))?
         defer conn.close()
         let access = if writable { "off" } else { "on" }
         let _ = conn.simple_query("set default_transaction_read_only = ${access}")?
-        reply(replies, .Tables(postgres_tables(mut conn)?))
-        serve(requests, replies) { request => postgres_answer(mut conn, request) }
+        reply(talk, .Tables(postgres_tables(mut conn)?))
+        serve(talk) { request => postgres_answer(mut conn, request) }
     } catch {
-        e => {
-            reply(replies, .Failed(postgres_error(e)))
-            receive(requests)
-        }
+        e => reply(talk, postgres_failure(e, false))
     }
 }
 
@@ -48,7 +45,7 @@ pub fn stop_postgres(url: str, stop: Stop) needs { std.sys.Fs, std.sys.Net, std.
 priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll } {
     try {
         match request {
-            .Tables | .Open { .. } => .Tables(postgres_tables(mut conn)?)
+            .Tables => .Tables(postgres_tables(mut conn)?)
             .Browse { table, offset } => postgres_run(mut conn, "${browse_sql(table)?} limit ${PAGE_ROWS + 1} offset ${offset}")?
             .Run(statements) => {
                 let last = Reply.Done(0)
@@ -56,9 +53,10 @@ priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { st
                 last
             }
             .Save(changes) => postgres_save(mut conn, changes)?
-            .Test(_) => .Failed("")
+            .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.simple_query(DATABASES_SQL)?[0].rows])
+            .Ping => { let _ = conn.simple_query("select 1")?; .Alive }
         }
-    } catch { e => .Failed(postgres_error(e)) }
+    } catch { e => postgres_failure(e, true) }
 }
 
 /// Without an order, PostgreSQL may repeat or skip rows between pages.
@@ -73,6 +71,18 @@ priv fn browse_sql(table: Table) -> str fails { pg.Error } {
     sql
 }
 
+/// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
+priv fn postgres_failure(e: pg.Error, connected: bool) -> Reply {
+    let lost = match e {
+        .Closed | .Io(_) => true
+        .Tls(_) => connected
+        // The server is stopping or starting.
+        .Server(s) => s.code == "57P01" || s.code == "57P02" || s.code == "57P03"
+        _ => false
+    }
+    if lost { .Lost(postgres_error(e)) } else { .Failed(postgres_error(e)) }
+}
+
 priv fn postgres_error(e: pg.Error) -> str {
     match e {
         .Server(s) if s.code == "57014" => STOPPED
@@ -82,11 +92,12 @@ priv fn postgres_error(e: pg.Error) -> str {
             if s.hint != "" { out.push("\n${s.hint}") }
             out
         }
-        .Closed => "The connection was lost. Open it again."
+        .Closed => "The server closed the connection."
         .Config(m) | .Io(m) | .Protocol(m) | .Auth(m) | .Tls(m) | .Codec(m) | .Unsupported(m) => m.clone()
     }
 }
 
+const DATABASES_SQL: str = "select datname from pg_database where datallowconn and not datistemplate order by datname"
 const TABLES_SQL: str = "select n.nspname, c.relname, c.relkind in ('v', 'm'), coalesce((select array_agg(a.attname order by k.at)::text from pg_index i cross join unnest(i.indkey::int2[]) with ordinality k(num, at) join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num where i.indrelid = c.oid and i.indisprimary), '{}') from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname"
 
 priv fn postgres_tables(mut conn: pg.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {

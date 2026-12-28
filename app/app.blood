@@ -1,26 +1,8 @@
 /// What the window shows, and how it reacts. Nothing here touches files, networks or the clipboard:
-/// `outbox`, `wishes`, `copied`, `pasting` and `stopping` ask `main` to do that.
+/// `calls`, `wishes`, `copied` and `take_paste` ask `main` to do that.
 namespace bloodtable
 
-const ROW_H: f64 = 24.0
-const COL_W: f64 = 160.0
-
-/// A page of a table: its place in `App.tables`, and the first row.
-@derive(Copy, Eq, Show) pub struct Page { pub table: u64, pub offset: u64 }
-
-/// The cell being changed, and its text.
-pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor }
-
 @derive(Copy, Eq, Show) pub enum Focus { Cell, Grid, Search, Form, Password }
-
-/// A request that waits for the user's consent.
-pub struct Confirm {
-    pub request: bloodtable.session.Request
-    pub status: str
-    pub statements: Vec<str>
-    /// It removes a lot.
-    pub destroys: bool
-}
 
 /// Something that needs files, the Keychain or a dialog.
 @derive(Eq, Show)
@@ -39,91 +21,52 @@ pub enum Wish {
 }
 
 pub struct App {
-    /// The open connection, or the one that is being opened. Not saved if its `id` is empty.
-    pub connection: Option<connections.Connection> = .None
-    /// The same, with its password.
-    pub target: Option<bloodtable.session.Target> = .None
-    /// What to ask before running something. Starts as `connection` says.
-    pub safety: connections.Safety = .AskChanges
-    /// The levels of `safety` are shown, to choose one.
-    pub choosing_safety: bool = false
-    pub confirm: Option<Confirm> = .None
+    /// The open connections, and which one is shown.
+    pub works: Vec<Workspace> = []
+    pub current: u64 = 0
+    /// A connection that is being opened. It joins `works` once that worked.
+    pub attempt: Option<Workspace> = .None
+    /// The number of workspaces made so far.
+    pub made: u64 = 0
     /// The saved connections.
     pub connections: Vec<connections.Connection> = []
     pub home: Home = Home {}
     pub form: Option<Form> = .None
     pub question: Option<Question> = .None
-    /// The waiting request opens `connection`.
-    pub opening: bool = false
-    /// The waiting request is the test of the form.
-    pub testing: bool = false
-    pub tables: Vec<bloodtable.session.Table> = []
-    /// `None` while the grid shows the result of a query.
-    pub page: Option<Page> = .None
-    pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
-    pub grid: datagrid.Grid
-    pub editor: codeedit.Editor
-    pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
-    pub cell: Option<CellEditor> = .None
+    /// The number of form tests so far. The last one is waiting if the form says so.
+    pub trials: u64 = 0
     /// What should get the keyboard next.
     pub focus: Option<Focus> = .None
+    /// Shown with the list of connections.
     pub status: str = ""
     pub failed: bool = false
-    /// A request is waiting for its reply. Until then, no other is sent.
-    pub busy: bool = false
-    /// The waiting request reloads the tables after a change, and must not disturb the message.
-    pub reloading: bool = false
-    /// The waiting request loads the page again after a save, and must not move the grid.
-    pub saved: bool = false
-    /// The user wants the waiting request stopped.
-    pub stopping: bool = false
-    pub outbox: Vec<bloodtable.session.Request> = []
+    pub calls: Vec<bloodtable.lines.Call> = []
     pub wishes: Vec<Wish> = []
     /// Text to put on the clipboard.
     pub copied: Option<str> = .None
-    /// The editor wants the clipboard's text.
-    pub pasting: Option<codeedit.Frame> = .None
 }
 
 pub enum Msg {
-    Grid { action: datagrid.Action, view: datagrid.Size }
-    Edit(codeedit.Event)
+    /// For the workspace that is shown.
+    Work(WorkMsg)
+    /// Shows the workspace at this place.
+    Switch(u64)
+    SwitchNext
+    CloseWork(u64)
+    /// Opens another database on the server of the shown workspace.
+    OpenDatabase(str)
+    CancelAttempt
     ChooseFile
     /// Looks for a reply. Handled in `main`.
     Poll
+    Tick
     Home(HomeMsg)
     Form(FormMsg)
     /// Shows the form for the open connection, which is not saved yet.
     SaveConnection
-    ShowSafety
-    SetSafety(connections.Safety)
-    HideSafety
-    /// Runs what is in `confirm`.
-    Confirm
-    CancelConfirm
-    PickTable(u64)
-    NextPage
-    PrevPage
-    Run
-    Stop
-    EditCell(codeedit.Event)
-    ApplyCell
-    SetNull
-    CancelCell
-    AddRow(datagrid.Size)
-    DeleteRow
-    Save
-    Discard
 }
 
-pub fn App.new() -> App { App { grid: empty_grid(), editor: codeedit.Editor.new("") } }
-
-priv fn empty_grid() -> datagrid.Grid { grid_for(bloodtable.session.Rows {}) }
-
-priv fn grid_for(rows: bloodtable.session.Rows) -> datagrid.Grid {
-    let widths: Vec<f64> = [COL_W for _ in rows.columns]
-    datagrid.Grid.new(datagrid.Layout.new(widths, rows.rows.len(), ROW_H))
-}
+pub fn App.new() -> App { App {} }
 
 /// Reacts to a message, and moves the keyboard if that is needed.
 pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -134,117 +77,144 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 
 pub fn App.on(mut app: App, move msg: Msg) {
     match move msg {
-        .Grid { action, view } => {
-            app.grid.apply(action, view)
-            if action is .Open(cell) { app.open_cell(cell) }
+        .Work(m) => if app.is_open() {
+            app.works[app.current].on(move m)
+            app.collect(app.current)
         }
-        .Edit(event) => app.edit(event)
+        .Switch(i) => app.switch(i)
+        .SwitchNext => if app.is_open() { app.switch((app.current + 1) % app.works.len()) }
+        .CloseWork(i) => app.close(i)
+        .OpenDatabase(name) => if app.is_open() {
+            app.works[app.current].databases = .None
+            app.connect(connections.Connection { database: name, ..app.works[app.current].connection.clone() }, app.works[app.current].password.clone())
+        }
+        .CancelAttempt => {
+            app.cancel_attempt()
+            app.failed = false
+            app.status = ""
+        }
         .Home(m) => app.on_home(move m)
         .Form(m) => app.on_form(move m)
-        .SaveConnection => if app.connection.clone() is .Some(c) { app.show_form(connections.Draft.from_found(connections.Found { connection: c })) }
-        .ChooseFile => if app.is_free() { app.wishes.push(.ChooseFile) }
-        .ShowSafety => app.choosing_safety = true
-        .HideSafety => app.choosing_safety = false
-        .SetSafety(safety) => app.set_safety(safety)
-        .Confirm => if app.confirm.clone() is .Some(c) {
-            app.confirm = .None
-            app.send(c.request, c.status)
+        .SaveConnection => if app.is_open() { app.show_form(connections.Draft.from_found(connections.Found { connection: app.works[app.current].connection.clone() })) }
+        .ChooseFile => app.wishes.push(.ChooseFile)
+        .Tick => for i in 0..app.works.len() {
+            app.works[i].tick()
+            app.collect(i)
         }
-        .CancelConfirm => app.confirm = .None
-        .PickTable(table) => app.browse(Page { table, offset: 0 })
-        .NextPage => if app.page is .Some(p) && app.rows.more { app.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }) }
-        .PrevPage => if app.page is .Some(p) && p.offset > 0 { app.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }) }
-        .Run => app.run()
-        .Stop => if app.busy { app.stopping = true }
-        .EditCell(event) => app.edit_cell(event)
-        .ApplyCell => app.apply_cell()
-        .SetNull => if app.cell.clone() is .Some(c) { app.set_cell(c.cell, .None) }
-        .CancelCell => app.close_cell()
-        .AddRow(view) => app.add_row(view)
-        .DeleteRow => {
-            let row = app.grid.cursor.row
-            if row < app.grid.layout.rows() && app.can_change(row) { app.edits.toggle_deleted(row) }
-        }
-        .Save => app.save()
-        .Discard => app.discard()
         .Poll => {}
     }
 }
 
-/// Connects to `c`.
-pub fn App.connect(mut app: App, c: connections.Connection, password: str) {
-    if !app.is_free() { return }
-    app.connection = .Some(c.clone())
-    app.target = .Some(target_of(c, password))
-    app.safety = c.safety
-    app.reopen()
-}
+pub fn App.is_open(app: App) -> bool { app.current < app.works.len() }
 
-/// Until the connection is opened again. Its form changes it for good.
-priv fn App.set_safety(mut app: App, safety: connections.Safety) {
-    app.choosing_safety = false
-    if app.target is .None || !app.is_free() { return }
-    // Only the server can be sure that nothing changes.
-    let reopen = (safety == .ReadOnly) != (app.safety == .ReadOnly)
-    app.safety = safety
-    if reopen { app.reopen() }
-}
-
-priv fn App.reopen(mut app: App) {
-    let .Some(target) = app.target.clone() else { return }
-    app.tables = []
-    app.show(bloodtable.session.Rows {})
-    app.page = .None
-    app.opening = true
-    app.send(.Open { target, writable: app.safety != .ReadOnly }, "Connecting to ${app.title()}…")
-}
-
-priv fn App.browse(mut app: App, page: Page) {
-    if page.table >= app.tables.len() || !app.is_free() { return }
-    app.page = .Some(page)
-    app.send(.Browse { table: app.tables[page.table].clone(), offset: page.offset }, "Loading…")
-}
-
-/// Runs the selected statements, or else the one at the cursor.
-priv fn App.run(mut app: App) {
-    if app.target is .None || !app.is_free() { return }
-    let dialect = app.dialect()
-    let sql = app.editor.selected()
-    let spans = sqltext.statements(sql, dialect)
-    if sql == "" {
-        sql = app.editor.text().to_owned()
-        if sqltext.statement_at(sql, dialect, app.editor.selection().1) is .Some(span) { spans.push(span) }
-    }
-    if spans.is_empty() { return }
-    let statements = [sql[s.start..s.end].clone() for s in spans]
-    app.send_safely(.Run(statements.clone()), "Running…", statements)
-}
-
-/// Sends `request`, which runs `statements`, or asks first if that is needed.
-priv fn App.send_safely(mut app: App, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
-    let changes = false
-    let destroys = false
-    for sql in statements {
-        let effect = sqltext.effect(sql, app.dialect())
-        changes = changes || effect != .Reads
-        destroys = destroys || effect == .Destroys
-    }
-    let ask = match app.safety { .Off => destroys, .AskChanges => changes, .AskAll => true, .ReadOnly => false }
-    if ask { app.confirm = .Some(Confirm { request: move request, status: status.clone(), statements: move statements, destroys }) }
-    else { app.send(move request, status) }
-}
-
-pub fn App.dialect(app: App) -> sqltext.Dialect {
-    let .Some(c) = app.connection else { return .Sqlite }
-    match c.engine { .Sqlite => .Sqlite, .Postgres => .Postgres, .Mysql | .Mariadb => .Mysql }
-}
-
-/// Whether a new request can be sent. It says why not when there are unsaved changes.
-fn App.is_free(mut app: App) -> bool {
-    if app.busy { return false }
-    if app.cell is .None && app.edits.is_empty() { return true }
-    app.warn("Save or discard your changes first.")
+/// Whether some answer is still to come.
+pub fn App.is_waiting(app: App) -> bool {
+    if app.attempt is .Some(_) || app.is_testing() { return true }
+    for w in app.works { if w.busy || w.pinging { return true } }
     false
+}
+
+/// Takes over what a workspace asks for.
+priv fn App.collect(mut app: App, i: u64) {
+    for call in std.mem.take(mut app.works[i].calls) { app.calls.push(call.clone()) }
+    if app.works[i].copied is .Some(text) { app.copied = .Some(text.clone()) }
+    app.works[i].copied = .None
+    if app.works[i].focus is .Some(focus) { app.focus = .Some(focus) }
+    app.works[i].focus = .None
+}
+
+/// Whether an editor wants the clipboard's text, and where. It asks only once.
+pub fn App.take_paste(mut app: App) -> Option<codeedit.Frame> {
+    if !app.is_open() { return .None }
+    let frame = app.works[app.current].pasting
+    app.works[app.current].pasting = .None
+    frame
+}
+
+/// Connects to `c`, or shows it if it is open already.
+pub fn App.connect(mut app: App, c: connections.Connection, password: str) {
+    if app.show_open(c) { return }
+    app.cancel_attempt()
+    app.made += 1
+    let w = Workspace.open(app.made, c, password)
+    for call in std.mem.take(mut w.calls) { app.calls.push(call.clone()) }
+    app.failed = false
+    app.status = w.status.clone()
+    app.attempt = .Some(w)
+}
+
+/// Shows the workspace of `c`, if there is one.
+fn App.show_open(mut app: App, c: connections.Connection) -> bool {
+    for i in 0..app.works.len() {
+        if app.works[i].connection.is_same_place(c) { app.switch(i); return true }
+    }
+    false
+}
+
+priv fn App.switch(mut app: App, i: u64) {
+    if i >= app.works.len() { return }
+    app.current = i
+    app.home.shown = false
+}
+
+priv fn App.cancel_attempt(mut app: App) {
+    if app.attempt.clone() is .Some(w) { app.calls.push(.Cut(w.link)) }
+    app.attempt = .None
+}
+
+priv fn App.close(mut app: App, i: u64) {
+    if i >= app.works.len() { return }
+    if !app.works[i].is_saved() {
+        app.switch(i)
+        app.works[i].warn("Save or discard your changes first.")
+        return
+    }
+    app.works[i].leave()
+    app.collect(i)
+    let _ = (try app.works.remove(i)) is .Ok(_)
+    if app.current > i || app.current == app.works.len() && i > 0 { app.current -= 1 }
+    if app.works.is_empty() { app.home.shown = true }
+}
+
+/// Lets go of everything, because the window is gone.
+pub fn App.leave(mut app: App) {
+    app.cancel_attempt()
+    app.cancel_trial()
+    for i in 0..app.works.len() {
+        app.works[i].leave()
+        app.collect(i)
+    }
+}
+
+/// Hands an answer to whoever waits for it. Nobody waits for one from a worker that was given up.
+pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
+    let bloodtable.session.Answer { link, reply } = move answer
+    if link.work == TRIAL {
+        if app.is_testing() && link.attempt == app.trials { app.tested(move reply) }
+        return
+    }
+    if app.attempt.clone() is .Some(w) && w.link == link {
+        w.receive(move reply)
+        if w.state == .Ready {
+            app.attempt = .None
+            app.works.push(w)
+            app.failed = false
+            app.status = ""
+            app.switch(app.works.len() - 1)
+        } else {
+            app.cancel_attempt()
+            app.home.shown = true
+            app.home.broken = .Some(w.connection.id.clone())
+            app.warn(w.status)
+        }
+        return
+    }
+    for i in 0..app.works.len() {
+        if app.works[i].link == link {
+            app.works[i].receive(reply.clone())
+            app.collect(i)
+        }
+    }
 }
 
 /// Shows a problem.
@@ -252,209 +222,6 @@ pub fn App.warn(mut app: App, message: str) {
     app.failed = true
     app.status = message.clone()
 }
-
-priv fn App.edit(mut app: App, event: codeedit.Event) {
-    app.use_clipboard(event, app.editor.selected())
-    app.editor.apply(event.action, event.frame)
-}
-
-priv fn App.edit_cell(mut app: App, event: codeedit.Event) {
-    if app.cell.clone() is .Some(c) {
-        app.use_clipboard(event, c.editor.selected())
-        c.editor.apply(event.action, event.frame)
-        app.cell = .Some(c)
-    }
-}
-
-priv fn App.use_clipboard(mut app: App, event: codeedit.Event, selected: str) {
-    if event.action == .Paste { app.pasting = .Some(event.frame) }
-    // Like other Mac apps, copying nothing keeps the clipboard as it is.
-    if (event.action == .Copy || event.action == .Cut) && selected != "" { app.copied = .Some(selected.clone()) }
-}
-
-/// Inserts the clipboard's text into the editor that asked for it.
-pub fn App.paste(mut app: App, text: str, frame: codeedit.Frame) {
-    let event = codeedit.Event { action: .Insert(text.clone()), frame }
-    if app.cell is .Some(_) { app.edit_cell(event) } else { app.edit(event) }
-}
-
-/// Whether a row on this page can be changed. If not, it says why.
-priv fn App.can_change(mut app: App, row: u64) -> bool {
-    if app.busy || app.cell is .Some(_) { return false }
-    let .Some(page) = app.page else {
-        app.warn("Only tables can be edited, not query results.")
-        return false
-    }
-    if app.safety == .ReadOnly {
-        app.warn("Press Read-only to allow changes.")
-        return false
-    }
-    if bloodtable.edits.locked(app.tables[page.table], app.rows, row) is .Some(reason) {
-        app.warn(reason)
-        return false
-    }
-    app.failed = false
-    true
-}
-
-priv fn App.open_cell(mut app: App, cell: datagrid.Cell) {
-    // Moving to another cell keeps what was typed, as in a spreadsheet.
-    app.apply_cell()
-    if !app.can_change(cell.row) { return }
-    let text = match app.cell_at(cell) {
-        .Null => ""
-        .Text(text) => text
-        .Partial(_) => { app.warn("This value is too long or not text, so it cannot be edited here."); return }
-    }
-    app.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(text) })
-    app.focus = .Some(.Cell)
-}
-
-/// What a cell shows, with any unsaved change.
-pub fn App.cell_at(app: App, cell: datagrid.Cell) -> bloodtable.session.Cell {
-    if app.edits.get(cell.row, cell.col) is .Some(edit) { return if edit.value is .Some(text) { .Text(text) } else { .Null } }
-    if cell.row < app.rows.rows.len() { app.rows.rows[cell.row][cell.col].clone() } else { .Null }
-}
-
-priv fn App.apply_cell(mut app: App) {
-    if app.cell.clone() is .Some(c) { app.set_cell(c.cell, .Some(c.editor.text().to_owned())) }
-}
-
-priv fn App.set_cell(mut app: App, cell: datagrid.Cell, value: Option<str>) {
-    // Opening a NULL and leaving it empty is not a change.
-    let untouched = app.cell_at(cell) == .Null && value == .Some("")
-    if !untouched { app.edits.set(app.rows, cell.row, cell.col, value) }
-    app.close_cell()
-}
-
-priv fn App.close_cell(mut app: App) {
-    app.cell = .None
-    app.focus = .Some(.Grid)
-}
-
-priv fn App.add_row(mut app: App, view: datagrid.Size) {
-    // Rows past the loaded ones need no key yet.
-    if !app.can_change(app.rows.rows.len()) { return }
-    app.edits.added += 1
-    app.fit_rows()
-    app.grid.apply(.Select(datagrid.Cell { row: app.grid.layout.rows() - 1, col: 0 }), view)
-}
-
-/// Gives the grid a row for each loaded and added one. Keeps the column widths and, where it still
-/// can, the place.
-priv fn App.fit_rows(mut app: App) {
-    let widths = [app.grid.layout.col_w(col) for col in 0..app.grid.layout.cols()]
-    let rows = app.rows.rows.len() + app.edits.added
-    app.grid.layout = datagrid.Layout.new(widths, rows, ROW_H)
-    app.grid.cursor = datagrid.Cell { row: std.num.min(app.grid.cursor.row, std.num.max(rows, 1) - 1), ..app.grid.cursor }
-    app.grid.scroll = datagrid.Point { y: std.f64.min(app.grid.scroll.y, app.grid.layout.row_y(app.grid.cursor.row)), ..app.grid.scroll }
-}
-
-priv fn App.save(mut app: App) {
-    app.apply_cell()
-    if app.busy || app.edits.is_empty() { return }
-    let .Some(page) = app.page else { return }
-    let changes = app.edits.changes(app.tables[page.table], app.rows, app.dialect())
-    let statements = [c.sql.clone() for c in changes]
-    app.send_safely(.Save(changes), "Saving…", statements)
-}
-
-priv fn App.discard(mut app: App) {
-    if app.busy { return }
-    app.cell = .None
-    app.edits = bloodtable.edits.Edits {}
-    app.fit_rows()
-    app.failed = false
-    app.status = "Changes discarded"
-}
-
-priv fn App.send(mut app: App, move request: bloodtable.session.Request, status: str) {
-    // The rows are about to be replaced by a result.
-    if request is .Run(_) { app.page = .None }
-    app.outbox.push(move request)
-    app.busy = true
-    app.failed = false
-    app.status = status.clone()
-}
-
-/// Shows the answer to the last request.
-pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
-    app.busy = false
-    app.stopping = false
-    let opening = app.opening
-    app.opening = false
-    if app.testing {
-        app.testing = false
-        app.show_trial(match reply {
-            .Tested { server, ms } => .Passed("Connected to ${server} in ${ms} ms")
-            .Failed(message) => .Failed(message.clone())
-            _ => .None
-        })
-        return
-    }
-    if app.reloading {
-        app.reloading = false
-        if reply is .Tables(tables) { app.tables = tables.clone() }
-        return
-    }
-    match move reply {
-        .Tables(tables) => {
-            app.home.shown = false
-            app.tables = tables
-            app.status = count(app.tables.len(), "table")
-        }
-        .Rows(rows) => {
-            let first = if app.page is .Some(p) { p.offset } else { 0 }
-            app.status = if rows.rows.is_empty() { "No rows" }
-                else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
-                else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
-            if app.saved && rows.columns == app.rows.columns {
-                app.rows = rows
-                app.fit_rows()
-            } else { app.show(rows) }
-            app.saved = false
-        }
-        .Done(changed) => {
-            app.show(bloodtable.session.Rows {})
-            app.status = "Done, ${count(changed.to_u64(), "row")} changed"
-            app.outbox.push(.Tables)
-            app.busy = true
-            app.reloading = true
-        }
-        .Saved => {
-            app.edits = bloodtable.edits.Edits {}
-            app.saved = true
-            if app.page is .Some(page) { app.browse(page) }
-        }
-        .Failed(message) => {
-            app.saved = false
-            if opening {
-                app.target = .None
-                app.home.shown = true
-            }
-            // The rows are not from the page that failed to load, so they must not be edited as if
-            // they were. With unsaved changes, it was the save that failed.
-            if app.edits.is_empty() { app.page = .None }
-            app.warn(message)
-        }
-        .Tested { .. } => {}
-    }
-}
-
-priv fn App.show(mut app: App, rows: bloodtable.session.Rows) {
-    app.rows = rows.clone()
-    app.grid = grid_for(rows)
-}
-
-priv fn count(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
-
-/// How a table is named in the sidebar.
-pub fn table_label(table: bloodtable.session.Table) -> str {
-    if table.schema == "" || table.schema == "public" { table.name.clone() } else { "${table.schema}.${table.name}" }
-}
-
-/// The name of the open connection.
-pub fn App.title(app: App) -> str { if app.connection is .Some(c) { c.title() } else { "bloodtable" } }
 
 /// What the worker needs to open `c`.
 pub fn target_of(c: connections.Connection, password: str) -> bloodtable.session.Target {

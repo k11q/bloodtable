@@ -2,78 +2,80 @@
 namespace bloodtable
 
 const POLL_MS: i64 = 10
+const TICK_MS: i64 = 10_000
 
 /// Carries messages between the window and the threads that do slow work.
 priv struct Links {
-    requests: view std.sync.Channel<bloodtable.session.Request>
-    replies: view std.sync.Channel<bloodtable.session.Reply>
-    /// Servers to stop the running statement on.
-    stops: view std.sync.Channel<bloodtable.session.Target>
-    stop: bloodtable.session.Stop
+    /// One for each line of workers.
+    orders: view Vec<std.sync.Channel<bloodtable.lines.Order>>
+    answers: view std.sync.Channel<bloodtable.session.Answer>
+    halts: view std.sync.Channel<bloodtable.session.Halt>
     /// Where the saved connections are.
     file: str
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, sqlite.Sys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, std.tasks.PoolTasks } {
-        let stopper = try { sqlite.Stopper.new()? } catch { sqlite.Error { .. } => return 1 }
-        let stop = bloodtable.session.Stop { sqlite: stopper, token: std.rand.below(std.rand.Bound(1 << 62)) ?? 0 }
-        let requests = std.sync.Channel.unbounded<bloodtable.session.Request>()
-        defer requests.release()
-        let replies = std.sync.Channel.unbounded<bloodtable.session.Reply>()
-        defer replies.release()
-        let stops = std.sync.Channel.unbounded<bloodtable.session.Target>()
-        defer stops.release()
+        let board = try { bloodtable.lines.Board.new(std.rand.below(std.rand.Bound(1 << 62)) ?? 0)? } catch { sqlite.Error { .. } => return 1 }
+        let stops = [board.stop(i) for i in 0..bloodtable.lines.LINES]
+        let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
+        for _ in 0..bloodtable.lines.LINES { orders.push(std.sync.Channel.unbounded<bloodtable.lines.Order>()) }
+        let answers = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+        defer answers.release()
+        let halts = std.sync.Channel.unbounded<bloodtable.session.Halt>()
+        defer halts.release()
         let app = App.new()
         let args = std.os.args()
         let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
         try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.warn(e.message) }
         if !args.is_empty() { open_address(mut app, args[0]) }
         scope {
-            let worker = fork { bloodtable.session.work(requests, replies, stop) }
-            let stop_worker = fork { bloodtable.session.work_stops(stops, stop) }
-            run_window(mut app, Links { requests, replies, stops, stop, file })
-            requests.close()
-            stops.close()
-            worker.join_ok()
-            stop_worker.join_ok()
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..orders.len() {
+                workers.push(fork { bloodtable.lines.keep(orders[i], answers, stops[i]) })
+            }
+            let halter = fork { bloodtable.session.work_halts(halts) }
+            run_window(mut app, mut board, Links { orders, answers, halts, file })
+            for o in orders { o.close() }
+            halts.close()
+            for worker in move workers { (move worker).join_ok() }
+            halter.join_ok()
         }
+        for o in move orders { (move o).release() }
         0
     }
 }
 
-priv fn run_window(mut app: App, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, sqlite.Sys } {
-    post(mut app, links)
+priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, sqlite.Sys } {
+    post(mut app, mut board, links)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    while r.next(mut app, declare, { _, app, mut v => draw(app, mut v) }, { mut app, move msg, mut cmds => handle(mut app, move msg, mut cmds, links) }) {
+    while r.next(mut app, declare, { _, app, mut v => draw(app, mut v) }, { mut app, move msg, mut cmds => handle(mut app, mut board, move msg, mut cmds, links) }) {
         let window = r.window_handle(ui.app.MAIN)
         if app.copied is .Some(text) { let _ = ui.engine.host_clipboard_write(window, text) }
         app.copied = .None
-        if app.pasting.clone() is .Some(frame) {
-            app.pasting = .None
-            if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste(text, frame) }
+        if app.take_paste() is .Some(frame) {
+            if ui.engine.host_clipboard_read(window) is .Some(text) { app.works[app.current].paste(text, frame) }
             r.invalidate_all()
         }
     }
-    // Otherwise the app would stay open, without a window, until the statement ends.
-    // A save is short, and must not be lost.
-    if app.busy && app.edits.is_empty() { stop_worker(app, links) }
+    // Otherwise the app would stay open, without a window, until every statement ends.
+    app.leave()
+    post(mut app, mut board, links)
 }
 
-/// The window, and a timer that looks for the reply while a request is waiting.
+/// The window, and timers that look for answers and check the connections.
 priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
     shell.window(ui.app.MAIN, "bloodtable", 1100.0, 700.0)
-    if app.busy { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
+    if app.is_waiting() { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
+    if !app.works.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
 }
 
-priv fn handle(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, sqlite.Sys } {
-    if msg is .Poll && links.replies.try_recv() is .Ok(reply) { app.receive(reply) }
-    let was_stopping = app.stopping
+priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, sqlite.Sys } {
+    if msg is .Poll { while links.answers.try_recv() is .Ok(answer) { app.receive(answer) } }
     app.update(move msg, mut cmds)
-    if app.stopping && !was_stopping { stop_worker(app, links) }
     for wish in std.mem.take(mut app.wishes) { grant(mut app, wish, links.file) }
-    post(mut app, links)
+    post(mut app, mut board, links)
 }
 
 priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random } {
@@ -126,16 +128,9 @@ priv fn open_address(mut app: App, text: str) needs { std.sys.Env, std.sys.Fs } 
     } catch { e => app.warn(e.message) }
 }
 
-/// Hands the app's requests to the worker.
-priv fn post(mut app: App, links: Links) needs { sqlite.Sys } {
-    if !app.outbox.is_empty() { links.stop.sqlite.reset() }
-    for request in app.outbox { let _ = links.requests.send(request.clone()) }
-    app.outbox = []
-}
-
-priv fn stop_worker(app: App, links: Links) needs { sqlite.Sys } {
-    links.stop.sqlite.stop()
-    if app.target is .Some(target) { let _ = links.stops.send(target.clone()) }
+/// Hands what the app asks for to the workers.
+priv fn post(mut app: App, mut board: bloodtable.lines.Board, links: Links) {
+    for call in std.mem.take(mut app.calls) { board.place(call, links.orders, links.answers, links.halts) }
 }
 
 priv fn choose_file() -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {

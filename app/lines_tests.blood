@@ -1,0 +1,84 @@
+/// The lines that run the workers, with real threads and SQLite.
+namespace bloodtable.lines_tests
+
+const ENDLESS: str = "with recursive c(n) as (select 1 union all select n + 1 from c) select count(*) from c"
+
+priv fn link(work: u64) -> bloodtable.session.Link { bloodtable.session.Link { work, attempt: 1 } }
+
+priv fn start(work: u64) -> bloodtable.lines.Call { .Start { link: link(work), job: .Open { target: .Sqlite(":memory:"), writable: true } } }
+
+priv fn ask(work: u64, sql: str) -> bloodtable.lines.Call { .Ask { link: link(work), request: .Run([sql.clone()]) } }
+
+/// Places `calls` with two lines, each after as many answers as its number says, and gives all
+/// answers.
+priv fn run(calls: Vec<(u64, bloodtable.lines.Call)>) -> Vec<bloodtable.session.Answer>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let board = bloodtable.lines.Board.new(1)?
+    let stops = [board.stop(i) for i in 0..2]
+    let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
+    for _ in 0..bloodtable.lines.LINES { orders.push(std.sync.Channel.unbounded<bloodtable.lines.Order>()) }
+    let answers = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    let halts = std.sync.Channel.unbounded<bloodtable.session.Halt>()
+    let out: Vec<bloodtable.session.Answer> = []
+    scope {
+        let first = fork { bloodtable.lines.keep(orders[0], answers, stops[0]) }
+        let second = fork { bloodtable.lines.keep(orders[1], answers, stops[1]) }
+        for (after, call) in calls {
+            while out.len() < after { out.push(answers.recv() ?? bloodtable.session.Answer { link: link(0), reply: .Saved }) }
+            board.place(call, orders, answers, halts)
+        }
+        for o in orders { o.close() }
+        first.join_ok()
+        second.join_ok()
+    }
+    for o in move orders { (move o).release() }
+    halts.release()
+    answers.close()
+    for a in answers.into_vec() { out.push(a.clone()) }
+    out
+}
+
+test "a statement is stopped, and the next one runs" {
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
+        let stop = bloodtable.lines.Call.Stop { link: link(1), target: .Sqlite(":memory:") }
+        let answers = run([(0, start(1)), (1, ask(1, ENDLESS)), (1, stop), (2, ask(1, "select 1")), (3, .End(link(1)))])?
+        assert answers.len() == 3 && answers[1].reply == .Failed("Stopped.") && answers[2].reply is .Rows(_)
+    }
+}
+
+test "what was asked is still done before a worker ends" {
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
+        let answers = run([(0, start(1)), (0, ask(1, "create table a(x)")), (0, .End(link(1)))])?
+        assert answers.len() == 2 && answers[1].reply == .Done(0)
+    }
+}
+
+test "a cut worker leaves its line to the next one" {
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
+        let answers = run([
+            (0, start(1)), (1, start(2)), (2, ask(1, ENDLESS)), (2, .Cut(link(1)))
+            // Nobody has this link now.
+            (2, ask(1, "select 1")), (2, start(3)), (2, ask(3, "select 1")), (2, ask(2, "select 1"))
+        ])?
+        for work in [2u64, 3] {
+            let replies = [a.reply.clone() for a in answers if a.link == link(work)]
+            assert replies.len() == 2 && replies[0] == .Tables([]) && replies[1] is .Rows(_)
+        }
+        for a in answers { assert a.link != link(1) || !(a.reply is .Rows(_)) }
+    }
+}
+
+test "a connection too many is refused" {
+    provide { sqlite.Sys } {
+        let board = bloodtable.lines.Board.new(1)?
+        for i in 0..bloodtable.lines.LINES { board.links[i] = .Some(link(i + 1)) }
+        let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
+        let answers = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+        defer answers.release()
+        let halts = std.sync.Channel.unbounded<bloodtable.session.Halt>()
+        defer halts.release()
+        board.place(start(99), orders, answers, halts)
+        assert answers.try_recv() is .Ok(a) && a.link == link(99) && a.reply is .Failed(_)
+        for o in move orders { (move o).release() }
+    }
+}

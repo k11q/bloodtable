@@ -1,4 +1,4 @@
-/// Runs database work away from the window. Every `Request` gets exactly one `Reply`.
+/// Runs database work away from the window. Every `Job` and `Request` gets exactly one `Reply`.
 namespace bloodtable.session
 
 /// The most rows fetched at once.
@@ -19,18 +19,30 @@ pub enum Target {
 /// `schema` is empty for SQLite. `key` holds the primary key columns, if there are any.
 @derive(Eq, Show) pub struct Table { pub schema: str = "", pub name: str, pub is_view: bool = false, pub key: Vec<str> = [] }
 
+/// Names one worker, so that late replies of one that was given up can be told apart.
+@derive(Copy, Eq, Show) pub struct Link { pub work: u64, pub attempt: u64 }
+
+/// What a worker is for.
+@derive(Eq, Show)
+pub enum Job {
+    /// Connects, replies with the list of tables, and then answers requests.
+    Open { target: Target, writable: bool }
+    /// Connects, says what answered, and leaves again.
+    Test(Target)
+}
+
 @derive(Eq, Show)
 pub enum Request {
-    /// Replaces the current connection. The reply is the list of tables.
-    Open { target: Target, writable: bool }
     Tables
+    /// The names of the databases on the server.
+    Databases
     Browse { table: Table, offset: u64 }
     /// Runs statements in order until one fails. The reply is the result of the last one.
     Run(Vec<str>)
     /// Applies all changes, or none of them.
     Save(Vec<Change>)
-    /// Connects to `target` and leaves again. The current connection stays.
-    Test(Target)
+    /// Finds out whether the server still answers.
+    Ping
 }
 
 /// A statement that must change exactly one row. `$1` in it is the first of `values`, or in MySQL
@@ -52,14 +64,21 @@ pub enum Cell {
 @derive(Eq, Show)
 pub enum Reply {
     Tables(Vec<Table>)
+    Databases(Vec<str>)
     Rows(Rows)
     /// A statement without a result finished, and changed this many rows.
     Done(i64)
     Saved
     /// What answered a test, such as "PostgreSQL 16.4", and how long that took.
     Tested { server: str, ms: u64 }
+    Alive
+    /// The answer was no.
     Failed(str)
+    /// There was no answer, and the worker is done. Connecting again may help.
+    Lost(str)
 }
+
+@derive(Eq, Show) pub struct Answer { pub link: Link, pub reply: Reply }
 
 /// How to stop the worker's running statement from another thread.
 @derive(Copy) pub struct Stop {
@@ -68,32 +87,33 @@ pub enum Reply {
     pub token: u64
 }
 
-/// Answers requests until `requests` is closed.
-pub fn work(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>, stop: Stop)
+/// What a worker needs to talk to the window.
+@derive(Copy) pub struct Talk {
+    pub link: Link
+    pub requests: view std.sync.Channel<Request>
+    pub replies: view std.sync.Channel<Answer>
+    pub stop: Stop
+}
+
+/// Does `job`. An opened connection answers requests until they are closed, or until it is lost.
+pub fn work(talk: Talk, job: Job)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let next = receive(requests)
-    while move next is .Some(request) {
-        next = match move request {
-            .Open { target: .Sqlite(path), writable } => sqlite_session(path, writable, stop, requests, replies)
-            .Open { target: .Postgres(url), writable } => postgres_session(url, writable, stop, requests, replies)
-            .Open { target: .Mysql(url), writable } => mysql_session(url, writable, stop, requests, replies)
-            .Test(target) => {
-                reply(replies, tested(target))
-                receive(requests)
-            }
-            _ => {
-                reply(replies, .Failed("Open a database first."))
-                receive(requests)
-            }
-        }
+    match job {
+        .Open { target: .Sqlite(path), writable } => sqlite_session(talk, path, writable)
+        .Open { target: .Postgres(url), writable } => postgres_session(talk, url, writable)
+        .Open { target: .Mysql(url), writable } => mysql_session(talk, url, writable)
+        .Test(target) => reply(talk, tested(target))
     }
 }
 
-/// Stops the running statement on each server in `targets`, until `targets` is closed.
-pub fn work_stops(targets: std.sync.Channel<Target>, stop: Stop)
+/// A server on which to stop the statement of the worker that has `stop`.
+pub struct Halt { pub target: Target, pub stop: Stop }
+
+/// Does what is in `halts`, until that is closed.
+pub fn work_halts(halts: std.sync.Channel<Halt>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
-        let target = try { targets.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let Halt { target, stop } = try { halts.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         // If this fails the statement goes on, and the user can press Stop again.
         match target {
             .Postgres(url) => { let _ = (try stop_postgres(url, stop)) is .Ok(_) }
@@ -103,36 +123,32 @@ pub fn work_stops(targets: std.sync.Channel<Target>, stop: Stop)
     }
 }
 
-/// The next request, or `None` once the channel is closed.
-priv fn receive(requests: std.sync.Channel<Request>) -> Option<Request> {
-    try { .Some(requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
-}
-
 /// A closed channel means the window is gone, so nobody needs the reply.
-priv fn reply(replies: std.sync.Channel<Reply>, move r: Reply) { let _ = replies.send(move r) }
+priv fn reply(talk: Talk, move r: Reply) { let _ = talk.replies.send(Answer { link: talk.link, reply: move r }) }
 
-/// Answers requests on one connection. Returns the request that replaces it.
+/// Answers requests on one connection.
 @inline
-priv fn serve(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>, answer: |Request| -> Reply) -> Option<Request>
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    while receive(requests) is .Some(request) {
-        if request is .Open { .. } { return .Some(request) }
-        reply(replies, if request is .Test(target) { tested(target) } else { answer(request) })
+priv fn serve(talk: Talk, answer: |Request| -> Reply) {
+    loop {
+        let request = try { talk.requests.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let r = answer(request)
+        let lost = r is .Lost(_)
+        reply(talk, move r)
+        if lost { return }
     }
-    .None
 }
 
 priv fn tested(target: Target) -> Reply
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let start = std.sys.Clock.now()
-    let version: Result<str, str> = match target {
-        .Sqlite(path) => try { .Ok(sqlite_version(path)?) } catch { e => .Err(sqlite_error(e)) }
-        .Postgres(url) => try { .Ok(postgres_version(url)?) } catch { e => .Err(postgres_error(e)) }
-        .Mysql(url) => try { .Ok(mysql_version(url)?) } catch { e => .Err(mysql_error(e)) }
+    let version: Result<str, Reply> = match target {
+        .Sqlite(path) => try { .Ok(sqlite_version(path)?) } catch { e => .Err(.Failed(sqlite_error(e))) }
+        .Postgres(url) => try { .Ok(postgres_version(url)?) } catch { e => .Err(postgres_failure(e, false)) }
+        .Mysql(url) => try { .Ok(mysql_version(url)?) } catch { e => .Err(mysql_failure(e, false)) }
     }
     match version {
         .Ok(server) => .Tested { server, ms: (std.sys.Clock.now() - start) / 1_000_000 }
-        .Err(message) => .Failed(message)
+        .Err(failure) => failure
     }
 }
 

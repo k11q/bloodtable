@@ -13,9 +13,7 @@ priv fn server() -> Option<str> needs { std.r#test.Asserts, std.sys.Env } {
 priv fn ask(writable: bool, move requests: Vec<bloodtable.session.Request>) -> Option<Vec<bloodtable.session.Reply>>
     needs { std.r#test.Asserts, std.sys.Env, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let .Some(url) = server() else { return .None }
-    let all: Vec<bloodtable.session.Request> = [.Open { target: .Postgres(url), writable }]
-    for request in requests { all.push(request.clone()) }
-    let replies = try { bloodtable.session_tests.ask(move all)? } catch {
+    let replies = try { bloodtable.session_tests.ask(.Open { target: .Postgres(url), writable }, move requests)? } catch {
         sqlite.Error { message, .. } => { std.r#test.fail_msg(message); return .None }
     }
     if replies[0] is .Failed(message) { std.r#test.fail_msg(message) }
@@ -180,12 +178,11 @@ priv fn run_and_stop(sql: str) -> Option<bloodtable.session.Reply>
     let stop = try { bloodtable.session.Stop { token: 8, ..bloodtable.session_tests.stop()? } } catch { sqlite.Error { .. } => return .None }
     let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
     defer to.release()
-    let from = std.sync.Channel.unbounded<bloodtable.session.Reply>()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
     defer from.release()
     scope {
-        let worker = fork { bloodtable.session.work(to, from, stop) }
-        let _ = to.send(.Open { target: .Postgres(url.clone()), writable: false })
-        let _ = from.recv() ?? .Done(-1)
+        let worker = fork { bloodtable.session.work(bloodtable.session.Talk { link: bloodtable.session_tests.LINK, requests: to, replies: from, stop }, .Open { target: .Postgres(url.clone()), writable: false }) }
+        let _ = (try from.recv()) is .Ok(_)
         let _ = to.send(.Run([sql.clone()]))
         // The statement may not have reached the server yet.
         let reply = from.try_recv()
@@ -195,7 +192,7 @@ priv fn run_and_stop(sql: str) -> Option<bloodtable.session.Reply>
         }
         to.close()
         worker.join_ok()
-        if reply is .Ok(found) { .Some(found.clone()) } else { .None }
+        if reply is .Ok(found) { .Some(found.reply.clone()) } else { .None }
     }
 }
 
@@ -206,7 +203,7 @@ test "TLS works only with a certificate that can be trusted" {
         assert trusted == .None || trusted == .Some(.Rows(bloodtable.session.Rows { columns: ["ssl"], rows: [row(["true"])] }))
         for (host, options) in [("127.0.0.1", "sslrootcert=app/testdata/ca.pem"), ("localhost", "sslmode=require"), ("localhost", "sslrootcert=missing.pem")] {
             let refused = ask_tls(host, options)
-            assert refused == .None || refused == .Some(.Failed("Open a database first."))
+            assert refused is .None || refused is .Some(.Failed(_))
         }
     }
 }
@@ -218,15 +215,27 @@ priv fn ask_tls(host: str, options: str) -> Option<bloodtable.session.Reply>
     let .Some(url) = server() else { return .None }
     let url = url.replace("127.0.0.1", host).replace("sslmode=disable", options)
     let sql = "select ssl::text from pg_stat_ssl where pid = pg_backend_pid()"
-    try { .Some(bloodtable.session_tests.ask([.Open { target: .Postgres(url), writable: false }, .Run([sql])])?[1].clone()) } catch { sqlite.Error { .. } => .None }
+    try {
+        let replies = bloodtable.session_tests.ask(.Open { target: .Postgres(url), writable: false }, [.Run([sql])])?
+        .Some(replies[replies.len() - 1].clone())
+    } catch { sqlite.Error { .. } => .None }
 }
 
 test "a test says which server answered, or why not" {
     provide { std.sys.Host, sqlite.Sys } {
-        let url = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") ?? ""
-        let .Some(replies) = ask(false, [.Test(.Postgres(url.clone())), .Test(.Postgres(url.replace(":test@", ":wrong@")))]) else { return }
-        let answered = if replies[0] is .Tested { server, .. } { server.clone() } else { "" }
+        let url = server() ?? ""
+        let answered = if bloodtable.session_tests.ask(.Test(.Postgres(url.clone())), [])?[0] is .Tested { server, .. } { server.clone() } else { "" }
         assert answered.starts_with("PostgreSQL 16.") && !answered.contains(" (")
-        assert replies[1] is .Failed(_)
+        assert bloodtable.session_tests.ask(.Test(.Postgres(url.replace(":test@", ":wrong@"))), [])?[0] is .Failed(_)
+    }
+}
+
+test "a connection that the server ends is lost, and databases are listed" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(false, [.Ping, .Databases, .Run(["select 1/0"]), .Ping, .Run(["select pg_terminate_backend(pg_backend_pid())"]), .Ping]) else { return }
+        assert replies[0] == .Alive && replies[1] is .Databases(names) && names.contains("postgres") && !names.contains("template0")
+        assert replies[2] is .Failed(_) && replies[3] == .Alive
+        // Nothing is answered after that.
+        assert replies.len() == 5 && replies[4] is .Lost(_)
     }
 }

@@ -1,0 +1,639 @@
+/// What a workspace does in response to messages and replies.
+namespace bloodtable.workspace_tests
+
+const FRAME: codeedit.Frame = codeedit.Frame { w: 400.0, h: 200.0, cell_w: 8.0, line_h: 20.0 }
+
+priv fn table(name: str) -> bloodtable.session.Table { bloodtable.session.Table { name: name.clone() } }
+
+/// A workspace with a SQLite file and two tables, ready for the next action.
+fn opened() -> bloodtable.Workspace { opened_at(connections.at_file("/data/shop.db")) }
+
+fn opened_at(c: connections.Connection) -> bloodtable.Workspace {
+    let w = bloodtable.Workspace.open(1, c, "s3cret")
+    w.receive(.Tables([table("orders"), table("users")]))
+    w.calls = []
+    w
+}
+
+/// What the current worker was asked.
+fn asked(w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> {
+    let out: Vec<bloodtable.session.Request> = []
+    for call in w.calls { if call is .Ask { link, request } && link == w.link { out.push(request.clone()) } }
+    out
+}
+
+priv fn start(w: bloodtable.Workspace, writable: bool) -> bloodtable.lines.Call { .Start { link: w.link, job: .Open { target: w.target(), writable } } }
+
+/// Rows of one column, numbered from `first`.
+fn numbers(first: u64, len: u64, more: bool) -> bloodtable.session.Reply {
+    .Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Text("${first + i}")] for i in 0..len], more })
+}
+
+priv fn write(mut w: bloodtable.Workspace, text: str) { w.on(.Edit(codeedit.Event { action: .Insert(text.clone()), frame: FRAME })) }
+
+priv fn act(mut w: bloodtable.Workspace, move action: codeedit.Action) { w.on(.Edit(codeedit.Event { action, frame: FRAME })) }
+
+test "opening a database shows its tables" {
+    let w = bloodtable.Workspace.open(1, connections.at_file("/data/shop.db"), "")
+    assert w.calls == [.Start { link: bloodtable.session.Link { work: 1, attempt: 1 }, job: .Open { target: .Sqlite("/data/shop.db"), writable: true } }]
+    assert w.busy && w.state == .Connecting && w.tables.is_empty()
+    w.receive(.Tables([table("orders")]))
+    assert !w.busy && w.state == .Ready && w.tables == [table("orders")] && w.status == "1 table"
+}
+
+test "the server refuses changes only when that is asked for" {
+    let w = opened()
+    for (safety, opens) in [(connections.Safety.Off, false), (.ReadOnly, true), (.ReadOnly, false), (.AskAll, true), (.AskChanges, false)] {
+        let old = w.link
+        w.on(.SetSafety(safety))
+        assert w.safety == safety
+        if opens {
+            assert w.link != old && w.calls == [.End(old), start(w, safety != .ReadOnly)]
+            w.receive(.Tables([]))
+            w.calls = []
+        } else { assert w.calls.is_empty() }
+    }
+    let w = opened_at(connections.Connection { safety: .ReadOnly, ..connections.at_file("/data/other.db") })
+    assert w.safety == .ReadOnly
+}
+
+test "each level asks before some statements" {
+    let reading: u64 = 0
+    let changing: u64 = 1
+    let dropping: u64 = 2
+    for (safety, which, asks) in [
+        (connections.Safety.Off, reading, false), (.Off, changing, false), (.Off, dropping, true)
+        (.AskChanges, reading, false), (.AskChanges, changing, true), (.AskChanges, dropping, true)
+        (.AskAll, reading, true), (.AskAll, changing, true), (.ReadOnly, dropping, false)
+    ] {
+        let w = opened()
+        w.safety = safety
+        let sql = ["select 1", "insert into orders values (1)", "drop table orders"][which].clone()
+        write(mut w, sql)
+        w.on(.Run)
+        assert (w.confirm is .Some(_)) == asks && w.busy == !asks
+        if w.confirm is .Some(c) {
+            assert c.statements == [sql.clone()] && c.destroys == (which == dropping)
+            w.on(.Confirm)
+            assert asked(w) == [.Run([sql.clone()])] && w.confirm is .None
+        }
+    }
+}
+
+test "a refused statement is not run, and the page stays" {
+    let w = opened()
+    w.on(.PickTable(0))
+    w.receive(numbers(1, 3, false))
+    w.calls = []
+    write(mut w, "drop table orders")
+    w.on(.Run)
+    w.on(.CancelConfirm)
+    w.on(.Confirm)
+    assert w.calls.is_empty() && !w.busy && w.page is .Some(_)
+}
+
+test "saving the grid asks too" {
+    let w = editing()
+    w.safety = .AskChanges
+    w.grid.apply(.Select(at(0, 1)), VIEW)
+    w.on(.DeleteRow)
+    w.on(.Save)
+    assert w.calls.is_empty() && w.confirm is .Some(c) && c.statements.len() == 1 && !c.destroys
+    w.on(.Confirm)
+    assert w.calls.len() == 1 && asked(w)[0] is .Save(_)
+}
+
+test "picking a table loads its first page" {
+    let w = opened()
+    w.on(.PickTable(1))
+    assert asked(w) == [.Browse { table: table("users"), offset: 0 }]
+    w.receive(numbers(1, 3, false))
+    assert w.status == "3 rows"
+    assert w.grid.layout.rows() == 3 && w.grid.layout.cols() == 1
+}
+
+test "picking a table that does not exist does nothing" {
+    let w = opened()
+    w.on(.PickTable(2))
+    assert w.calls.is_empty() && !w.busy
+}
+
+test "pages go forward while there are more rows, and back to the start" {
+    let w = opened()
+    w.on(.PickTable(0))
+    w.receive(numbers(1, 1000, true))
+    assert w.status == "Rows 1 to 1000, with more after"
+    w.on(.PrevPage)
+    assert !w.busy
+    w.calls = []
+    w.on(.NextPage)
+    assert asked(w) == [.Browse { table: table("orders"), offset: 1000 }]
+    w.receive(numbers(1001, 5, false))
+    assert w.status == "Rows 1001 to 1005"
+    w.on(.NextPage)
+    assert !w.busy
+    w.calls = []
+    w.on(.PrevPage)
+    assert asked(w) == [.Browse { table: table("orders"), offset: 0 }]
+}
+
+test "nothing is sent while waiting for a reply" {
+    let w = opened()
+    w.on(.PickTable(0))
+    w.receive(numbers(1, 1000, true))
+    write(mut w, "select 1")
+    w.on(.PickTable(0))
+    w.calls = []
+    for msg in [bloodtable.WorkMsg.PickTable(1), .NextPage, .Run, .SetSafety(.ReadOnly), .ShowDatabases] { w.on(msg.clone()) }
+    assert w.calls.is_empty() && w.safety != .ReadOnly
+}
+
+test "running sends the statement at the cursor" {
+    let w = opened()
+    write(mut w, "select 1; select 2; select 3")
+    w.editor.select(12, 12)
+    w.on(.Run)
+    assert asked(w) == [.Run(["select 2"])]
+}
+
+test "running a selection sends each statement in it" {
+    let w = opened()
+    write(mut w, "select 1; select 2; select 3")
+    w.editor.select(0, 18)
+    w.on(.Run)
+    assert asked(w) == [.Run(["select 1", "select 2"])]
+}
+
+test "running nothing does nothing" {
+    let w = opened()
+    write(mut w, "-- only a comment")
+    w.on(.Run)
+    assert w.calls.is_empty() && !w.busy
+}
+
+test "statements are split by the rules of the open database" {
+    let w = opened_at(connections.read_url("postgres://u@h/d")?.connection)
+    write(mut w, "select $$$$;$$$$")
+    w.on(.Run)
+    assert asked(w) == [.Run(["select $$$$;$$$$"])]
+}
+
+test "a query result has no pages" {
+    let w = opened()
+    w.on(.PickTable(0))
+    w.receive(numbers(1, 1000, true))
+    write(mut w, "select 1")
+    w.on(.Run)
+    w.receive(numbers(1, 1, false))
+    assert w.page == .None && w.status == "1 row"
+}
+
+test "results without rows" {
+    let w = opened()
+    write(mut w, "select 1")
+    w.on(.Run)
+    w.receive(numbers(1, 0, false))
+    assert w.status == "No rows"
+    w.on(.Run)
+    w.receive(.Done(1))
+    assert w.status == "Done, 1 row changed" && w.rows.columns.is_empty()
+}
+
+/// A workspace that has just run a statement without a result.
+priv fn changed() -> bloodtable.Workspace {
+    let w = opened()
+    write(mut w, "create table a(x)")
+    w.on(.Run)
+    w.calls = []
+    w.receive(.Done(0))
+    w
+}
+
+test "changes reload the list of tables and keep their message" {
+    let w = changed()
+    assert asked(w) == [.Tables] && w.busy
+    w.receive(.Tables([table("a"), table("orders")]))
+    assert w.tables.len() == 2 && !w.busy && w.status == "Done, 0 rows changed"
+}
+
+test "a list that cannot be reloaded is left as it was" {
+    let w = changed()
+    w.receive(.Failed("current transaction is aborted"))
+    assert w.tables == [table("orders"), table("users")] && !w.failed && !w.busy
+}
+
+test "an error is shown, keeps the rows, and clears with the next request" {
+    let w = opened()
+    w.on(.PickTable(0))
+    w.receive(numbers(1, 3, false))
+    w.on(.PickTable(1))
+    w.receive(.Failed("no such table: users"))
+    assert w.failed && !w.busy && w.status == "no such table: users"
+    assert w.rows.rows.len() == 3
+    w.on(.PickTable(0))
+    assert !w.failed
+}
+
+test "copy and cut fill the clipboard only when something is selected" {
+    let w = opened()
+    write(mut w, "abc")
+    act(mut w, .Copy)
+    assert w.copied == .None
+    w.editor.select(0, 2)
+    act(mut w, .Copy)
+    assert w.copied == .Some("ab") && w.editor.text() == "abc"
+    w.copied = .None
+    act(mut w, .Cut)
+    assert w.copied == .Some("ab") && w.editor.text() == "c"
+}
+
+test "paste asks for the clipboard" {
+    let w = opened()
+    act(mut w, .Paste)
+    assert w.pasting == .Some(FRAME)
+}
+
+test "tables show their schema unless it is the usual one" {
+    assert bloodtable.table_label(bloodtable.session.Table { schema: "public", name: "a" }) == "a"
+    assert bloodtable.table_label(bloodtable.session.Table { schema: "audit", name: "a" }) == "audit.a"
+    assert bloodtable.table_label(bloodtable.session.Table { name: "a" }) == "a"
+}
+
+const VIEW: datagrid.Size = datagrid.Size { w: 400.0, h: 240.0 }
+
+/// A workspace that allows changes and shows a table with a key and three rows.
+fn editing() -> bloodtable.Workspace {
+    let w = opened()
+    w.on(.SetSafety(.Off))
+    let users = bloodtable.session.Table { name: "users", key: ["id"] }
+    w.receive(.Tables([users, bloodtable.session.Table { name: "other", key: ["id"] }]))
+    w.on(.PickTable(0))
+    w.receive(.Rows(people()))
+    w.calls = []
+    w
+}
+
+priv fn people() -> bloodtable.session.Rows {
+    bloodtable.session.Rows { columns: ["id", "name"], rows: [[.Text("1"), .Text("Ann")], [.Text("2"), .Null], [.Text("3"), .Partial("long…")]] }
+}
+
+priv fn at(row: u64, col: u64) -> datagrid.Cell { datagrid.Cell { row, col } }
+
+priv fn open_cell(mut w: bloodtable.Workspace, cell: datagrid.Cell) { w.on(.Grid { action: .Open(cell), view: VIEW }) }
+
+/// Types into the open cell, after what is already there.
+priv fn type_cell(mut w: bloodtable.Workspace, text: str) { w.on(.EditCell(codeedit.Event { action: .Insert(text.clone()), frame: FRAME })) }
+
+/// A workspace with one unsaved change: the second row's name is now "Bob".
+priv fn changed_cell() -> bloodtable.Workspace {
+    let w = editing()
+    open_cell(mut w, at(1, 1))
+    type_cell(mut w, "Bob")
+    w.on(.ApplyCell)
+    w
+}
+
+test "a changed cell is kept until it is saved" {
+    let w = changed_cell()
+    assert w.cell is .None && w.calls.is_empty()
+    assert w.cell_at(at(1, 1)) == .Text("Bob")
+    w.on(.Save)
+    let .Save(changes) = asked(w)[0].clone() else { assert false; return }
+    assert changes.len() == 1 && changes[0].values == [.Some("Bob"), .Some("2")]
+}
+
+test "saving includes the cell that is still open" {
+    let w = editing()
+    open_cell(mut w, at(1, 1))
+    type_cell(mut w, "Bob")
+    w.on(.Save)
+    assert w.calls.len() == 1 && asked(w)[0] is .Save(_) && w.cell is .None
+}
+
+test "cancelling, or leaving a cell as it was, changes nothing" {
+    let w = editing()
+    open_cell(mut w, at(0, 1))
+    type_cell(mut w, "x")
+    w.on(.CancelCell)
+    assert w.cell is .None && w.edits.is_empty()
+    for row in 0..2 {
+        open_cell(mut w, at(row, 1))
+        w.on(.ApplyCell)
+    }
+    assert w.edits.is_empty()
+    w.on(.Save)
+    assert w.calls.is_empty() && !w.busy
+}
+
+test "a cell can be set to NULL" {
+    let w = editing()
+    open_cell(mut w, at(0, 1))
+    w.on(.SetNull)
+    assert w.cell_at(at(0, 1)) == .Null && !w.edits.is_empty()
+}
+
+test "opening another cell keeps what was typed" {
+    let w = editing()
+    open_cell(mut w, at(1, 1))
+    type_cell(mut w, "Bob")
+    open_cell(mut w, at(0, 1))
+    assert w.cell_at(at(1, 1)) == .Text("Bob")
+    let .Some(open) = w.cell.clone() else { assert false; return }
+    assert open.cell == at(0, 1) && open.editor.text() == "Ann"
+}
+
+test "rows stay as they are while a cell is open" {
+    let w = editing()
+    open_cell(mut w, at(0, 1))
+    w.on(.DeleteRow)
+    w.on(.AddRow(VIEW))
+    assert w.edits.is_empty() && w.cell is .Some(_)
+}
+
+test "cells that cannot be changed say why" {
+    let w = editing()
+    open_cell(mut w, at(2, 1))
+    assert w.cell is .None && w.failed
+    w.safety = .ReadOnly
+    open_cell(mut w, at(0, 1))
+    w.on(.DeleteRow)
+    w.on(.AddRow(VIEW))
+    assert w.cell is .None && w.edits.is_empty() && w.status == "Press Read-only to allow changes."
+    w.safety = .Off
+    w.page = .None
+    open_cell(mut w, at(0, 1))
+    assert w.cell is .None && w.status == "Only tables can be edited, not query results."
+}
+
+test "rows of a table without a key cannot be changed" {
+    let w = editing()
+    w.tables[0].key = []
+    open_cell(mut w, at(0, 1))
+    w.on(.DeleteRow)
+    w.on(.AddRow(VIEW))
+    assert w.cell is .None && w.edits.is_empty() && w.failed
+}
+
+test "nothing can be changed while waiting" {
+    let w = editing()
+    w.on(.PickTable(1))
+    open_cell(mut w, at(0, 1))
+    w.on(.DeleteRow)
+    w.on(.AddRow(VIEW))
+    assert w.cell is .None && w.edits.is_empty()
+}
+
+test "rows are deleted and added" {
+    let w = editing()
+    w.on(.DeleteRow)
+    assert w.edits.is_deleted(0)
+    w.on(.AddRow(VIEW))
+    assert w.grid.cursor == at(3, 0) && w.grid.layout.rows() == 4
+    open_cell(mut w, at(3, 1))
+    type_cell(mut w, "New")
+    w.on(.Save)
+    let .Save(changes) = asked(w)[0].clone() else { assert false; return }
+    assert [c.sql.clone() for c in changes] == ["delete from \"users\" where \"id\" = $$1", "insert into \"users\" (\"name\") values ($$1)"]
+}
+
+test "a row can be added to an empty table" {
+    let w = editing()
+    w.on(.PickTable(0))
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["id", "name"] }))
+    w.on(.DeleteRow)
+    assert w.edits.is_empty()
+    w.on(.AddRow(VIEW))
+    assert w.grid.cursor == at(0, 0) && w.grid.layout.rows() == 1
+}
+
+test "unsaved changes keep the page open" {
+    let w = changed_cell()
+    write(mut w, "select 1")
+    for msg in [bloodtable.WorkMsg.PickTable(1), .Run, .SetSafety(.ReadOnly)] {
+        w.failed = false
+        w.on(msg.clone())
+        assert w.failed
+    }
+    assert w.calls.is_empty() && w.safety == .Off && w.page == .Some(bloodtable.Page { table: 0, offset: 0 })
+}
+
+test "discarding goes back to the loaded rows" {
+    let w = changed_cell()
+    w.on(.AddRow(VIEW))
+    w.on(.Discard)
+    assert w.edits.is_empty() && w.grid.layout.rows() == 3 && w.grid.cursor.row == 2
+    assert w.cell_at(at(1, 1)) == .Null
+}
+
+test "after a save the page loads again, in the same place" {
+    let w = changed_cell()
+    w.grid.layout.resize_col(1, 300.0)
+    w.on(.Save)
+    w.calls = []
+    w.receive(.Saved)
+    assert w.edits.is_empty() && asked(w) == [.Browse { table: w.tables[0].clone(), offset: 0 }]
+    w.receive(.Rows(people()))
+    assert w.grid.cursor == at(1, 1) && w.grid.layout.col_w(1) == 300.0
+    w.on(.PickTable(1))
+    w.receive(.Rows(people()))
+    assert w.grid.cursor == at(0, 0) && w.grid.layout.col_w(1) != 300.0
+}
+
+test "loading again after a save copes with new columns and errors" {
+    let w = changed_cell()
+    w.on(.Save)
+    w.receive(.Saved)
+    w.receive(numbers(1, 1, false))
+    assert w.grid.layout.cols() == 1 && w.grid.cursor == at(0, 0)
+
+    let w = changed_cell()
+    w.on(.Save)
+    w.receive(.Saved)
+    w.receive(.Failed("disk I/O error"))
+    w.on(.PickTable(1))
+    w.receive(.Rows(people()))
+    assert w.grid.cursor == at(0, 0)
+}
+
+test "the grid shows rows when a save leaves fewer of them" {
+    let w = editing()
+    w.receive(numbers(1, 1000, false))
+    w.grid.apply(.Select(at(999, 0)), VIEW)
+    w.on(.PickTable(0))
+    w.saved = true
+    w.receive(numbers(1, 2, false))
+    assert w.grid.cursor.row == 1 && w.grid.scroll.y <= 24.0
+}
+
+test "a failed save keeps the changes" {
+    let w = changed_cell()
+    w.on(.Save)
+    w.receive(.Failed("NOT NULL constraint failed"))
+    assert w.failed && !w.edits.is_empty() && w.page is .Some(_)
+    w.calls = []
+    w.on(.Save)
+    w.on(.Save)
+    assert w.calls.len() == 1
+}
+
+test "rows left from another table cannot be edited after an error" {
+    let w = editing()
+    w.on(.PickTable(1))
+    w.receive(.Failed("disk I/O error"))
+    w.on(.DeleteRow)
+    open_cell(mut w, at(0, 1))
+    assert w.edits.is_empty() && w.cell is .None
+}
+
+test "the clipboard goes to the editor that is open" {
+    let w = editing()
+    w.paste("sql", FRAME)
+    open_cell(mut w, at(0, 1))
+    w.on(.EditCell(codeedit.Event { action: .SelectAll, frame: FRAME }))
+    w.on(.EditCell(codeedit.Event { action: .Copy, frame: FRAME }))
+    assert w.copied == .Some("Ann")
+    w.on(.EditCell(codeedit.Event { action: .Paste, frame: FRAME }))
+    assert w.pasting == .Some(FRAME)
+    w.paste("Zoe", FRAME)
+    w.on(.ApplyCell)
+    assert w.cell_at(at(0, 1)) == .Text("Zoe") && w.editor.text() == "sql"
+}
+
+test "only a waiting request can be stopped" {
+    let w = editing()
+    w.on(.Stop)
+    assert !w.stopping && w.calls.is_empty()
+    w.on(.PickTable(0))
+    w.calls = []
+    w.on(.Stop)
+    w.on(.Stop)
+    assert w.stopping && w.calls == [.Stop { link: w.link, target: .Sqlite("/data/shop.db") }]
+    w.receive(.Failed("Stopped."))
+    assert !w.stopping && !w.busy
+}
+
+/// A workspace on a server, with one unsaved change.
+priv fn on_server() -> bloodtable.Workspace {
+    let w = opened_at(connections.Connection { engine: .Postgres, place: .Host { host: "db", port: 5432 }, user: "me", ..connections.at_file("") })
+    w.safety = .Off
+    w.tables = [table("other"), bloodtable.session.Table { name: "users", key: ["id"] }]
+    w.on(.PickTable(1))
+    w.receive(.Rows(people()))
+    open_cell(mut w, at(1, 1))
+    type_cell(mut w, "Bob")
+    w.on(.ApplyCell)
+    w.calls = []
+    w
+}
+
+test "a lost connection comes back with everything still there" {
+    let w = on_server()
+    let old = w.link
+    w.on(.Save)
+    w.calls = []
+    w.receive(.Lost("reset"))
+    assert w.link != old && w.calls == [.Cut(old), start(w, true)] && w.busy
+    w.receive(.Tables([bloodtable.session.Table { name: "users", key: ["id"] }, table("other")]))
+    assert w.state == .Ready && w.cell_at(at(1, 1)) == .Text("Bob") && w.status.contains("may or may not")
+    // The table has another place now. The save is not repeated.
+    assert w.page == .Some(bloodtable.Page { table: 0, offset: 0 }) && w.calls.len() == 2 && !w.busy
+    w.receive(.Lost("reset"))
+    w.receive(.Tables([table("other")]))
+    assert w.page == .None && w.status.starts_with("Connected again. Any")
+}
+
+test "a lost server is tried less and less often, and then no more" {
+    let w = on_server()
+    w.receive(.Lost("reset"))
+    let ticks: u64 = 0
+    let starts: u64 = 0
+    while w.state != .Closed && ticks < 1000 {
+        w.calls = []
+        if w.state == .Connecting { starts += 1; w.receive(.Lost("no route")) } else { ticks += 1; w.tick() }
+    }
+    assert starts == 10 && ticks == 45 && !w.busy && w.status.ends_with("no route")
+    w.on(.Save)
+    w.on(.PickTable(0))
+    w.on(.Run)
+    assert !w.busy && w.status.contains("Reconnect")
+    w.on(.Reconnect)
+    assert w.state == .Connecting && w.tries == 1
+}
+
+test "a refusal is not tried again" {
+    let w = on_server()
+    w.receive(.Lost("reset"))
+    w.receive(.Failed("wrong password"))
+    assert w.state == .Closed && w.failed && w.status == "wrong password" && !w.edits.is_empty()
+}
+
+test "an idle server is checked, and one that does not answer is lost" {
+    let w = on_server()
+    w.tick()
+    w.tick()
+    assert w.calls.is_empty()
+    w.tick()
+    assert asked(w) == [.Ping] && !w.busy
+    w.receive(.Alive)
+    for _ in 0..3 { w.tick() }
+    assert w.state == .Ready && asked(w).len() == 2
+    w.tick()
+    assert w.state == .Connecting && w.tries == 1 && !w.interrupted
+}
+
+test "a server is not checked while it works, and a file never" {
+    let busy = on_server()
+    busy.on(.Save)
+    busy.calls = []
+    let file = opened()
+    for _ in 0..10 { busy.tick(); file.tick() }
+    assert busy.calls.is_empty() && file.calls.is_empty()
+}
+
+test "stopping twice gives up on a server that does not react" {
+    let w = on_server()
+    w.on(.Save)
+    w.calls = []
+    let old = w.link
+    w.on(.Stop)
+    w.on(.Stop)
+    assert w.calls == [.Stop { link: old, target: w.target() }, .Cut(old), start(w, true)] && w.interrupted
+    w.on(.Stop)
+    assert w.state == .Closed && !w.busy
+}
+
+test "leaving finishes a save, and stops anything else" {
+    let idle = opened()
+    idle.leave()
+    assert idle.calls == [.End(idle.link)]
+    let saving = on_server()
+    saving.on(.Save)
+    saving.calls = []
+    saving.leave()
+    assert saving.calls == [.End(saving.link)]
+    let running = opened()
+    running.on(.PickTable(0))
+    running.calls = []
+    running.leave()
+    assert running.calls == [.Stop { link: running.link, target: running.target() }, .Cut(running.link)]
+}
+
+test "the databases of a server are listed" {
+    let w = on_server()
+    w.on(.ShowDatabases)
+    assert asked(w) == [.Databases]
+    w.receive(.Databases(["a", "b"]))
+    assert w.databases == .Some(["a", "b"]) && w.page is .Some(_)
+    w.on(.HideDatabases)
+    assert w.databases is .None
+}
+
+test "a change confirmed after the connection closed is not sent" {
+    let w = opened()
+    w.safety = .AskChanges
+    write(mut w, "drop table orders")
+    w.on(.Run)
+    w.state = .Closed
+    w.on(.Confirm)
+    assert w.calls.is_empty() && !w.busy && w.confirm is .None && w.failed
+}

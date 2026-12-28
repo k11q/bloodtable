@@ -4,23 +4,20 @@ namespace bloodtable.session
 /// The server's code for a statement that was stopped.
 const MYSQL_STOPPED: u16 = 1317
 
-priv fn mysql_session(url: str, writable: bool, stop: Stop, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
+priv fn mysql_session(talk: Talk, url: str, writable: bool)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
         let conn = mysql_connect(url)?
         defer conn.close()
         // Lets `stop_mysql` find this connection.
-        let _ = conn.query("select get_lock('${app_name(stop)}', 0)", 1)?
+        let _ = conn.query("select get_lock('${app_name(talk.stop)}', 0)", 1)?
         // Queries without their own limit then send no more rows than are shown.
         let _ = conn.query("set session sql_select_limit = ${PAGE_ROWS + 1}", 0)?
         if !writable { let _ = conn.query("set session transaction read only", 0)? }
-        reply(replies, .Tables(mysql_tables(mut conn)?))
-        serve(requests, replies) { request => mysql_answer(mut conn, request) }
+        reply(talk, .Tables(mysql_tables(mut conn)?))
+        serve(talk) { request => mysql_answer(mut conn, request) }
     } catch {
-        e => {
-            reply(replies, .Failed(mysql_error(e)))
-            receive(requests)
-        }
+        e => reply(talk, mysql_failure(e, false))
     }
 }
 
@@ -54,7 +51,7 @@ pub fn stop_mysql(url: str, stop: Stop)
 priv fn mysql_answer(mut conn: mysql.Conn, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         match request {
-            .Tables | .Open { .. } => .Tables(mysql_tables(mut conn)?)
+            .Tables => .Tables(mysql_tables(mut conn)?)
             .Browse { table, offset } => mysql_run(mut conn, "${mysql_browse_sql(table)} limit ${PAGE_ROWS + 1} offset ${offset}")?
             .Run(statements) => {
                 let last = Reply.Done(0)
@@ -62,9 +59,10 @@ priv fn mysql_answer(mut conn: mysql.Conn, request: Request) -> Reply needs { st
                 last
             }
             .Save(changes) => mysql_save(mut conn, changes)?
-            .Test(_) => .Failed("")
+            .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.query("show databases", std.u64.MAX)?.rows])
+            .Ping => { let _ = conn.query("select 1", 1)?; .Alive }
         }
-    } catch { e => .Failed(mysql_error(e)) }
+    } catch { e => mysql_failure(e, true) }
 }
 
 /// Without an order, MySQL may repeat or skip rows between pages.
@@ -77,11 +75,23 @@ priv fn mysql_browse_sql(table: Table) -> str {
 /// A name that is safe to put in MySQL's SQL.
 pub fn backticked(name: str) -> str { "`${name.replace("`", "``")}`" }
 
+/// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
+priv fn mysql_failure(e: mysql.Error, connected: bool) -> Reply {
+    let lost = match e {
+        .Closed | .Io(_) => true
+        .Tls(_) => connected
+        // The server is stopping, or closed the connection because it was ended or not used for long.
+        .Server { code, .. } => code == 1053 || code == 1927 || code == 4031
+        _ => false
+    }
+    if lost { .Lost(mysql_error(e)) } else { .Failed(mysql_error(e)) }
+}
+
 priv fn mysql_error(e: mysql.Error) -> str {
     match e {
         .Server { code: MYSQL_STOPPED, .. } => STOPPED
         .Server { message, .. } => message.clone()
-        .Closed => "The connection was lost. Open it again."
+        .Closed => "The server closed the connection."
         .Config(m) | .Auth(m) | .Tls(m) | .Io(m) | .Protocol(m) => m.clone()
     }
 }

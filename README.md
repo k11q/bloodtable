@@ -33,6 +33,10 @@ in your Keychain, or are asked for every time. The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
+Up to 16 connections can be open, each in its own tab. If a server goes away, the app keeps your rows,
+SQL and unsaved changes, and tries to connect again for about 8 minutes. It never repeats a statement
+that was running. If a statement does not react to **Stop**, press it again to connect anew.
+
 Connections can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these.
 
@@ -43,6 +47,7 @@ into the app instead.
 |---|---|
 | Command-N | New connection |
 | Command-L | Show the saved connections |
+| Control-Tab | Go to the next open connection |
 | Command-O | Open a SQLite file |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Command-Period | Stop the running statement |
@@ -77,6 +82,8 @@ change that, and so can these options at the end of an address, after a `?` and 
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
+| `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
+| `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
 | `app/draw*.blood` | Painting |

@@ -1,0 +1,98 @@
+/// Gives each connection its own worker, and can give up on one that hangs.
+namespace bloodtable.lines
+
+/// Channels must exist before the workers start, so their number is fixed.
+pub const LINES: u64 = 16
+
+/// What the window wants from the workers.
+@derive(Eq, Show)
+pub enum Call {
+    Start { link: bloodtable.session.Link, job: bloodtable.session.Job }
+    Ask { link: bloodtable.session.Link, request: bloodtable.session.Request }
+    /// Stops the running statement. Its reply still comes.
+    Stop { link: bloodtable.session.Link, target: bloodtable.session.Target }
+    /// Leaves once everything asked is done.
+    End(bloodtable.session.Link)
+    /// Leaves now. What was asked but not started never runs.
+    Cut(bloodtable.session.Link)
+}
+
+pub enum Order { Start { link: bloodtable.session.Link, job: bloodtable.session.Job }, Ask(bloodtable.session.Request), Stop, End, Cut }
+
+/// Which line each worker has.
+pub struct Board {
+    /// Marks this app's connections among all others on a server.
+    pub token: u64
+    pub stoppers: Vec<sqlite.Stopper>
+    pub links: Vec<Option<bloodtable.session.Link>> = []
+}
+
+pub fn Board.new(token: u64) -> Board needs { sqlite.Sys } fails { sqlite.Error } {
+    let stoppers: Vec<sqlite.Stopper> = []
+    for _ in 0..LINES { stoppers.push(sqlite.Stopper.new()?) }
+    Board { token, stoppers, links: [.None for _ in 0..LINES] }
+}
+
+pub fn Board.stop(b: Board, line: u64) -> bloodtable.session.Stop { bloodtable.session.Stop { sqlite: b.stoppers[line], token: b.token + line } }
+
+/// Passes a call on to the line of its worker.
+pub fn Board.place(mut b: Board, call: Call, orders: Vec<std.sync.Channel<Order>>, replies: std.sync.Channel<bloodtable.session.Answer>, halts: std.sync.Channel<bloodtable.session.Halt>) {
+    let link = match call { .Start { link, .. } | .Ask { link, .. } | .Stop { link, .. } => link, .End(link) | .Cut(link) => link }
+    let wanted: Option<bloodtable.session.Link> = if call is .Start { .. } { .None } else { .Some(link) }
+    let line = LINES
+    for i in 0..LINES { if line == LINES && b.links[i] == wanted { line = i } }
+    if line == LINES {
+        if call is .Start { .. } { let _ = replies.send(bloodtable.session.Answer { link, reply: .Failed("Too many connections are open. Close one first.") }) }
+        return
+    }
+    let order: Order = match call {
+        .Start { job, .. } => { b.links[line] = .Some(link); .Start { link, job: job.clone() } }
+        .Ask { request, .. } => .Ask(request.clone())
+        .Stop { target, .. } => { let _ = halts.send(bloodtable.session.Halt { target: target.clone(), stop: b.stop(line) }); .Stop }
+        .End(_) => { b.links[line] = .None; .End }
+        .Cut(_) => { b.links[line] = .None; .Cut }
+    }
+    let _ = orders[line].send(move order)
+}
+
+/// Runs the workers of one line, one after another, until `orders` is closed.
+pub fn keep(orders: std.sync.Channel<Order>, replies: std.sync.Channel<bloodtable.session.Answer>, stop: bloodtable.session.Stop)
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    while next(orders) is .Some(order) {
+        let .Start { link, job } = order else { continue }
+        stop.sqlite.reset()
+        let requests = std.sync.Channel.unbounded<bloodtable.session.Request>()
+        scope {
+            let worker = fork { bloodtable.session.work(bloodtable.session.Talk { link, requests, replies, stop }, job) }
+            if pass_on(orders, requests, stop) {
+                requests.close()
+                worker.join_ok()
+            } else {
+                while requests.try_recv() is .Ok(_) {}
+                requests.close()
+                stop.sqlite.stop()
+                worker.cancel()
+            }
+        }
+        requests.release()
+    }
+}
+
+/// Hands requests to the worker until it must leave. `false` if it must leave at once.
+priv fn pass_on(orders: std.sync.Channel<Order>, requests: std.sync.Channel<bloodtable.session.Request>, stop: bloodtable.session.Stop) -> bool needs { sqlite.Sys } {
+    while next(orders) is .Some(order) {
+        match order {
+            .Ask(request) => {
+                stop.sqlite.reset()
+                let _ = requests.send(request)
+            }
+            .Stop => stop.sqlite.stop()
+            .Cut => return false
+            .End | .Start { .. } => return true
+        }
+    }
+    true
+}
+
+/// `None` once the channel is closed.
+priv fn next(orders: std.sync.Channel<Order>) -> Option<Order> { try { .Some(orders.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
