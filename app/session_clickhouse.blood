@@ -3,8 +3,8 @@
 namespace bloodtable.session
 
 const HOUSE_FORMAT: str = "JSONCompactEachRowWithNamesAndTypes"
-/// Without these, large numbers lose digits, and an error in the middle looks like a row.
-const HOUSE_SETTINGS: [(str, str); 5] = [("output_format_json_quote_64bit_integers", "1"), ("output_format_json_quote_denormals", "1"), ("output_format_json_quote_decimals", "1"), ("output_format_decimal_trailing_zeros", "1"), ("http_write_exception_in_output_format", "0")]
+/// The first waits until a change is made. Without the others, large numbers lose digits, and an error in the middle looks like a row.
+const HOUSE_SETTINGS: [(str, str); 6] = [("mutations_sync", "1"), ("output_format_json_quote_64bit_integers", "1"), ("output_format_json_quote_denormals", "1"), ("output_format_json_quote_decimals", "1"), ("output_format_decimal_trailing_zeros", "1"), ("http_write_exception_in_output_format", "0")]
 
 @derive(Eq, Show) enum HouseError {
     /// The server said no. The connection still works.
@@ -330,10 +330,10 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
             .Alter { statements, .. } => house_alter(mut h, statements)
             .Whole(sql) => {
                 let found = house_texts(mut h, sql)?
-                if found.is_empty() { .Failed(NO_ROW) } else if is_damaged(found[0][0]) { .Whole(.None) } else { whole(found[0][0]) }
+                if found.is_empty() { .Failed(NO_ROW) } else if found.len() > 1 { .Failed(TWINS) } else if is_damaged(found[0][0]) { .Whole(.None) } else { whole(found[0][0]) }
             }
             .Ping => { let _ = house_run(mut h, "select 1", 1)?; .Alive }
-            .Save(_) => .Failed("Rows of ClickHouse cannot be edited here yet. Use a query, such as alter table … update.")
+            .Save(changes) => house_save(mut h, changes)?
             .Import(_) => .Failed("Files cannot be imported into ClickHouse yet.")
             .EndTransaction { commit } => .Ended { commit }
         }
@@ -387,6 +387,84 @@ priv fn house_structure(mut h: House, table: Table) -> Reply
         out.columns.push(structure.Column { name: row[0].clone(), kind: row[1].clone(), nullable: row[1].contains("Nullable("), default: row[2].clone(), key: row[3] == "1" })
     }
     .Structure { found: out, sql: if made.is_empty() { "" } else { made[0][0].clone() } }
+}
+
+/// ClickHouse has no transactions, so everything is checked before the first change.
+priv fn house_save(mut h: House, changes: [Change]) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    for change in changes {
+        let .Some(check) = change.row.clone() else { return .Failed("This change cannot be checked, so nothing was saved.") }
+        if house_refusal(mut h, check)? is .Some(why) { return .Failed("${why}\nNothing was saved.") }
+    }
+    for i in 0..changes.len {
+        // An earlier change can have made another row the same as this one.
+        let problem: Option<HouseError> = try {
+            if changes[i].row is .Some(check) && house_misfit(mut h, check)? is .Some(why) { fail HouseError.Said(why) }
+            let _ = house_run(mut h, changes[i].sql, 0)?
+            .None
+        } catch { e => .Some(e) }
+        if problem is .Some(e) { return if e is .Said(message) && i > 0 { .Failed("${message}\nThe first ${bloodtable.count(i, "change")} did happen, and cannot be undone.") } else { house_failure(e) } }
+    }
+    .Saved
+}
+
+/// Why the condition does not find exactly one row.
+priv fn house_misfit(mut h: House, check: RowCheck) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    if check.fits == "" { return .None }
+    let found = house_texts(mut h, "select count() from ${bloodtable.look.table_name(check.table, .Clickhouse)} where ${check.fits}")?
+    match if found.is_empty() { "" } else { found[0][0].clone() } { "1" => .None, "0" => .Some("A row was changed or deleted since it was loaded."), _ => .Some(TWINS) }
+}
+
+/// Why this cannot be saved. The server itself would turn some wrong values into others and say nothing.
+priv fn house_refusal(mut h: House, check: RowCheck) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    if house_misfit(mut h, check)? is .Some(why) { return .Some(why) }
+    if check.sets.is_empty() { return .None }
+    let columns = house_texts(mut h, "select name, type, toString(is_in_sorting_key or is_in_partition_key or is_in_primary_key) from system.columns where database = ${house_database(check.table)} and table = ${sqltext.literal(check.table.name, .Clickhouse)}")?
+    for (name, value) in check.sets {
+        let kind = ""
+        for c in columns { if c[0] == name { kind = c[1].clone(); if c[2] == "1" && check.fits != "" { return .Some("${name} decides where the row is kept, so ClickHouse cannot change it. Delete the row and add a new one.") } } }
+        if kind == "" { return .Some("The table has no column ${name} any more.") }
+        let inner = house_inner(kind)
+        let .Some(text) = value else {
+            if inner == kind && check.fits != "" { return .Some("${name} cannot be NULL.") }
+            continue
+        }
+        for start in ["Array(", "Map(", "Tuple(", "Nested(", "JSON", "Object(", "Variant(", "Dynamic", "AggregateFunction("] {
+            if inner.starts_with(start) { return .Some("${name} holds ${inner}, which can only be changed with a query.") }
+        }
+        let stored = try { house_texts(mut h, "select toString(accurateCast(${sqltext.literal(text, .Clickhouse)}, ${sqltext.literal(inner, .Clickhouse)}))")? } catch {
+            HouseError.Said(message) => return .Some("${name}: ${message}")
+            HouseError.Lost(message) => fail HouseError.Lost(message)
+        }
+        let kept = if stored.is_empty() { "" } else { stored[0][0].clone() }
+        if !house_keeps(inner, text, kept) { return .Some("${name}: ClickHouse would keep ${text} as ${kept}.") }
+    }
+    .None
+}
+
+/// The type without what is around it. It stays the same if there is no NULL in it.
+fn house_inner(kind: str) -> str {
+    if kind.starts_with("LowCardinality(") && !kind.starts_with("LowCardinality(Nullable(") { return kind.clone() }
+    for around in ["LowCardinality(", "Nullable("] { if kind.starts_with(around) { return house_inner(kind[around.len()..kind.len() - 1].clone()) } }
+    kind.clone()
+}
+
+/// Whether `kept` still means `text`. Dates that do not exist become others, and decimals lose digits.
+fn house_keeps(kind: str, text: str, kept: str) -> bool {
+    if kind.starts_with("Date") { return kept.starts_with(text) }
+    if kind.starts_with("Decimal") { return without_zeros(kept) == without_zeros(text) }
+    if kind.starts_with("Float") { return !kept.contains("inf") || std.text.lower(text).contains("inf") }
+    true
+}
+
+priv fn without_zeros(number: str) -> str {
+    if !number.contains(".") { return number.clone() }
+    let end = number.len()
+    while end > 0 && number.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && number.byte(end - 1) == '.' { end -= 1 }
+    number[0..end].clone()
 }
 
 /// ClickHouse cannot undo a statement.

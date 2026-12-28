@@ -155,3 +155,75 @@ test "a long statement is stopped" {
         assert bloodtable.session_tests.run_and_stop(target(url()), "select count() from numbers(100000000000000) where not ignore(sipHash64(number))", 41)? == .Failed("Stopped.")
     }
 }
+
+test "what the server would keep differently is known" {
+    for (kind, text, kept, same) in [("Date", "2027-13-45", "1970-01-01", false), ("DateTime", "2027-01-01", "2027-01-01 00:00:00", true), ("Decimal(9, 2)", "1.50", "1.5", true), ("Decimal(9, 2)", "1.555", "1.55", false), ("Decimal(9, 2)", "100", "100", true), ("Float64", "1e400", "inf", false), ("Float64", "0.10", "0.1", true)] { assert bloodtable.session.house_keeps(kind, text, kept) == same }
+    for (kind, inner) in [("Nullable(Int8)", "Int8"), ("LowCardinality(Nullable(String))", "String"), ("LowCardinality(String)", "LowCardinality(String)"), ("Nullable(Decimal(9, 2))", "Decimal(9, 2)")] { assert bloodtable.session.house_inner(kind) == inner }
+}
+
+const EDITED: str = "create table edited (id UInt64, n Nullable(Int8), c Decimal(9, 2), f Float32, s String, a Array(String), d DateTime64(3), e Enum('x' = 1, 'y' = 2), l LowCardinality(String)) engine = MergeTree order by id"
+
+priv fn loaded() -> bloodtable.session.Request { .Browse { table: bloodtable.session.Table { name: "edited" }, look: bloodtable.look.Look {}, offset: 0 } }
+
+test "a row is changed only if all of it is as it was, and values only if they stay the same" {
+    provide { bloodtable.session.Machine } {
+        let table = bloodtable.session.Table { name: "edited" }
+        let first = ask(url(), true, [.Run(["drop table if exists edited", EDITED, "insert into edited values (18446744073709551615, 1, 1.5, 0.1, 'it''s \\ [', ['q', 'r'], '2026-01-02 03:04:05.678', 'x', 'l'), (1, null, 2, nan, '[x', [], '2026-01-02 03:04:05', 'y', ''), (3, 3, 3, 3, 'twin', [], '2026-01-02 03:04:05', 'y', ''), (3, 3, 3, 3, 'twin', [], '2026-01-02 03:04:05', 'y', '')"]), loaded()])?
+        let .Rows(rows) = first[1].clone() else { assert false; return }
+        assert rows.rows.len() == 4 && bloodtable.edits.locked(table, rows, 0, .Clickhouse) is .None
+        // Row 0 has the id 1, and row 3 the largest one.
+        let good = bloodtable.edits.Edits { added: 2 }
+        for (col, value) in [(1u64, "7"), (2, "2.50"), (4, "new \\ '"), (6, "2027-01-01 00:00:00.000"), (7, "x"), (8, "k")] { good.set(rows, 0, col, .Some(value.clone())) }
+        good.set(rows, 3, 1, .None)
+        good.set(rows, 4, 0, .Some("4"))
+        let saves: Vec<bloodtable.session.Request> = []
+        // Each of these must be refused, and leave all as it was.
+        for (row, col, value) in [(0u64, 1u64, Option.Some("abc")), (0, 1, .Some("300")), (0, 2, .Some("1.555")), (0, 6, .Some("2027-13-45")), (0, 7, .Some("z")), (0, 0, .Some("9")), (0, 5, .Some("['k']")), (0, 4, .None), (1, 4, .Some("one")), (4, 1, .Some("abc"))] {
+            let e = bloodtable.edits.Edits { added: 1 }
+            // The good change comes first, and must not happen either.
+            e.set(rows, 3, 4, .Some("half"))
+            e.set(rows, row, col, value)
+            saves.push(.Save(e.changes(table, rows, .Clickhouse)))
+        }
+        let bad = saves.len()
+        saves.push(loaded())
+        saves.push(.Save(good.changes(table, rows, .Clickhouse)))
+        saves.push(.Save(good.changes(table, rows, .Clickhouse)))
+        saves.push(loaded())
+        let replies = ask(url(), true, saves)?
+        for i in 0..bad { assert replies[i] is .Failed(message) && message.contains("Nothing was saved.") }
+        assert replies[bad - 2] is .Failed(message) && message.contains("several rows")
+        assert replies[bad] == first[1] && replies[bad + 1] == .Saved && replies[bad + 2] is .Failed(_)
+        let .Rows(now) = replies[bad + 3].clone() else { assert false; return }
+        assert now.rows.len() == 6
+        let changed = [r.clone() for r in now.rows if r[0] == .Text("1")]
+        assert [changed[0][i].clone() for i in [1u64, 2, 4, 6, 7, 8]] == row(["7", "2.50", "new \\ '", "2027-01-01 00:00:00.000", "x", "k"])
+        assert [r[1].clone() for r in now.rows if r[0] == .Text("18446744073709551615")] == [.Null]
+        let gone = bloodtable.edits.Edits { deleted: [i for i in 0..6 if now.rows[i][0] == .Text("4") || now.rows[i][0] == .Text("1")] }
+        let last = ask(url(), true, [.Save(gone.changes(table, now, .Clickhouse)), loaded(), .Run(["drop table edited"])])?
+        assert last[0] == .Saved && last[1] is .Rows(left) && left.rows.len() == 4
+    }
+}
+
+test "changes that depend on each other stop before the wrong row" {
+    provide { bloodtable.session.Machine } {
+        let table = bloodtable.session.Table { name: "chained" }
+        let rows = bloodtable.session.Rows { columns: ["id", "s"], kinds: [.Number, .Text], rows: [row(["1", "a"]), row(["1", "b"])] }
+        let e = bloodtable.edits.Edits {}
+        e.set(rows, 0, 1, .Some("b"))
+        e.set(rows, 1, 1, .Some("c"))
+        let replies = ask(url(), true, [.Run(["drop table if exists chained", "create table chained (id Int8, s String) engine = MergeTree order by id", "insert into chained values (1, 'a'), (1, 'b')"]), .Save(e.changes(table, rows, .Clickhouse)), .Run(["select s from chained"]), .Run(["drop table chained"])])?
+        assert replies[1] is .Failed(message) && message.contains("The first 1 change did happen")
+        assert bloodtable.session_tests.cells(replies[2]) == row(["b", "b"])
+    }
+}
+
+test "a value that was cut is loaded from its own row" {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { id: "c", engine: .Clickhouse, place: .Host { host: "h", port: 8123 }, safety: .Off })
+    w.receive(.Tables([bloodtable.session.Table { name: "t" }]))
+    w.on(.PickTable(0))
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["id", "s"], kinds: [.Number, .Text], rows: [[.Text("1"), .Partial("x…")]] }))
+    w.calls = []
+    w.load_whole(datagrid.Cell { row: 0, col: 1 }, true)
+    assert w.calls.len() == 1 && w.calls[0] is .Ask { request: .Whole(sql), .. } && sql == "select `s` from `t` where (`id` = '1' or toString(`id`) = '1') limit 2"
+}

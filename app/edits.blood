@@ -32,8 +32,10 @@ pub fn Edits.toggle_deleted(mut e: Edits, row: u64) {
 
 /// Why a row cannot be changed, if it cannot. Without a whole primary key, a change could reach
 /// other rows too.
-pub fn locked(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64) -> Option<str> {
+pub fn locked(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, dialect: sqltext.Dialect) -> Option<str> {
     if table.is_view { return .Some("Views cannot be edited.") }
+    // There the whole row is what names it.
+    if dialect == .Clickhouse { return .None }
     if table.key.is_empty() { return .Some("This table has no primary key, so its rows cannot be edited.") }
     if row >= rows.rows.len() { return .None }
     for name in table.key {
@@ -52,6 +54,7 @@ priv fn column(rows: bloodtable.session.Rows, name: str) -> Option<u64> {
 /// one row, or the row is no longer what the user saw.
 pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows, dialect: sqltext.Dialect) -> Vec<bloodtable.session.Change> {
     if dialect == .Redis { return bloodtable.keys.changes(e, table, rows) }
+    if dialect == .Clickhouse { return e.house_changes(table, rows) }
     let name = bloodtable.look.table_name(table, dialect)
     let loaded = rows.rows.len()
     let out: Vec<bloodtable.session.Change> = []
@@ -91,6 +94,57 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
     out
 }
 
+/// Like `changes`, for ClickHouse. It has no parameters, so the values are in the SQL.
+priv fn Edits.house_changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let name = bloodtable.look.table_name(table, .Clickhouse)
+    let loaded = rows.rows.len()
+    let out: Vec<bloodtable.session.Change> = []
+    for row in e.deleted {
+        if row >= loaded { continue }
+        let fits = whole_row(rows, row)
+        out.push(bloodtable.session.Change { sql: "alter table ${name} delete where ${fits}", row: .Some(bloodtable.session.RowCheck { table: table.clone(), fits }) })
+    }
+    for row in 0..loaded + e.added {
+        let edits = e.of_row(row)
+        if e.is_deleted(row) || (row < loaded && edits.is_empty()) { continue }
+        let sets = [(rows.columns[edit.col].clone(), edit.value.clone()) for edit in edits]
+        let names = [sqltext.quote(column, .Clickhouse) for (column, _) in sets]
+        let values = [if value is .Some(text) { sqltext.literal(text, .Clickhouse) } else { "null" } for (_, value) in sets]
+        if row < loaded {
+            let fits = whole_row(rows, row)
+            let parts = std.text.join(["${names[i]} = ${values[i]}" for i in 0..names.len()], ", ")
+            out.push(bloodtable.session.Change { sql: "alter table ${name} update ${parts} where ${fits}", row: .Some(bloodtable.session.RowCheck { table: table.clone(), fits, sets }) })
+            continue
+        }
+        // It cannot add a row without naming a column.
+        let into = if names.is_empty() { "(${sqltext.quote(rows.columns[0], .Clickhouse)}) values (default)" } else { "(${std.text.join(names, ", ")}) values (${std.text.join(values, ", ")})" }
+        out.push(bloodtable.session.Change { sql: "insert into ${name} ${into}", row: .Some(bloodtable.session.RowCheck { table: table.clone(), sets }) })
+    }
+    out
+}
+
+/// The condition that a row of ClickHouse still has every value that was loaded, apart from those that were cut.
+pub fn whole_row(rows: bloodtable.session.Rows, row: u64) -> str {
+    let parts: Vec<str> = []
+    for col in 0..rows.columns.len() {
+        let name = sqltext.quote(rows.columns[col], .Clickhouse)
+        match rows.rows[row][col] {
+            .Null => parts.push("${name} is null")
+            .Text(text) => {
+                let value = sqltext.literal(text, .Clickhouse)
+                // The text of a decimal has fewer zeros than what is shown, and that of a list has other quotes.
+                let number = col < rows.kinds.len() && rows.kinds[col] == .Number
+                parts.push(if number { "(${name} = ${value} or toString(${name}) = ${value})" }
+                    else if text.starts_with("[") || text.starts_with("{") { "(toString(${name}) = ${value} or toJSONString(${name}) = ${value})" }
+                    else { "toString(${name}) = ${value}" })
+            }
+            .Partial(_) => {}
+        }
+    }
+    // Never all rows.
+    if parts.is_empty() { "false" } else { std.text.join(parts, " and ") }
+}
+
 priv fn Edits.of_row(e: Edits, row: u64) -> Vec<Edit> { [edit.clone() for edit in e.cells if edit.row == row] }
 
 /// Adds a parameter and returns its place in the SQL.
@@ -127,7 +181,7 @@ priv fn add_unchanged(mut c: bloodtable.session.Change, rows: bloodtable.session
 priv fn add_same_text(mut c: bloodtable.session.Change, name: str, text: str, dialect: sqltext.Dialect) {
     let value = bind(mut c.values, .Some(text.clone()), dialect)
     c.sql.push(match dialect {
-        // Never here: `keys.changes` writes those of Redis, and rows of ClickHouse are locked.
+        // Never here: `keys.changes` writes those of Redis, and `house_changes` those of ClickHouse.
         .Redis | .Clickhouse => ""
         .Sqlite => " and cast(${name} as text) = ${value}"
         .Postgres => " and format('%s', ${name}) = ${value}"
