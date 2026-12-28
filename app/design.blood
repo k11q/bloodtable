@@ -1,0 +1,153 @@
+/// Shows what a table is made of, and changes that.
+namespace bloodtable
+
+/// `new` is `old` with the changes that are not saved. Without a `section`, the SQL is shown.
+pub struct Design {
+    pub old: structure.Structure
+    pub new: structure.Structure
+    pub sql: str
+    pub section: Option<structure.Section> = .Some(.Columns)
+    pub grid: datagrid.Grid
+}
+
+pub enum DesignMsg {
+    Toggle
+    Show(Option<structure.Section>)
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    Add
+    /// Removes the selected part, or keeps it after all.
+    Remove
+}
+
+pub fn Design.is_saved(d: Design) -> bool { !d.new.is_changed(d.old) }
+
+pub fn Design.header(d: Design, col: u64) -> str { if d.section is .Some(s) { structure.headers(s)[col].clone() } else { "SQL" } }
+
+pub fn Design.cell(d: Design, row: u64, col: u64) -> str { if d.section is .Some(s) { d.new.cell(s, row, col) } else { d.sql.split("\n")[row].clone() } }
+
+/// Gives the grid the rows of the shown section. Columns are as wide as they need to be.
+priv fn Design.fit(mut d: Design) {
+    let (rows, cols) = if d.section is .Some(s) { (d.new.count(s), structure.headers(s).len()) } else { (d.sql.split("\n").len(), 1u64) }
+    let widths: Vec<f64> = []
+    for col in 0..cols {
+        let most: u64 = 0
+        for row in 0..std.num.min(rows, 200) { most = std.num.max(most, d.cell(row, col).len()) }
+        widths.push(std.f64.min(std.f64.max(most.to_f64() * CHAR_W + 24.0, 90.0), if cols == 1 { 1200.0 } else { MAX_COL_W }))
+    }
+    let cursor = d.grid.cursor
+    d.grid = datagrid.Grid.new(datagrid.Layout.new(widths, rows, ROW_H))
+    let at = datagrid.Cell { row: std.num.min(cursor.row, rows.saturating_sub(1)), col: std.num.min(cursor.col, cols - 1) }
+    d.grid.cursor = at
+    d.grid.anchor = at
+}
+
+fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
+    if msg is .Toggle { w.toggle_design(); return }
+    let .Some(d) = w.tab.design.clone() else { return }
+    match move msg {
+        .Toggle => {}
+        .Show(section) => {
+            if w.tab.cell is .Some(_) { return }
+            d.section = section
+            d.grid.cursor = datagrid.Cell { row: 0, col: 0 }
+            d.fit()
+        }
+        .Grid { action, view } => {
+            d.grid.apply(action, view)
+            if action is .Copy { w.copied = .Some(d.cell(d.grid.cursor.row, d.grid.cursor.col)) }
+            w.tab.design = .Some(d)
+            if action is .Open(cell) { w.open_part(cell) }
+            return
+        }
+        .Add => {
+            let .Some(s) = d.section else { return }
+            if s == .Triggers { w.warn("Write a new trigger in a query."); return }
+            if !w.can_design() { return }
+            d.new.add(s)
+            d.grid.cursor = datagrid.Cell { row: d.new.count(s) - 1, col: 0 }
+            d.fit()
+            let cell = d.grid.cursor
+            w.tab.design = .Some(d)
+            w.open_part(cell)
+            return
+        }
+        .Remove => {
+            let .Some(s) = d.section else { return }
+            if s == .Triggers || d.new.count(s) == 0 || !w.can_design() { return }
+            d.new.remove(s, d.grid.cursor.row)
+            d.fit()
+        }
+    }
+    w.tab.design = .Some(d)
+}
+
+priv fn Workspace.toggle_design(mut w: Workspace) {
+    if w.tab.design is .Some(_) {
+        if w.tab.is_saved() { w.tab.design = .None } else { w.warn("Save or discard your changes first.") }
+        return
+    }
+    let .Some(page) = w.tab.page else { return }
+    if w.is_free() { w.send(.Structure(w.tables[page.table].clone()), "Loading…") }
+}
+
+/// Whether the table can be changed. If not, it says why.
+priv fn Workspace.can_design(mut w: Workspace) -> bool {
+    let .Some(page) = w.tab.page else { return false }
+    if w.busy || w.tab.cell is .Some(_) { return false }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return false }
+    if w.tables[page.table].is_view { w.warn("Change a view with a query: create or replace view."); return false }
+    w.tab.failed = false
+    true
+}
+
+priv fn Workspace.open_part(mut w: Workspace, cell: datagrid.Cell) {
+    w.keep_part()
+    let .Some(d) = w.tab.design.clone() else { return }
+    let .Some(s) = d.section else { return }
+    if s == .Triggers || cell.row >= d.new.count(s) || !w.can_design() { return }
+    if structure.is_switch(s, cell.col) {
+        d.new.toggle(s, cell.row, cell.col)
+        w.tab.design = .Some(d)
+        return
+    }
+    w.tab.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(d.new.cell(s, cell.row, cell.col)) })
+    w.focus = .Some(.Cell)
+}
+
+/// Takes over what was typed.
+fn Workspace.keep_part(mut w: Workspace) {
+    let .Some(d) = w.tab.design.clone() else { return }
+    let .Some(s) = d.section else { return }
+    if w.tab.cell.clone() is .Some(c) { d.new.set(s, c.cell.row, c.cell.col, c.editor.text().to_owned()) }
+    w.tab.cell = .None
+    w.focus = .Some(.Grid)
+    d.fit()
+    w.tab.design = .Some(d)
+}
+
+fn Workspace.save_design(mut w: Workspace, d: Design) {
+    if d.is_saved() || !w.can_ask() || !w.is_settled() { return }
+    let sql = try { structure.changes(d.old, d.new, w.dialect())? } catch { structure.Problem { message } => { w.warn(message); return } }
+    if sql.is_empty() { w.discard_design(d); return }
+    w.send_safely(.Alter(sql.clone()), "Saving…", sql)
+}
+
+fn Workspace.discard_design(mut w: Workspace, d: Design) {
+    let kept = d.clone()
+    kept.new = d.old.draft()
+    kept.fit()
+    w.tab.design = .Some(kept)
+}
+
+/// Shows a structure that was loaded. After a change, the rows are old too.
+fn Workspace.take_structure(mut w: Workspace, found: structure.Structure, sql: str) {
+    let d = Design { new: found.draft(), old: found.clone(), sql: sql.clone(), grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
+    if w.tab.design is .Some(before) { d.section = before.section; d.grid.cursor = before.grid.cursor }
+    d.fit()
+    w.tab.design = .Some(d)
+    w.tab.status = ""
+    if !std.mem.replace(mut w.tab.altered, false) { return }
+    w.tab.status = "Saved"
+    w.expire()
+    w.load_tables()
+}

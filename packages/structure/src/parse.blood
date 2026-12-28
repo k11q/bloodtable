@@ -1,0 +1,274 @@
+/// Reads `create table` and `create index`.
+namespace structure
+
+/// A token that is not a space or comment. `spaced` means that there was one before it.
+priv struct Word { text: str, low: str, quoted: bool, spaced: bool, kind: sqltext.Kind }
+
+priv struct Reader { words: Vec<Word>, dialect: sqltext.Dialect }
+
+priv fn reader(sql: str, dialect: sqltext.Dialect) -> Reader {
+    let out = Reader { words: [], dialect }
+    let spaced = false
+    for t in sqltext.tokens(sql, dialect) {
+        if t.kind == .Space || t.kind == .Comment { spaced = true; continue }
+        let text = sql[t.start..t.end].clone()
+        let quoted = t.kind == .Name && (text.starts_with("\"") || text.starts_with("`") || text.starts_with("["))
+        out.words.push(Word { low: if quoted { "" } else { std.text.lower(text) }, text, quoted, spaced, kind: t.kind })
+        spaced = false
+    }
+    out
+}
+
+/// The word at `i` in small letters, or nothing if it is quoted or past the end.
+priv fn Reader.at(r: Reader, i: u64) -> str { if i < r.words.len() { r.words[i].low.clone() } else { "" } }
+
+priv fn Reader.name(r: Reader, i: u64) -> str { if i < r.words.len() { bare(r.words[i].text) } else { "" } }
+
+/// A name without its quotes.
+priv fn bare(text: str) -> str {
+    if text.len() < 2 { return text.clone() }
+    let quote = text[0..1].clone()
+    if quote != "\"" && quote != "`" && quote != "[" { return text.clone() }
+    let end = if quote == "[" { "]" } else { quote }
+    text[1..text.len() - 1].clone().replace("${end}${end}", end)
+}
+
+/// The words from `a` to `b` as they were, without comments.
+priv fn Reader.text(r: Reader, a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..std.num.min(b, r.words.len()) {
+        if i > a && r.words[i].spaced { out.push(" ") }
+        out.push(r.words[i].text)
+    }
+    out
+}
+
+/// The same, with a space after commas, and names quoted only if they need it.
+priv fn Reader.list(r: Reader, a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..std.num.min(b, r.words.len()) {
+        let w = r.words[i]
+        if i > a && (w.spaced || r.words[i - 1].text == ",") { out.push(" ") }
+        // A word before a bracket can be a function.
+        let name = w.quoted || w.kind == .Keyword && (i == a || r.words[i - 1].text == ",") && r.at(i + 1) != "("
+        out.push(if name { sqltext.name_as(bare(w.text), r.dialect) } else { w.text.clone() })
+    }
+    out
+}
+
+/// The place after the bracket that closes the one at `i`. Without one, after the last word.
+priv fn Reader.after(r: Reader, i: u64) -> u64 {
+    let depth: u64 = 0
+    for j in i..r.words.len() {
+        if r.words[j].text == "(" { depth += 1 }
+        if r.words[j].text == ")" { depth -= 1; if depth == 0 { return j + 1 } }
+    }
+    r.words.len() + 1
+}
+
+/// The place after `name` or `schema.name` at `i`, and the name.
+priv fn Reader.table(r: Reader, i: u64) -> (u64, str, str) {
+    if r.at(i + 1) == "." { (i + 3, r.name(i), r.name(i + 2)) } else { (i + 1, "", r.name(i)) }
+}
+
+/// Reads a `create table`. `None` if it is something else.
+pub fn parse(sql: str, dialect: sqltext.Dialect) -> Option<Structure> {
+    let r = reader(sql, dialect)
+    let i: u64 = 1
+    if r.at(0) != "create" { return .None }
+    if r.at(i) == "temp" || r.at(i) == "temporary" { i += 1 }
+    if r.at(i) != "table" { return .None }
+    i += 1
+    if r.at(i) == "if" { i += 3 }
+    let (open, _, name) = r.table(i)
+    let close = r.after(open)
+    if r.at(open) != "(" || close > r.words.len() { return .None }
+    let out = Structure { name, more: r.text(close, r.words.len()) }
+    let start = open + 1
+    let j = start
+    while j < close {
+        if r.at(j) == "(" { j = r.after(j); continue }
+        if r.at(j) == "," || j == close - 1 { r.read_item(start, j, mut out); start = j + 1 }
+        j += 1
+    }
+    for i in 0..out.columns.len() { if [std.text.eq_ignore_ascii_case(k, out.columns[i].name) for k in out.key].contains(true) { out.columns[i].key = true } }
+    .Some(out)
+}
+
+/// Reads one part of the list in the brackets, from `a` to `b`.
+priv fn Reader.read_item(r: Reader, a: u64, b: u64, mut out: Structure) {
+    let i = a
+    let name = ""
+    if r.at(i) == "constraint" {
+        // SQLite and MySQL allow it without a name.
+        if is_one(r.at(i + 1), ["primary", "unique", "foreign", "check"]) { i += 1 } else { name = r.name(i + 1); i += 2 }
+    }
+    let mysql = r.dialect == .Mysql
+    match r.at(i) {
+        "primary" => {
+            let open = r.open(i, b)
+            let end = r.after(open)
+            for j in open + 1..end { if r.at(j - 1) == "(" && j - 1 == open || r.at(j - 1) == "," { out.key.push(r.name(j)) } }
+            out.key_name = name
+            return
+        }
+        "unique" | "key" | "index" | "fulltext" | "spatial" if mysql || r.at(i) == "unique" => {
+            let first = r.at(i)
+            let open = r.open(i, b)
+            let end = r.after(open)
+            let own = open > i + 1 && !is_one(r.at(open - 1), ["key", "index", "unique"])
+            out.indexes.push(Index {
+                name: if own { r.name(open - 1) } else { name }, unique: first == "unique", inline: !mysql, columns: r.list(open + 1, end - 1)
+                kind: if first == "fulltext" || first == "spatial" { r.words[i].text.clone() } else { "" }, more: r.text(end, b)
+            })
+            return
+        }
+        "foreign" => {
+            let open = r.open(i, b)
+            let end = r.after(open)
+            let columns = r.list(open + 1, end - 1)
+            let (_, link) = r.read_link(end, b)
+            out.links.push(Link { name, columns, ..link })
+            return
+        }
+        "check" => {
+            let end = r.after(i + 1)
+            // What follows, as in `not enforced`, belongs to it.
+            out.checks.push(Check { name, sql: if end == b { r.text(i + 2, end - 1) } else { r.text(i + 1, b) } })
+            return
+        }
+        _ => {}
+    }
+    if a < b { r.read_column(a, b, mut out) }
+}
+
+/// The first bracket from `i` on.
+priv fn Reader.open(r: Reader, i: u64, b: u64) -> u64 {
+    for j in i..b { if r.at(j) == "(" { return j } }
+    b
+}
+
+/// Reads from `references` at `i`. Returns where it ends.
+priv fn Reader.read_link(r: Reader, i: u64, b: u64) -> (u64, Link) {
+    let (at, schema, table) = r.table(i + 1)
+    let out = Link { name: "", table: "${if schema == "" { "" } else { "${sqltext.name_as(schema, r.dialect)}." }}${sqltext.name_as(table, r.dialect)}" }
+    if r.at(at) == "(" && at < b { let end = r.after(at); out.to = r.list(at + 1, end - 1); at = end }
+    let more: Vec<str> = []
+    while at < b {
+        if r.at(at) == "on" && (r.at(at + 1) == "delete" || r.at(at + 1) == "update") {
+            let two = r.at(at + 2) == "set" || r.at(at + 2) == "no"
+            let action = if r.at(at + 2) == "no" { "" } else { r.text(at + 2, at + if two { 4 } else { 3 }) }
+            if r.at(at + 1) == "delete" { out.on_delete = action } else { out.on_update = action }
+            at += if two { 4 } else { 3 }
+        } else if is_one(r.at(at), ["match", "deferrable", "initially", "deferred", "immediate", "full", "partial", "simple"]) || r.at(at) == "not" && r.at(at + 1) == "deferrable" {
+            more.push(r.words[at].text.clone())
+            at += 1
+        } else { break }
+    }
+    out.more = std.text.join(more, " ")
+    (at, out)
+}
+
+priv fn starts_clause(word: str) -> bool {
+    is_one(word, ["constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "generated", "as", "auto_increment", "comment", "on", "invisible", "visible", "key", "column_format", "storage", "engine_attribute", "srid", "with", "without", "ref_system_id", "compressed"])
+        || word.starts_with("/*")
+}
+
+priv fn Reader.read_column(r: Reader, a: u64, b: u64, mut out: Structure) {
+    let c = Column { name: r.name(a) }
+    let i = a + 1
+    while i < b && !starts_clause(r.at(i)) { i = if r.at(i) == "(" { r.after(i) } else { i + 1 } }
+    c.kind = r.text(a + 1, i)
+    let more: Vec<str> = []
+    let own = sqltext.name_as(c.name, r.dialect)
+    let sqlite = r.dialect == .Sqlite
+    while i < b {
+        let start = i
+        // A name for what comes next.
+        let name = ""
+        if r.at(i) == "constraint" { name = r.name(i + 1); i += 2 }
+        match r.at(i) {
+            "not" if r.at(i + 1) == "null" => {
+                c.nullable = false
+                i += 2
+                if r.at(i) == "on" && r.at(i + 1) == "conflict" { i += 3; more.push(r.text(start, i)) }
+                continue
+            }
+            "null" => { i += 1; continue }
+            "default" => {
+                let end = r.value_end(i + 1)
+                let value = r.text(i + 1, end)
+                c.default = if std.text.eq_ignore_ascii_case(value, "null") { "" } else { value }
+                i = end
+                continue
+            }
+            "primary" => {
+                c.key = true
+                i += 2
+                let plain = i
+                if r.at(i) == "asc" || r.at(i) == "desc" { i += 1 }
+                if r.at(i) == "on" && r.at(i + 1) == "conflict" { i += 3 }
+                if r.at(i) == "autoincrement" { i += 1 }
+                // Only a key without these can go beside the columns.
+                if i > plain { more.push(r.text(start, i)) } else { out.key.push(c.name.clone()) }
+                continue
+            }
+            "references" => {
+                let (end, link) = r.read_link(i, b)
+                out.links.push(Link { name, columns: own.clone(), ..link })
+                i = end
+                continue
+            }
+            "check" if sqlite => {
+                let end = r.after(i + 1)
+                out.checks.push(Check { name, sql: r.text(i + 2, end - 1) })
+                i = end
+                continue
+            }
+            "unique" if sqlite && r.at(i + 1) != "on" => {
+                out.indexes.push(Index { name, unique: true, columns: own.clone(), inline: true })
+                i += 1
+                continue
+            }
+            // `on update now()` has an own `on`, but `set null` after `on delete` was read above.
+            "on" => i += 3
+            _ => i += 1
+        }
+        while i < b && !starts_clause(r.at(i)) { i = if r.at(i) == "(" { r.after(i) } else { i + 1 } }
+        // As in `generated always as (…)`.
+        if r.at(start) == "generated" && r.at(i) == "as" { i += 1; while i < b && !starts_clause(r.at(i)) { i = if r.at(i) == "(" { r.after(i) } else { i + 1 } } }
+        more.push(r.text(start, i))
+    }
+    c.more = std.text.join(more, " ")
+    out.columns.push(c)
+}
+
+/// The end of the value at `i`: a word, a number, a function or something in brackets.
+priv fn Reader.value_end(r: Reader, i: u64) -> u64 {
+    if r.at(i) == "(" { return r.after(i) }
+    let end = i + 1
+    if r.at(i) == "-" || r.at(i) == "+" { return end + 1 }
+    // As in `b'0'` and `now()`.
+    if end < r.words.len() && r.words[end].kind == .Text && !r.words[end].spaced { end += 1 }
+    if r.at(end) == "(" && !r.words[end].spaced { r.after(end) } else { end }
+}
+
+/// Reads a `create index`. `None` if it is something else.
+pub fn parse_index(sql: str, dialect: sqltext.Dialect) -> Option<Index> {
+    let r = reader(sql, dialect)
+    let unique = r.at(1) == "unique"
+    let i: u64 = if unique { 2 } else { 1 }
+    if r.at(0) != "create" || r.at(i) != "index" { return .None }
+    i += 1
+    if r.at(i) == "if" { i += 3 }
+    let (on, _, name) = r.table(i)
+    let (open, _, _) = r.table(on + 1)
+    let end = r.after(open)
+    if r.at(on) != "on" || r.at(open) != "(" || end > r.words.len() { return .None }
+    .Some(Index { name, unique, columns: r.list(open + 1, end - 1), condition: if r.at(end) == "where" { r.text(end + 1, r.words.len()) } else { "" }, sql: sql.clone() })
+}
+
+priv fn is_one(word: str, words: [str]) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}

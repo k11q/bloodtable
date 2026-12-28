@@ -1,0 +1,117 @@
+/// Reads what tables are made of, and changes it.
+namespace bloodtable.session
+
+priv fn sqlite_structure(db: sqlite.Db, table: Table) -> Reply needs { sqlite.Sys } fails { sqlite.Error } {
+    let rows = sqlite_texts(db, "select type, name, sql from sqlite_schema where tbl_name = ? and sql is not null order by type <> 'table' and type <> 'view', type, name", table.name)?
+    if rows.is_empty() { return .Failed(NO_TABLE) }
+    let out = structure.parse(rows[0][2], .Sqlite) ?? structure.Structure { name: table.name.clone(), columns: [structure.Column { name: c.name.clone(), kind: c.kind.clone() } for c in sqlite_shape(db, table.name)?.columns] }
+    for row in rows {
+        if row[0] == "index" && structure.parse_index(row[2], .Sqlite) is .Some(index) { out.indexes.push(index.clone()) }
+        if row[0] == "trigger" { out.triggers.push(structure.Trigger { name: row[1].clone(), sql: row[2].clone() }) }
+    }
+    .Structure { found: out, sql: all_sql([row[2].clone() for row in rows]) }
+}
+
+priv fn all_sql(statements: Vec<str>) -> str { std.text.join(["${sql};" for sql in statements], "\n\n") }
+
+/// Runs `statements`, which are in a transaction already. Building a table again needs some settings around that.
+priv fn sqlite_alter(db: sqlite.Db, statements: [str]) -> Reply needs { sqlite.Sys } fails { sqlite.Error } {
+    let before = broken_links(db, statements)?
+    for sql in statements { db.run(sql)? }
+    if broken_links(db, statements)? > before { return .Failed("Some rows would lead to rows that are not there.") }
+    .Altered
+}
+
+/// How many rows have a foreign key that leads nowhere.
+priv fn broken_links(db: sqlite.Db, statements: [str]) -> u64 needs { sqlite.Sys } fails { sqlite.Error } {
+    if !structure.rebuilds(statements) { return 0 }
+    // A foreign key to a table that is not there at all is an error here, and no reason to stop.
+    std.num.parse_u64((sqlite_texts(db, "select count(*) from pragma_foreign_key_check", "") ?? [["0"]])[0][0]) ?? 0
+}
+
+/// Lets a table go and come back without removing the rows that lead to it, while `f` runs.
+@inline
+priv fn unlinked(db: sqlite.Db, request: Request, f: || -> Reply) -> Reply needs { sqlite.Sys } {
+    let rebuilds = request is .Alter(statements) && structure.rebuilds(statements) && is_alone(db)
+    let linked = rebuilds && (sqlite_texts(db, "pragma foreign_keys", "") ?? [["0"]])[0][0] == "1"
+    if rebuilds && (try sqlite_settings(db, false, true)) is .Err(e) { return .Failed(sqlite_error(e)) }
+    let r = f()
+    if rebuilds && (try sqlite_settings(db, linked, false)) is .Err(e) { return .Failed(sqlite_error(e)) }
+    r
+}
+
+priv fn sqlite_settings(db: sqlite.Db, links: bool, legacy: bool) needs { sqlite.Sys } fails { sqlite.Error } {
+    db.run("pragma foreign_keys = ${if links { "on" } else { "off" }}")?
+    db.run("pragma legacy_alter_table = ${if legacy { "on" } else { "off" }}")?
+}
+
+const NO_TABLE: str = "This table is not there any more."
+
+const PG_COLUMNS: str = "select a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(d.adbin, d.adrelid, true), a.attidentity::text, a.attgenerated::text, case when a.attcollation <> t.typcollation and a.attcollation <> 0 then quote_ident(l.collname) end from pg_attribute a join pg_type t on t.oid = a.atttypid left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum left join pg_collation l on l.oid = a.attcollation where a.attrelid = REL and a.attnum > 0 and not a.attisdropped order by a.attnum"
+const PG_CONSTRAINTS: str = "select o.conname, o.contype::text, pg_get_constraintdef(o.oid), (select array_agg(a.attname order by k.at)::text from unnest(o.conkey) with ordinality k(num, at) join pg_attribute a on a.attrelid = o.conrelid and a.attnum = k.num) from pg_constraint o where o.conrelid = REL and o.contype in ('p', 'f', 'c') order by o.conname"
+const PG_INDEXES: str = "select c.relname, i.indisunique, exists (select 1 from pg_constraint o where o.conindid = c.oid and o.contype = 'u' and o.conrelid = i.indrelid), pg_get_indexdef(c.oid), (select string_agg(pg_get_indexdef(c.oid, k, true) || case when i.indoption[k - 1] & 1 = 1 then ' desc' else '' end, ', ' order by k) from generate_series(1, i.indnkeyatts) k), pg_get_expr(i.indpred, i.indrelid, true), m.amname from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am m on m.oid = c.relam where i.indrelid = REL and not i.indisprimary order by c.relname"
+const PG_TRIGGERS: str = "select tgname, pg_get_triggerdef(oid) from pg_trigger where tgrelid = REL and not tgisinternal order by tgname"
+
+priv fn postgres_structure(mut conn: pg.Conn, table: Table) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let name = "${sqltext.quote(table.schema, .Postgres)}.${sqltext.quote(table.name, .Postgres)}"
+    let rel = "${sqltext.literal(name, .Postgres)}::regclass"
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    for row in postgres_texts(mut conn, PG_COLUMNS.replace("REL", rel))? {
+        let more: Vec<str> = []
+        if row[4] != "" { more.push("generated ${if row[4] == "a" { "always" } else { "by default" }} as identity") }
+        if row[5] != "" { more.push("generated always as (${row[3]}) ${if row[5] == "v" { "virtual" } else { "stored" }}") }
+        if row[6] != "" { more.push("collate ${row[6]}") }
+        out.columns.push(structure.Column { name: row[0].clone(), kind: row[1].clone(), nullable: row[2] != "t", default: if row[5] == "" { row[3].clone() } else { "" }, more: std.text.join(more, " ") })
+    }
+    if out.columns.is_empty() { return .Failed(NO_TABLE) }
+    if table.is_view {
+        let sql = postgres_texts(mut conn, "select pg_get_viewdef(${rel}, true)")?[0][0].clone()
+        return .Structure { found: out, sql: "create or replace view ${out.named(.Postgres)} as\n${sql}" }
+    }
+    for row in postgres_texts(mut conn, PG_CONSTRAINTS.replace("REL", rel))? {
+        if row[1] == "p" {
+            out.key = [if k is .Some(name) { name.clone() } else { "" } for k in pg.decode_text_array(row[3])?]
+            out.key_name = row[0].clone()
+            for i in 0..out.columns.len() { out.columns[i].key = out.key.contains(out.columns[i].name) }
+            continue
+        }
+        // Its text is what stands in a `create table`.
+        let .Some(part) = structure.parse("create table t (constraint ${sqltext.quote(row[0], .Postgres)} ${row[2]})", .Postgres) else { continue }
+        for l in part.links { out.links.push(l.clone()) }
+        for c in part.checks { out.checks.push(c.clone()) }
+    }
+    for row in postgres_texts(mut conn, PG_INDEXES.replace("REL", rel))? {
+        out.indexes.push(structure.Index { name: row[0].clone(), unique: row[1] == "t", inline: row[2] == "t", sql: row[3].clone(), columns: row[4].clone(), condition: row[5].clone(), more: if row[6] == "btree" { "" } else { "using ${row[6]}" } })
+    }
+    for row in postgres_texts(mut conn, PG_TRIGGERS.replace("REL", rel))? { out.triggers.push(structure.Trigger { name: row[0].clone(), sql: row[1].clone() }) }
+    .Structure { found: out, sql: all_sql(structure.create(out, .Postgres)) }
+}
+
+priv fn postgres_texts(mut conn: pg.Conn, sql: str) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { [[cell_text(cell) ?? "" for cell in row] for row in conn.simple_query(sql)?[0].rows] }
+
+priv fn mysql_structure(mut conn: mysql.Conn, table: Table) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let name = bloodtable.look.table_name(table, .Mysql)
+    let sql = cell_text(conn.query("show create table ${name}", 1)?.rows[0][1]) ?? ""
+    let schema = if table.schema == "" { "database()" } else { sqltext.literal(table.schema, .Mysql) }
+    let columns = "select column_name, column_type from information_schema.columns where table_schema = ${schema} and table_name = ${sqltext.literal(table.name, .Mysql)} order by ordinal_position"
+    let out = structure.parse(sql, .Mysql) ?? structure.Structure { name: table.name.clone(), columns: [structure.Column { name: cell_text(row[0]) ?? "", kind: cell_text(row[1]) ?? "" } for row in conn.query(columns, std.u64.MAX)?.rows] }
+    out.schema = table.schema.clone()
+    let all: Vec<str> = [sql]
+    for row in conn.query("select trigger_name, action_timing, event_manipulation, action_statement from information_schema.triggers where event_object_schema = ${schema} and event_object_table = ${sqltext.literal(table.name, .Mysql)} order by trigger_name", std.u64.MAX)?.rows {
+        let trigger = cell_text(row[0]) ?? ""
+        out.triggers.push(structure.Trigger { name: trigger.clone(), sql: "create trigger ${sqltext.name_as(trigger, .Mysql)} ${std.text.lower(cell_text(row[1]) ?? "")} ${std.text.lower(cell_text(row[2]) ?? "")} on ${name} for each row ${cell_text(row[3]) ?? ""}" })
+        all.push(out.triggers[out.triggers.len() - 1].sql.clone())
+    }
+    .Structure { found: out, sql: all_sql(all) }
+}
+
+/// MySQL cannot undo a statement that changes a table.
+priv fn mysql_alter(mut conn: mysql.Conn, statements: [str]) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    for i in 0..statements.len {
+        if (try conn.query(statements[i], 0)) is .Err(e) {
+            let r = mysql_failure(e, true)
+            return if r is .Failed(message) && i > 0 { .Failed("${message}\nThe first ${bloodtable.count(i, "statement")} did run, and cannot be undone.") } else { r }
+        }
+    }
+    .Altered
+}

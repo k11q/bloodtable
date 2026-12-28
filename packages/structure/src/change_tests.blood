@@ -1,0 +1,119 @@
+namespace structure.change_tests
+
+priv fn table(schema: str) -> structure.Structure {
+    structure.Structure { schema: schema.clone(), name: "t", key: ["id"], key_name: "t_pkey", columns: [
+        structure.Column { name: "id", kind: "int", nullable: false, key: true }, structure.Column { name: "a", kind: "text" }, structure.Column { name: "b", kind: "int", default: "1" }
+    ], indexes: [structure.Index { name: "i", columns: "a", sql: "create index i on t(a)" }], links: [structure.Link { name: "f", columns: "b", table: "p", to: "id" }], checks: [structure.Check { name: "c", sql: "b > 0" }] }
+}
+
+/// The statements for what `edit` does to a table, or what is wrong.
+@inline
+priv fn changed(dialect: sqltext.Dialect, edit: |mut structure.Structure|) -> Vec<str> {
+    let old = table(if dialect == .Postgres { "s" } else { "" })
+    let new = old.draft()
+    edit(mut new)
+    try { structure.changes(old, new, dialect)? } catch { structure.Problem { message } => [message] }
+}
+
+test "nothing changed" { for d in [sqltext.Dialect.Sqlite, .Postgres, .Mysql] { assert changed(d) { mut _s => }.is_empty() } }
+
+test "a whole table" {
+    assert structure.create(table("s"), .Postgres) == [
+        "create table s.t (\n  id int not null,\n  a text,\n  b int default 1,\n  primary key (id),\n  constraint c check (b > 0),\n  constraint f foreign key (b) references p (id)\n)", "create index i on s.t (a)"
+    ]
+    assert structure.create(table(""), .Mysql) == ["create table t (\n  id int not null,\n  a text null,\n  b int null default 1,\n  primary key (id),\n  key i (a),\n  constraint c check (b > 0),\n  constraint f foreign key (b) references p (id)\n)"]
+}
+
+test "PostgreSQL changes one thing at a time" {
+    let sql = changed(.Postgres) { mut s =>
+        s.columns[1].name = "A"
+        s.columns[1].kind = "varchar(5)"
+        s.columns[1].nullable = false
+        s.columns[2].default = ""
+        s.columns.push(structure.Column { name: "n", kind: "int", default: "2", nullable: false })
+        s.indexes[0].unique = true
+        s.links[0].on_delete = "cascade"
+        s.checks[0].gone = true
+    }
+    assert sql == [
+        "alter table s.t drop constraint f", "alter table s.t drop constraint c", "drop index s.i", "alter table s.t rename column a to \"A\""
+        "alter table s.t alter column \"A\" type varchar(5) using \"A\"::varchar(5)", "alter table s.t alter column \"A\" set not null", "alter table s.t alter column b drop default"
+        "alter table s.t add column n int not null default 2", "create unique index i on s.t (a)", "alter table s.t add constraint f foreign key (b) references p (id) on delete cascade"
+    ]
+    assert changed(.Postgres) { mut s => s.columns[0].gone = true; s.columns[1].default = "'x'"; s.columns[2].nullable = false } == ["alter table s.t drop column id", "alter table s.t alter column a set default 'x'", "alter table s.t alter column b set not null"]
+    assert changed(.Postgres) { mut s => s.columns[1].key = true } == ["alter table s.t drop constraint t_pkey", "alter table s.t add primary key (id, a)"]
+    assert changed(.Postgres) { mut s => s.indexes[0].name = "j" } == ["alter index s.i rename to j"]
+    assert changed(.Postgres) { mut s => s.columns[1].more = "collate x" } == ["PostgreSQL cannot change this part of a: collate x"]
+}
+
+test "MySQL changes everything at once" {
+    let sql = changed(.Mysql) { mut s =>
+        s.columns[1].name = "z"
+        s.columns[2].kind = "bigint"
+        s.columns[2].more = "comment 'x'"
+        s.columns.push(structure.Column { name: "g", kind: "int", more: "generated always as (b * 2) stored comment 'y'" })
+        s.indexes.push(structure.Index { name: "ft", columns: "a(5)", kind: "fulltext" })
+        s.checks[0].sql = "b > 1"
+    }
+    assert sql == ["alter table t\n  drop constraint c,\n  change column a z text null,\n  change column b b bigint null default 1 comment 'x',\n  add column g int generated always as (b * 2) stored null comment 'y',\n  add fulltext key ft (a(5)),\n  add constraint c check (b > 1)"]
+    // It refuses to remove and add the same foreign key in one statement.
+    assert changed(.Mysql) { mut s => s.links[0].to = "x" } == ["alter table t\n  drop foreign key f", "alter table t\n  add constraint f foreign key (b) references p (x)"]
+    assert changed(.Mysql) { mut s => s.columns[0].key = false } == ["alter table t\n  drop primary key"]
+    assert changed(.Mysql) { mut s => s.indexes[0].gone = true } == ["alter table t\n  drop key i"]
+}
+
+test "SQLite does what it can without building the table again" {
+    assert changed(.Sqlite) { mut s => s.columns[1].name = "z"; s.columns.push(structure.Column { name: "n", kind: "int" }) } == ["alter table t rename column a to z", "alter table t add column n int"]
+    assert changed(.Sqlite) { mut s => s.columns[1].gone = true; s.indexes[0].gone = true } == ["drop index i", "alter table t drop column a"]
+    assert changed(.Sqlite) { mut s => s.indexes[0].columns = "a, b" } == ["drop index i", "create index i on t (a, b)"]
+}
+
+test "SQLite builds the table again for the rest" {
+    let old = structure.Structure { more: "strict", triggers: [structure.Trigger { name: "g", sql: "create trigger g after insert on t begin select 1; end" }], ..table("") }
+    let new = old.draft()
+    new.columns[1].kind = "blob"
+    new.columns[2].gone = true
+    new.columns.push(structure.Column { name: "n", kind: "int", more: "unique" })
+    new.links[0].gone = true
+    new.checks[0].gone = true
+    let sql = structure.changes(old, new, .Sqlite) ?? []
+    assert sql == [
+        "create table bloodtable_new_t (\n  id int not null,\n  a blob,\n  n int unique,\n  primary key (id)\n) strict", "insert into bloodtable_new_t (id, a) select id, a from t", "drop table t", "alter table bloodtable_new_t rename to t"
+        "create index i on t(a)", "create trigger g after insert on t begin select 1; end"
+    ]
+    assert structure.rebuilds(sql) && !structure.rebuilds(["drop table t"])
+    new.columns[1].name = "z"
+    assert (try structure.changes(old, new, .Sqlite)) is .Err(_)
+}
+
+test "calculated columns are not copied" {
+    let old = structure.parse("create table t(a int, b as (a + 1), c int)", .Sqlite) ?? table("")
+    let new = old.draft()
+    new.columns[2].kind = "text"
+    let sql = structure.changes(old, new, .Sqlite) ?? []
+    assert sql[1] == "insert into bloodtable_new_t (a, c) select a, c from t"
+}
+
+test "what cannot be saved says why" {
+    for (edit, word) in [(0u64, "name"), (1, "twice"), (2, "column"), (3, "columns"), (4, "table"), (5, "condition"), (6, "statement")] {
+        let old = table("")
+        let new = old.draft()
+        match edit {
+            0 => new.columns[1].name = ""
+            1 => new.columns[1].name = "ID"
+            2 => for i in 0..3 { new.columns[i].gone = true }
+            3 => new.indexes.push(structure.Index { name: "j" })
+            4 => new.links.push(structure.Link { name: "", columns: "a" })
+            5 => new.checks.push(structure.Check { name: "" })
+            _ => new.columns[1].kind = "int); drop table x; --"
+        }
+        let told = try { let _ = structure.changes(old, new, .Mysql)?; "" } catch { structure.Problem { message } => message }
+        assert told.contains(word)
+    }
+}
+
+test "a table that was read and written again is the same" {
+    let old = structure.parse_tests.mysql()
+    let again = structure.parse(structure.create(old, .Mysql)[0], .Mysql) ?? structure.Structure { name: "" }
+    assert again.columns == old.columns && again.indexes == old.indexes && again.links == old.links && again.checks == old.checks && again.more == old.more
+}
