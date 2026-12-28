@@ -1,6 +1,37 @@
 /// Editing cells and rows, and saving that.
 namespace bloodtable
 
+const NOT_A_TABLE: str = "Only tables can be edited, not query results."
+/// Longer text has the larger editor.
+const LONG: u64 = 200
+
+@derive(Copy)
+pub enum CellMsg {
+    /// Keeps what was typed, and goes to the next cell or the one before.
+    Go(datagrid.Step)
+    /// Changes the cell with more room.
+    Large
+}
+
+/// Whether a cell is changed above the rows.
+fn Tab.is_large(t: Tab) -> bool { t.cell is .Some(c) && c.place == .Large }
+
+fn Workspace.on_cells(mut w: Workspace, msg: CellMsg) {
+    match msg {
+        .Go(step) => {
+            w.apply_cell()
+            if w.tab.cell is .Some(_) { return }
+            let from = w.tab.grid.cursor
+            w.tab.grid.apply(.Move(step), w.tab.view)
+            if w.tab.grid.cursor != from && w.fits_cell(w.tab.grid.cursor) { w.open_cell(w.tab.grid.cursor, .Cell) }
+        }
+        .Large => if w.tab.cell.clone() is .Some(c) {
+            w.tab.cell = .Some(CellEditor { place: .Large, ..c })
+            w.focus = .Some(.Cell)
+        } else if w.tab.grid.layout.rows() > 0 { w.open_cell(w.tab.grid.cursor, .Large) }
+    }
+}
+
 fn Workspace.edit_cell(mut w: Workspace, event: codeedit.Event) {
     if w.tab.cell.clone() is .Some(c) {
         w.use_clipboard(event, c.editor.selected())
@@ -25,7 +56,7 @@ pub fn Workspace.paste(mut w: Workspace, text: str, frame: codeedit.Frame) {
 fn Workspace.can_change(mut w: Workspace, row: u64) -> bool {
     if w.busy || w.tab.cell is .Some(_) || w.tab.design is .Some(_) { return false }
     let .Some(page) = w.tab.page else {
-        w.warn("Only tables can be edited, not query results.")
+        w.warn(NOT_A_TABLE)
         return false
     }
     if w.safety == .ReadOnly {
@@ -40,18 +71,30 @@ fn Workspace.can_change(mut w: Workspace, row: u64) -> bool {
     true
 }
 
-fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell) {
+/// Opens a cell to change it, in its place if its text fits there.
+fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell, place: Place) {
     // Moving to another cell keeps what was typed, as in a spreadsheet.
     w.apply_cell()
     if !w.can_change(cell.row) { return }
-    if w.dialect() == .Redis && bloodtable.keys.locked(w.tab.rows, cell) is .Some(reason) { w.warn(reason); return }
+    if w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(reason) { w.warn(reason); return }
     let text = match w.cell_at(cell) {
         .Null => ""
         .Text(text) => text
         .Partial(_) => { w.load_whole(cell, true); return }
     }
-    w.tab.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(text) })
-    w.focus = .Some(.Cell)
+    let c = CellEditor { cell, editor: codeedit.Editor.new(text), place: if text.contains("\n") || text.len() > LONG { .Large } else { place } }
+    c.was = c.editor.text().to_owned()
+    if c.place == .Cell { c.editor.select(0, text.len()) }
+    w.focus = .Some(if c.place == .Cell { .InCell } else { .Cell })
+    w.tab.cell = .Some(c)
+}
+
+/// Starts to change the cell at the cursor with this text instead of its value.
+fn Workspace.type_cell(mut w: Workspace, text: str) {
+    // Space alone is too easily pressed.
+    if w.tab.cell is .None && text != " " { w.open_cell(w.tab.grid.cursor, .Cell) }
+    // Longer text is not replaced by one key.
+    if w.tab.cell is .Some(c) && c.place == .Cell { w.edit_cell(codeedit.Event { action: .Insert(text.clone()), frame: w.tab.frame }) }
 }
 
 /// What a cell shows, with any unsaved change.
@@ -60,20 +103,40 @@ pub fn Workspace.cell_at(w: Workspace, cell: datagrid.Cell) -> bloodtable.sessio
     if cell.row < w.tab.rows.rows.len() { w.tab.rows.rows[cell.row][cell.col].clone() } else { .Null }
 }
 
+/// Takes over what was typed. If that is refused, the cell stays open.
 fn Workspace.apply_cell(mut w: Workspace) {
     if w.tab.design is .Some(_) { w.keep_part(); return }
-    if w.tab.cell.clone() is .Some(c) { w.set_cell(c.cell, .Some(c.editor.text().to_owned())) }
+    let .Some(c) = w.tab.cell.clone() else { return }
+    let text = c.editor.text().to_owned()
+    let rows = c.rows ?? datagrid.Span { first: c.cell.row, end: c.cell.row + 1 }
+    let number = c.cell.col < w.tab.rows.kinds.len() && w.tab.rows.kinds[c.cell.col] == .Number
+    // Opening a value and leaving it as it was is not a change, also if it was NULL.
+    if text == c.was || w.set_cells(rows, c.cell.col, if text == "" && number { .None } else { .Some(text) }) { w.close_cell() }
 }
 
-fn Workspace.set_cell(mut w: Workspace, cell: datagrid.Cell, value: Option<str>) {
-    let rows = if w.tab.cell.clone() is .Some(CellEditor { rows: .Some(rows), .. }) { rows } else { datagrid.Span { first: cell.row, end: cell.row + 1 } }
-    let table = if w.tab.page is .Some(p) { w.tables[p.table].clone() } else { return }
+/// Gives a column of these rows a value, or says why none of them can have it.
+fn Workspace.set_cells(mut w: Workspace, rows: datagrid.Span, col: u64, value: Option<str>) -> bool {
+    if w.refusal(rows, col) is .Some(reason) { w.warn(reason); return false }
+    for row in rows.first..rows.end { w.tab.edits.set(w.tab.rows, row, col, value) }
+    true
+}
+
+/// Why a column of these rows cannot be changed, if it cannot.
+fn Workspace.refusal(w: Workspace, rows: datagrid.Span, col: u64) -> Option<str> {
+    let .Some(page) = w.tab.page else { return .Some(NOT_A_TABLE) }
+    let table = w.tables[page.table]
     for row in rows.first..rows.end {
-        // Opening a NULL and leaving it empty is not a change.
-        let untouched = w.cell_at(datagrid.Cell { row, ..cell }) == .Null && value == .Some("")
-        if !untouched && !w.tab.edits.is_deleted(row) && bloodtable.edits.locked(table, w.tab.rows, row, w.dialect()) is .None && (w.dialect() != .Redis || bloodtable.keys.locked(w.tab.rows, datagrid.Cell { row, ..cell }) is .None) { w.tab.edits.set(w.tab.rows, row, cell.col, value) }
+        if w.tab.edits.is_deleted(row) { return .Some("This row will be deleted. Keep it to change it.") }
+        if bloodtable.edits.locked(table, w.tab.rows, row, w.dialect()) is .Some(reason) { return .Some(reason) }
+        if w.dialect() == .Redis && bloodtable.keys.locked(w.tab.rows, datagrid.Cell { row, col }) is .Some(reason) { return .Some(reason) }
     }
-    w.close_cell()
+    .None
+}
+
+/// Whether the text of a cell can be changed where it is.
+priv fn Workspace.fits_cell(w: Workspace, cell: datagrid.Cell) -> bool {
+    let fits = match w.cell_at(cell) { .Null => true, .Text(text) => !text.contains("\n") && text.len() <= LONG, .Partial(_) => false }
+    fits && w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .None
 }
 
 fn Workspace.close_cell(mut w: Workspace) {
