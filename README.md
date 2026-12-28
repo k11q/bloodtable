@@ -58,7 +58,7 @@ into the app instead.
 |---|---|
 | Command-N | New connection |
 | Command-L | Show the saved connections |
-| Control-Tab | Go to the next open connection |
+| Control-Command-Up and Down | Go to the open connection before or after |
 | Command-O | Open a SQLite file |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
@@ -74,6 +74,7 @@ into the app instead.
 | Option-Command-I | Show the whole row beside the grid |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
+| Control-Tab | Go back to the tab you used last |
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
@@ -90,7 +91,15 @@ into the app instead.
 
 ## Tabs, results and queries
 
-Each connection has its own tabs. A table opens beside your work if something would be lost otherwise.
+Each connection has its own tabs. A click on a table opens it with a slanted title, and the next table takes its
+place. Double-click the table or its tab to keep it. It also stays once you sort, filter, edit or pin it.
+
+Right-click a tab, or press **⌄** at the right, to pin, duplicate, name or close it. Pinned tabs stay when you close
+the others. You can also double-click the tab of a query to name it, and clear the name to get the old one back.
+
+Closing a tab asks about changes that are not saved, and about SQL that is neither saved nor ran. Closing a
+connection asks about SQL only if it would not come back.
+
 A connection runs one thing at a time, but you can read and write in other tabs meanwhile. The tabs of
 a saved connection come back when you open it again, without their rows and unsaved changes.
 

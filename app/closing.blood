@@ -1,0 +1,160 @@
+/// Closes tabs and connections, and asks before something is lost with them.
+namespace bloodtable
+
+/// What would be gone. `Sql` is SQL that was neither saved nor run.
+@derive(Copy, Eq, Show) pub enum Loss { Rows, Structure, Sql }
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// The question is on screen.
+    Ask
+    /// The changes are on their way to the server, or wait for consent.
+    Save
+    /// The query is getting a name.
+    Name
+    /// Nothing is in the way any more, so the app can close the connection.
+    Done
+}
+
+/// Tabs that shall go, by their `id`. All of them stay until the last question is answered.
+pub struct Closing {
+    pub tabs: Vec<u64>
+    /// The whole connection goes, and most tabs come back with it.
+    pub leave: bool
+    /// The tab that was shown before.
+    pub from: u64
+    /// What the question is about.
+    pub at: u64 = 0
+    pub loss: Loss = .Rows
+    pub step: Step = .Ask
+    /// What the user agreed to lose.
+    pub dropped: Vec<(u64, Loss)> = []
+}
+
+@derive(Copy, Eq, Show) pub enum CloseMsg { Save, Discard, Cancel }
+
+fn App.on_closing(mut app: App, msg: CloseMsg) {
+    if !app.is_open() { return }
+    app.works[app.current].answer_closing(msg)
+    app.collect(app.current)
+    if app.works[app.current].closing is .Some(c) && c.step == .Name { app.on_save(.Open) }
+}
+
+/// Begins to close these tabs, or with `leave` the connection.
+fn Workspace.start_closing(mut w: Workspace, tabs: [u64], leave: bool) {
+    if leave && !w.is_settled() { return }
+    w.closing = .Some(Closing { tabs: tabs.to_vec(), leave, from: w.tab.id })
+    w.go_on_closing()
+}
+
+/// Shows the next question, or closes everything if there is none.
+fn Workspace.go_on_closing(mut w: Workspace) {
+    let .Some(c) = w.closing.clone() else { return }
+    w.closing = .None
+    let ids = w.each({ tab => tab.id })
+    let saved = w.each({ tab => tab.is_saved() })
+    for i in 0..ids.len() {
+        if !c.tabs.contains(ids[i]) || !w.busy || w.asker != ids[i] || c.leave && saved[i] { continue }
+        w.go(i)
+        w.warn("Something is still running in this tab. Stop it first.")
+        return
+    }
+    let losses = w.each({ tab => w.losses(tab, c.leave) })
+    for i in 0..ids.len() {
+        if !c.tabs.contains(ids[i]) { continue }
+        for loss in losses[i] {
+            if c.dropped.contains((ids[i], loss)) { continue }
+            w.go(i)
+            c.at = ids[i]
+            c.loss = loss
+            c.step = .Ask
+            w.closing = .Some(c)
+            return
+        }
+    }
+    if c.leave {
+        // Saving can have begun a transaction.
+        if w.is_settled() { c.step = .Done; w.closing = .Some(c) }
+        return
+    }
+    w.confirm = .None
+    w.show_id(c.from)
+    for i in 0..ids.len() { if c.tabs.contains(ids[ids.len() - 1 - i]) { w.close_tab(ids.len() - 1 - i) } }
+    w.load_due()
+}
+
+/// What would be lost with a tab.
+priv fn Workspace.losses(w: Workspace, tab: Tab, leave: bool) -> Vec<Loss> {
+    let out: Vec<Loss> = []
+    if !tab.is_saved() { out.push(if tab.design is .Some(_) { .Structure } else { .Rows }) }
+    // The tabs of a saved connection come back with their SQL, if it may be written to a file.
+    let returns = leave && w.connection.id != "" && !queries.is_secret(tab.editor.text())
+    if !returns && tab.is_loose(w.dialect()) { out.push(.Sql) }
+    out
+}
+
+/// Whether some of its SQL is neither in the history nor saved.
+fn Tab.is_loose(t: Tab, dialect: sqltext.Dialect) -> bool {
+    let sql = t.editor.text().to_owned()
+    if std.text.trim(sql) == "" || sql == t.known { return false }
+    let spans = sqltext.statements(sql, dialect)
+    // Comments alone are something that was written too.
+    spans.is_empty() || [t.did.contains(sql[s.start..s.end]) for s in spans].contains(false)
+}
+
+fn Workspace.answer_closing(mut w: Workspace, msg: CloseMsg) {
+    let .Some(c) = w.closing.clone() else { return }
+    if c.step != .Ask { return }
+    w.show_id(c.at)
+    match msg {
+        .Cancel => w.closing = .None
+        .Discard => {
+            c.dropped.push((c.at, c.loss))
+            w.closing = .Some(c)
+            w.go_on_closing()
+        }
+        .Save => {
+            let sql = c.loss == .Sql
+            c.step = if sql { .Name } else { .Save }
+            w.closing = .Some(c)
+            if !sql { w.save(); w.settle_closing() }
+        }
+    }
+}
+
+/// Goes on once the changes are saved. If they could not be, or the user did not agree, everything stays open.
+fn Workspace.settle_closing(mut w: Workspace) {
+    let .Some(c) = w.closing.clone() else { return }
+    if c.step != .Save || w.busy || w.confirm is .Some(_) { return }
+    if w.each({ tab => tab.id == c.at && !tab.is_saved() }).contains(true) { w.closing = .None } else { w.go_on_closing() }
+}
+
+/// Goes on after the query got its name, or gives up without one.
+fn Workspace.named_closing(mut w: Workspace, saved: bool) {
+    if w.closing is .Some(c) && c.step == .Name { if saved { w.go_on_closing() } else { w.closing = .None } }
+}
+
+/// Closes a connection, once nothing is lost with it.
+fn App.close(mut app: App, i: u64) {
+    if i >= app.works.len() { return }
+    let w = app.works[i]
+    app.works[i].start_closing(w.each({ tab => tab.id }), true)
+    // There is a question, or a reason why not.
+    if !app.works[i].is_done() { app.switch(i) }
+}
+
+priv fn Workspace.is_done(w: Workspace) -> bool { w.closing is .Some(c) && c.step == .Done }
+
+/// Lets go of a connection that has nothing left to ask.
+fn App.close_done(mut app: App) {
+    for i in 0..app.works.len() {
+        if !app.works[i].is_done() { continue }
+        app.keep_desk(i)
+        app.works[i].leave()
+        app.collect(i)
+        let _ = (try app.works.remove(i)) is .Ok(_)
+        if app.current > i || app.current == app.works.len() && i > 0 { app.current -= 1 }
+        if app.works.is_empty() { app.home.shown = true }
+        return
+    }
+}

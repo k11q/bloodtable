@@ -27,6 +27,12 @@ priv fn run(mut w: bloodtable.Workspace, sql: str) {
     w.on(.Run)
 }
 
+/// Closes the tab at place `i`, and whatever is in it.
+priv fn drop(mut w: bloodtable.Workspace, i: u64) {
+    w.on(.Tabs(.Close(i)))
+    w.answer_closing(.Discard)
+}
+
 priv fn change(mut w: bloodtable.Workspace) { w.tab.edits.set(w.tab.rows, 0, 0, .Some("changed")) }
 
 test "a table takes the place of another only if nothing is lost" {
@@ -43,6 +49,41 @@ test "a table takes the place of another only if nothing is lost" {
     w.receive(one_row("1"))
     pick(mut w, 0, "a")
     assert w.labels() == ["• b", "a", "Query"] && w.place() == 1
+}
+
+test "a click replaces the table that was only looked at, wherever its tab is" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    assert w.tab.preview
+    w.on(.Tabs(.New))
+    w.tab.editor = codeedit.Editor.new("select 1")
+    pick(mut w, 1, "b")
+    assert w.labels() == ["b", "Query"] && w.place() == 0 && w.tab.preview
+    // Turning pages is only looking.
+    w.tab.rows.more = true
+    w.on(.NextPage)
+    w.receive(one_row("b"))
+    assert w.tab.preview
+    w.on(.Tabs(.KeepTable(1)))
+    pick(mut w, 2, "c")
+    assert w.labels() == ["b", "Query", "c"] && w.tab.preview
+}
+
+test "sorting, filtering, editing and pressing twice keep a table" {
+    let view = datagrid.Size { w: 400.0, h: 200.0 }
+    for msg in [bloodtable.WorkMsg.Grid { action: .Head { col: 0, add: false }, view }, .Filter(.Toggle), .Grid { action: .Open(datagrid.Cell { row: 0, col: 0 }), view }, .AddRow(view), .Tabs(.Keep(0))] {
+        let w = opened()
+        pick(mut w, 0, "a")
+        w.on(msg.clone())
+        assert !w.tab.preview
+        if w.busy { w.receive(one_row("a")) }
+        // Also once nothing of it is left.
+        w.on(.Discard)
+        w.on(.Filter(.Clear))
+        w.tab.look = bloodtable.look.Look {}
+        w.on(.PickTable(1))
+        assert w.labels() == ["a", "b"]
+    }
 }
 
 test "a table that is open is shown and not loaded again" {
@@ -98,7 +139,7 @@ test "only one tab runs at a time, and the others say so" {
 test "losing the server while a tab waits does not touch the others" {
     let w = opened()
     pick(mut w, 0, "a")
-    w.on(.Tabs(.New))
+    w.on(.Tabs(.Keep(0)))
     pick(mut w, 1, "b")
     w.on(.PickTable(1))
     w.on(.Tabs(.Go(0)))
@@ -113,7 +154,7 @@ test "losing the server while a tab waits does not touch the others" {
 test "a new list of tables corrects every tab" {
     let w = opened()
     pick(mut w, 1, "b")
-    w.on(.Tabs(.New))
+    w.on(.Tabs(.Keep(0)))
     pick(mut w, 2, "c")
     w.on(.Tabs(.New))
     run(mut w, "alter table b rename to aa")
@@ -128,7 +169,7 @@ test "tabs are walked through in a circle" {
     let w = opened()
     for _ in 0..2 { w.on(.Tabs(.New)) }
     for (msg, place) in [(bloodtable.TabMsg.Next, 0u64), (.Prev, 2), (.Prev, 1), (.Go(0), 0), (.Go(7), 0), (.Last, 2)] {
-        w.on(.Tabs(msg))
+        w.on(.Tabs(msg.clone()))
         assert w.place() == place && w.labels().len() == 3
     }
 }
@@ -142,7 +183,7 @@ test "a closed tab comes back with its SQL, its table and its filter" {
     w.on(.Tabs(.New))
     w.tab.editor = codeedit.Editor.new("select 1")
     w.on(.Tabs(.Close(0)))
-    w.on(.Tabs(.Close(0)))
+    drop(mut w, 0)
     assert w.labels() == ["Query"] && w.is_blank()
     w.on(.Tabs(.Reopen))
     // The empty tab is used, and nothing runs by itself.
@@ -154,22 +195,17 @@ test "a closed tab comes back with its SQL, its table and its filter" {
     assert w.labels().len() == 2
 }
 
-test "closing leaves the neighbour, and refuses to lose rows" {
+test "closing leaves the neighbour, and does not stop what runs" {
     let w = opened()
     for sql in ["one", "two", "three"] { w.on(.Tabs(.New)); w.tab.editor = codeedit.Editor.new(sql) }
-    w.on(.Tabs(.Close(2)))
+    drop(mut w, 2)
     assert w.tab.editor.text() == "three" && w.place() == 2
     // Closing another one keeps the shown one.
     w.on(.Tabs(.Close(0)))
     assert w.tab.editor.text() == "three" && w.place() == 1
-    w.on(.Tabs(.Close(1)))
+    drop(mut w, 1)
     assert w.tab.editor.text() == "one"
     pick(mut w, 0, "a")
-    change(mut w)
-    w.on(.Tabs(.Go(0)))
-    w.on(.Tabs(.Close(1)))
-    assert w.labels() == ["Query", "• a"] && w.place() == 1 && w.tab.failed && !w.is_saved()
-    w.on(.Discard)
     w.on(.PickTable(0))
     w.on(.Tabs(.Close(1)))
     assert w.labels().len() == 2 && w.tab.status.contains("Stop")
@@ -204,14 +240,110 @@ test "a filter written in SQL is asked about again" {
     assert w.confirm is .None
 }
 
+/// Opens the menu of the tab at place `i`, and picks from it.
+priv fn choose(mut w: bloodtable.Workspace, i: u64, action: bloodtable.TabAction) {
+    w.on(.Tabs(.Menu(i)))
+    assert w.tab_actions().contains(action)
+    w.on(.Tabs(.Pick(action)))
+    assert w.tab_menu is .None
+}
+
+test "pinned tabs are the first, and stay when others are closed" {
+    let w = opened()
+    for i in 0..3 { pick(mut w, i, "x"); w.on(.Tabs(.Keep(i))) }
+    choose(mut w, 2, .Pin)
+    choose(mut w, 1, .Pin)
+    assert w.labels() == ["c", "a", "b"] && w.pins() == 2 && w.tab.pinned && w.place() == 0
+    choose(mut w, 0, .Unpin)
+    assert w.labels() == ["a", "c", "b"] && w.pins() == 1 && w.place() == 1
+    choose(mut w, 2, .CloseOthers)
+    assert w.labels() == ["a", "b"] && w.place() == 1
+    choose(mut w, 1, .CloseAll)
+    assert w.labels() == ["a"]
+    w.on(.Tabs(.Menu(0)))
+    assert w.tab_actions() == [.Duplicate, .CopyName, .Unpin, .Close]
+}
+
+test "a pinned table is not a preview, and a name or a pin comes back after a restart" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    choose(mut w, 0, .Pin)
+    pick(mut w, 1, "b")
+    w.on(.Tabs(.New))
+    w.on(.Tabs(.Rename(2)))
+    w.on(.Tabs(.Name("  Sales ")))
+    w.on(.Tabs(.KeepName))
+    let desk = w.desk("k")
+    assert std.json.decode<bloodtable.papers.Desk>(std.json.encode(desk))? == desk
+    let next = opened()
+    next.set_out(desk)
+    assert next.labels() == ["a", "b", "Sales"] && next.pins() == 1 && next.place() == 2
+    // What was only a preview still is.
+    next.on(.PickTable(2))
+    assert next.labels() == ["a", "c", "Sales"]
+}
+
+test "a query gets a name, and its old one if that is cleared" {
+    let w = opened()
+    w.open_query(bloodtable.Kept { sql: "select 1", name: "Saved", query: "q" })
+    choose(mut w, 0, .Rename)
+    assert w.naming is .Some(n) && n.text == "Saved" && w.focus == .Some(.TabName)
+    w.on(.Tabs(.Name("Mine")))
+    // Doing something else takes it over too.
+    w.on(.Tabs(.New))
+    assert w.labels() == ["Mine", "Query"]
+    w.on(.Tabs(.Rename(0)))
+    w.on(.Tabs(.Name("Other")))
+    w.on(.Tabs(.DropName))
+    assert w.naming is .None && w.labels() == ["Mine", "Query"]
+    w.on(.Tabs(.Rename(0)))
+    w.on(.Tabs(.Name(" ")))
+    w.on(.Tabs(.KeepName))
+    assert w.labels() == ["Saved", "Query"]
+    // The name of a table is not up to its tab.
+    pick(mut w, 0, "a")
+    w.on(.Tabs(.Rename(w.place())))
+    assert w.naming is .None
+}
+
+test "a duplicate has the same table or SQL, and no unsaved rows" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    change(mut w)
+    w.tab.look.any = true
+    choose(mut w, 0, .Duplicate)
+    assert w.labels() == ["• a", "a"] && w.place() == 1 && ask(w).len() == 1 && ask(w)[0] is .Browse { look, .. } && look.any
+    w.receive(one_row("a"))
+    w.on(.Tabs(.New))
+    w.tab.editor = codeedit.Editor.new("select 1")
+    w.on(.Tabs(.Go(0)))
+    choose(mut w, 2, .Duplicate)
+    assert w.labels() == ["• a", "a", "Query", "Query"] && w.place() == 3 && w.tab.editor.text() == "select 1"
+    choose(mut w, 1, .CopyName)
+    assert w.copied == .Some("a")
+}
+
+test "Control-Tab goes to the last used tab, again and again" {
+    let w = opened()
+    for _ in 0..3 { w.on(.Tabs(.New)) }
+    w.on(.Tabs(.Go(0)))
+    for place in [3u64, 0, 3] { w.on(.Tabs(.Recent)); assert w.place() == place }
+    w.on(.Tabs(.Go(1)))
+    w.on(.Tabs(.Close(3)))
+    w.on(.Tabs(.Recent))
+    assert w.place() == 0
+}
+
 test "Command-W closes tabs, and at last the connection" {
     let app = bloodtable.app_tests.showing(opened())
     app.works[0].on(.Tabs(.New))
     app.works[0].tab.editor = codeedit.Editor.new("x")
     app.on(.CloseTab)
+    app.on(.Closing(.Discard))
     assert app.works[0].labels().len() == 1
     app.works[0].tab.editor = codeedit.Editor.new("x")
     app.on(.CloseTab)
+    app.on(.Closing(.Discard))
     assert app.works.len() == 1 && app.works[0].is_blank()
     app.on(.CloseTab)
     assert app.works.is_empty() && app.home.shown
@@ -224,9 +356,12 @@ test "the strip of tabs switches, closes and adds" {
     bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } })
     bloodtable.draw_tests.click(mut scene, mut app, strip.child("add"))
     assert app.works[0].labels().len() == 3 && app.works[0].place() == 2
-    bloodtable.draw_tests.click(mut scene, mut app, strip.child("tab 1").child("show"))
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("tab 1").child("label").child("show"))
     assert app.works[0].place() == 1
-    bloodtable.draw_tests.click(mut scene, mut app, strip.child("tab 2").child("close"))
+    let last = strip.child("tab 2")
+    assert scene.rect_of(last.child("end").child("close")) is .None
+    bloodtable.draw_tests.point(mut scene, mut app, last.child("label").child("show"))
+    bloodtable.draw_tests.click(mut scene, mut app, last.child("end").child("close"))
     assert app.works[0].labels().len() == 2
     let one: u32 = '1'
     for (ch, mods, place) in [(one, ui.Mods { cmd: true }, 0u64), ('9', ui.Mods { cmd: true }, 1), ('[', ui.Mods { cmd: true, shift: true }, 0), (']', ui.Mods { cmd: true, shift: true }, 1)] {
@@ -235,4 +370,65 @@ test "the strip of tabs switches, closes and adds" {
     }
     bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } })
     assert app.works[0].labels().len() == 1
+}
+
+/// Where the tab at place `i` is on screen.
+priv fn tab_id(i: u64) -> ui.Id { bloodtable.panel().child("body").child("main").child("strip").child("tab ${i}") }
+
+test "many tabs keep a readable width, and the shown one is in sight" {
+    assert bloodtable.in_sight(0.0, 4, .Some(6)) == 3.0 && bloodtable.in_sight(5.0, 4, .Some(6)) == 5.0 && bloodtable.in_sight(5.0, 4, .Some(2)) == 2.0 && bloodtable.in_sight(5.0, 4, .None) == 5.0
+    let app = bloodtable.app_tests.showing(opened())
+    pick(mut app.works[0], 0, "a")
+    choose(mut app.works[0], 0, .Pin)
+    for _ in 0..15 { app.on(.Work(.Tabs(.New))) }
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let (.Some(pinned), .Some(last), .Some(strip)) = (scene.rect_of(tab_id(0)), scene.rect_of(tab_id(15)), scene.rect_of(bloodtable.panel().child("body").child("main").child("strip"))) else { assert false; return }
+    assert last.w >= 120.0 && pinned.w < last.w && last.x + last.w < strip.x + strip.w && scene.rect_of(tab_id(1)) is .None
+    // Clicking one that is in sight moves nothing.
+    let .Some(before) = scene.rect_of(tab_id(13)) else { assert false; return }
+    bloodtable.draw_tests.click(mut scene, mut app, tab_id(13).child("label").child("show"))
+    assert app.works[0].place() == 13 && scene.rect_of(tab_id(13)) is .Some(after) && after.x == before.x
+    // The strip can be moved, until another tab is shown.
+    bloodtable.draw_tests.send(mut scene, mut app, .Wheel { x: before.x + 5.0, y: before.y + 5.0, dy: 0.0, dx: -5000.0 })
+    assert scene.rect_of(tab_id(1)) is .Some(_) && scene.rect_of(tab_id(13)) is .None && scene.rect_of(tab_id(0)) is .Some(_)
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: ']' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert scene.rect_of(tab_id(14)) is .Some(_)
+}
+
+test "the menu of the shown tab opens from its button, and picks" {
+    let app = bloodtable.app_tests.showing(opened())
+    pick(mut app.works[0], 0, "a")
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.panel().child("body").child("main").child("strip").child("menu"))
+    assert app.works[0].tab_actions()[0] == .Keep
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.draw_tests.menu_id("tab menu").child("0"))
+    assert !app.works[0].tab.preview && app.works[0].tab_menu is .None
+}
+
+test "a query is named by pressing its tab twice" {
+    let app = bloodtable.app_tests.showing(opened())
+    app.on(.Work(.Tabs(.New)))
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    // The button that closes it is there before the first press, so both are at the same point.
+    bloodtable.draw_tests.point(mut scene, mut app, tab_id(0).child("label").child("show"))
+    for _ in 0..2 { bloodtable.draw_tests.click(mut scene, mut app, tab_id(0).child("label").child("show")) }
+    assert app.works[0].naming is .Some(_) && scene.rect_of(bloodtable.focus_id(.TabName)) is .Some(_)
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "Sales" })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.works[0].labels() == ["Sales", "Query"] && app.works[0].naming is .None
+    // Control-Tab works from inside the editor, where the keyboard is now.
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Tab, mods: ui.Mods { ctrl: true } })
+    assert app.works[0].place() == 1
+}
+
+test "with nothing open, the window says what to do" {
+    let app = bloodtable.app_tests.showing(opened())
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let start = bloodtable.panel().child("body").child("main").child("rows")
+    bloodtable.draw_tests.click(mut scene, mut app, start.child("find row").child("find"))
+    assert app.find is .Some(_)
+    app.find = .None
+    pick(mut app.works[0], 0, "a")
+    assert bloodtable.draw_tests.open(app, 1000.0, 600.0).rect_of(start.child("find row")) is .None
 }
