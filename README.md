@@ -2,7 +2,11 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-Early development: it currently shows a grid of generated data. Do not use it with real databases.
+It opens SQLite files and PostgreSQL databases, lists their tables, shows their rows, and runs SQL
+from an editor. Connections are read-only until you press **Read-only** to allow changes.
+
+Early development. Blood's TLS and cryptography have not been audited, so do not use this for
+PostgreSQL servers that matter.
 
 ## Run
 
@@ -10,18 +14,42 @@ Needs macOS 15 or later on Apple silicon, Blood 0.0.25 and `brew install llvm`.
 
 ```sh
 . tools/env.sh
-blood run bloodtable.main
+blood build bloodtable.main -o build/bloodtable --release
+build/bloodtable                                           # or with a file or an address:
+build/bloodtable shop.db
+build/bloodtable postgres://user@localhost/shop
 ```
 
-`./check.sh` runs the type checks, lint and tests that must pass before each commit.
+An address given this way is visible to other programs on your Mac, so type one that has a password
+into the app instead.
 
-## Layout
+| Key | Action |
+|---|---|
+| Command-O | Open a SQLite file |
+| Command-Return | Run the selected SQL, or the statement at the cursor |
+
+## Limits
+
+- Tables show 1,000 rows at a time, and queries show their first 1,000 rows.
+- Values over 1,000 bytes are cut, and rows cannot be edited in the grid.
+- Statements stop after 60 seconds, and cannot be cancelled before that. Closing the window while
+  one is running waits for it.
+- PostgreSQL: IPv4 only, no MD5 passwords, and only TLS 1.3 with a certificate your Mac trusts.
+  Add `?sslmode=disable` for a server without TLS that asks for a plain password.
+
+## Code
 
 | Path | Contents |
 |---|---|
-| `app/` | The application |
-| `packages/sqlite/` | SQLite, using the library that ships with macOS |
+| `app/app.blood` | What the window shows and how it reacts, without any input or output |
+| `app/draw.blood` | Painting |
+| `app/session*.blood` | Database work, on its own thread |
+| `app/main.blood` | Connects these to the window, file dialog and clipboard |
+| `packages/codeedit/` | The code editor widget |
+| `packages/sqltext/` | Splits SQL into tokens and statements |
 
-The grid is its own package: [k11q/datagrid](https://github.com/k11q/datagrid). Other base packages
-start in `packages/`, must not depend on `app/`, and move to their own repository once the app uses
-them.
+Two parts are separate packages that you can use in your own projects:
+[datagrid](https://github.com/k11q/datagrid) and [sqlite](https://github.com/k11q/sqlite).
+
+`./check.sh` runs the type checks, lint and tests that must pass before each commit. It tests
+PostgreSQL in Docker when Docker is running.

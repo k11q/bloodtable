@@ -1,0 +1,128 @@
+/// Tests against a real server. `check.sh` starts one; without it they are skipped.
+namespace bloodtable.postgres_tests
+
+/// The replies to `requests` after opening the test server, without the first list of tables.
+/// `None` when there is no test server.
+priv fn ask(writable: bool, move requests: Vec<bloodtable.session.Request>) -> Option<Vec<bloodtable.session.Reply>>
+    needs { std.r#test.Asserts, std.sys.Env, sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") else { std.r#test.skip("no test server"); return .None }
+    let all: Vec<bloodtable.session.Request> = [.Open { target: .Postgres(url), writable }]
+    for request in requests { all.push(request.clone()) }
+    let replies = bloodtable.session_tests.ask(move all)
+    if replies[0] is .Failed(message) { std.r#test.fail_msg(message) }
+    .Some([replies[i].clone() for i in 1..replies.len()])
+}
+
+priv fn row(cells: [str]) -> Vec<Option<str>> { [.Some(c.clone()) for c in cells] }
+
+test "tables are listed with their schema and primary key" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(true, [
+            .Run(["drop schema if exists \"list me\" cascade", "create schema \"list me\"", "create table \"list me\".pair(a int, b int, \"c,d\" int, primary key (b, \"c,d\"))", "create view \"list me\".seen as select 1 as one", "create table \"list me\".whole(a int) partition by list (a)", "create table \"list me\".part partition of \"list me\".whole default"])
+            .Tables
+            .Run(["drop schema \"list me\" cascade"])
+        ]) else { return }
+        assert replies[0] is .Done(_)
+        let .Tables(all) = replies[1].clone() else { assert false; return }
+        let ours = [t.clone() for t in all if t.schema == "list me"]
+        assert ours == [
+            bloodtable.session.Table { schema: "list me", name: "pair", key: ["b", "c,d"] }
+            bloodtable.session.Table { schema: "list me", name: "seen", is_view: true }
+            bloodtable.session.Table { schema: "list me", name: "whole" }
+        ]
+    }
+}
+
+test "browsing follows the primary key across pages" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let table = bloodtable.session.Table { schema: "public", name: "Paged", key: ["n"] }
+        let .Some(replies) = ask(true, [
+            .Run(["drop table if exists \"Paged\"", "create table \"Paged\"(n int primary key)", "insert into \"Paged\" select n from generate_series(1500, 1, -1) n"])
+            .Browse { table: table.clone(), offset: 0 }
+            .Browse { table, offset: 1000 }
+            .Run(["drop table \"Paged\""])
+        ]) else { return }
+        assert replies[0] == .Done(1500)
+        let (.Rows(first), .Rows(second)) = (replies[1].clone(), replies[2].clone()) else { assert false; return }
+        assert first.rows.len() == 1000 && first.more && first.rows[999] == row(["1000"])
+        assert second.rows.len() == 500 && !second.more && second.rows[0] == row(["1001"])
+    }
+}
+
+test "values keep PostgreSQL's own text" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(false, [.Run(["select null as a, 12345678901234567890.123456789 as b, 'é' as c, true as d, '{1,2}'::int[] as e, '' as f"])]) else { return }
+        let .Rows(found) = replies[0].clone() else { assert false; return }
+        assert found.columns == ["a", "b", "c", "d", "e", "f"]
+        assert found.rows == [[.None, .Some("12345678901234567890.123456789"), .Some("é"), .Some("t"), .Some("{1,2}"), .Some("")]]
+    }
+}
+
+test "a huge result is read only as far as it is shown" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(false, [.Run(["select generate_series(1, 1000000000) as n"]), .Run(["select 1 as x"])]) else { return }
+        let .Rows(found) = replies[0].clone() else { assert false; return }
+        assert found.rows.len() == 1000 && found.more
+        assert replies[1] == .Rows(bloodtable.session.Rows { columns: ["x"], rows: [row(["1"])] })
+    }
+}
+
+test "an error leaves the connection usable" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(false, [.Run(["select * from missing"]), .Run(["select 1/0"]), .Run(["select 1 as x"])]) else { return }
+        assert replies[0] == .Failed("relation \"missing\" does not exist")
+        assert replies[1] == .Failed("division by zero")
+        assert replies[2] is .Rows(_)
+    }
+}
+
+test "a transaction lasts across runs, with queries inside it" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(true, [
+            .Run(["drop table if exists tx", "create table tx(x int)", "begin", "insert into tx values (1)"])
+            .Run(["select x from tx"])
+            .Run(["select x from tx"])
+            .Run(["rollback"])
+            .Run(["select x from tx"])
+            .Run(["drop table tx"])
+        ]) else { return }
+        for i in 1..3u64 { assert replies[i] == .Rows(bloodtable.session.Rows { columns: ["x"], rows: [row(["1"])] }) }
+        assert replies[4] == .Rows(bloodtable.session.Rows { columns: ["x"] })
+    }
+}
+
+test "queries that change rows return them and are saved" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(true, [
+            .Run(["drop table if exists ret", "create table ret(x int)", "with a as (insert into ret values (7) returning x) select x from a"])
+            .Run(["select x from ret"])
+            .Run(["update ret set x = 8 returning x"])
+            .Run(["drop table ret"])
+        ]) else { return }
+        assert replies[0] == .Rows(bloodtable.session.Rows { columns: ["x"], rows: [row(["7"])] })
+        assert replies[1] == replies[0]
+        assert replies[2] == .Rows(bloodtable.session.Rows { columns: ["x"], rows: [row(["8"])] })
+    }
+}
+
+test "a read-only connection refuses changes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(false, [.Run(["create table refused(x int)"])]) else { return }
+        assert replies[0] == .Failed("cannot execute CREATE TABLE in a read-only transaction")
+    }
+}
+
+test "select into makes a table" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(true, [.Run(["drop table if exists made", "select 1 as x into made", "select x from made"]), .Run(["drop table made"])]) else { return }
+        assert replies[0] == .Rows(bloodtable.session.Rows { columns: ["x"], rows: [row(["1"])] })
+    }
+}
+
+test "statements have a time limit" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let .Some(replies) = ask(false, [.Run(["show statement_timeout"])]) else { return }
+        let .Rows(found) = replies[0].clone() else { assert false; return }
+        assert found.rows == [row(["1min"])]
+    }
+}

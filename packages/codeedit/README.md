@@ -1,0 +1,36 @@
+# codeedit
+
+A code editor widget for [Blood](https://blood-lang.org)'s `ui` package.
+
+It has line numbers, coloured text, mouse and keyboard selection, undo and redo, automatic
+indentation and macOS shortcuts, and it handles wide characters and emoji. You choose the colours,
+so it works for any language.
+
+Not included yet: search, multiple cursors, line wrapping, and showing text while an input method
+is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
+lines.
+
+## Use
+
+```blood
+let editor = codeedit.Editor.new("select 1")
+
+// In `draw`, at a fixed size. `colors` is a list of `codeedit.Highlight`:
+codeedit.view(mut v, "sql", editor, 600.0, 300.0, ui.Theme.dark(), colors, { move event => Msg.Edit(event) })
+
+// In `on`, when a `Msg.Edit(event)` arrives:
+editor.apply(event.action, event.frame)
+```
+
+The editor does not touch the clipboard. On `Copy` and `Cut`, put `editor.selected()` on it. On
+`Paste`, apply `Insert` with its text.
+
+## Code
+
+| File | Contents |
+|---|---|
+| `src/text.blood` | Finding lines, words and columns |
+| `src/editor.blood` | Editor state and the actions that change it |
+| `src/view.blood` | Painting and input |
+
+Tests sit beside each file. Run them with `blood test`.

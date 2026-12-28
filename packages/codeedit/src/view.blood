@@ -1,0 +1,147 @@
+/// Paints an editor and turns pointer and keyboard input into actions.
+namespace codeedit
+
+const FONT_PT: f32 = 13.0
+const LINE_H: f32 = 20.0
+/// Space on each side of the line numbers.
+const GUTTER_PAD: f32 = 10.0
+
+/// Colours the bytes from `start` up to `end`.
+@derive(Copy) pub struct Highlight { pub start: u64, pub end: u64, pub color: ui.Color }
+
+/// An action, and the frame to apply it with.
+@derive(Eq) pub struct Event { pub action: Action, pub frame: Frame }
+
+/// Draws `e` at a fixed size. `colors` must be in order and not overlap.
+pub fn view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    e: Editor,
+    w: f32,
+    h: f32,
+    theme: ui.Theme,
+    colors: [Highlight],
+    send: |move Event| -> Msg,
+) {
+    let cell_w = std.f32.max(v.measure_text("0", font()), 1.0)
+    let gutter = "${e.doc.line_count()}".len().to_f32() * cell_w + GUTTER_PAD * 2.0
+    let frame = Frame { w: std.f32.max(w - gutter, cell_w), h, cell_w, line_h: LINE_H }
+    let outer = v.style(ui.Style { bg: .Some(theme.bg), clip_children: true })
+
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: outer }) { mut v =>
+        // Separate groups, so that text scrolled sideways cannot cover the numbers.
+        v.stack("numbers", ui.Box { w: .Fixed(gutter), h: .Fixed(h) }) { mut v => paint_numbers(mut v, e, gutter, frame, theme) }
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("text", ui.Box { w: .Fixed(frame.w), h: .Fixed(h), style: clip }) { mut v => paint_text(mut v, e, frame, colors, theme) }
+    }
+    v.describe(0, e.doc.text())
+    v.on_input { move input =>
+        match action_of(e, gutter, input) { .Some(action) => .Send(send(Event { action: move action, frame })), .None => .Pass }
+    }
+}
+
+priv fn action_of(e: Editor, gutter: f32, input: ui.InputEvent) -> Option<Action> {
+    let x = input.x - gutter
+    match input.kind {
+        .Down { button: .Left, clicks } => .Some(.Press { x, y: input.y, clicks, select: input.mods.shift })
+        .Move if e.dragging => .Some(.DragTo { x, y: input.y })
+        .Up { .. } | .Cancel => .Some(.Release)
+        .Wheel { dx, dy, .. } => .Some(.Scroll { dx, dy })
+        .Text { text } if text.len() > 0 => .Some(.Insert(text.clone()))
+        .Key { key, .. } => action_for(key, input.mods)
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}
+
+/// The action for a key, using macOS conventions. `None` leaves the key to the app.
+pub fn action_for(key: ui.KeyIn, mods: ui.Mods) -> Option<Action> {
+    let step: Step = match key {
+        .Left => if mods.cmd { .LineStart } else if mods.opt { .WordLeft } else { .Left }
+        .Right => if mods.cmd { .LineEnd } else if mods.opt { .WordRight } else { .Right }
+        .Up => if mods.cmd { .Start } else { .Up }
+        .Down => if mods.cmd { .End } else { .Down }
+        .Home => .LineStart
+        .End => .LineEnd
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Char { ch } if mods.cmd => return match std.text.ascii_lower(ch.to_u8()) {
+            'a' => .Some(.SelectAll)
+            'c' => .Some(.Copy)
+            'x' => .Some(.Cut)
+            'v' => .Some(.Paste)
+            'z' => .Some(if mods.shift { .Redo } else { .Undo })
+            _ => .None
+        }
+        .Backspace => return .Some(if mods.opt { .DeleteWordBack } else { .DeleteBack })
+        .Delete => return .Some(.DeleteForward)
+        .Enter if !mods.cmd => return .Some(.NewLine)
+        .Tab if !mods.shift => return .Some(.Insert(" ".repeat(TAB_COLS)))
+        .Space if !mods.cmd => return .Some(.Insert(" "))
+        _ => return .None
+    }
+    .Some(.Move { step, select: mods.shift })
+}
+
+priv fn font() -> ui.Font { ui.Font.sized(FONT_PT, ui.FACE_MONO) }
+
+/// The first visible line and the one after the last.
+priv fn visible_lines(e: Editor, frame: Frame) -> (u64, u64) {
+    let first = (e.scroll.y / LINE_H).to_u64()
+    (first, std.num.min(std.f32.ceil((e.scroll.y + frame.h) / LINE_H).to_u64(), e.doc.line_count()))
+}
+
+priv fn paint_numbers<Msg>(mut v: ui.View<Msg>, e: Editor, gutter: f32, frame: Frame, theme: ui.Theme) {
+    let (first, end) = visible_lines(e, frame)
+    let right = ui.Font.aligned(FONT_PT, ui.FACE_MONO, .Right)
+    for line in first..end {
+        let at = ui.Rect.new(0.0, line.to_f32() * LINE_H - e.scroll.y + TEXT_TOP, gutter - GUTTER_PAD, TEXT_H)
+        let _ = v.paint_text("${line + 1}", ui.PaintText { at, color: theme.subtle, font: right })
+    }
+}
+
+const TEXT_H: f32 = 18.0
+const TEXT_TOP: f32 = 1.0
+
+/// The left edge of the character at `at`, on the line starting at `start`.
+priv fn text_x(e: Editor, frame: Frame, start: u64, at: u64) -> f32 {
+    columns(e.doc.text()[start..at]).to_f32() * frame.cell_w - e.scroll.x
+}
+
+priv fn paint_text<Msg>(mut v: ui.View<Msg>, e: Editor, frame: Frame, colors: [Highlight], theme: ui.Theme) {
+    let text = e.doc.text()
+    let (lo, hi) = (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret))
+    let (first, last) = visible_lines(e, frame)
+    let start = nth_line(text, first)
+    let next: u64 = 0
+    for line in first..last {
+        let end = line_end(text, start)
+        let y = line.to_f32() * LINE_H - e.scroll.y
+        if lo < hi && lo <= end && hi > start {
+            // A selected line break shows as half a character.
+            let past = if hi > end { frame.cell_w / 2.0 } else { 0.0 }
+            let (from, to) = (text_x(e, frame, start, std.num.max(lo, start)), text_x(e, frame, start, std.num.min(hi, end)) + past)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, y, to - from, LINE_H), fill: theme.accent.with_alpha(0.35) })
+        }
+        while next < colors.len() && colors[next].end <= start { next += 1 }
+        let at = start
+        let i = next
+        while at < end {
+            // The next run is either inside a highlight, or the plain text before one.
+            let (to, color) = if i < colors.len() && colors[i].start <= at { (std.num.min(colors[i].end, end), colors[i].color) }
+                else if i < colors.len() { (std.num.min(colors[i].start, end), theme.text) }
+                else { (end, theme.text) }
+            if i < colors.len() && colors[i].end <= to { i += 1 }
+            let x = text_x(e, frame, start, at)
+            let shown = text[at..to].clone().replace("\t", " ".repeat(TAB_COLS))
+            let w = text_x(e, frame, start, to) - x + frame.cell_w
+            let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(x, y + TEXT_TOP, w, TEXT_H), color, font: font() })
+            at = to
+        }
+        if e.focused && e.caret >= start && e.caret <= end {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(text_x(e, frame, start, e.caret), y + 1.0, 2.0, LINE_H - 2.0), fill: theme.accent })
+        }
+        start = end + 1
+    }
+}

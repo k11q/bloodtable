@@ -1,0 +1,201 @@
+/// What the window shows, and how it reacts. Nothing here touches files, networks or the clipboard:
+/// `outbox`, `copied` and `pasting` ask `main` to do that.
+namespace bloodtable
+
+const ROW_H: f64 = 24.0
+const COL_W: f64 = 160.0
+
+/// A page of a table: its place in `App.tables`, and the first row.
+@derive(Copy, Eq, Show) pub struct Page { pub table: u64, pub offset: u64 }
+
+pub struct App {
+    pub target: Option<bloodtable.session.Target> = .None
+    pub writable: bool = false
+    pub tables: Vec<bloodtable.session.Table> = []
+    /// `None` while the grid shows the result of a query.
+    pub page: Option<Page> = .None
+    pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
+    pub grid: datagrid.Grid
+    pub editor: codeedit.Editor
+    /// The PostgreSQL address being typed, while its field is open.
+    pub url: Option<str> = .None
+    pub status: str = "Open a SQLite file or connect to PostgreSQL."
+    pub failed: bool = false
+    /// A request is waiting for its reply. Until then, no other is sent.
+    pub busy: bool = false
+    /// The waiting request reloads the tables after a change, and must not disturb the message.
+    pub reloading: bool = false
+    pub outbox: Vec<bloodtable.session.Request> = []
+    /// Text to put on the clipboard.
+    pub copied: Option<str> = .None
+    /// The editor wants the clipboard's text.
+    pub pasting: Option<codeedit.Frame> = .None
+}
+
+pub enum Msg {
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    Edit(codeedit.Event)
+    /// Shows the file dialog. Handled in `main`.
+    ChooseFile
+    /// Looks for a reply. Handled in `main`.
+    Poll
+    ShowConnect
+    Url(str)
+    Connect
+    ToggleWritable
+    PickTable(u64)
+    NextPage
+    PrevPage
+    Run
+}
+
+pub fn App.new() -> App { App { grid: empty_grid(), editor: codeedit.Editor.new("") } }
+
+priv fn empty_grid() -> datagrid.Grid { grid_for(bloodtable.session.Rows {}) }
+
+priv fn grid_for(rows: bloodtable.session.Rows) -> datagrid.Grid {
+    let widths: Vec<f64> = [COL_W for _ in rows.columns]
+    datagrid.Grid.new(datagrid.Layout.new(widths, rows.rows.len(), ROW_H))
+}
+
+pub fn App.on(mut app: App, move msg: Msg) {
+    match move msg {
+        .Grid { action, view } => app.grid.apply(action, view)
+        .Edit(event) => app.edit(event)
+        .ShowConnect => app.url = if app.url is .Some(_) { .None } else { .Some("postgres://") }
+        .Url(text) => app.url = .Some(text)
+        .Connect => if app.url is .Some(url) { app.open(.Postgres(url.clone())) }
+        .ToggleWritable => app.toggle_writable()
+        .PickTable(table) => app.browse(Page { table, offset: 0 })
+        .NextPage => if app.page is .Some(p) && app.rows.more { app.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }) }
+        .PrevPage => if app.page is .Some(p) && p.offset > 0 { app.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }) }
+        .Run => app.run()
+        .ChooseFile | .Poll => {}
+    }
+}
+
+/// Connects to `target`. New connections always start read-only.
+pub fn App.open(mut app: App, target: bloodtable.session.Target) {
+    if app.busy { return }
+    app.target = .Some(target.clone())
+    app.writable = false
+    app.reopen()
+}
+
+priv fn App.toggle_writable(mut app: App) {
+    if app.busy || app.target is .None { return }
+    app.writable = !app.writable
+    app.reopen()
+}
+
+priv fn App.reopen(mut app: App) {
+    let .Some(target) = app.target.clone() else { return }
+    app.tables = []
+    app.show(bloodtable.session.Rows {})
+    app.page = .None
+    app.send(.Open { target, writable: app.writable }, "Connecting…")
+}
+
+priv fn App.browse(mut app: App, page: Page) {
+    if app.busy || page.table >= app.tables.len() { return }
+    app.page = .Some(page)
+    app.send(.Browse { table: app.tables[page.table].clone(), offset: page.offset }, "Loading…")
+}
+
+/// Runs the selected statements, or else the one at the cursor.
+priv fn App.run(mut app: App) {
+    if app.busy || app.target is .None { return }
+    let dialect: sqltext.Dialect = if app.target is .Some(.Postgres(_)) { .Postgres } else { .Sqlite }
+    let sql = app.editor.selected()
+    let spans = sqltext.statements(sql, dialect)
+    if sql == "" {
+        sql = app.editor.text().to_owned()
+        if sqltext.statement_at(sql, dialect, app.editor.selection().1) is .Some(span) { spans.push(span) }
+    }
+    if spans.is_empty() { return }
+    app.page = .None
+    app.send(.Run([sql[s.start..s.end].clone() for s in spans]), "Running…")
+}
+
+priv fn App.edit(mut app: App, event: codeedit.Event) {
+    if event.action == .Paste { app.pasting = .Some(event.frame) }
+    if event.action == .Copy || event.action == .Cut {
+        let selected = app.editor.selected()
+        // Like other Mac apps, copying nothing keeps the clipboard as it is.
+        if selected != "" { app.copied = .Some(selected) }
+    }
+    app.editor.apply(event.action, event.frame)
+}
+
+priv fn App.send(mut app: App, move request: bloodtable.session.Request, status: str) {
+    app.outbox.push(move request)
+    app.busy = true
+    app.failed = false
+    app.status = status.clone()
+}
+
+/// Shows the answer to the last request.
+pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
+    app.busy = false
+    if app.reloading {
+        app.reloading = false
+        if reply is .Tables(tables) { app.tables = tables.clone() }
+        return
+    }
+    match move reply {
+        .Tables(tables) => {
+            app.url = .None
+            app.tables = tables
+            app.status = count(app.tables.len(), "table")
+        }
+        .Rows(rows) => {
+            let first = if app.page is .Some(p) { p.offset } else { 0 }
+            app.status = if rows.rows.is_empty() { "No rows" }
+                else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
+                else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
+            app.show(rows)
+        }
+        .Done(changed) => {
+            app.show(bloodtable.session.Rows {})
+            app.status = "Done, ${count(changed.to_u64(), "row")} changed"
+            app.outbox.push(.Tables)
+            app.busy = true
+            app.reloading = true
+        }
+        .Failed(message) => {
+            app.failed = true
+            app.status = message
+        }
+    }
+}
+
+priv fn App.show(mut app: App, rows: bloodtable.session.Rows) {
+    app.rows = rows.clone()
+    app.grid = grid_for(rows)
+}
+
+priv fn count(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
+
+/// A PostgreSQL address, or else a file path.
+pub fn target_for(text: str) -> bloodtable.session.Target {
+    if text.starts_with("postgres://") || text.starts_with("postgresql://") { .Postgres(text.clone()) } else { .Sqlite(text.clone()) }
+}
+
+/// How a table is named in the sidebar.
+pub fn table_label(table: bloodtable.session.Table) -> str {
+    if table.schema == "" || table.schema == "public" { table.name.clone() } else { "${table.schema}.${table.name}" }
+}
+
+/// The connection's name, without any password.
+pub fn target_label(target: Option<bloodtable.session.Target>) -> str {
+    match target {
+        .None => "bloodtable"
+        .Some(.Sqlite(path)) => after_last(path, "/") ?? path.clone()
+        .Some(.Postgres(url)) => after_last(url[0..url.find("?") ?? url.len()], "@") ?? "PostgreSQL"
+    }
+}
+
+/// What follows the last `mark` in `text`, if there is one.
+priv fn after_last(text: str, mark: str) -> Option<str> {
+    try { .Some(text[text.rfind(mark)? + mark.len()..text.len()].clone()) } catch { std.NotFound { .. } => .None }
+}

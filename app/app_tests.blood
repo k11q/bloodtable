@@ -1,47 +1,240 @@
+/// What the app does in response to messages and replies, without a window.
 namespace bloodtable.app_tests
 
-priv fn step(mut scene: ui.Scene<bloodtable.Msg>, app: bloodtable.App) {
-    let shell = ui.Window.headless(.Dark)
-    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, bloodtable.draw)
-}
+const FRAME: codeedit.Frame = codeedit.Frame { w: 400.0, h: 200.0, cell_w: 8.0, line_h: 20.0 }
 
-priv fn send(mut scene: ui.Scene<bloodtable.Msg>, mut app: bloodtable.App, input: ui.Input) {
-    scene.input_with(mut app, input, bloodtable.draw, on)
-    step(mut scene, app)
-}
+priv fn table(name: str) -> bloodtable.session.Table { bloodtable.session.Table { name: name.clone() } }
 
-priv fn on(mut app: bloodtable.App, move msg: bloodtable.Msg, move cmds: ui.Cmds<bloodtable.Msg>) -> ui.Cmds<bloodtable.Msg> {
-    bloodtable.on(mut app, move msg, mut cmds)
-    move cmds
-}
-
-test "the grid fills the window below the title bar and follows its size" {
+/// An app with a SQLite file open and two tables, ready for the next action.
+fn opened() -> bloodtable.App {
     let app = bloodtable.App.new()
-    let scene = ui.Scene.open<bloodtable.Msg>(16, 800.0, 600.0)
-    step(mut scene, app)
-    let .Some(before) = scene.rect_of(ui.key("root").child("rows")) else { assert false; return }
-    assert before == ui.Rect.new(0.0, bloodtable.TITLE_H, 800.0, 600.0 - bloodtable.TITLE_H)
-    send(mut scene, mut app, .Resize { width: 500.0, height: 300.0 })
-    let .Some(after) = scene.rect_of(ui.key("root").child("rows")) else { assert false; return }
-    assert after == ui.Rect.new(0.0, bloodtable.TITLE_H, 500.0, 300.0 - bloodtable.TITLE_H)
+    app.open(.Sqlite("/data/shop.db"))
+    app.outbox = []
+    app.receive(.Tables([table("orders"), table("users")]))
+    app
 }
 
-test "the last row can be reached at any window size" {
-    let app = bloodtable.App.new()
-    let scene = ui.Scene.open<bloodtable.Msg>(16, 800.0, 600.0)
-    step(mut scene, app)
-    send(mut scene, mut app, .Down { x: 10.0, y: 100.0 })
-    send(mut scene, mut app, .Up { x: 10.0, y: 100.0 })
-    send(mut scene, mut app, .Key { key: .Down, mods: ui.Mods { cmd: true } })
-    assert app.grid.cursor.row == app.grid.layout.rows() - 1
-    let bottom = app.grid.scroll.y + 600.0 - bloodtable.TITLE_H.to_f64() - datagrid.HEADER_H
-    assert bottom == app.grid.layout.size().h
+/// Rows of one column, numbered from `first`.
+fn numbers(first: u64, len: u64, more: bool) -> bloodtable.session.Reply {
+    .Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Some("${first + i}")] for i in 0..len], more })
 }
 
-test "a window shorter than its title bar does not break the grid" {
+priv fn write(mut app: bloodtable.App, text: str) { app.on(.Edit(codeedit.Event { action: .Insert(text.clone()), frame: FRAME })) }
+
+priv fn act(mut app: bloodtable.App, move action: codeedit.Action) { app.on(.Edit(codeedit.Event { action, frame: FRAME })) }
+
+test "opening a database connects read-only" {
     let app = bloodtable.App.new()
-    let scene = ui.Scene.open<bloodtable.Msg>(16, 200.0, 10.0)
-    step(mut scene, app)
-    let .Some(rows) = scene.rect_of(ui.key("root").child("rows")) else { assert false; return }
-    assert rows.h == 0.0
+    app.open(.Sqlite("/data/shop.db"))
+    assert app.outbox == [.Open { target: .Sqlite("/data/shop.db"), writable: false }]
+    assert app.busy && app.tables.is_empty()
+    app.receive(.Tables([table("orders")]))
+    assert !app.busy && app.tables == [table("orders")] && app.status == "1 table"
+}
+
+test "allowing changes reconnects, and opening another database forbids them again" {
+    let app = opened()
+    app.on(.ToggleWritable)
+    assert app.outbox == [.Open { target: .Sqlite("/data/shop.db"), writable: true }]
+    app.receive(.Tables([]))
+    app.outbox = []
+    app.open(.Sqlite("/data/other.db"))
+    assert app.outbox == [.Open { target: .Sqlite("/data/other.db"), writable: false }]
+}
+
+test "changes cannot be allowed before a database is open" {
+    let app = bloodtable.App.new()
+    app.on(.ToggleWritable)
+    app.on(.Run)
+    assert app.outbox.is_empty() && !app.writable
+}
+
+test "picking a table loads its first page" {
+    let app = opened()
+    app.on(.PickTable(1))
+    assert app.outbox == [.Browse { table: table("users"), offset: 0 }]
+    app.receive(numbers(1, 3, false))
+    assert app.status == "3 rows"
+    assert app.grid.layout.rows() == 3 && app.grid.layout.cols() == 1
+}
+
+test "picking a table that does not exist does nothing" {
+    let app = opened()
+    app.on(.PickTable(2))
+    assert app.outbox.is_empty() && !app.busy
+}
+
+test "pages go forward while there are more rows, and back to the start" {
+    let app = opened()
+    app.on(.PickTable(0))
+    app.receive(numbers(1, 1000, true))
+    assert app.status == "Rows 1 to 1000, with more after"
+    app.on(.PrevPage)
+    assert !app.busy
+    app.outbox = []
+    app.on(.NextPage)
+    assert app.outbox == [.Browse { table: table("orders"), offset: 1000 }]
+    app.receive(numbers(1001, 5, false))
+    assert app.status == "Rows 1001 to 1005"
+    app.on(.NextPage)
+    assert !app.busy
+    app.outbox = []
+    app.on(.PrevPage)
+    assert app.outbox == [.Browse { table: table("orders"), offset: 0 }]
+}
+
+test "nothing is sent while waiting for a reply" {
+    let app = opened()
+    app.on(.PickTable(0))
+    app.receive(numbers(1, 1000, true))
+    write(mut app, "select 1")
+    app.on(.PickTable(0))
+    app.outbox = []
+    for msg in [bloodtable.Msg.PickTable(1), .NextPage, .Run, .ToggleWritable] { app.on(msg.clone()) }
+    app.open(.Sqlite("/data/other.db"))
+    assert app.outbox.is_empty()
+    assert !app.writable && app.target == .Some(.Sqlite("/data/shop.db"))
+}
+
+test "running sends the statement at the cursor" {
+    let app = opened()
+    write(mut app, "select 1; select 2; select 3")
+    app.editor.select(12, 12)
+    app.on(.Run)
+    assert app.outbox == [.Run(["select 2"])]
+}
+
+test "running a selection sends each statement in it" {
+    let app = opened()
+    write(mut app, "select 1; select 2; select 3")
+    app.editor.select(0, 18)
+    app.on(.Run)
+    assert app.outbox == [.Run(["select 1", "select 2"])]
+}
+
+test "running nothing does nothing" {
+    let app = opened()
+    write(mut app, "-- only a comment")
+    app.on(.Run)
+    assert app.outbox.is_empty() && !app.busy
+}
+
+test "statements are split by the rules of the open database" {
+    let app = bloodtable.App.new()
+    app.open(.Postgres("postgres://u@h/d"))
+    app.receive(.Tables([]))
+    app.outbox = []
+    write(mut app, "select $$$$;$$$$")
+    app.on(.Run)
+    assert app.outbox == [.Run(["select $$$$;$$$$"])]
+}
+
+test "a query result has no pages" {
+    let app = opened()
+    app.on(.PickTable(0))
+    app.receive(numbers(1, 1000, true))
+    write(mut app, "select 1")
+    app.on(.Run)
+    app.receive(numbers(1, 1, false))
+    assert app.page == .None && app.status == "1 row"
+}
+
+test "results without rows" {
+    let app = opened()
+    write(mut app, "select 1")
+    app.on(.Run)
+    app.receive(numbers(1, 0, false))
+    assert app.status == "No rows"
+    app.on(.Run)
+    app.receive(.Done(1))
+    assert app.status == "Done, 1 row changed" && app.rows.columns.is_empty()
+}
+
+/// An app that has just run a statement without a result.
+priv fn changed() -> bloodtable.App {
+    let app = opened()
+    write(mut app, "create table a(x)")
+    app.on(.Run)
+    app.outbox = []
+    app.receive(.Done(0))
+    app
+}
+
+test "changes reload the list of tables and keep their message" {
+    let app = changed()
+    assert app.outbox == [.Tables] && app.busy
+    app.receive(.Tables([table("a"), table("orders")]))
+    assert app.tables.len() == 2 && !app.busy && app.status == "Done, 0 rows changed"
+}
+
+test "a list that cannot be reloaded is left as it was" {
+    let app = changed()
+    app.receive(.Failed("current transaction is aborted"))
+    assert app.tables == [table("orders"), table("users")] && !app.failed && !app.busy
+}
+
+test "an error is shown, keeps the rows, and clears with the next request" {
+    let app = opened()
+    app.on(.PickTable(0))
+    app.receive(numbers(1, 3, false))
+    app.on(.PickTable(1))
+    app.receive(.Failed("no such table: users"))
+    assert app.failed && !app.busy && app.status == "no such table: users"
+    assert app.rows.rows.len() == 3
+    app.on(.PickTable(0))
+    assert !app.failed
+}
+
+test "copy and cut fill the clipboard only when something is selected" {
+    let app = opened()
+    write(mut app, "abc")
+    act(mut app, .Copy)
+    assert app.copied == .None
+    app.editor.select(0, 2)
+    act(mut app, .Copy)
+    assert app.copied == .Some("ab") && app.editor.text() == "abc"
+    app.copied = .None
+    act(mut app, .Cut)
+    assert app.copied == .Some("ab") && app.editor.text() == "c"
+}
+
+test "paste asks for the clipboard" {
+    let app = opened()
+    act(mut app, .Paste)
+    assert app.pasting == .Some(FRAME)
+}
+
+test "connecting uses the typed address and then hides it" {
+    let app = bloodtable.App.new()
+    app.on(.Connect)
+    assert app.outbox.is_empty()
+    app.on(.ShowConnect)
+    app.on(.Url("postgres://me:secret@db.example/shop"))
+    app.on(.Connect)
+    assert app.outbox == [.Open { target: .Postgres("postgres://me:secret@db.example/shop"), writable: false }]
+    app.receive(.Failed("wrong password"))
+    assert app.url is .Some(_)
+    app.on(.Connect)
+    app.receive(.Tables([]))
+    assert app.url == .None
+}
+
+test "names never include the password" {
+    assert bloodtable.target_label(.Some(.Postgres("postgres://me:p@ss@db.example/shop"))) == "db.example/shop"
+    assert bloodtable.target_label(.Some(.Postgres("postgres://me:x@h/shop?sslmode=disable&password=y"))) == "h/shop"
+    assert bloodtable.target_label(.Some(.Postgres("postgres:nonsense"))) == "PostgreSQL"
+    assert bloodtable.target_label(.Some(.Sqlite("/data/shop.db"))) == "shop.db"
+    assert bloodtable.target_label(.None) == "bloodtable"
+}
+
+test "tables show their schema unless it is the usual one" {
+    assert bloodtable.table_label(bloodtable.session.Table { schema: "public", name: "a" }) == "a"
+    assert bloodtable.table_label(bloodtable.session.Table { schema: "audit", name: "a" }) == "audit.a"
+    assert bloodtable.table_label(bloodtable.session.Table { name: "a" }) == "a"
+}
+
+test "an argument is a PostgreSQL address or a file" {
+    assert bloodtable.target_for("postgres://h/d") == .Postgres("postgres://h/d")
+    assert bloodtable.target_for("postgresql://h/d") == .Postgres("postgresql://h/d")
+    assert bloodtable.target_for("postgres.db") == .Sqlite("postgres.db")
 }

@@ -1,0 +1,108 @@
+namespace bloodtable.session_tests
+
+/// The replies to `requests`, from a worker that stops after the last one.
+fn ask(move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Reply>()
+    for request in requests { let _ = to.send(request.clone()) }
+    to.close()
+    bloodtable.session.work(to, from)
+    from.close()
+    from.into_vec()
+}
+
+/// Makes a database file from `sql`.
+priv fn make(path: str, sql: [str]) needs { sqlite.Sys } fails { sqlite.Error } {
+    let db = sqlite.Db.open(path, .Create)?
+    defer db.close()
+    for statement in sql { db.run(statement)? }
+}
+
+priv fn open(path: str, writable: bool) -> bloodtable.session.Request { .Open { target: .Sqlite(path.clone()), writable } }
+
+test "opening a file lists its tables and views by name" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.db")?
+        make(path, ["create table b(x)", "create table A(x integer primary key autoincrement)", "create view c as select 1"])?
+        assert ask([open(path, false)]) == [.Tables([
+            bloodtable.session.Table { name: "A" }
+            bloodtable.session.Table { name: "b" }
+            bloodtable.session.Table { name: "c", is_view: true }
+        ])]
+    }
+}
+
+test "browsing returns a page of rows and says if there are more" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.db")?
+        make(path, ["create table \"odd \"\" name\"(n)", "with recursive c(n) as (select 1 union all select n + 1 from c where n < 1500) insert into \"odd \"\" name\" select n from c"])?
+        let table = bloodtable.session.Table { name: "odd \" name" }
+        let replies = ask([open(path, false), .Browse { table: table.clone(), offset: 0 }, .Browse { table, offset: 1000 }])
+        let .Rows(first) = replies[1].clone() else { assert false; return }
+        assert first.columns == ["n"] && first.rows.len() == 1000 && first.more
+        assert first.rows[999] == [.Some("1000")]
+        let .Rows(second) = replies[2].clone() else { assert false; return }
+        assert second.rows.len() == 500 && !second.more
+        assert second.rows[0] == [.Some("1001")]
+    }
+}
+
+test "values are shown as text, and long ones are cut" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let replies = ask([open(":memory:", true), .Run(["select null, 1, 1.5, 'é', x'0001', printf('%.*c', 5000, 'x'), printf('%.*c', 1000, 'x'), 'x' || replace(printf('%.*c', 600, 'x'), 'x', 'é')"])])
+        let .Rows(found) = replies[1].clone() else { assert false; return }
+        let row = found.rows[0].clone()
+        assert row[0..5] == [.None, .Some("1"), .Some("1.5"), .Some("é"), .Some("blob, 2 bytes")]
+        assert row[5] == .Some("${"x".repeat(1000)}…")
+        assert row[6] == .Some("x".repeat(1000))
+        assert row[7] == .Some("x${"é".repeat(499)}…")
+    }
+}
+
+test "running statements returns the last result and stops at an error" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let replies = ask([
+            open(":memory:", true)
+            .Run(["create table t(x)", "insert into t values (1), (2)"])
+            .Run(["create table u(x)"])
+            .Run(["delete from t where x = 1", "select * from missing", "delete from t"])
+            .Run(["select x from t"])
+            .Run([])
+        ])
+        assert replies[1] == .Done(2)
+        assert replies[2] == .Done(0)
+        assert replies[3] == .Failed("no such table: missing")
+        assert replies[4] == .Rows(bloodtable.session.Rows { columns: ["x"], rows: [[.Some("2")]] })
+        assert replies[5] == .Done(0)
+    }
+}
+
+test "a read-only connection refuses changes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.db")?
+        make(path, ["create table t(x)"])?
+        let replies = ask([open(path, false), .Run(["insert into t values (1)"]), open(path, true), .Run(["insert into t values (1)"])])
+        assert replies[1] == .Failed("attempt to write a readonly database")
+        assert replies[3] == .Done(1)
+    }
+}
+
+test "every request gets one reply, even after a failed open" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let replies = ask([.Tables, open("/missing/a.db", false), .Tables, .Open { target: .Postgres("nonsense"), writable: false }, open(":memory:", false)])
+        assert replies.len() == 5
+        assert replies[0] == .Failed("Open a database first.")
+        assert replies[1] is .Failed(_)
+        assert replies[2] == .Failed("Open a database first.")
+        assert replies[3] is .Failed(_)
+        assert replies[4] == .Tables([])
+    }
+}

@@ -1,0 +1,84 @@
+/// Runs database work away from the window. Every `Request` gets exactly one `Reply`.
+namespace bloodtable.session
+
+/// The most rows fetched at once.
+pub const PAGE_ROWS: u64 = 1000
+/// Longer values are cut, so that one huge value cannot fill the memory.
+pub const MAX_VALUE_BYTES: u64 = 1000
+/// Stops runaway statements, because they cannot be cancelled yet.
+const TIME_LIMIT_MS: u64 = 60000
+
+@derive(Eq, Show)
+pub enum Target {
+    /// A file path.
+    Sqlite(str)
+    /// A `postgres://` URL.
+    Postgres(str)
+}
+
+/// `schema` is empty for SQLite. `key` holds the primary key columns, and is empty for SQLite.
+@derive(Eq, Show) pub struct Table { pub schema: str = "", pub name: str, pub is_view: bool = false, pub key: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub enum Request {
+    /// Replaces the current connection. The reply is the list of tables.
+    Open { target: Target, writable: bool }
+    Tables
+    Browse { table: Table, offset: u64 }
+    /// Runs statements in order until one fails. The reply is the result of the last one.
+    Run(Vec<str>)
+}
+
+/// `None` is NULL. `more` means that rows were left out.
+@derive(Eq, Show) pub struct Rows { pub columns: Vec<str> = [], pub rows: Vec<Vec<Option<str>>> = [], pub more: bool = false }
+
+@derive(Eq, Show)
+pub enum Reply {
+    Tables(Vec<Table>)
+    Rows(Rows)
+    /// A statement without a result finished, and changed this many rows.
+    Done(i64)
+    Failed(str)
+}
+
+/// Answers requests until `requests` is closed.
+pub fn work(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let next = receive(requests)
+    while move next is .Some(request) {
+        next = match move request {
+            .Open { target: .Sqlite(path), writable } => sqlite_session(path, writable, requests, replies)
+            .Open { target: .Postgres(url), writable } => postgres_session(url, writable, requests, replies)
+            _ => {
+                reply(replies, .Failed("Open a database first."))
+                receive(requests)
+            }
+        }
+    }
+}
+
+/// The next request, or `None` once the channel is closed.
+priv fn receive(requests: std.sync.Channel<Request>) -> Option<Request> {
+    try { .Some(requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+/// A closed channel means the window is gone, so nobody needs the reply.
+priv fn reply(replies: std.sync.Channel<Reply>, move r: Reply) { let _ = replies.send(move r) }
+
+/// Answers requests on one connection. Returns the request that replaces it.
+@inline
+priv fn serve(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>, answer: |Request| -> Reply) -> Option<Request> {
+    while receive(requests) is .Some(request) {
+        if request is .Open { .. } { return .Some(request) }
+        reply(replies, answer(request))
+    }
+    .None
+}
+
+/// `text` cut to `MAX_VALUE_BYTES`, with a mark to show it.
+priv fn shorten(text: str) -> str {
+    if text.len() <= MAX_VALUE_BYTES { return text.clone() }
+    let end = MAX_VALUE_BYTES
+    while !text.is_char_boundary(end) { end -= 1 }
+    "${text[0..end]}…"
+}

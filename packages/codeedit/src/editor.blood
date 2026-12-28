@@ -1,0 +1,208 @@
+/// The state of one editor and the actions that change it.
+namespace codeedit
+
+/// How many columns a tab takes.
+const TAB_COLS: u64 = 4
+
+@derive(Copy, Eq, Show) pub struct Point { pub x: f32, pub y: f32 }
+
+/// The visible text area, and the size of one character in it, in points.
+@derive(Copy, Eq, Show) pub struct Frame { pub w: f32, pub h: f32, pub cell_w: f32, pub line_h: f32 }
+
+pub struct Editor {
+    priv doc: ui.doc.Document
+    /// Both ends always sit on a character edge.
+    priv anchor: u64 = 0
+    priv caret: u64 = 0
+    /// The column that `Up` and `Down` aim for.
+    priv goal: Option<u64> = .None
+    priv dragging: bool = false
+    priv focused: bool = false
+    pub scroll: Point = Point { x: 0.0, y: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Left, Right, WordLeft, WordRight, Up, Down, PageUp, PageDown, LineStart, LineEnd, Start, End }
+
+/// Positions are relative to the top left of the visible text.
+@derive(Eq, Show)
+pub enum Action {
+    Insert(str)
+    NewLine
+    DeleteBack
+    DeleteForward
+    DeleteWordBack
+    Move { step: Step, select: bool }
+    Press { x: f32, y: f32, clicks: u32, select: bool }
+    DragTo { x: f32, y: f32 }
+    Release
+    Scroll { dx: f32, dy: f32 }
+    SelectAll
+    Undo
+    Redo
+    /// Whether the editor has the keyboard, which shows the caret.
+    Focus(bool)
+    /// Put `Editor.selected` on the clipboard. Applying this changes nothing.
+    Copy
+    /// Put `Editor.selected` on the clipboard, then apply this to remove it.
+    Cut
+    /// Apply `Insert` with the clipboard's text. Applying this changes nothing.
+    Paste
+}
+
+pub fn Editor.new(text: str) -> Editor {
+    let limit = ui.doc.HistoryLimit { edits: 1000, bytes: 16777216 }
+    Editor { doc: ui.doc.Document.new(plain_breaks(text), limit) }
+}
+
+pub fn Editor.text(e: Editor) -> view str from { e } { e.doc.text() }
+
+/// Where the selection started, and the caret.
+pub fn Editor.selection(e: Editor) -> (u64, u64) { (e.anchor, e.caret) }
+
+pub fn Editor.selected(e: Editor) -> str {
+    let (lo, hi) = e.range()
+    e.doc.text()[lo..hi].clone()
+}
+
+/// Selects from `anchor` to `caret`, moved to the nearest character edges before them.
+pub fn Editor.select(mut e: Editor, anchor: u64, caret: u64) {
+    e.anchor = ui.doc.boundary(e.doc.text(), anchor, .Before)
+    e.caret = ui.doc.boundary(e.doc.text(), caret, .Before)
+    e.goal = .None
+}
+
+pub fn Editor.apply(mut e: Editor, action: Action, frame: Frame) {
+    match action {
+        .Insert(text) => e.replace(plain_breaks(text))
+        .NewLine => e.replace(e.indented_break())
+        .DeleteBack => e.delete_to(.Left)
+        .DeleteForward => e.delete_to(.Right)
+        .DeleteWordBack => e.delete_to(.WordLeft)
+        .Cut => e.replace("")
+        .Move { step, select } => e.step(step, select, frame)
+        .Press { x, y, clicks, select } => e.press(e.offset_at(Point { x, y }, frame), clicks, select)
+        .DragTo { x, y } => {
+            if !e.dragging { return }
+            e.caret = e.offset_at(Point { x, y }, frame)
+        }
+        .SelectAll => e.select(0, e.doc.len())
+        .Undo => e.edit(.Undo)
+        .Redo => e.edit(.Redo)
+        .Release => { e.dragging = false; return }
+        .Scroll { dx, dy } => {
+            e.scroll = e.clamp_scroll(Point { x: e.scroll.x + dx, y: e.scroll.y + dy }, frame)
+            return
+        }
+        .Focus(on) => { e.focused = on; return }
+        .Copy | .Paste => return
+    }
+    e.reveal(frame)
+}
+
+priv fn Editor.range(e: Editor) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }
+
+priv fn Editor.replace(mut e: Editor, text: str) {
+    let (lo, hi) = e.range()
+    // The document reports no change when the text is the same, so place the caret first.
+    e.select(hi, hi)
+    e.edit(.Replace { selection: ui.doc.Selection { anchor: lo, caret: hi }, text: text.clone() })
+}
+
+/// Commits an edit and puts the caret after it.
+priv fn Editor.edit(mut e: Editor, edit: ui.doc.Edit) {
+    if e.doc.apply(e.doc.rev(), edit) is .Some(delta) {
+        let end = ui.doc.boundary(e.doc.text(), delta.at + delta.inserted_len, .After)
+        e.select(end, end)
+    }
+}
+
+priv fn Editor.delete_to(mut e: Editor, step: Step) {
+    if e.anchor == e.caret { e.anchor = target(e.doc.text(), e.caret, step) }
+    e.replace("")
+}
+
+priv fn Editor.indented_break(e: Editor) -> str {
+    let text = e.doc.text()
+    let (lo, _) = e.range()
+    let start = line_start(text, lo)
+    let end = start
+    while end < lo && is_blank(text.byte(end)) { end += 1 }
+    "\n${text[start..end]}"
+}
+
+priv fn Editor.step(mut e: Editor, step: Step, select: bool, frame: Frame) {
+    let text = e.doc.text()
+    let (lo, hi) = e.range()
+    let page = std.num.max((frame.h / frame.line_h).to_u64(), 1)
+    let goal: Option<u64> = .None
+    let to = match step {
+        .Left if lo != hi && !select => lo
+        .Right if lo != hi && !select => hi
+        .Up | .Down | .PageUp | .PageDown => {
+            let col = e.goal ?? columns(text[line_start(text, e.caret)..e.caret])
+            goal = .Some(col)
+            let lines = if step == .Up || step == .Down { 1 } else { page }
+            vertical(text, e.caret, col, lines, step == .Down || step == .PageDown)
+        }
+        _ => target(text, e.caret, step)
+    }
+    e.select(if select { e.anchor } else { to }, to)
+    e.goal = goal
+}
+
+priv fn Editor.press(mut e: Editor, at: u64, clicks: u32, select: bool) {
+    let text = e.doc.text()
+    let (from, to) = if clicks >= 3 {
+        let end = line_end(text, at)
+        (line_start(text, at), std.num.min(end + 1, text.len()))
+    } else if clicks == 2 {
+        word_around(text, at)
+    } else if select { (e.anchor, at) } else { (at, at) }
+    e.select(from, to)
+    e.dragging = clicks == 1
+}
+
+/// The offset of the character edge nearest to a point.
+priv fn Editor.offset_at(e: Editor, p: Point, frame: Frame) -> u64 {
+    let text = e.doc.text()
+    let line = std.f32.max((p.y + e.scroll.y) / frame.line_h, 0.0).to_u64()
+    let start = nth_line(text, std.num.min(line, e.doc.line_count() - 1))
+    nearest_edge(text, start, (p.x + e.scroll.x) / frame.cell_w)
+}
+
+/// The caret's line and column, counting from zero.
+pub fn Editor.caret_cell(e: Editor) -> (u64, u64) {
+    let text = e.doc.text()
+    (std.bytes.count_byte(text[0..e.caret], '\n'), columns(text[line_start(text, e.caret)..e.caret]))
+}
+
+priv fn Editor.reveal(mut e: Editor, frame: Frame) {
+    let (line, col) = e.caret_cell()
+    e.scroll = Point {
+        x: reveal_axis(col.to_f32() * frame.cell_w, frame.cell_w, e.scroll.x, frame.w)
+        y: reveal_axis(line.to_f32() * frame.line_h, frame.line_h, e.scroll.y, frame.h)
+    }
+}
+
+priv fn reveal_axis(start: f32, len: f32, scroll: f32, view: f32) -> f32 {
+    std.f32.min(std.f32.max(scroll, start + len - view), start)
+}
+
+priv fn Editor.clamp_scroll(e: Editor, to: Point, frame: Frame) -> Point {
+    let widest: u64 = 0
+    let text = e.doc.text()
+    let start: u64 = 0
+    while start < text.len() {
+        let end = line_end(text, start)
+        widest = std.num.max(widest, columns(text[start..end]))
+        start = end + 1
+    }
+    // One more column leaves room for a caret after the last character.
+    let w = (widest + 1).to_f32() * frame.cell_w
+    let h = e.doc.line_count().to_f32() * frame.line_h
+    Point {
+        x: std.f32.clamp(to.x, 0.0, std.f32.max(w - frame.w, 0.0))
+        y: std.f32.clamp(to.y, 0.0, std.f32.max(h - frame.h, 0.0))
+    }
+}

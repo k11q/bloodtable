@@ -1,53 +1,68 @@
+/// Connects the window to the worker, the file dialog and the clipboard.
 namespace bloodtable
 
-const ROWS: u64 = 1000000
-const ROW_H: f64 = 24.0
-const COLS: u64 = 20
-
-/// Leaves room for the window's close, minimise and zoom buttons.
-pub const TITLE_H: f32 = 38.0
-
-pub struct App { pub grid: datagrid.Grid }
-
-/// A grid action with the size of the visible rows when it happened.
-@derive(Copy) pub struct Msg { action: datagrid.Action, view: datagrid.Size }
-
-pub fn App.new() -> App {
-    let widths: Vec<f64> = [if col == 0 { 90.0 } else { 140.0 } for col in 0..COLS]
-    App { grid: datagrid.Grid.new(datagrid.Layout.new(widths, ROWS, ROW_H)) }
-}
-
-pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let theme = theme()
-    let size = datagrid.Size { w: v.width().to_f64(), h: std.f32.max(v.height() - TITLE_H, 0.0).to_f64() }
-    let view = datagrid.body_size(size)
-    let bar = v.style(ui.Style { bg: .Some(theme.surface), color: .Some(theme.muted) })
-    v.col("root", ui.Box { h: .Fill }) { mut v =>
-        v.row("title", ui.Box { h: .Fixed(TITLE_H), align: .Center, justify: .Center, style: bar }) { mut v =>
-            v.text("name", "bloodtable", ui.StyleId.none())
-        }
-        datagrid.view(mut v, "rows", app.grid, size, theme, title, sample_text, { action => Msg { action, view } })
-    }
-}
-
-/// The toolkit's red accent would make a selection look like an error.
-priv fn theme() -> ui.Theme { ui.Theme { accent: ui.Color.srgb(64u8, 132u8, 246u8, 1.0), ..ui.Theme.dark() } }
-
-pub fn on(mut app: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { app.grid.apply(msg.action, msg.view) }
-
-priv fn title(col: u64) -> str { if col == 0 { "id" } else { "column_${col}" } }
-
-/// Generated data until SQLite browsing replaces it.
-priv fn sample_text(cell: datagrid.Cell) -> str {
-    match cell.col % 5 {
-        0 => "${cell.row + 1}"
-        1 => "user${cell.row}@example.com"
-        2 => "${(cell.row * 7919 + cell.col) % 100000}"
-        3 => if cell.row % 2 == 0 { "true" } else { "false" }
-        _ => "a longer value that must be shortened ${cell.row}"
-    }
-}
+const POLL_MS: i64 = 10
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.app.run("bloodtable", 1100.0, 700.0, App.new(), draw, on) }
+    provide { std.sys.Host, sqlite.Sys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+        let requests = std.sync.Channel.unbounded<bloodtable.session.Request>()
+        defer requests.release()
+        let replies = std.sync.Channel.unbounded<bloodtable.session.Reply>()
+        defer replies.release()
+        let app = App.new()
+        let args = std.os.args()
+        if !args.is_empty() { app.open(target_for(args[0])) }
+        scope {
+            let worker = fork { bloodtable.session.work(requests, replies) }
+            run_window(mut app, requests, replies)
+            requests.close()
+            worker.join_ok()
+        }
+        0
+    }
+}
+
+priv fn run_window(mut app: App, requests: std.sync.Channel<bloodtable.session.Request>, replies: std.sync.Channel<bloodtable.session.Reply>)
+    needs { ui.WindowHost, ui.desktop.Host } {
+    post(mut app, requests)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while r.next(mut app, declare, { _, app, mut v => draw(app, mut v) }, { mut app, move msg, mut _cmds => handle(mut app, move msg, requests, replies) }) {
+        let window = r.window_handle(ui.app.MAIN)
+        if app.copied is .Some(text) { let _ = ui.engine.host_clipboard_write(window, text) }
+        app.copied = .None
+        if app.pasting.clone() is .Some(frame) {
+            app.pasting = .None
+            if ui.engine.host_clipboard_read(window) is .Some(text) { app.editor.apply(.Insert(text), frame) }
+            r.invalidate_all()
+        }
+    }
+}
+
+/// The window, and a timer that looks for the reply while a request is waiting.
+priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
+    shell.window(ui.app.MAIN, "bloodtable", 1100.0, 700.0)
+    if app.busy { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
+}
+
+priv fn handle(mut app: App, move msg: Msg, requests: std.sync.Channel<bloodtable.session.Request>, replies: std.sync.Channel<bloodtable.session.Reply>)
+    needs { ui.desktop.Host } {
+    if msg is .ChooseFile { choose_file(mut app) }
+    if msg is .Poll && replies.try_recv() is .Ok(reply) { app.receive(reply) }
+    app.on(move msg)
+    post(mut app, requests)
+}
+
+/// Hands the app's requests to the worker.
+priv fn post(mut app: App, requests: std.sync.Channel<bloodtable.session.Request>) {
+    for request in app.outbox { let _ = requests.send(request.clone()) }
+    app.outbox = []
+}
+
+priv fn choose_file(mut app: App) needs { ui.desktop.Host } {
+    try {
+        if ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a SQLite database") })? is .Some(paths) && !paths.is_empty() {
+            app.open(.Sqlite(paths[0].clone()))
+        }
+    } catch { e => app.receive(.Failed("Could not show the file dialog: ${e}")) }
 }
