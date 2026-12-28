@@ -129,6 +129,8 @@ the database is only encrypted if you choose that.
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/route.blood` | Goes to a server directly, by SSH or by a socket |
 | `app/look.blood` | Which rows of a table to show, and the SQL for that |
+| `app/actions.blood` | Copying, and what to export or import |
+| `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/lines.blood` | Gives each connection its own worker |
@@ -140,6 +142,7 @@ the database is only encrypted if you choose that.
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
+| `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into tokens and statements, and tells if one changes something |
 
 Four parts are separate packages that you can use in your own projects:
