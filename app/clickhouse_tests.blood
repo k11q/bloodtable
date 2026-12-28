@@ -1,0 +1,157 @@
+/// Tests against a real server. `check.sh` starts it; without it these are skipped.
+namespace bloodtable.clickhouse_tests
+
+test "values are taken from a line as they are written" {
+    assert bloodtable.session.house_split("[1, \"a,]\\\"\", [1,[2]], {\"k\":[3,4]}, null]") == ["1", "\"a,]\\\"\"", "[1,[2]]", "{\"k\":[3,4]}", "null"]
+    assert bloodtable.session.house_split("[]").is_empty() && bloodtable.session.house_split("[\"\"]") == ["\"\""]
+    assert bloodtable.session.house_text("null") is .None && bloodtable.session.house_text("\"null\"") == .Some("null")
+    assert bloodtable.session.house_text("\"a\\n\\u00e9\\/\"") == .Some("a\né/") && bloodtable.session.house_text("[1,null]") == .Some("[1,null]")
+}
+
+test "types, counts and messages are understood" {
+    for (name, kind) in [("UInt64", bloodtable.session.Kind.Number), ("LowCardinality(Nullable(Int8))", .Number), ("Decimal(9, 2)", .Number), ("Nullable(Bool)", .Bool), ("String", .Text), ("Array(Int8)", .Text), ("DateTime", .Text)] { assert bloodtable.session.house_kind(name) == kind }
+    assert bloodtable.session.house_written("X-ClickHouse-Summary: {\"read_rows\":\"9\",\"written_rows\":\"3\"}\r\n") == 3 && bloodtable.session.house_written("") == 0
+    assert bloodtable.session.house_message("__exception__\nCode: 62. DB::Exception: Syntax error: x (SYNTAX_ERROR) (version 25.8.33.6 (official build))\n") == "Syntax error: x (SYNTAX_ERROR)"
+    assert bloodtable.session.house_message("Code: 394. DB::Exception: Query was cancelled") == "Stopped." && bloodtable.session.house_message("<html>") == "<html>" && bloodtable.session.house_message("") != ""
+}
+
+priv fn url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_CLICKHOUSE") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Clickhouse(bloodtable.session.Address { url: url.clone() }) }
+
+/// The replies to `requests` after opening `url`, without the first list of tables.
+priv fn ask(url: str, writable: bool, requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable }, [r.clone() for r in requests])?
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    [all[i].clone() for i in 1..all.len()]
+}
+
+priv fn row(cells: [str]) -> Vec<bloodtable.session.Cell> { [.Text(c.clone()) for c in cells] }
+
+test "a server says what it is, or why not" {
+    provide { bloodtable.session.Machine } {
+        assert bloodtable.session_tests.ask(.Test(target(url())), [])?[0] is .Tested { server, .. } && server.starts_with("ClickHouse 25.8")
+        assert bloodtable.session_tests.ask(.Test(target(url().replace(":test@", ":wrong@"))), [])?[0] is .Failed(message) && message.contains("password")
+        assert bloodtable.session_tests.ask(.Test(target("clickhouse://127.0.0.1:1")), [])?[0] is .Lost(_)
+        // With TLS wanted, nothing is sent to a server that has none.
+        assert bloodtable.session_tests.ask(.Test(target("${url().replace("127.0.0.1", "localhost")}?sslrootcert=app/testdata/ca.pem")), [])?[0] is .Failed(_)
+    }
+}
+
+priv fn browse(table: bloodtable.session.Table, look: bloodtable.look.Look, offset: u64) -> bloodtable.session.Request { .Browse { table: table.clone(), look: look.clone(), offset } }
+
+priv fn only(c: bloodtable.look.Condition) -> bloodtable.look.Look { bloodtable.look.Look { conditions: [c.clone()] } }
+
+priv fn export(sql: str, path: str) -> bloodtable.session.Request { .Export(bloodtable.session.Export { sql: sql.clone(), format: .Csv, table: "t", path: path.clone() }) }
+
+test "tables are listed, browsed in order and filtered" {
+    provide { bloodtable.session.Machine } {
+        let table = bloodtable.session.Table { name: "t \"`\\" }
+        let name = bloodtable.look.table_name(table, .Clickhouse)
+        let _ = ask(url(), true, [.Run(["drop database if exists listed", "create database listed"])])?
+        let replies = ask("${url()}/listed", true, [
+            // Two parts, so that nothing is in order by itself.
+            .Run(["create table ${name} (id UInt32, s Nullable(String)) engine = MergeTree order by id", "insert into ${name} select 1500 - number, 'x' from numbers(1000)", "insert into ${name} select number + 1, if(number = 0, null, 'a%b\\\\C''d') from numbers(500)"])
+            .Run(["create view seen as select 1 as one", "create materialized view kept engine = Memory as select id from ${name}"])
+            .Tables
+            browse(table, bloodtable.look.Look {}, 0)
+            browse(table, bloodtable.look.Look {}, 1000)
+            browse(table, only(bloodtable.look.Condition { column: "s", compare: .Contains, value: "%B\\c'" }), 0)
+            browse(table, only(bloodtable.look.Condition { column: "id", compare: .InList, value: "1, 7" }), 0)
+            browse(table, only(bloodtable.look.Condition { column: "s", compare: .IsEmpty }), 0)
+            browse(table, only(bloodtable.look.Condition { column: "id", compare: .Matches, value: "^150.$$" }), 0)
+            browse(table, bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "s", descending: true }] }, 0)
+            .Structure(table.clone())
+        ])?
+        assert replies[0] == .Done(500)
+        assert replies[2] == .Tables([bloodtable.session.Table { name: "kept", is_view: true, is_stored: true }, bloodtable.session.Table { name: "seen", is_view: true }, table.clone()])
+        assert replies[3] is .Rows(rows) && rows.more && rows.rows.len() == 1000 && rows.rows[0] == [.Text("1"), .Null] && rows.rows[999][0] == .Text("1000") && rows.kinds == [.Number, .Text]
+        assert replies[4] is .Rows(rows) && !rows.more && rows.rows.len() == 500 && rows.rows[0][0] == .Text("1001")
+        assert replies[5] is .Rows(rows) && rows.rows.len() == 499 && rows.rows[0] == row(["2", "a%b\\C'd"])
+        assert replies[6] is .Rows(rows) && [r[0].clone() for r in rows.rows] == row(["1", "7"])
+        assert replies[7] is .Rows(rows) && [r[0].clone() for r in rows.rows] == row(["1"])
+        assert replies[8] is .Rows(rows) && [r[0].clone() for r in rows.rows] == row(["1500"])
+        assert replies[9] is .Rows(rows) && rows.rows[0] == row(["501", "x"])
+        assert replies[10] is .Structure { found, sql } && [c.name.clone() for c in found.columns] == ["id", "s"] && found.columns[0].key && found.columns[1].nullable && sql.starts_with("CREATE TABLE")
+        let everything = bloodtable.session_tests.ask(.Open { target: target(url()), writable: false }, [])?
+        assert everything[0] is .Tables(all) && all.contains(bloodtable.session.Table { schema: "listed", ..table.clone() }) && ![t.schema == "system" for t in all].contains(true)
+        assert [t.name.clone() for t in bloodtable.session_tests.catalog(target("${url()}/listed"))?.tables].contains("seen")
+        let actions: Vec<str> = [bloodtable.rename_sql(table, "other\\", .Clickhouse), bloodtable.empty_sql(bloodtable.session.Table { name: "other\\" }, .Clickhouse), bloodtable.drop_sql(bloodtable.session.Table { name: "other\\" }, false, .Clickhouse)]
+        let after = ask("${url()}/listed", true, [.Run(["drop view kept"]), .Alter { statements: actions, kind: .Empty }, .Alter { statements: ["drop view seen", "nonsense"] }, .Tables, .Run(["drop database listed"])])?
+        assert after[1] == .Altered && after[2] is .Failed(message) && message.contains("The first 1 statement did run") && after[3] == .Tables([])
+    }
+}
+
+test "values keep every digit, and bytes are not taken for text" {
+    provide { bloodtable.session.Machine } {
+        let replies = ask(url(), false, [
+            .Run(["select toUInt64(18446744073709551615) a, null b, nan c, toDecimal64(1.1, 2) d, [1, null] e, 'q\"\\n' f, true g, unhex('ff00') h, repeat('x', 1001) i, '' j"])
+            .Run(["select 1 as a format CSV"])
+            .Whole("select repeat('x', 1001)")
+            .Whole("select unhex('ff')")
+            .Whole("select 1 where 0")
+        ])?
+        assert replies[0] is .Rows(rows) && rows.kinds == [.Number, .Text, .Number, .Number, .Text, .Text, .Bool, .Text, .Text, .Text]
+        assert replies[0] is .Rows(rows) && [rows.rows[0][i].clone() for i in 0..7] == [.Text("18446744073709551615"), .Null, .Text("nan"), .Text("1.10"), .Text("[1,null]"), .Text("q\"\n"), .Text("true")]
+        assert replies[0] is .Rows(rows) && rows.rows[0][7] is .Partial(_) && rows.rows[0][8] is .Partial(_) && rows.rows[0][9] == .Text("")
+        assert replies[1] == .Rows(bloodtable.session.Rows { columns: ["Result"], kinds: [.Text], rows: [row(["1"])] })
+        assert replies[2] == .Whole(.Some("x".repeat(1001))) && replies[3] == .Whole(.None) && replies[4] is .Failed(_)
+    }
+}
+
+test "what belongs to the user stays between statements" {
+    provide { bloodtable.session.Machine } {
+        let replies = ask(url(), true, [
+            .Run(["create temporary table mine (a Int8)", "insert into mine values (1), (2)", "set max_threads = 3"])
+            .Run(["select count(), getSetting('max_threads') from mine"])
+            .Run(["use system"])
+            // More than is shown, so the app leaves in the middle.
+            .Run(["select number from numbers(100000000000)"])
+            .Run(["select currentDatabase()"])
+            .Run(["select 1", "select 2"])
+        ])?
+        assert replies[1] is .Rows(rows) && rows.rows == [row(["2", "3"])]
+        assert replies[3] is .Rows(rows) && rows.more && rows.rows.len() == 10000
+        assert bloodtable.session_tests.cells(replies[4]) == row(["system"])
+        assert replies[5] is .Part { at: 0, .. } && bloodtable.session_tests.cells(replies[6]) == row(["2"])
+    }
+}
+
+test "an error is told, also after the first rows, and the connection goes on" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        let late = "select throwIf(number = 5) from numbers(10) settings max_block_size = 1"
+        let replies = ask(url(), true, [.Run([late.clone()]), .Run(["nonsense"]), export(late, path), export("select unhex('ff') as b", path), .Ping, export("select number as n from numbers(20000)", path)])?
+        for i in 0..4 { assert replies[i] is .Failed(_) }
+        assert replies[0] is .Failed(message) && message.starts_with("Value passed to 'throwIf'") && replies[3] is .Failed(other) && other.contains("hex(b)")
+        assert replies[4] == .Alive && replies[5] == .Exported(20000)
+        let text = std.sys.Fs.read_text(path)?
+        assert text.starts_with("n\n0\n1\n") && text.ends_with("19999\n")
+    }
+}
+
+test "a read-only connection changes nothing, whoever refuses it" {
+    provide { bloodtable.session.Machine } {
+        let _ = ask(url(), true, [.Run(["create table if not exists locked (a Int8) engine = Memory", "drop user if exists reader", "create user reader identified by 'r' settings readonly = 1", "grant select on *.* to reader"])])?
+        let replies = ask(url(), false, [.Run(["insert into locked values (1)"]), .Run(["drop table locked"]), .Run(["select count() from locked"])])?
+        assert replies[0] is .Failed(_) && replies[1] is .Failed(_) && bloodtable.session_tests.cells(replies[2]) == row(["0"])
+        // This user cannot even choose settings.
+        for writable in [true, false] {
+            let own = ask(url().replace("default:test@", "reader:r@"), writable, [.Run(["insert into locked values (1)"]), .Run(["select number from numbers(20000)"]), .Run(["select 1"])])?
+            assert own[0] is .Failed(_) && own[1] is .Rows(rows) && rows.more && bloodtable.session_tests.cells(own[2]) == row(["1"])
+        }
+    }
+}
+
+test "a long statement is stopped" {
+    provide { bloodtable.session.Machine } {
+        assert bloodtable.session_tests.run_and_stop(target(url()), "select count() from numbers(100000000000000) where not ignore(sipHash64(number))", 41)? == .Failed("Stopped.")
+    }
+}

@@ -1,0 +1,401 @@
+/// Answers requests from a ClickHouse server, over HTTP. Each statement has its own connection, and `session`
+/// keeps together what belongs to the user.
+namespace bloodtable.session
+
+const HOUSE_FORMAT: str = "JSONCompactEachRowWithNamesAndTypes"
+/// Without these, large numbers lose digits, and an error in the middle looks like a row.
+const HOUSE_SETTINGS: [(str, str); 5] = [("output_format_json_quote_64bit_integers", "1"), ("output_format_json_quote_denormals", "1"), ("output_format_json_quote_decimals", "1"), ("output_format_decimal_trailing_zeros", "1"), ("http_write_exception_in_output_format", "0")]
+
+@derive(Eq, Show) enum HouseError {
+    /// The server said no. The connection still works.
+    Said(str)
+    Lost(str)
+}
+
+struct House {
+    server: httpwire.Server
+    door: bloodtable.route.Door
+    encrypted: bool
+    ca_file: Option<str>
+    login: str
+    /// Empty for statements that do not belong to the user.
+    session: str
+    /// The start of the names of all its statements, so that `Halt` finds them.
+    name: str
+    /// Chosen anew for each connection, because no two statements on a server can have the same name.
+    own: str
+    count: u64 = 0
+    /// What to add to each address.
+    settings: str = ""
+}
+
+fn house_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let (h, database) = house_config(url, door, if errand is .Serve { talk, .. } { house_name(talk.stop) } else { "bloodtable-" })?
+        match errand {
+            .Serve { talk, writable, .. } => {
+                let _ = house_greet(mut h, writable)?
+                h.session = h.own.clone()
+                if database != "" { let _ = house_run(mut h, "use ${sqltext.quote(database, .Clickhouse)}", 0)? }
+                let alone = database != ""
+                reply(talk, .Tables(house_tables(mut h, alone)?))
+                reply(talk, .Catalog(house_catalog(mut h, alone)))
+                serve(talk) { request => (if !writable && may_change(request, .Clickhouse) { Reply.Failed(READ_ONLY) } else { house_answer(mut h, talk, alone, request) }, .None) }
+            }
+            .Version => .Some(.Tested { server: "ClickHouse ${house_greet(mut h, false)?}", ms: 0 })
+            .Halt(stop) => {
+                let _ = house_run(mut h, "kill query where startsWith(query_id, '${house_name(stop)}')", 0)?
+                .None
+            }
+        }
+    } catch { e => .Some(house_failure(e)) }
+}
+
+/// Ends with a mark, because one number can be the start of another.
+priv fn house_name(stop: Stop) -> str { "bloodtable-${stop.token}-" }
+
+priv fn house_failure(e: HouseError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()) } }
+
+/// How to reach the server, and the database to open.
+priv fn house_config(url: str, door: bloodtable.route.Door, name: str) -> (House, str) needs { std.sys.Random } fails { HouseError } {
+    let own = try { std.Uuid.v4()?.text() } catch { _ => fail HouseError.Said("Could not make a random number.") }
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail HouseError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail HouseError.Said("This is not the address of a server.") }
+    let login = std.enc.base64_str(std.bytes.of_str("${if c.user == "" { "default" } else { c.user.clone() }}:${found.password}"), .Standard)
+    (House { server: httpwire.Server { host, port }, door: door.clone(), encrypted: c.tls == .Required, ca_file: server.ca_file.clone(), login, session: "", name: name.clone(), own }, c.database.clone())
+}
+
+/// Finds out what the server is and lets this user do. Returns its version.
+priv fn house_greet(mut h: House, writable: bool) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let names = std.text.join(["'${name}'" for (name, _) in HOUSE_SETTINGS], ", ")
+    let found = house_texts(mut h, "select version(), toString(getSetting('readonly')), arrayStringConcat(groupArray(name), ' ') from system.settings where name in (${names})")?
+    if found.is_empty() || found[0].len() != 3 { fail HouseError.Said("This server is not ClickHouse.") }
+    // With 1, a user cannot even choose settings. Then values can lose digits, but nothing else works.
+    if found[0][1] != "1" {
+        let known = found[0][2].split(" ")
+        for (name, value) in HOUSE_SETTINGS { if known.contains(name) { h.settings.push("&${name}=${value}") } }
+        // With 2, a user can choose settings but change nothing.
+        if !writable && found[0][1] == "0" { h.settings.push("&readonly=2") }
+    }
+    found[0][0].clone()
+}
+
+/// An answer that is being read. `columns` is empty if the statement has no result.
+linear struct HouseRows {
+    answer: httpwire.Answer
+    raw: std.bytes.Bytes
+    /// Where the next line starts, and how far there is no end of it.
+    at: u64
+    seen: u64
+    columns: Vec<str>
+    kinds: Vec<Kind>
+    /// The user chose another format, so lines are only text.
+    foreign: bool
+    query: str
+}
+
+priv fn house_start(mut h: House, sql: str) -> HouseRows
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    h.count += 1
+    let query = "${h.name}${h.own}-${h.count}"
+    let session = if h.session == "" { "" } else { "&session_id=${h.session}&session_timeout=3600" }
+    let request = httpwire.Request { path: "/?default_format=${HOUSE_FORMAT}&query_id=${query}${session}${h.settings}", headers: [("Authorization", "Basic ${h.login}")], body: sql.clone() }
+    let roots: Option<tls.TrustStore> = if !h.encrypted { .None }
+        else if h.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { e => fail HouseError.Said("${e}") }) }
+        else { .Some(try { tls.TrustStore.system()? } catch { e => fail HouseError.Said("${e}") }) }
+    let socket = try { bloodtable.route.open(h.door)? } catch { e => fail HouseError.Lost("${e}") }
+    let answer = try { httpwire.send(h.server, move socket, move roots, request)? } catch { e => fail house_wire(e) }
+    let foreign = !answer.headers.contains(HOUSE_FORMAT) && std.text.lower(answer.headers).contains("x-clickhouse-format:")
+    let out = HouseRows { answer, raw: std.bytes.Bytes.new(), at: 0, seen: 0, columns: [], kinds: [], foreign, query }
+    errdefer out.close()
+    if out.answer.status != 200 { fail HouseError.Said(house_message(out.rest())) }
+    if foreign { out.columns = ["Result"]; out.kinds = [.Text]; return out }
+    if out.line()? is .Some(names) {
+        out.columns = [house_text(raw) ?? "" for raw in house_split(names)]
+        if out.line()? is .Some(types) { out.kinds = [house_kind(house_text(raw) ?? "") for raw in house_split(types)] }
+        if out.kinds.len() != out.columns.len() { fail HouseError.Lost("The server sent something that is not from ClickHouse.") }
+    }
+    out
+}
+
+priv fn house_wire(e: httpwire.Error) -> HouseError { match e { .Io(m) | .Protocol(m) => .Lost(m.clone()), .Tls(m) | .Config(m) => .Said(m.clone()) } }
+
+/// The next line, or `None` after the last. An error can come at any time.
+priv fn HouseRows.line(mut r: HouseRows) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HouseError } {
+    loop {
+        let end = std.bytes.find_byte(r.raw.view_of(), r.seen, r.raw.len(), '\n')
+        if end < r.raw.len() {
+            let text = std.text.from_utf8_lossy(r.raw.view_range(r.at, end))
+            r.at = end + 1
+            r.seen = r.at
+            if !r.foreign && !text.starts_with("[") { fail HouseError.Said(house_message("${text}\n${r.rest()}")) }
+            return .Some(text)
+        }
+        if r.at > 0 {
+            let left = std.bytes.Bytes.new()
+            left.push_bytes(r.raw.view_range(r.at, r.raw.len()))
+            r.raw = left
+            r.at = 0
+        }
+        r.seen = r.raw.len()
+        let more = try { r.answer.read(mut r.raw)? } catch { e => fail house_wire(e) }
+        if !more {
+            if r.raw.is_empty() { return .None }
+            r.raw.push_byte('\n')
+        }
+    }
+}
+
+/// All that is left, as far as it comes. It is for messages, so it does not have to be whole.
+priv fn HouseRows.rest(mut r: HouseRows) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while r.raw.len() < MAX_WHOLE_BYTES && (try r.answer.read(mut r.raw)) is .Ok(true) {}
+    std.text.from_utf8_lossy(r.raw.view_range(r.at, r.raw.len()))
+}
+
+/// The next row, as the server wrote its values.
+priv fn HouseRows.next(mut r: HouseRows) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HouseError } {
+    if r.columns.is_empty() { return .None }
+    let .Some(line) = r.line()? else { return .None }
+    if r.foreign { return .Some([std.json.encode(line)]) }
+    let cells = house_split(line)
+    if cells.len() != r.columns.len() { fail HouseError.Lost("The server sent something that is not from ClickHouse.") }
+    .Some(cells)
+}
+
+priv fn HouseRows.close(move r: HouseRows) needs { std.sys.Net, std.sys.Poll } {
+    let HouseRows { answer, .. } = move r
+    answer.close()
+}
+
+/// What the server says went wrong, without the parts that are for its developers.
+fn house_message(text: str) -> str {
+    let start = text.find("Code: ") ?? 0
+    let out = std.text.trim(text[start..text.len()].clone())
+    if out.starts_with("Code: 394.") { return STOPPED }
+    let mark = "DB::Exception: "
+    if out.contains(mark) { out = out[(out.find(mark) ?? 0) + mark.len()..out.len()].clone() }
+    out = out[0..out.find(" (version ") ?? out.len()].clone()
+    if out == "" { "The server refused this without a reason." } else { out }
+}
+
+/// The values in a line such as `[1, "a", [2]]`, as they are written.
+fn house_split(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (depth, start, quoted, i): (u64, u64, bool, u64) = (0, 0, false, 0)
+    while i < line.len() {
+        let c = line.byte(i)
+        if quoted { if c == '\\' { i += 1 } else if c == '"' { quoted = false } }
+        else if c == '"' { quoted = true }
+        else if c == '[' || c == '{' { depth += 1; if depth == 1 { start = i + 1 } }
+        else if c == ']' || c == '}' || (c == ',' && depth == 1) {
+            if depth == 1 {
+                let part = std.text.trim(line[start..i])
+                if part != "" { out.push(part) }
+                start = i + 1
+            }
+            if c != ',' { depth = depth.saturating_sub(1) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// A value as text, or `None` for NULL. Lists stay as they are written.
+fn house_text(raw: str) -> Option<str> {
+    if raw == "null" { return .None }
+    if !raw.starts_with("\"") { return .Some(raw.clone()) }
+    .Some(std.json.decode<str>(raw) ?? raw.clone())
+}
+
+/// What a type such as `Nullable(Int64)` holds.
+fn house_kind(name: str) -> Kind {
+    for around in ["LowCardinality(", "Nullable("] { if name.starts_with(around) { return house_kind(name[around.len()..name.len()].clone()) } }
+    for start in ["Int", "UInt", "Float", "BFloat", "Decimal"] { if name.starts_with(start) { return .Number } }
+    if name.starts_with("Bool") { .Bool } else { .Text }
+}
+
+/// Bytes that are not text arrive as marks for that.
+priv fn is_damaged(text: str) -> bool { text.contains("\u{FFFD}") }
+
+priv fn house_cell(raw: str) -> Cell {
+    let .Some(text) = house_text(raw) else { return .Null }
+    if is_damaged(text) { .Partial(bloodtable.shortened(text, MAX_VALUE_BYTES)) } else { text_cell(text) }
+}
+
+priv fn house_run(mut h: House, sql: str, limit: u64) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let r = house_start(mut h, sql)?
+    let out = Rows { columns: r.columns.clone(), kinds: r.kinds.clone() }
+    let written = house_written(r.answer.headers)
+    let read: Result<(), HouseError> = try {
+        while r.next()? is .Some(row) {
+            if out.rows.len() == limit { out.more = true; break }
+            out.rows.push([house_cell(raw) for raw in row])
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let query = r.query.clone()
+    r.close()
+    read?
+    if out.more { house_leave(mut h, query) }
+    if out.columns.is_empty() { .Done(written) } else { .Rows(out) }
+}
+
+/// Ends a statement of which enough was read. The session is not free before that.
+priv fn house_leave(mut h: House, query: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let other = House { session: "", settings: "", server: httpwire.Server { host: h.server.host.clone(), port: h.server.port }, door: h.door.clone(), encrypted: h.encrypted, ca_file: h.ca_file.clone(), login: h.login.clone(), name: "${h.name}leave-", own: h.own.clone(), count: h.count }
+    // If this is not allowed, the server notices by itself that nobody reads.
+    let done: Result<(), HouseError> = try {
+        let r = house_start(mut other, "kill query where query_id = '${query}' sync")?
+        let _ = r.rest()
+        r.close()
+        .Ok(())
+    } catch { e => .Err(e) }
+    let _ = done
+}
+
+/// How many rows the server says it added.
+fn house_written(headers: str) -> i64 {
+    let mark = "\"written_rows\":\""
+    if !headers.contains(mark) { return 0 }
+    let rest = headers[(headers.find(mark) ?? 0) + mark.len()..headers.len()].clone()
+    let count = std.text.parse_u64(rest[0..rest.find("\"") ?? 0]) ?? 0
+    count.to_i64()
+}
+
+/// All rows of a statement of this app.
+priv fn house_texts(mut h: House, sql: str) -> Vec<Vec<str>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let r = house_start(mut h, sql)?
+    let out: Vec<Vec<str>> = []
+    let read: Result<(), HouseError> = try {
+        while r.next()? is .Some(row) { out.push([house_text(raw) ?? "" for raw in row]) }
+        .Ok(())
+    } catch { e => .Err(e) }
+    r.close()
+    read?
+    out
+}
+
+/// Which databases to look at. `alone` means only the open one.
+priv fn house_where(alone: bool) -> str { if alone { "database = currentDatabase()" } else { "database not in ('system', 'information_schema', 'INFORMATION_SCHEMA')" } }
+
+/// Tables get no key, because several rows can have the same one.
+priv fn house_tables(mut h: House, alone: bool) -> Vec<Table>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    // Names with a dot in front are where materialized views keep their rows.
+    [Table { schema: row[0].clone(), name: row[1].clone(), is_view: row[2].contains("View"), is_stored: row[2] == "MaterializedView" }
+        for row in house_texts(mut h, "select ${if alone { "''" } else { "database" }}, name, engine from system.tables where ${house_where(alone)} and not is_temporary and not startsWith(name, '.inner') order by database, name limit 1000000")?]
+}
+
+priv fn house_catalog(mut h: House, alone: bool) -> sqltext.Catalog
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let out = sqltext.Catalog {}
+    // Without it, only the help while writing is missing.
+    let rows = house_texts(mut h, "select ${if alone { "''" } else { "database" }}, table, name, type from system.columns where ${house_where(alone)} and not startsWith(table, '.inner') order by database, table, position limit 1000000") ?? []
+    for row in rows {
+        let last = out.tables.len()
+        if last == 0 || out.tables[last - 1].schema != row[0] || out.tables[last - 1].name != row[1] { out.tables.push(sqltext.Shape { schema: row[0].clone(), name: row[1].clone() }) }
+        out.tables[out.tables.len() - 1].columns.push(sqltext.Column { name: row[2].clone(), kind: row[3].clone() })
+    }
+    out
+}
+
+priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        match request {
+            .Tables => {
+                reply(talk, .Tables(house_tables(mut h, alone)?))
+                .Catalog(house_catalog(mut h, alone))
+            }
+            .Databases => .Databases([row[0].clone() for row in house_texts(mut h, "select name from system.databases order by name")?])
+            .Browse { table, look, offset } => house_run(mut h, "${house_ordered(mut h, table, look)?} limit ${PAGE_ROWS + 1} offset ${offset}", PAGE_ROWS)?
+            .Run(all) | .RunFully(all) | .RunTogether(all) => {
+                let last = Reply.Done(0)
+                for i in 0..all.len() {
+                    send_part(talk, i, last)
+                    last = house_run(mut h, all[i], if request is .RunFully(_) { ALL_ROWS } else { QUERY_ROWS })?
+                }
+                last
+            }
+            .Explain { sql, .. } => house_run(mut h, "explain ${sql}", QUERY_ROWS)?
+            .Export(e) => house_export(mut h, e)?
+            .Structure(table) => house_structure(mut h, table)?
+            .Alter { statements, .. } => house_alter(mut h, statements)
+            .Whole(sql) => {
+                let found = house_texts(mut h, sql)?
+                if found.is_empty() { .Failed(NO_ROW) } else if is_damaged(found[0][0]) { .Whole(.None) } else { whole(found[0][0]) }
+            }
+            .Ping => { let _ = house_run(mut h, "select 1", 1)?; .Alive }
+            .Save(_) => .Failed("Rows of ClickHouse cannot be edited here yet. Use a query, such as alter table … update.")
+            .Import(_) => .Failed("Files cannot be imported into ClickHouse yet.")
+            .EndTransaction { commit } => .Ended { commit }
+        }
+    } catch { e => house_failure(e) }
+}
+
+/// The rows in the order in which the server keeps them, because otherwise a row could be on two pages or on none.
+priv fn house_ordered(mut h: House, table: Table, look: bloodtable.look.Look) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let sql = bloodtable.look.all_sql(table, look, .Clickhouse)
+    let found = house_texts(mut h, "select sorting_key from system.tables where database = ${house_database(table)} and name = ${sqltext.literal(table.name, .Clickhouse)}")?
+    let key = if found.is_empty() { "" } else { found[0][0].clone() }
+    if key == "" { return sql }
+    "${sql}${if look.sort.is_empty() { " order by " } else { ", " }}${key}"
+}
+
+priv fn house_database(table: Table) -> str { if table.schema == "" { "currentDatabase()" } else { sqltext.literal(table.schema, .Clickhouse) } }
+
+priv fn house_export(mut h: House, e: Export) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let r = house_start(mut h, e.sql)?
+    let read: Result<(), HouseError> = try {
+        out.start(e, r.columns, .Clickhouse)
+        while !out.is_broken() {
+            let .Some(row) = r.next()? else { break }
+            let values: Vec<rowtext.Value> = []
+            for i in 0..row.len() {
+                let .Some(text) = house_text(row[i]) else { values.push(.Null); continue }
+                if is_damaged(text) { fail HouseError.Said("${r.columns[i]} has bytes that are not text. Export hex(${r.columns[i]}) instead.") }
+                values.push(value_of(r.kinds[i], text))
+            }
+            out.row(values)
+        }
+        .Ok(())
+    } catch { problem => .Err(problem) }
+    let query = r.query.clone()
+    r.close()
+    if read is .Err(_) || out.is_broken() { house_leave(mut h, query) }
+    read?
+    out.finish()
+}
+
+priv fn house_structure(mut h: House, table: Table) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let made = house_texts(mut h, "show create table ${bloodtable.look.table_name(table, .Clickhouse)}")?
+    let place = "database = ${house_database(table)} and table = ${sqltext.literal(table.name, .Clickhouse)}"
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    for row in house_texts(mut h, "select name, type, trim(concat(default_kind, ' ', default_expression)), toString(is_in_primary_key) from system.columns where ${place} order by position")? {
+        out.columns.push(structure.Column { name: row[0].clone(), kind: row[1].clone(), nullable: row[1].contains("Nullable("), default: row[2].clone(), key: row[3] == "1" })
+    }
+    .Structure { found: out, sql: if made.is_empty() { "" } else { made[0][0].clone() } }
+}
+
+/// ClickHouse cannot undo a statement.
+priv fn house_alter(mut h: House, statements: [str]) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    for i in 0..statements.len {
+        if (try house_run(mut h, statements[i], 0)) is .Err(e) {
+            return if e is .Said(message) && i > 0 { .Failed("${message}\nThe first ${bloodtable.count(i, "statement")} did run, and cannot be undone.") } else { house_failure(e) }
+        }
+    }
+    .Altered
+}

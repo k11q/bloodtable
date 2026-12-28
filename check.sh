@@ -18,7 +18,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -46,6 +46,11 @@ if docker info >/dev/null 2>&1; then
     wait_for "$valkey" docker exec "$valkey" valkey-cli ping
     export BLOODTABLE_TEST_REDIS="redis://:test@$(docker port "$redis" 6379/tcp)" BLOODTABLE_TEST_VALKEY="redis://$(docker port "$valkey" 6379/tcp)"
     export BLOODTABLE_TEST_REDIS_TLS="rediss://:test@$(docker port "$redis" 6380/tcp)"
+
+    clickhouse=$(docker run -d --rm -e CLICKHOUSE_PASSWORD=test -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -p 127.0.0.1::8123 clickhouse/clickhouse-server:25.8-alpine)
+    # Like PostgreSQL, it starts a temporary server first.
+    wait_for "$clickhouse" curl -sf "http://$(docker port "$clickhouse" 8123/tcp)/ping"
+    export BLOODTABLE_TEST_CLICKHOUSE="clickhouse://default:test@$(docker port "$clickhouse" 8123/tcp)"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
