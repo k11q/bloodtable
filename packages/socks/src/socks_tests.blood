@@ -1,0 +1,71 @@
+namespace socks
+
+test "messages have the right shape" {
+    assert greeting(Proxy { host: "p" })?.into_vec() == [5u8, 1, 0] && greeting(Proxy { host: "p", user: "me" })?.into_vec() == [5u8, 2, 0, 2]
+    assert login(Proxy { host: "p", user: "me", password: "abc" })?.into_vec() == [1u8, 2, 'm', 'e', 3, 'a', 'b', 'c']
+    assert request("db", 5432)?.into_vec() == [5u8, 1, 0, 3, 2, 'd', 'b', 21, 56]
+    assert request("10.0.0.9", 80)?.into_vec() == [5u8, 1, 0, 1, 10, 0, 0, 9, 0, 80]
+    assert request("::1", 80)?.into_vec() == [5u8, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80]
+    assert (try request("a".repeat(256), 1)) is .Err(_) && (try request("", 1)) is .Err(_)
+    assert (try greeting(Proxy { host: "p", user: "u".repeat(256) })) is .Err(_) && (try login(Proxy { host: "p", user: "me" })) is .Err(_)
+}
+
+/// Talks to a proxy that says `answers`, one after each message. Returns what the server behind it says
+/// first, or the problem.
+priv fn through(answers: Vec<Vec<u8>>, user: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { play(listener, answers) }
+        let out = try {
+            let fd = connect(Proxy { host: "127.0.0.1", port, user: user.clone(), password: "pw", timeout_ms: 600 }, "db", 1)?
+            defer std.sys.Net.close_quiet(move fd)
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut got, 100) ?? 0
+            std.text.from_utf8_lossy(got.view_of())
+        } catch { p => p.message }
+        let _ = playing.join_ok()
+        out
+    }
+}
+
+/// Whether the client stayed until the end.
+priv fn play(listener: std.os.Fd, answers: Vec<Vec<u8>>) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        for answer in answers {
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut got, 1000)?
+            std.sys.Net.send(fd, answer)?
+        }
+        // Stays until the client leaves.
+        let rest = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut rest, 1000)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "what the server says is kept, however the proxy answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Its answer and the first words of the server can come together.
+        assert through([[5, 0], [5, 0, 0, 1, 1, 2, 3, 4, 0, 9, 'h', 'i']], "")? == "hi"
+        assert through([[5, 0], [5, 0, 0, 3, 2, 'd', 'b', 0, 9, 'h', 'i']], "me")? == "hi"
+        assert through([[5, 2], [1, 0], [5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 9, 'h', 'i']], "me")? == "hi"
+    }
+}
+
+test "a proxy that says no, or nothing, is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert through([[5, 255]], "")? == "The proxy wants a user name and a password." && through([[5, 2]], "")? == "The proxy wants a user name and a password."
+        assert through([[5, 255]], "me")? == "The proxy does not take a user name and a password."
+        assert through([[5, 2], [1, 1]], "me")? == "The proxy did not accept the password of me."
+        assert through([[5, 0], [5, 5, 0, 1]], "")? == "The proxy could not connect to db:1: the connection was refused."
+        assert through([[5, 0], [5, 0, 0, 9]], "")? == "The proxy sent something that is not SOCKS5."
+        assert through([['H', 'T', 'T', 'P']], "")?.contains("is not a SOCKS5 proxy")
+        assert through([], "")? == "The proxy closed the connection." && through([[5]], "")? == "The proxy did not answer in time."
+        let told = try { let fd = connect(Proxy { host: "127.0.0.1", port: 1 }, "db", 1)?; std.sys.Net.close_quiet(move fd); "" } catch { p => p.message }
+        assert told.contains("cannot be reached")
+    }
+}

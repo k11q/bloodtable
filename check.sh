@@ -23,8 +23,8 @@ if docker info >/dev/null 2>&1; then
     export BLOODTABLE_TEST_MARIADB="mysql://root:test@$(docker port "$mariadb" 3306/tcp)/test?sslmode=disable"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
-    ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
-        apk add -q openssh-server openssh-server-pam google-authenticator
+    ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
+        apk add -q openssh-server openssh-server-pam google-authenticator dante-server
         adduser -D me && echo me:secret | chpasswd 2>/dev/null
         mkdir -p ~me/.ssh && cp /testdata/ssh_key.pub ~me/.ssh/authorized_keys
         ssh-keygen -q -t ed25519 -N "" -f /host_key
@@ -33,11 +33,17 @@ if docker info >/dev/null 2>&1; then
         chown me ~me/.google_authenticator && chmod 600 ~me/.google_authenticator
         printf "account required pam_permit.so\nsession required pam_permit.so\nauth required pam_google_authenticator.so\n" > /etc/pam.d/code
         /usr/sbin/sshd.pam -h /host_key -p 23 -o AllowTcpForwarding=yes -o PerSourcePenalties=no -o UsePAM=yes -o PAMServiceName=code -o AuthenticationMethods=publickey,keyboard-interactive
+        # And this is a proxy.
+        printf "%s\n" "logoutput: stderr" "internal: 0.0.0.0 port = 1080" "external: eth0" "socksmethod: username" "user.privileged: root" \
+            "user.unprivileged: nobody" "client pass { from: 0.0.0.0/0 to: 0.0.0.0/0 }" "socks pass { from: 0.0.0.0/0 to: 0.0.0.0/0 }" > /etc/sockd.conf
+        sockd -D
         exec /usr/sbin/sshd -D -e -h /host_key -o AllowTcpForwarding=yes -o PerSourcePenalties=no')
     until docker logs "$ssh" 2>&1 | grep -q 'Server listening'; do sleep 0.3; done
     inside() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
     port=$(docker port "$ssh" 22/tcp)
     code_port=$(docker port "$ssh" 23/tcp)
+    proxy_port=$(docker port "$ssh" 1080/tcp)
+    export BLOODTABLE_TEST_PROXY="${proxy_port##*:}"
     export BLOODTABLE_TEST_SSH_CODE="${code_port##*:}"
     export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")"
 

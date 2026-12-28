@@ -191,11 +191,11 @@ change that, and so can these options at the end of an address, after a `?` and 
 - **Encryption: Off**, or `sslmode=disable`, connects without TLS. Others on the network can then read
   everything.
 
-## SSH and sockets
+## Ways to a server
 
 **Route** in the form is how the app gets to the server:
 
-- **By SSH** goes through an SSH server, which then connects to the host and port in **General**. You
+- **SSH** goes through an SSH server, which then connects to the host and port in **General**. You
   log in with the keys in your agent, a key file, or a password, which is kept in your Keychain. The
   first time, the app shows the key of the SSH server and asks. It remembers those you accept in
   `~/Library/Application Support/bloodtable/known_hosts`, also trusts the ones in `~/.ssh/known_hosts`,
@@ -205,9 +205,12 @@ change that, and so can these options at the end of an address, after a `?` and 
   to those with keys, and accept the key of each one. `none` goes there directly, whatever
   `~/.ssh/config` says. If a server also wants a one-time code, the app asks for it. A code works once, so
   a lost connection asks for a new one, and **Stop** cannot stop a statement on such a connection.
-- **By socket** uses a socket file on this Mac, such as `/tmp/.s.PGSQL.5432`.
+- **Socket** uses a socket file on this Mac, such as `/tmp/.s.PGSQL.5432`.
+- **Proxy** goes through a SOCKS5 proxy, such as `127.0.0.1:1080` or `me@proxy.example`. The proxy looks up the
+  name of the server, so your network does not see it. The connection uses TLS, even to `localhost`, because a
+  proxy does not encrypt.
 
-Neither uses TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
+SSH and sockets do not use TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
 the database is only encrypted if you choose that.
 
 ## Code
@@ -216,7 +219,7 @@ the database is only encrypted if you choose that.
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
-| `app/route.blood` | Goes to a server directly, by SSH or by a socket |
+| `app/route.blood` | Goes to a server directly, or by SSH, a socket or a proxy |
 | `app/look.blood` | Which rows of a table to show, and the SQL for that |
 | `app/actions.blood` | Copying, and what to export or import |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
