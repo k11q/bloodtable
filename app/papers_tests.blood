@@ -1,0 +1,94 @@
+/// The files with saved queries, history and tabs.
+namespace bloodtable.papers_tests
+
+priv fn query(id: str, connection: str) -> queries.Saved { queries.Saved { id: id.clone(), name: id.clone(), sql: "select 1", connection: connection.clone() } }
+
+priv fn past(at: u64, connection: str) -> queries.Past { queries.Past { at, connection: connection.clone(), sql: "select ${at}" } }
+
+priv fn desk(key: str, sql: str) -> bloodtable.papers.Desk { bloodtable.papers.Desk { key: key.clone(), tabs: [bloodtable.Kept { sql: sql.clone() }] } }
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 }
+
+test "queries, history and tabs are kept, and only the user can read them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.join("new/folder")?
+        assert bloodtable.papers.load(folder)? == bloodtable.papers.Papers {}
+        assert bloodtable.papers.save_query(folder, query("a", "shop"))?.len() == 1
+        assert bloodtable.papers.save_query(folder, query("b", ""))?.len() == 2
+        assert [q.id.clone() for q in bloodtable.papers.remove_query(folder, "a")?] == ["b"]
+        for i in 1..4 { bloodtable.papers.record(folder, past(i, "shop"))? }
+        bloodtable.papers.save_desk(folder, desk("shop/d", "one"))?
+        bloodtable.papers.save_desk(folder, desk("other/d", "two"))?
+        bloodtable.papers.save_desk(folder, desk("shop/d", "three"))?
+        let all = bloodtable.papers.load(folder)?
+        assert all.queries == [query("b", "")] && [p.at for p in all.history] == [1, 2, 3]
+        assert [d.tabs[0].sql.clone() for d in all.desks] == ["two", "three"]
+        for name in ["queries.json", "history.jsonl", "desks.json"] { assert mode("${folder}/${name}")? == 0o600 }
+        // An empty desk is not worth a place.
+        bloodtable.papers.save_desk(folder, bloodtable.papers.Desk { key: "shop/d", tabs: [] })?
+        assert bloodtable.papers.load(folder)?.desks.len() == 1
+    }
+}
+
+test "history can be removed, one by one or for a connection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.join("x")?
+        for (at, connection) in [(1u64, "shop"), (2, "other"), (3, "shop"), (4, "shop")] { bloodtable.papers.record(folder, past(at, connection))? }
+        assert [p.at for p in bloodtable.papers.forget(folder, past(3, "shop"))?] == [1, 2, 4]
+        assert [p.at for p in bloodtable.papers.clear_history(folder, "shop")?] == [2]
+        assert [p.at for p in bloodtable.papers.load(folder)?.history] == [2]
+    }
+}
+
+test "a removed connection leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.join("x")?
+        for id in ["shop", "shop2"] {
+            let _ = bloodtable.papers.save_query(folder, query("of ${id}", id))?
+            bloodtable.papers.record(folder, past(1, id))?
+            bloodtable.papers.save_desk(folder, desk("${id}/d", id))?
+        }
+        let _ = bloodtable.papers.save_query(folder, query("all", ""))?
+        let all = bloodtable.papers.remove_connection(folder, "shop")?
+        assert all == bloodtable.papers.load(folder)?
+        assert [q.id.clone() for q in all.queries] == ["of shop2", "all"] && [p.connection.clone() for p in all.history] == ["shop2"] && [d.key.clone() for d in all.desks] == ["shop2/d"]
+    }
+}
+
+test "only the newest history is kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let text = ""
+        for i in 0..bloodtable.papers.HISTORY + 5 { text.push(past(i, "shop").line()) }
+        let file = dir.join("history.jsonl")?
+        std.sys.Fs.write_atomic(file, text)?
+        let folder = std.path.parent(file) ?? ""
+        let found = bloodtable.papers.load(folder)?.history
+        assert found.len() == bloodtable.papers.HISTORY && found[0].at == 5
+        assert queries.read_history(std.sys.Fs.read_text(file)?).len() == bloodtable.papers.HISTORY
+    }
+}
+
+test "damaged files are reported and not replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for name in ["queries.json", "desks.json"] {
+            let file = dir.join(name)?
+            std.sys.Fs.write_atomic(file, "{\"version\":99}")?
+            let folder = std.path.parent(file) ?? ""
+            assert (try bloodtable.papers.load(folder)) is .Err(e) && e.message.contains(name)
+            assert name != "queries.json" || (try bloodtable.papers.save_query(folder, query("a", ""))) is .Err(_)
+            assert name != "desks.json" || (try bloodtable.papers.save_desk(folder, desk("a", ""))) is .Err(_)
+            assert std.sys.Fs.read_text(file)? == "{\"version\":99}"
+            std.sys.Fs.remove(file)?
+        }
+    }
+}

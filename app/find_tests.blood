@@ -1,0 +1,173 @@
+/// Finding tables and queries by name, saving queries, the history, and tabs that come back.
+namespace bloodtable.find_tests
+
+/// The saved connection `shop`, open with the tables `orders` and `users`.
+priv fn opened() -> bloodtable.App {
+    let c = connections.Connection { id: "shop", engine: .Postgres, place: .Host { host: "db", port: 5432 }, database: "d", user: "me", safety: .Off }
+    let app = bloodtable.app_tests.showing(bloodtable.workspace_tests.opened_at(c))
+    app.now = 1000
+    app.papers.queries = [queries.Saved { id: "q1", name: "Late orders", sql: "select 'late'" }, queries.Saved { id: "q2", name: "Other", sql: "x", connection: "elsewhere" }]
+    app.papers.history = [queries.Past { at: 100, connection: "shop", sql: "select 1" }, queries.Past { at: 940, connection: "shop", sql: "select *\n  from orders", failed: true }, queries.Past { at: 950, connection: "elsewhere", sql: "select 9" }]
+    app
+}
+
+priv fn names(app: bloodtable.App) -> Vec<str> { [i.name.clone() for i in app.found_items()] }
+
+test "everything can be found by a part of its name" {
+    let app = opened()
+    app.on(.Find(.Open(.Everything)))
+    assert names(app) == ["orders", "users", "Late orders", "select * from orders", "select 1"] && app.focus == .Some(.Find)
+    app.on(.Find(.Type("ord")))
+    assert names(app) == ["orders", "Late orders", "select * from orders"]
+    for (scope, found) in [(bloodtable.Scope.Tables, ["orders"]), (.Queries, ["Late orders"]), (.History, ["select * from orders"])] {
+        app.on(.Find(.In(scope)))
+        assert names(app) == found.to_vec()
+    }
+    assert app.found_items()[0].detail == "failed, 1 min ago"
+}
+
+test "a table opens, and a query comes into an empty tab without running" {
+    let app = opened()
+    app.on(.Find(.Open(.Everything)))
+    app.on(.Find(.Type("users")))
+    app.on(.Find(.Pick))
+    assert app.find is .None && app.works[0].labels() == ["users"] && app.calls.len() == 1
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Rows(bloodtable.session.Rows { columns: ["n"] }) })
+    app.calls = []
+    app.on(.Find(.Open(.Queries)))
+    app.on(.Find(.Pick))
+    assert app.works[0].labels() == ["users", "Late orders"] && app.works[0].tab.editor.text() == "select 'late'" && app.calls.is_empty()
+    app.on(.Work(.Tabs(.New)))
+    app.on(.Find(.Open(.History)))
+    app.on(.Find(.Down))
+    app.on(.Find(.Pick))
+    assert app.works[0].labels() == ["users", "Late orders", "Query"] && app.works[0].tab.editor.text() == "select 1"
+}
+
+test "the choice moves with the arrows and stays in the list" {
+    let app = opened()
+    app.on(.Find(.Open(.Tables)))
+    for (msg, at) in [(bloodtable.FindMsg.Down, 1u64), (.Down, 1), (.Up, 0), (.Up, 0)] {
+        app.on(.Find(msg.clone()))
+        assert app.find is .Some(f) && f.at == at
+    }
+    app.on(.Find(.Down))
+    app.on(.Find(.Type("zzz")))
+    app.on(.Find(.Pick))
+    assert app.find is .Some(f) && f.at == 0 && app.calls.is_empty()
+    app.on(.Find(.Close))
+    assert app.find is .None
+}
+
+test "a query is saved under a name, and changed later" {
+    let app = opened()
+    app.on(.Save(.Open))
+    assert app.saving is .None && app.works[0].tab.failed
+    app.works[0].tab.editor = codeedit.Editor.new("select 2")
+    app.on(.Save(.Open))
+    app.on(.Save(.Keep))
+    assert app.wishes.is_empty() && app.saving is .Some(_)
+    app.on(.Save(.Name(" Two ")))
+    app.on(.Save(.Keep))
+    assert app.wishes == [.SaveQuery(queries.Saved { id: "", name: "Two", sql: "select 2", connection: "shop" })]
+    app.wishes = []
+    app.saved_query(queries.Saved { id: "new", name: "Two", sql: "select 2", connection: "shop" }, app.papers.queries.clone())
+    assert app.saving is .None && app.works[0].labels() == ["Two"]
+    app.papers.queries.push(queries.Saved { id: "new", name: "Two", sql: "select 2", connection: "shop" })
+    app.on(.Save(.Open))
+    app.on(.Save(.Everywhere(true)))
+    app.on(.Save(.Keep))
+    assert app.wishes == [.SaveQuery(queries.Saved { id: "new", name: "Two", sql: "select 2" })]
+}
+
+test "saving a query of an unsaved connection is for all" {
+    let app = opened()
+    app.works[0].connection.id = ""
+    app.works[0].tab.editor = codeedit.Editor.new("select 2")
+    app.on(.Save(.Open))
+    app.on(.Save(.Everywhere(false)))
+    app.on(.Save(.Name("Two")))
+    app.on(.Save(.Keep))
+    assert app.wishes == [.SaveQuery(queries.Saved { id: "", name: "Two", sql: "select 2" })]
+}
+
+test "a saved query and an entry of the history can be removed" {
+    let app = opened()
+    app.on(.Find(.Open(.Queries)))
+    app.on(.Find(.Remove(0)))
+    app.on(.Find(.In(.History)))
+    app.on(.Find(.Remove(1)))
+    app.on(.Find(.ClearHistory))
+    app.on(.Find(.In(.Tables)))
+    app.on(.Find(.Remove(0)))
+    assert app.wishes == [.RemoveQuery("q1"), .Forget(app.papers.history[0].clone()), .ClearHistory("shop")]
+}
+
+/// Runs `sql`, and answers with `reply`.
+priv fn run(mut app: bloodtable.App, sql: str, reply: bloodtable.session.Reply) {
+    app.works[0].tab.editor = codeedit.Editor.new(sql)
+    app.on(.Work(.RunAll))
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: reply.clone() })
+}
+
+test "what ran is recorded once, with how it went" {
+    let app = opened()
+    let rows = bloodtable.session.Rows { columns: ["n"] }
+    app.works[0].tab.editor = codeedit.Editor.new("select 1; select 2")
+    app.on(.Work(.RunAll))
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Part { at: 0, rows: rows.clone() } })
+    assert app.papers.history.len() == 3
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Rows(rows.clone()) })
+    let past = queries.Past { at: 1000, connection: "shop", database: "d", sql: "select 1;\nselect 2" }
+    assert app.papers.history.len() == 4 && app.papers.history[3] == past && app.wishes.contains(.Record(past))
+    run(mut app, "select x", .Failed("no"))
+    assert app.papers.history.len() == 5 && app.papers.history[4].failed
+    // Browsing a table is not a query that someone wrote, and passwords are not kept.
+    app.on(.Work(.PickTable(0)))
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Rows(rows) })
+    run(mut app, "create user x password 'y'", .Done(0))
+    assert app.papers.history.len() == 5
+}
+
+test "tabs come back with the connection, and load when they are shown" {
+    let app = opened()
+    app.on(.Work(.PickTable(0)))
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Rows(bloodtable.session.Rows { columns: ["n"] }) })
+    app.on(.Work(.Tabs(.New)))
+    app.works[0].tab.editor = codeedit.Editor.new("select 2")
+    let c = app.works[0].connection.clone()
+    app.on(.CloseWork(0))
+    let desk = app.papers.desks[0].clone()
+    assert desk.key == "shop/d" && desk.shown == 1 && app.wishes == [.SaveDesk(desk)]
+    app.calls = []
+    app.connect(c, connections.Secrets {})
+    let link = if app.attempt is .Some(w) { w.link } else { bloodtable.session.Link { work: 0, attempt: 0 } }
+    app.calls = []
+    app.receive(bloodtable.session.Answer { link, reply: .Tables([bloodtable.session.Table { name: "orders" }]) })
+    assert app.works[0].labels() == ["orders", "Query"] && app.works[0].tab.editor.text() == "select 2" && app.calls.is_empty()
+    app.on(.Work(.Tabs(.Go(0))))
+    assert app.calls.len() == 1 && app.works[0].busy
+}
+
+test "the window is opened by keys, and Return opens what is chosen" {
+    let app = opened()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'y' }, mods: ui.Mods { cmd: true } })
+    assert app.find is .Some(f) && f.scope == .History
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Escape })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true, shift: true } })
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "user" })
+    assert names(app) == ["users"]
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.works[0].labels() == ["users"]
+}
+
+test "Command-D asks for a name, and Return saves" {
+    let app = opened()
+    app.works[0].tab.editor = codeedit.Editor.new("select 2")
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true } })
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "Two" })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.wishes.len() == 1 && app.wishes[0] is .SaveQuery(q) && q.name == "Two"
+}

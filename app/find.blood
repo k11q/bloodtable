@@ -1,0 +1,182 @@
+/// Finds tables, saved queries and earlier ones by a part of their name, and saves queries.
+namespace bloodtable
+
+/// The most that are listed.
+const FOUND: u64 = 200
+/// Longer queries are cut in the list.
+const ITEM_BYTES: u64 = 90
+
+@derive(Copy, Eq, Show) pub enum Scope { Everything, Tables, Queries, History }
+
+/// `at` is the chosen one of the found.
+pub struct Find { pub scope: Scope, pub text: str = "", pub at: u64 = 0 }
+
+@derive(Eq, Show)
+pub enum What {
+    /// Its place in the tables of the shown connection.
+    Table(u64)
+    Saved(queries.Saved)
+    Past(queries.Past)
+}
+
+pub struct Item { pub name: str, pub detail: str, pub what: What }
+
+@derive(Eq, Show)
+pub enum FindMsg {
+    Open(Scope)
+    Close
+    In(Scope)
+    Type(str)
+    Up
+    Down
+    /// Opens the chosen one, or the one at a place.
+    Pick
+    PickAt(u64)
+    /// Removes a query at a place in the list.
+    Remove(u64)
+    /// Of this connection.
+    ClearHistory
+}
+
+/// A query that is getting a name. `id` is empty for a new one.
+pub struct Saving { pub id: str, pub name: str, pub everywhere: bool, pub problem: str = "" }
+
+pub enum SaveMsg { Open, Close, Name(str), Everywhere(bool), Keep }
+
+pub fn Scope.label(s: Scope) -> str { match s { .Everything => "Everything", .Tables => "Tables", .Queries => "Saved queries", .History => "History" } }
+
+pub fn scopes() -> Vec<Scope> { [.Everything, .Tables, .Queries, .History] }
+
+fn App.on_find(mut app: App, move msg: FindMsg) {
+    if !app.is_open() || app.home.shown { return }
+    if msg is .Open(scope) { app.find = .Some(Find { scope }); app.focus = .Some(.Find); return }
+    let .Some(f) = app.find.clone() else { return }
+    let items = app.found_items()
+    match move msg {
+        .Open(_) => {}
+        .Close => { app.find = .None; app.focus = .Some(.Editor); return }
+        .In(scope) => { f.scope = scope; f.at = 0; app.focus = .Some(.Find) }
+        .Type(text) => { f.text = text; f.at = 0 }
+        .Up => f.at = f.at.saturating_sub(1)
+        .Down => f.at = std.num.min(f.at + 1, items.len().saturating_sub(1))
+        .Pick => { app.open_item(items, f.at); return }
+        .PickAt(i) => { app.open_item(items, i); return }
+        .Remove(i) => if i < items.len() {
+            match items[i].what {
+                .Saved(q) => app.wishes.push(.RemoveQuery(q.id.clone()))
+                .Past(p) => app.wishes.push(.Forget(p.clone()))
+                .Table(_) => {}
+            }
+        }
+        .ClearHistory => app.wishes.push(.ClearHistory(app.works[app.current].connection.id.clone()))
+    }
+    app.find = .Some(f)
+}
+
+priv fn App.open_item(mut app: App, items: [Item], i: u64) {
+    if i >= items.len { return }
+    app.find = .None
+    match items[i].what {
+        .Table(table) => app.on(.Work(.PickTable(table)))
+        .Saved(q) => app.works[app.current].open_query(Kept { sql: q.sql.clone(), name: q.name.clone(), query: q.id.clone() })
+        .Past(p) => app.works[app.current].open_query(Kept { sql: p.sql.clone() })
+    }
+    app.collect(app.current)
+}
+
+/// What the text finds in the scope: the best first, or without a text the newest history first.
+pub fn App.found_items(app: App) -> Vec<Item> {
+    let .Some(f) = app.find else { return [] }
+    if !app.is_open() { return [] }
+    let w = app.works[app.current]
+    let all: Vec<Item> = []
+    let texts: Vec<str> = []
+    if f.scope == .Everything || f.scope == .Tables {
+        for i in 0..w.tables.len() {
+            all.push(Item { name: table_label(w.tables[i]), detail: if w.tables[i].is_view { "view" } else { "table" }, what: .Table(i) })
+            // With its schema, also where that is not shown.
+            texts.push(if f.text.contains(".") && w.tables[i].schema != "" { "${w.tables[i].schema}.${w.tables[i].name}" } else { w.tables[i].name.clone() })
+        }
+    }
+    if f.scope == .Everything || f.scope == .Queries {
+        for q in app.papers.queries {
+            if q.connection != "" && q.connection != w.connection.id { continue }
+            all.push(Item { name: q.name.clone(), detail: "saved query", what: .Saved(q.clone()) })
+            texts.push(q.name.clone())
+        }
+    }
+    if f.scope == .Everything || f.scope == .History {
+        for i in 0..app.papers.history.len() {
+            let p = app.papers.history[app.papers.history.len() - 1 - i]
+            if p.connection != w.connection.id { continue }
+            all.push(Item { name: shortened(one_line(p.sql), ITEM_BYTES), detail: "${if p.failed { "failed, " } else { "" }}${queries.ago(p.at, app.now)}", what: .Past(p.clone()) })
+            texts.push(p.sql.clone())
+        }
+    }
+    let best = queries.best(texts, f.text)
+    [all[best[i]].clone() for i in 0..std.num.min(best.len(), FOUND)]
+}
+
+priv fn one_line(text: str) -> str { std.text.join([w.clone() for w in text.replace("\n", " ").replace("\t", " ").split(" ") if w != ""], " ") }
+
+fn App.on_save(mut app: App, move msg: SaveMsg) {
+    if !app.is_open() || app.home.shown { return }
+    let w = app.works[app.current].clone()
+    let .Some(s) = app.saving.clone() else {
+        if !(msg is .Open) { return }
+        if std.text.trim(w.tab.editor.text()) == "" { app.works[app.current].warn("Write a query first, to save it."); return }
+        // It may have been removed since.
+        let old = [q.clone() for q in app.papers.queries if q.id == w.tab.query && q.id != ""]
+        app.saving = .Some(if old.is_empty() { Saving { id: "", name: "", everywhere: w.connection.id == "" } } else { Saving { id: old[0].id.clone(), name: old[0].name.clone(), everywhere: old[0].connection == "" } })
+        app.focus = .Some(.QueryName)
+        return
+    }
+    match move msg {
+        .Open => {}
+        .Close => { app.saving = .None; app.focus = .Some(.Editor); return }
+        .Name(text) => s.name = text
+        // Without an `id`, there is nothing it could belong to.
+        .Everywhere(yes) => s.everywhere = yes || w.connection.id == ""
+        .Keep => {
+            let name = std.text.trim(s.name)
+            s.problem = if name == "" { "Give it a name." } else { "" }
+            if name != "" { app.wishes.push(.SaveQuery(queries.Saved { id: s.id.clone(), name, sql: w.tab.editor.text().to_owned(), connection: if s.everywhere { "" } else { w.connection.id.clone() } })) }
+        }
+    }
+    app.saving = .Some(s)
+}
+
+/// `q` is in its file now, with the others in `all`.
+pub fn App.saved_query(mut app: App, q: queries.Saved, all: Vec<queries.Saved>) {
+    app.papers.queries = all.clone()
+    app.saving = .None
+    if !app.is_open() { return }
+    app.focus = .Some(.Editor)
+    app.works[app.current].tab.query = q.id.clone()
+    app.works[app.current].tab.name = q.name.clone()
+    app.works[app.current].tab.status = "Saved as ${q.name}"
+    app.works[app.current].tab.failed = false
+}
+
+/// Adds what a workspace ran to the history.
+fn App.note_run(mut app: App, i: u64, run: Ran) {
+    if queries.is_secret(run.sql) { return }
+    let c = app.works[i].connection
+    let past = queries.Past { at: app.now, connection: c.id.clone(), database: c.database.clone(), sql: run.sql.clone(), failed: run.failed }
+    app.papers.history.push(past.clone())
+    app.wishes.push(.Record(past))
+}
+
+/// Keeps the tabs of a workspace for the next time, if its connection is saved.
+fn App.keep_desk(mut app: App, i: u64) {
+    let key = desk_key(app.works[i].connection)
+    if key == "" { return }
+    let desk = app.works[i].desk(key)
+    let old = [d.clone() for d in app.papers.desks if d.key == key]
+    if old == [desk.clone()] || old.is_empty() && desk.tabs.is_empty() { return }
+    app.papers.desks = bloodtable.papers.with_desk(app.papers.desks, desk)
+    app.wishes.push(.SaveDesk(desk))
+}
+
+/// The same connection can be open with several databases.
+fn desk_key(c: connections.Connection) -> str { if c.id == "" { "" } else { "${c.id}/${c.database}" } }
