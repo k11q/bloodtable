@@ -4,7 +4,7 @@
 # `limactl stop bloodsql` stops it, and `limactl delete -f bloodsql` removes it.
 set -eu
 cd "$(dirname "$0")/.."
-if [ -d ~/.lima/bloodsql ]; then limactl start bloodsql; else limactl start --tty=false --name=bloodsql --vm-type=vz --rosetta --memory=3 --disk=14 template:docker; fi
+if [ -d ~/.lima/bloodsql ]; then limactl start bloodsql; else limactl start --tty=false --name=bloodsql --vm-type=vz --rosetta --mount-none --memory=3 --disk=14 template:docker; fi
 export DOCKER_HOST="unix://$HOME/.lima/bloodsql/sock/docker.sock"
 if ! docker start s1 2>/dev/null; then
     docker create --name s1 --platform linux/amd64 -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD=Test-1234 \
