@@ -23,15 +23,22 @@ if docker info >/dev/null 2>&1; then
     export BLOODTABLE_TEST_MARIADB="mysql://root:test@$(docker port "$mariadb" 3306/tcp)/test?sslmode=disable"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
-    ssh=$(docker run -d --rm -p 127.0.0.1::22 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
-        apk add -q openssh-server
+    ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
+        apk add -q openssh-server openssh-server-pam google-authenticator
         adduser -D me && echo me:secret | chpasswd 2>/dev/null
         mkdir -p ~me/.ssh && cp /testdata/ssh_key.pub ~me/.ssh/authorized_keys
         ssh-keygen -q -t ed25519 -N "" -f /host_key
+        # At this port, it also wants a code. Emergency codes do not change with the time.
+        { printf "JBSWY3DPEHPK3PXP\n\" TOTP_AUTH\n"; yes 12345678 | head -n 200; } > ~me/.google_authenticator
+        chown me ~me/.google_authenticator && chmod 600 ~me/.google_authenticator
+        printf "account required pam_permit.so\nsession required pam_permit.so\nauth required pam_google_authenticator.so\n" > /etc/pam.d/code
+        /usr/sbin/sshd.pam -h /host_key -p 23 -o AllowTcpForwarding=yes -o PerSourcePenalties=no -o UsePAM=yes -o PAMServiceName=code -o AuthenticationMethods=publickey,keyboard-interactive
         exec /usr/sbin/sshd -D -e -h /host_key -o AllowTcpForwarding=yes -o PerSourcePenalties=no')
     until docker logs "$ssh" 2>&1 | grep -q 'Server listening'; do sleep 0.3; done
     inside() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
     port=$(docker port "$ssh" 22/tcp)
+    code_port=$(docker port "$ssh" 23/tcp)
+    export BLOODTABLE_TEST_SSH_CODE="${code_port##*:}"
     export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")"
 
     # Docker cannot share a socket with a Mac, so `ssh` makes one.

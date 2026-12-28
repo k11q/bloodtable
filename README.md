@@ -175,7 +175,7 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
 - Closing the window drops unsaved changes and open transactions without asking.
-- SSH: no verification codes. Key files must be Ed25519 without a passphrase; add other keys to the agent.
+- SSH: key files must be Ed25519 without a passphrase; add other keys to the agent.
   Of `~/.ssh/config`, `Match` and `ProxyCommand` are not followed.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
 - MySQL and MariaDB: a query with its own large `limit` is still sent in full by the server.
@@ -203,7 +203,8 @@ change that, and so can these options at the end of an address, after a `?` and 
   **SSH server** can also be a name from `~/.ssh/config`, which then fills in what you leave empty.
   **Through** lists the servers on the way, such as `me@first.example:2222, second.example`. You log in
   to those with keys, and accept the key of each one. `none` goes there directly, whatever
-  `~/.ssh/config` says.
+  `~/.ssh/config` says. If a server also wants a one-time code, the app asks for it. A code works once, so
+  a lost connection asks for a new one, and **Stop** cannot stop a statement on such a connection.
 - **By socket** uses a socket file on this Mac, such as `/tmp/.s.PGSQL.5432`.
 
 Neither uses TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
