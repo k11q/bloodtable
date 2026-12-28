@@ -26,12 +26,9 @@ pub fn main() -> u8 {
         defer stops.release()
         let app = App.new()
         let args = std.os.args()
-        let file = bloodtable.saved.file_in(std.sys.Env.var("HOME") ?? "")
-        try { app.saved_list = bloodtable.saved.load(file)? } catch { e => app.warn(e.message) }
-        if !args.is_empty() {
-            // A saved path must work from any folder.
-            app.open(if target_for(args[0]) is .Sqlite(path) { .Sqlite(std.sys.Fs.resolve(path) ?? path) } else { target_for(args[0]) })
-        }
+        let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
+        try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.warn(e.message) }
+        if !args.is_empty() { open_address(mut app, args[0]) }
         scope {
             let worker = fork { bloodtable.session.work(requests, replies, stop) }
             let stop_worker = fork { bloodtable.session.work_stops(stops, stop) }
@@ -45,7 +42,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_window(mut app: App, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Fs, sqlite.Sys } {
+priv fn run_window(mut app: App, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, sqlite.Sys } {
     post(mut app, links)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -70,15 +67,62 @@ priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
     if app.busy { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
 }
 
-priv fn handle(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Fs, sqlite.Sys } {
-    if msg is .ChooseFile { choose_file(mut app) }
-    if msg is .OpenSaved(i) { open_saved(mut app, i) }
-    if msg is .ToggleSaved { toggle_saved(mut app, links.file) }
+priv fn handle(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, sqlite.Sys } {
     if msg is .Poll && links.replies.try_recv() is .Ok(reply) { app.receive(reply) }
     let was_stopping = app.stopping
     app.update(move msg, mut cmds)
     if app.stopping && !was_stopping { stop_worker(app, links) }
+    for wish in std.mem.take(mut app.wishes) { grant(mut app, wish, links.file) }
     post(mut app, links)
+}
+
+priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    try {
+        match wish {
+            .Open(c) => app.connect(c, saved_password(c)?)
+            .Test => if app.form.clone() is .Some(form) { app.try_target(target_of(with_full_path(form.draft.connection("")), typed_password(form.draft)?)) }
+            .Save { connect } => if app.form.clone() is .Some(form) {
+                let c = with_full_path(form.draft.connection(new_id()?))
+                app.connections = bloodtable.store.save(file, c, form.draft.password_change())?.connections
+                app.saved_form(c, connect)
+            }
+            .Remove(id) => app.connections = bloodtable.store.remove(file, id)?.connections
+            .ChooseFile => if choose_file()? is .Some(path) { app.chose_file(path) }
+        }
+    } catch {
+        // The form covers the status line.
+        e => if app.form is .Some(_) { app.show_trial(.Failed(e.message)) } else { app.warn(e.message) }
+    }
+}
+
+priv fn saved_password(c: connections.Connection) -> str needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
+    if c.engine == .Sqlite { "" } else { bloodtable.store.password(c.id)? ?? "" }
+}
+
+/// The password to test with: the typed one, or else the saved one if it still fits.
+priv fn typed_password(d: connections.Draft) -> str needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
+    if d.password == "" && d.keeps_password() && d.saved is .Some(c) { saved_password(c)? } else { d.password.clone() }
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { bloodtable.store.Error } {
+    try { std.Uuid.v4()?.text() } catch { _ => fail bloodtable.store.Error { message: "Could not make a random number." } }
+}
+
+/// `c` with a path that works from any folder.
+priv fn with_full_path(c: connections.Connection) -> connections.Connection needs { std.sys.Env, std.sys.Fs } {
+    let .File(path) = c.place.clone() else { return c.clone() }
+    if path.starts_with("~/") { path = "${std.sys.Env.var("HOME") ?? ""}${path[1..path.len()]}" }
+    connections.Connection { place: .File(std.sys.Fs.resolve(path) ?? path), ..c.clone() }
+}
+
+/// Opens an address or a file from the command line.
+priv fn open_address(mut app: App, text: str) needs { std.sys.Env, std.sys.Fs } {
+    let known = try { std.sys.Fs.exists(text)? } catch { std.sys.IoError { .. } => false }
+    if known { app.connect(with_full_path(connections.at_file(text)), ""); return }
+    try {
+        let found = connections.read_url(text)?
+        app.connect(with_full_path(found.connection), found.password)
+    } catch { e => app.warn(e.message) }
 }
 
 /// Hands the app's requests to the worker.
@@ -93,22 +137,8 @@ priv fn stop_worker(app: App, links: Links) needs { sqlite.Sys } {
     if app.target is .Some(target) { let _ = links.stops.send(target.clone()) }
 }
 
-priv fn choose_file(mut app: App) needs { ui.desktop.Host } {
+priv fn choose_file() -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
     try {
-        if ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a SQLite database") })? is .Some(paths) && !paths.is_empty() {
-            app.open(.Sqlite(paths[0].clone()))
-        }
-    } catch { e => app.warn("Could not show the file dialog: ${e}") }
-}
-
-priv fn open_saved(mut app: App, i: u64) needs { ui.desktop.CredentialHost } {
-    if app.busy || i >= app.saved_list.len() { return }
-    try { app.open(bloodtable.saved.target(app.saved_list[i])?) } catch { e => app.warn(e.message) }
-}
-
-priv fn toggle_saved(mut app: App, file: str) needs { ui.desktop.CredentialHost, std.sys.Fs } {
-    let .Some(target) = app.target.clone() else { return }
-    try {
-        app.saved_list = if app.is_saved() { bloodtable.saved.forget(file, bloodtable.saved.address(target))? } else { bloodtable.saved.save(file, target)? }
-    } catch { e => app.warn(e.message) }
+        if ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a SQLite database") })? is .Some(paths) && !paths.is_empty() { .Some(paths[0].clone()) } else { .None }
+    } catch { e => fail bloodtable.store.Error { message: "Could not show the file dialog: ${e}" } }
 }

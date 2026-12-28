@@ -2,8 +2,8 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL and MariaDB databases, lists their tables, shows their rows, and runs SQL
-from an editor. Connections are read-only until you press **Read-only** to allow changes. After
+It opens SQLite files, and PostgreSQL, MySQL and MariaDB databases, lists their tables, shows their
+rows, and runs SQL from an editor. Connections are read-only until you press **Read-only** to allow changes. After
 that you can also edit, add and delete rows in the grid. Nothing is written until you save, and a
 save applies all of your changes or none of them.
 
@@ -23,14 +23,19 @@ build/bloodtable postgres://user@localhost/shop
 build/bloodtable mysql://user@localhost/shop
 ```
 
-**Save connection** adds the open database to the sidebar. Passwords go in your Keychain, and the
-other details in `~/Library/Application Support/bloodtable/connections.json`.
+Without one, the app starts with your saved connections. **New connection** adds one: paste a whole
+address into **Host** to fill in the form, and press **Test** to try it before you save. Passwords go
+in your Keychain, or are asked for every time. The other details are in
+`~/Library/Application Support/bloodtable/connections.json`. If you change where a connection goes,
+its saved password is deleted, so that it cannot reach another server.
 
 An address given this way is visible to other programs on your Mac, so type one that has a password
 into the app instead.
 
 | Key | Action |
 |---|---|
+| Command-N | New connection |
+| Command-L | Show the saved connections |
 | Command-O | Open a SQLite file |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Command-Period | Stop the running statement |
@@ -50,12 +55,13 @@ into the app instead.
 
 ## Secure connections
 
-Servers that are not on this Mac must use TLS, with a certificate that your Mac trusts. Add these to
-the end of an address to change that, after a `?` and separated by `&`:
+Servers that are not on this Mac must use TLS, with a certificate that your Mac trusts. The form can
+change that, and so can these options at the end of an address, after a `?` and separated by `&`:
 
-- `sslrootcert=/path/to/ca.pem` trusts only the certificates in that file. Many hosted databases need
-  this.
-- `sslmode=disable` connects without TLS. Others on the network can then read everything.
+- **Certificate**, or `sslrootcert=/path/to/ca.pem`, trusts only the certificates in that file. Many
+  hosted databases need this.
+- **Encryption: Off**, or `sslmode=disable`, connects without TLS. Others on the network can then read
+  everything.
 
 ## Code
 
@@ -64,10 +70,13 @@ the end of an address to change that, after a `?` and separated by `&`:
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
-| `app/saved.blood` | Saved connections, and their passwords in the Keychain |
-| `app/draw.blood` | Painting |
+| `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
+| `app/store.blood` | The file with the connections, and their passwords in the Keychain |
+| `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
+| `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
+| `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/sqltext/` | Splits SQL into tokens and statements |
 

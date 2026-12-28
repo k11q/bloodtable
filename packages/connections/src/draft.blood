@@ -1,0 +1,133 @@
+/// A connection while it is typed in the form, and what may be saved of it.
+namespace connections
+
+@derive(Copy, Eq, Show) pub enum Field { Name, File, Host, Port, Database, User, Password, CaFile, Options }
+
+@derive(Eq, Show) pub struct Problem { pub field: Field, pub message: str }
+
+/// Every field as it is typed, so that nothing is lost while it is not valid yet.
+@derive(Eq, Show)
+pub struct Draft {
+    /// The saved connection that is edited, if it is not a new one.
+    pub saved: Option<Connection> = .None
+    pub engine: Engine
+    pub name: str = ""
+    pub file: str = ""
+    pub host: str = ""
+    pub port: str = ""
+    pub database: str = ""
+    pub user: str = ""
+    /// Empty also when the Keychain has a password: see `Draft.password_change`.
+    pub password: str = ""
+    pub ask_password: bool = false
+    pub tls: Tls = .Automatic
+    pub ca_file: str = ""
+    pub options: str = ""
+}
+
+/// What to do with the password in the Keychain.
+@derive(Eq, Show) pub enum PasswordChange { Keep, Set(str), Delete }
+
+/// The form for a connection that is saved already.
+pub fn Draft.edit(c: Connection) -> Draft { Draft { saved: .Some(c.clone()), ..fill(c) } }
+
+/// The form for a new connection, filled in from an address.
+pub fn Draft.from_found(found: Found) -> Draft { Draft { password: found.password.clone(), ..fill(found.connection) } }
+
+/// The form for a copy of `c`.
+pub fn Draft.duplicate(c: Connection) -> Draft { Draft { name: "${c.title()} copy", ..fill(c) } }
+
+priv fn fill(c: Connection) -> Draft {
+    let out = Draft {
+        engine: c.engine, name: c.name.clone(), database: c.database.clone(), user: c.user.clone()
+        ask_password: c.ask_password, tls: c.tls, ca_file: c.ca_file.clone(), options: c.options.clone()
+    }
+    match c.place {
+        .File(path) => out.file = path.clone()
+        .Host { host, port } => {
+            out.host = host.clone()
+            if !c.engine.is_default(port) { out.port = "${port}" }
+        }
+    }
+    out
+}
+
+pub fn Draft.get(d: Draft, field: Field) -> str {
+    match field {
+        .Name => d.name.clone(), .File => d.file.clone(), .Host => d.host.clone(), .Port => d.port.clone()
+        .Database => d.database.clone(), .User => d.user.clone(), .Password => d.password.clone()
+        .CaFile => d.ca_file.clone(), .Options => d.options.clone()
+    }
+}
+
+/// Changes one field. An address in the host field fills in the whole form, but keeps the name.
+pub fn Draft.set(mut d: Draft, field: Field, text: str) {
+    match field {
+        .Name => d.name = text.clone(), .File => d.file = text.clone(), .Port => d.port = text.clone()
+        .Database => d.database = text.clone(), .User => d.user = text.clone(), .Password => d.password = text.clone()
+        .CaFile => d.ca_file = text.clone(), .Options => d.options = text.clone()
+        .Host => {
+            d.host = text.clone()
+            if text.contains("://") && (try read_url(text)) is .Ok(found) && found.connection.engine != .Sqlite {
+                d = Draft { saved: d.saved.clone(), name: d.name.clone(), ..Draft.from_found(found) }
+            }
+        }
+    }
+}
+
+pub fn Draft.problems(d: Draft) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if d.engine == .Sqlite {
+        if std.text.trim(d.file) == "" { out.push(Problem { field: .File, message: "Choose a file." }) }
+        return out
+    }
+    if std.text.trim(d.host).contains(" ") || d.host.contains("/") { out.push(Problem { field: .Host, message: "Enter a name such as db.example.com, or an IP address." }) }
+    if d.typed_port() is .None { out.push(Problem { field: .Port, message: "Enter a port from 1 to 65535." }) }
+    if d.user == "" { out.push(Problem { field: .User, message: "Enter the user name." }) }
+    if (try option_check(d.options)) is .Err(problem) { out.push(problem) }
+    out
+}
+
+/// Options that have their own place in the form would otherwise be there twice.
+priv fn option_check(options: str) fails { Problem } {
+    for option in options.split("&") {
+        for own in ["user=", "password=", "sslmode=", "ssl-mode=", "sslrootcert="] {
+            if option.starts_with(own) { fail Problem { field: .Options, message: "Set ${own[0..own.len() - 1]} in its own field." } }
+        }
+        if option.contains("#") || option.contains(" ") { fail Problem { field: .Options, message: "Write options like a=1&b=2, with %20 for a space." } }
+    }
+}
+
+priv fn Draft.typed_port(d: Draft) -> Option<u16> {
+    let text = std.text.trim(d.port)
+    if text == "" { return d.engine.info().port }
+    let number: Option<u64> = try std.text.parse_u64(text)
+    if number is .Some(n) && n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+/// The connection to save, once there are no `problems`. `id` is for a new one.
+pub fn Draft.connection(d: Draft, id: str) -> Connection {
+    let server = d.engine != .Sqlite
+    let host = std.text.trim(d.host)
+    Connection {
+        id: if d.saved is .Some(c) { c.id.clone() } else { id.clone() }
+        name: std.text.trim(d.name)
+        engine: d.engine
+        place: if server { .Host { host: if host == "" { "localhost" } else { host }, port: d.typed_port() ?? 0 } } else { .File(std.text.trim(d.file)) }
+        database: if server { d.database.clone() } else { "" }
+        user: if server { d.user.clone() } else { "" }
+        ask_password: server && d.ask_password
+        tls: if server { d.tls } else { .Automatic }
+        ca_file: if server && d.tls != .Off { std.text.trim(d.ca_file) } else { "" }
+        options: if server { d.options.clone() } else { "" }
+    }
+}
+
+pub fn Draft.password_change(d: Draft) -> PasswordChange {
+    if d.ask_password || d.engine == .Sqlite { return .Delete }
+    if d.password != "" { return .Set(d.password.clone()) }
+    if d.keeps_password() { .Keep } else { .Delete }
+}
+
+/// Whether the password in the Keychain, if there is one, still belongs to what is typed.
+pub fn Draft.keeps_password(d: Draft) -> bool { d.saved is .Some(old) && same_login(old, d.connection("")) }

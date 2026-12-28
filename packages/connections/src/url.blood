@@ -1,0 +1,113 @@
+/// Reads and writes addresses such as `postgres://user:password@host:5432/database`.
+namespace connections
+
+/// A connection from an address. It has no `id` yet.
+@derive(Eq, Show) pub struct Found { pub connection: Connection, pub password: str = "" }
+
+/// Why an address cannot be used, in words for the user.
+@derive(Eq, Show) pub struct BadUrl { pub message: str }
+
+/// Reads an address, also with `jdbc:` before it, or the path of a SQLite file.
+pub fn read_url(text: str) -> Found fails { BadUrl } {
+    let url = std.text.trim(text)
+    if url.starts_with("jdbc:") { url = url["jdbc:".len()..url.len()].clone() }
+    let mark = url.find(":") ?? 0
+    let scheme = std.text.lower(url[0..mark])
+    let engine = Engine.Sqlite
+    let known = false
+    for e in engines() { if e.info().schemes.contains(scheme) { engine = e; known = true } }
+    if !known {
+        if is_path(url) { return Found { connection: at_file(url) } }
+        fail BadUrl { message: "Start the address with postgres://, mysql://, mariadb:// or sqlite://." }
+    }
+    if engine == .Sqlite { return Found { connection: at_file(decode(after_scheme(url, mark))?) } }
+    read_server(url, engine)?
+}
+
+priv fn is_path(text: str) -> bool { text.starts_with("/") || text.starts_with("~/") }
+
+/// A connection to a SQLite file.
+pub fn at_file(path: str) -> Connection { Connection { id: "", engine: .Sqlite, place: .File(path.clone()) } }
+
+/// `sqlite:///a.db`, `sqlite:/a.db` and `sqlite:a.db` are all in use.
+priv fn after_scheme(url: str, mark: u64) -> str {
+    let rest = url[mark + 1..url.len()]
+    if rest.starts_with("//") { rest[2..rest.len()].clone() } else { rest.clone() }
+}
+
+priv fn read_server(url: str, engine: Engine) -> Found fails { BadUrl } {
+    let parsed = try { std.url.parse_view(url)? } catch { std.Malformed { .. } => fail BadUrl { message: "This address is not valid. It should look like postgres://user:password@host/database, with %40 for an @ in the password." } }
+    let host = parsed.host.clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.contains(",") { fail BadUrl { message: "Addresses with several hosts are not supported. Use one of them." } }
+    let colon = parsed.userinfo.find(":") ?? parsed.userinfo.len()
+    let out = Found {
+        connection: Connection {
+            id: ""
+            engine
+            place: .Host { host: decode(host)?, port: parsed.port ?? engine.info().port ?? 0 }
+            database: decode(if parsed.path.len() > 1 { parsed.path[1..parsed.path.len()].clone() } else { "" })?
+            user: decode(parsed.userinfo[0..colon].clone())?
+        }
+        password: if colon < parsed.userinfo.len() { decode(parsed.userinfo[colon + 1..parsed.userinfo.len()].clone())? } else { "" }
+    }
+    if parsed.query is .Some(query) {
+        let all = "${query}"
+        for option in all.split("&") { if option != "" { read_option(mut out, option)? } }
+    }
+    out
+}
+
+priv fn read_option(mut out: Found, option: str) fails { BadUrl } {
+    let equals = option.find("=") ?? option.len()
+    let value = decode(if equals < option.len() { option[equals + 1..option.len()].clone() } else { "" })?
+    match option[0..equals] {
+        // JDBC writes the login this way.
+        "user" => out.connection.user = value
+        "password" => out.password = value
+        "sslrootcert" => out.connection.ca_file = value
+        "sslmode" | "ssl-mode" => out.connection.tls = match std.text.lower(value).replace("_", "-") {
+            "disable" | "disabled" => .Off
+            "allow" | "prefer" | "preferred" => .Automatic
+            _ => .Required
+        }
+        _ => {
+            if out.connection.options != "" { out.connection.options.push("&") }
+            out.connection.options.push(option)
+        }
+    }
+}
+
+priv fn decode(text: str) -> str fails { BadUrl } {
+    let out = ""
+    try { std.url.decode_component(text, mut out)? } catch { std.Malformed { .. } => fail BadUrl { message: "The address has a wrong % code. Write a % sign as %25." } }
+    out
+}
+
+/// The address of `c`, with `password` unless it is empty. `read_url` reads it back.
+pub fn write_url(c: Connection, password: str) -> str {
+    let .Host { host, port } = c.place.clone() else { return if c.place is .File(path) { path.clone() } else { "" } }
+    let out = "${c.engine.info().schemes[0]}://"
+    std.url.encode_component(mut out, c.user)
+    if password != "" {
+        out.push(":")
+        std.url.encode_component(mut out, password)
+    }
+    if c.user != "" || password != "" { out.push("@") }
+    if host.contains(":") { out.push("[${host}]") } else { std.url.encode_component(mut out, host) }
+    if !c.engine.is_default(port) { out.push(":${port}") }
+    if c.database != "" {
+        out.push("/")
+        std.url.encode_component(mut out, c.database)
+    }
+    let options: Vec<str> = []
+    if c.tls != .Automatic { options.push(if c.tls == .Off { "sslmode=disable" } else { "sslmode=require" }) }
+    if c.ca_file != "" {
+        let file = "sslrootcert="
+        std.url.encode_component(mut file, c.ca_file)
+        options.push(file)
+    }
+    if c.options != "" { options.push(c.options.clone()) }
+    for i in 0..options.len() { out.push("${if i == 0 { "?" } else { "&" }}${options[i]}") }
+    out
+}

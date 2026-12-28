@@ -1,5 +1,5 @@
 /// What the window shows, and how it reacts. Nothing here touches files, networks or the clipboard:
-/// `outbox`, `copied`, `pasting` and `stopping` ask `main` to do that.
+/// `outbox`, `wishes`, `copied`, `pasting` and `stopping` ask `main` to do that.
 namespace bloodtable
 
 const ROW_H: f64 = 24.0
@@ -11,13 +11,37 @@ const COL_W: f64 = 160.0
 /// The cell being changed, and its text.
 pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor }
 
-@derive(Copy, Eq, Show) pub enum Focus { Cell, Grid }
+@derive(Copy, Eq, Show) pub enum Focus { Cell, Grid, Search, Form, Password }
+
+/// Something that needs files, the Keychain or a dialog.
+@derive(Eq, Show)
+pub enum Wish {
+    /// Reads the password, and connects.
+    Open(connections.Connection)
+    /// Tests what is in the form.
+    Test
+    /// Saves what is in the form.
+    Save { connect: bool }
+    Remove(str)
+    /// Shows the file dialog, for the form or else to open the file.
+    ChooseFile
+}
 
 pub struct App {
+    /// The open connection, or the one that is being opened. Not saved if its `id` is empty.
+    pub connection: Option<connections.Connection> = .None
+    /// The same, with its password.
     pub target: Option<bloodtable.session.Target> = .None
     pub writable: bool = false
-    /// Addresses of the saved connections.
-    pub saved_list: Vec<str> = []
+    /// The saved connections.
+    pub connections: Vec<connections.Connection> = []
+    pub home: Home = Home {}
+    pub form: Option<Form> = .None
+    pub question: Option<Question> = .None
+    /// The waiting request opens `connection`.
+    pub opening: bool = false
+    /// The waiting request is the test of the form.
+    pub testing: bool = false
     pub tables: Vec<bloodtable.session.Table> = []
     /// `None` while the grid shows the result of a query.
     pub page: Option<Page> = .None
@@ -28,9 +52,7 @@ pub struct App {
     pub cell: Option<CellEditor> = .None
     /// What should get the keyboard next.
     pub focus: Option<Focus> = .None
-    /// The server's address being typed, while its field is open.
-    pub url: Option<str> = .None
-    pub status: str = "Open a SQLite file or connect to a server."
+    pub status: str = ""
     pub failed: bool = false
     /// A request is waiting for its reply. Until then, no other is sent.
     pub busy: bool = false
@@ -41,6 +63,7 @@ pub struct App {
     /// The user wants the waiting request stopped.
     pub stopping: bool = false
     pub outbox: Vec<bloodtable.session.Request> = []
+    pub wishes: Vec<Wish> = []
     /// Text to put on the clipboard.
     pub copied: Option<str> = .None
     /// The editor wants the clipboard's text.
@@ -50,17 +73,13 @@ pub struct App {
 pub enum Msg {
     Grid { action: datagrid.Action, view: datagrid.Size }
     Edit(codeedit.Event)
-    /// Shows the file dialog. Handled in `main`.
     ChooseFile
     /// Looks for a reply. Handled in `main`.
     Poll
-    /// Opens the saved connection at this place in the list. Handled in `main`.
-    OpenSaved(u64)
-    /// Saves the open connection, or forgets it if it is saved. Handled in `main`.
-    ToggleSaved
-    ShowConnect
-    Url(str)
-    Connect
+    Home(HomeMsg)
+    Form(FormMsg)
+    /// Shows the form for the open connection, which is not saved yet.
+    SaveConnection
     ToggleWritable
     PickTable(u64)
     NextPage
@@ -100,12 +119,10 @@ pub fn App.on(mut app: App, move msg: Msg) {
             if action is .Open(cell) { app.open_cell(cell) }
         }
         .Edit(event) => app.edit(event)
-        .ShowConnect => app.url = if app.url is .Some(_) { .None } else { .Some("postgres://") }
-        .Url(text) => app.url = .Some(text)
-        .Connect => if app.url is .Some(url) {
-            let target = target_for(url)
-            if target is .Sqlite(_) { app.warn("The address must start with postgres:// or mysql://.") } else { app.open(target) }
-        }
+        .Home(m) => app.on_home(move m)
+        .Form(m) => app.on_form(move m)
+        .SaveConnection => if app.connection.clone() is .Some(c) { app.show_form(connections.Draft.from_found(connections.Found { connection: c })) }
+        .ChooseFile => if app.is_free() { app.wishes.push(.ChooseFile) }
         .ToggleWritable => app.toggle_writable()
         .PickTable(table) => app.browse(Page { table, offset: 0 })
         .NextPage => if app.page is .Some(p) && app.rows.more { app.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }) }
@@ -123,14 +140,15 @@ pub fn App.on(mut app: App, move msg: Msg) {
         }
         .Save => app.save()
         .Discard => app.discard()
-        .ChooseFile | .Poll | .OpenSaved(_) | .ToggleSaved => {}
+        .Poll => {}
     }
 }
 
-/// Connects to `target`. New connections always start read-only.
-pub fn App.open(mut app: App, target: bloodtable.session.Target) {
+/// Connects to `c`. New connections always start read-only.
+pub fn App.connect(mut app: App, c: connections.Connection, password: str) {
     if !app.is_free() { return }
-    app.target = .Some(target.clone())
+    app.connection = .Some(c.clone())
+    app.target = .Some(target_of(c, password))
     app.writable = false
     app.reopen()
 }
@@ -146,7 +164,8 @@ priv fn App.reopen(mut app: App) {
     app.tables = []
     app.show(bloodtable.session.Rows {})
     app.page = .None
-    app.send(.Open { target, writable: app.writable }, "Connecting…")
+    app.opening = true
+    app.send(.Open { target, writable: app.writable }, "Connecting to ${app.title()}…")
 }
 
 priv fn App.browse(mut app: App, page: Page) {
@@ -171,19 +190,17 @@ priv fn App.run(mut app: App) {
 }
 
 pub fn App.dialect(app: App) -> sqltext.Dialect {
-    match app.target { .Some(.Postgres(_)) => .Postgres, .Some(.Mysql(_)) => .Mysql, _ => .Sqlite }
+    let .Some(c) = app.connection else { return .Sqlite }
+    match c.engine { .Sqlite => .Sqlite, .Postgres => .Postgres, .Mysql | .Mariadb => .Mysql }
 }
 
 /// Whether a new request can be sent. It says why not when there are unsaved changes.
-priv fn App.is_free(mut app: App) -> bool {
+fn App.is_free(mut app: App) -> bool {
     if app.busy { return false }
     if app.cell is .None && app.edits.is_empty() { return true }
     app.warn("Save or discard your changes first.")
     false
 }
-
-/// Whether the open connection is a saved one.
-pub fn App.is_saved(app: App) -> bool { app.target is .Some(target) && app.saved_list.contains(bloodtable.saved.address(target)) }
 
 /// Shows a problem.
 pub fn App.warn(mut app: App, message: str) {
@@ -315,6 +332,17 @@ priv fn App.send(mut app: App, move request: bloodtable.session.Request, status:
 pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
     app.busy = false
     app.stopping = false
+    let opening = app.opening
+    app.opening = false
+    if app.testing {
+        app.testing = false
+        app.show_trial(match reply {
+            .Tested { server, ms } => .Passed("Connected to ${server} in ${ms} ms")
+            .Failed(message) => .Failed(message.clone())
+            _ => .None
+        })
+        return
+    }
     if app.reloading {
         app.reloading = false
         if reply is .Tables(tables) { app.tables = tables.clone() }
@@ -322,7 +350,7 @@ pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
     }
     match move reply {
         .Tables(tables) => {
-            app.url = .None
+            app.home.shown = false
             app.tables = tables
             app.status = count(app.tables.len(), "table")
         }
@@ -351,11 +379,16 @@ pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
         }
         .Failed(message) => {
             app.saved = false
+            if opening {
+                app.target = .None
+                app.home.shown = true
+            }
             // The rows are not from the page that failed to load, so they must not be edited as if
             // they were. With unsaved changes, it was the save that failed.
             if app.edits.is_empty() { app.page = .None }
             app.warn(message)
         }
+        .Tested { .. } => {}
     }
 }
 
@@ -366,27 +399,19 @@ priv fn App.show(mut app: App, rows: bloodtable.session.Rows) {
 
 priv fn count(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
 
-/// A server's address, or else a file path.
-pub fn target_for(text: str) -> bloodtable.session.Target {
-    if text.starts_with("mysql://") || text.starts_with("mariadb://") { return .Mysql(text.clone()) }
-    if text.starts_with("postgres://") || text.starts_with("postgresql://") { .Postgres(text.clone()) } else { .Sqlite(text.clone()) }
-}
-
 /// How a table is named in the sidebar.
 pub fn table_label(table: bloodtable.session.Table) -> str {
     if table.schema == "" || table.schema == "public" { table.name.clone() } else { "${table.schema}.${table.name}" }
 }
 
-/// The connection's name, without any password.
-pub fn target_label(target: Option<bloodtable.session.Target>) -> str {
-    match target {
-        .None => "bloodtable"
-        .Some(.Sqlite(path)) => after_last(path, "/") ?? path.clone()
-        .Some(.Postgres(url)) | .Some(.Mysql(url)) => after_last(url[0..url.find("?") ?? url.len()], "@") ?? "Server"
-    }
-}
+/// The name of the open connection.
+pub fn App.title(app: App) -> str { if app.connection is .Some(c) { c.title() } else { "bloodtable" } }
 
-/// What follows the last `mark` in `text`, if there is one.
-priv fn after_last(text: str, mark: str) -> Option<str> {
-    try { .Some(text[text.rfind(mark)? + mark.len()..text.len()].clone()) } catch { std.NotFound { .. } => .None }
+/// What the worker needs to open `c`.
+pub fn target_of(c: connections.Connection, password: str) -> bloodtable.session.Target {
+    match c.engine {
+        .Sqlite => .Sqlite(connections.write_url(c, ""))
+        .Postgres => .Postgres(connections.write_url(c, password))
+        .Mysql | .Mariadb => .Mysql(connections.write_url(c, password))
+    }
 }
