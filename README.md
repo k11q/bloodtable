@@ -43,8 +43,16 @@ into the app instead.
 - Only tables with a primary key can be edited in the grid. A save is refused if someone else has
   changed the same cells since they were loaded.
 - Closing the window drops unsaved changes without asking.
-- PostgreSQL: IPv4 only, no MD5 passwords, and only TLS 1.3 with a certificate your Mac trusts.
-  Add `?sslmode=disable` for a server without TLS that asks for a plain password.
+- PostgreSQL: IPv4 only, no MD5 passwords, and only TLS 1.3.
+
+## Secure connections
+
+Servers that are not on this Mac must use TLS, with a certificate that your Mac trusts. Add these to
+the end of an address to change that, after a `?` and separated by `&`:
+
+- `sslrootcert=/path/to/ca.pem` trusts only the certificates in that file. Many hosted databases need
+  this.
+- `sslmode=disable` connects without TLS. Others on the network can then read everything.
 
 ## Code
 
@@ -52,6 +60,7 @@ into the app instead.
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/saved.blood` | Saved connections, and their passwords in the Keychain |
 | `app/draw.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
