@@ -46,7 +46,7 @@ test "opening a saved connection asks main for its password, and then connects" 
     assert app.wishes == [.Open { connection: shop(), typed: .None }] && app.calls.is_empty()
     app.connect(shop(), connections.Secrets { password: "p@ss" })
     assert started(app) == .Some(.Open { target: .Postgres(bloodtable.session.Address { url: "postgres://me:p%40ss@db.example/main" }), writable: true })
-    assert app.home.shown && app.status.contains("Shop")
+    assert app.home.shown && app.attempt is .Some(w) && w.connection == shop()
     answer(mut app, .Tables([]))
     assert !app.home.shown && app.works[0].connection.title() == "Shop"
 }
@@ -69,9 +69,39 @@ test "a failed connection leads back to the list" {
     let app = with_connections()
     app.connect(shop(), connections.Secrets {})
     answer(mut app, .Failed("wrong password"))
-    assert app.home.shown && app.failed && app.status == "wrong password" && app.home.broken == .Some("shop") && app.works.is_empty()
+    assert app.home.shown && app.works.is_empty() && app.home.failure is .Some(f) && f.message == "wrong password" && f.connection.id == "shop"
     app.on(.Home(.Close))
     assert app.home.shown
+}
+
+test "after a failure, the same can be tried again or edited" {
+    let app = with_connections()
+    app.connect(shop(), connections.Secrets { password: "old" })
+    answer(mut app, .Failed("wrong password"))
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    // The password can be another one by now, so it is read again.
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("failure").child("buttons").child("retry"))
+    assert app.home.failure is .None && app.wishes == [.Open { connection: shop(), typed: .None }]
+    app.connect(shop(), connections.Secrets {})
+    answer(mut app, .Failed("no"))
+    app.on(.Home(.EditFailed))
+    assert app.home.failure is .None && form(app).draft == connections.Draft.edit(shop())
+
+    // Another database on the same server, and an address that is not saved.
+    let other = with_connections()
+    let archive = connections.Connection { database: "archive", ..shop() }
+    other.connect(archive, connections.Secrets {})
+    answer(mut other, .Failed("no"))
+    other.on(.Home(.Retry))
+    assert other.wishes == [.Open { connection: archive, typed: .None }]
+    let new = connections.Connection { id: "", ..shop() }
+    other.connect(new, connections.Secrets { password: "p" })
+    answer(mut other, .Failed("no"))
+    other.on(.Home(.Retry))
+    assert other.attempt is .Some(w) && w.connection == new && w.secrets.password == "p"
+    answer(mut other, .Failed("no"))
+    other.on(.Home(.EditFailed))
+    assert form(other).draft.password == "p" && form(other).draft.saved is .None
 }
 
 test "the list covers an open database, and can be left again" {
@@ -84,7 +114,7 @@ test "the list covers an open database, and can be left again" {
 
 test "removing a connection needs a confirmation" {
     let app = with_connections()
-    app.on(.Home(.ToggleMenu("shop")))
+    app.on(.Home(.ShowMenu(.Some("shop"))))
     app.on(.Home(.AskRemove("shop")))
     assert app.wishes.is_empty() && app.home.menu == .None
     app.on(.Home(.CancelRemove))
@@ -107,7 +137,7 @@ priv fn form(app: bloodtable.App) -> bloodtable.Form { app.form.clone() ?? blood
 
 test "a form is saved only when nothing is wrong with it" {
     let app = bloodtable.App.new()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     assert form(app).problem(.User) == .None
     app.on(.Form(.Connect))
     assert app.wishes.is_empty() && form(app).problem(.User) is .Some(_)
@@ -122,14 +152,14 @@ test "a form is saved only when nothing is wrong with it" {
 
 test "pasting an address also fills in the password" {
     let app = bloodtable.App.new()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     set(mut app, .Host, "mysql://root:s3cret@db.example/shop")
     assert form(app).draft.engine == .Mysql && form(app).password.value == "s3cret"
 }
 
 test "a test shows how it went, and anything typed clears that" {
     let app = bloodtable.App.new()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     set(mut app, .User, "me")
     app.on(.Form(.Test))
     assert app.wishes == [.Test]
@@ -147,7 +177,7 @@ test "a test shows how it went, and anything typed clears that" {
 
 test "a test that ends after the form was closed changes nothing" {
     let app = bloodtable.app_tests.opened()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     app.try_target(.Postgres(bloodtable.session.Address { url: "x" }))
     app.on(.Form(.Cancel))
     assert app.calls.len() == 2 && app.calls[1] is .Cut(_)
@@ -173,15 +203,35 @@ test "an opened file can be saved, and keeps its name" {
 
 priv fn in_form(key: str) -> ui.Id { bloodtable.dialog_id("form").child(key) }
 
+test "the kind of database is found by typing, and chosen with the arrow keys" {
+    let app = bloodtable.App.new()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.root().child("side").child("home").child("new"))
+    assert app.form is .None
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "sql" })
+    assert bloodtable.found_engines("sql") == [.Postgres, .Mysql, .Sqlite, .Mssql]
+    for key in [ui.KeyIn.Up, .Down, .Down, .Down, .Down, .Up] { bloodtable.draw_tests.send(mut scene, mut app, .Key { key }) }
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.picking is .None && form(app).draft.engine == .Sqlite
+    app.form = .None
+    app.on(.Home(.New))
+    app.on(.Home(.Pick(.Type("oracle"))))
+    app.on(.Home(.Pick(.Take)))
+    assert app.picking is .Some(_) && app.form is .None
+    app.on(.Home(.Pick(.Cancel)))
+    assert app.picking is .None
+}
+
 test "a connection is added with the keyboard" {
     let app = bloodtable.App.new()
     let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
     bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
     bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "Shop" })
     assert form(app).draft.name == "Shop"
-    bloodtable.draw_tests.click(mut scene, mut app, in_form("user").child("input"))
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.field_id("login", "user"))
     bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "me" })
-    bloodtable.draw_tests.click(mut scene, mut app, in_form("password").child("input"))
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.field_id("login", "password"))
     bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "hunter2" })
     assert form(app).draft.password == "hunter2"
     assert !std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("hunter2")
@@ -191,29 +241,184 @@ test "a connection is added with the keyboard" {
     assert app.form is .None
 }
 
-test "every part of the form fits in a small window" {
-    let app = bloodtable.App.new()
-    app.on(.Home(.New))
-    app.on(.Form(.Connect))
-    let scene = bloodtable.draw_tests.open(app, 800.0, 640.0)
-    let (.Some(panel), .Some(last)) = (scene.rect_of(bloodtable.dialog_id("form")), scene.rect_of(in_form("buttons"))) else { assert false; return }
-    assert panel.y >= 0.0 && last.y + last.h <= 640.0
+/// Whether the buttons are in the window, and nothing sticks out at the sides.
+priv fn fits(app: bloodtable.App, w: f32, h: f32) -> bool {
+    let scene = bloodtable.draw_tests.open(app, w, h)
+    let .Some(panel) = scene.rect_of(bloodtable.dialog_id("form")) else { return false }
     for key in ["test", "cancel", "save", "connect"] {
-        let .Some(b) = scene.rect_of(in_form("buttons").child(key)) else { assert false; return }
-        assert b.x >= panel.x && b.x + b.w <= panel.x + panel.w
+        let .Some(b) = scene.rect_of(in_form("buttons").child(key)) else { return false }
+        if b.x < panel.x || b.x + b.w > panel.x + panel.w || b.y + b.h > panel.y + panel.h { return false }
+    }
+    panel.y >= 0.0 && panel.y + panel.h <= h
+}
+
+test "the buttons of the form stay on screen, whatever is above them" {
+    for engine in [connections.Engine.Postgres, .Sqlite, .Redis] {
+        for via in [connections.Via.Direct, .Socket, .Ssh, .Command] {
+            let app = bloodtable.App.new()
+            app.show_form(connections.Draft { engine, via })
+            // Shows every problem too.
+            app.on(.Form(.Connect))
+            app.show_trial(.Failed("A long message. ".repeat(30)))
+            for pane in form(app).panes() {
+                app.on(.Form(.Pane(pane)))
+                assert fits(app, 1000.0, 700.0) && fits(app, 700.0, 400.0)
+            }
+        }
     }
 }
 
-test "a click opens a connection, and its menu can copy or delete it" {
+test "the form shows all fields without scrolling in the usual window" {
+    let app = with_connections()
+    app.show_form(connections.Draft { engine: .Postgres })
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    let (.Some(pane), .Some(last)) = (scene.rect_of(in_form("pane")), scene.rect_of(bloodtable.field_id("login", "password"))) else { assert false; return }
+    assert last.y + last.h <= pane.y + pane.h
+}
+
+test "Tab goes through the fields in the order they are in" {
+    let app = bloodtable.App.new()
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.field_id("place", "host"))
+    for text in ["h", "1", "d", "u"] {
+        bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: text.clone() })
+        bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Tab })
+    }
+    let d = form(app).draft
+    assert d.host == "h" && d.port == "1" && d.database == "d" && d.user == "u"
+}
+
+test "the first start offers a new connection, an import and a sample" {
+    let app = bloodtable.App.new()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let buttons = bloodtable.panel().child("home").child("first").child("buttons")
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("sample"))
+    assert app.wishes == [.OpenSample]
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("import"))
+    assert app.importing is .Some(.Choosing) && app.pop.spot is .Some(_)
+    app.importing = .None
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("new"))
+    assert app.picking is .Some(_)
+}
+
+priv fn entry(id: str) -> ui.Id { bloodtable.panel().child("home").child("list").child(id) }
+
+test "a click selects, and a double click opens" {
     let app = with_connections()
     let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
-    let row = bloodtable.panel().child("home").child("list").child("local")
-    bloodtable.draw_tests.click(mut scene, mut app, row.child("row").child("open"))
+    bloodtable.draw_tests.click(mut scene, mut app, entry("local"))
+    assert app.wishes.is_empty() && app.selected() == .Some("local")
+    bloodtable.draw_tests.click(mut scene, mut app, entry("local"))
     assert app.wishes.len() == 1 && app.wishes[0] is .Open { connection: c, .. } && c.id == "local"
-    bloodtable.draw_tests.click(mut scene, mut app, row.child("row").child("more"))
-    bloodtable.draw_tests.click(mut scene, mut app, row.child("menu").child("remove"))
+}
+
+test "letters go to the search, arrow keys move, and Return opens" {
+    let app = with_connections()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, entry("local"))
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Down })
+    assert app.selected() == .Some("shop")
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Down })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Up })
+    assert app.selected() == .Some("local")
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "example" })
+    assert app.home.search == "example" && app.selected() == .Some("ask")
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Down })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.wishes == [.Open { connection: shop(), typed: .None }]
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Escape })
+    assert app.home.search == "" && app.selected() is .None
+}
+
+test "the menu of a connection has all that can be done with it" {
+    let app = with_connections()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, entry("local").child("more"))
+    assert app.home.menu == .Some("local") && app.pop.spot is .Some(_)
+    // The arrow keys belong to the menu now.
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Down })
+    assert app.pop.at == .Some(0) && app.home.at is .None
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.draw_tests.menu_id("entry").child("5").child("pick"))
     bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("removing").child("buttons").child("delete"))
-    assert app.wishes.len() == 2 && app.wishes[1] == .Remove("local")
+    assert app.wishes == [.Remove("local")]
+}
+
+/// Thirty connections, `c10` to `c39`.
+priv fn many() -> bloodtable.App {
+    let app = bloodtable.App.new()
+    app.connections = [connections.Connection { id: "c${i}", name: "c${i}", ..shop() } for i in 10..40]
+    app
+}
+
+test "the arrow keys keep the selected connection on screen" {
+    let app = many()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 400.0)
+    assert scene.rect_of(entry("c10")) is .Some(_) && scene.rect_of(entry("c30")) is .None
+    bloodtable.draw_tests.click(mut scene, mut app, entry("c10"))
+    for i in 11..31 {
+        bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Down })
+        let (.Some(row), .Some(list)) = (scene.rect_of(entry("c${i}")), scene.rect_of(bloodtable.panel().child("home").child("list"))) else { assert false; return }
+        assert row.y >= list.y - 0.5 && row.y + row.h <= list.y + list.h + 0.5
+    }
+    for _ in 0..40 { bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Up }) }
+    assert app.home.scroll == 0.0 && app.selected() == .Some("c10")
+}
+
+test "the list scrolls, but not past its ends" {
+    let app = many()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 400.0)
+    bloodtable.draw_tests.send(mut scene, mut app, .Wheel { x: 600.0, y: 200.0, dy: 500.0 })
+    assert app.home.scroll == 500.0 && scene.rect_of(entry("c10")) is .None
+    bloodtable.draw_tests.send(mut scene, mut app, .Wheel { x: 600.0, y: 200.0, dy: 90000.0 })
+    assert scene.rect_of(entry("c39")) is .Some(_)
+    bloodtable.draw_tests.send(mut scene, mut app, .Wheel { x: 600.0, y: 200.0, dy: -90000.0 })
+    assert app.home.scroll == 0.0
+}
+
+/// The parts of the list and what is in them.
+priv fn listing(app: bloodtable.App) -> str {
+    let out = ""
+    for s in app.sections() { out.push("${s.name}:"); for c in s.connections { out.push(" ${c.id}") }; out.push("\n") }
+    out
+}
+
+test "the last opened connections come before the groups" {
+    let app = many()
+    for i in 0..5 { app.connections[i].used_at = 100 + i; app.connections[i].group = "A" }
+    app.connections[4].favourite = true
+    app.connections = [c.clone() for c in app.connections[0..7]]
+    assert listing(app) == "Favourites: c14\nRecent: c13 c12 c11\nA: c10\nConnections: c15 c16\n"
+    app.on(.Home(.Sort { by_use: true }))
+    assert listing(app) == "Favourites: c14\nA: c13 c12 c11 c10\nConnections: c15 c16\n"
+}
+
+test "a group or a tag can be chosen at the left" {
+    let app = with_connections()
+    app.connections[0].group = "Client A/Internal"
+    app.connections[1].group = "Client A"
+    app.connections[1].tags = ["eu"]
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let side = bloodtable.root().child("side").child("home")
+    bloodtable.draw_tests.click(mut scene, mut app, side.child("group Client A"))
+    assert listing(app) == "Client A: local shop\n"
+    bloodtable.draw_tests.click(mut scene, mut app, side.child("tag eu"))
+    assert listing(app) == "eu: local\n"
+    app.connections[1].tags = []
+    assert app.sections().len() == 3
+}
+
+test "opening a connection is remembered, but not for one that is not saved" {
+    let app = with_connections()
+    app.connect(shop(), connections.Secrets {})
+    answer(mut app, .Tables([]))
+    assert app.wishes == [.Used("shop")]
+    app.wishes = []
+    app.connect(connections.at_file("/x.db"), connections.Secrets {})
+    answer(mut app, .Tables([]))
+    assert app.wishes.is_empty()
 }
 
 test "a form can be used while something else connects" {
@@ -271,7 +476,7 @@ test "favourites are saved, and groups open and close" {
 
 test "a wrong field is shown even when it is in another part of the form" {
     let app = bloodtable.App.new()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     set(mut app, .User, "me")
     set(mut app, .Options, "sslmode=x")
     app.on(.Form(.Pane(.Safety)))
@@ -283,7 +488,7 @@ test "a wrong field is shown even when it is in another part of the form" {
 
 test "how a connection looks and what it allows is saved with it" {
     let app = bloodtable.App.new()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     app.on(.Form(.Safety(.ReadOnly)))
     app.on(.Form(.Environment(.Production)))
     app.on(.Form(.Color(.Red)))
@@ -348,26 +553,12 @@ test "a new SSH server can be accepted during a test of the form" {
 
 test "the SSH password is typed into its own field" {
     let app = bloodtable.App.new()
-    app.on(.Home(.New))
+    app.show_form(connections.Draft { engine: .Postgres })
     app.on(.Form(.Via(.Ssh)))
     app.on(.Form(.SshByPassword(true)))
     app.on(.Form(.SshPassword(ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "pw" })))
     let d = form(app).draft
     assert d.ssh_password == "pw" && d.password == "" && d.via == .Ssh && d.ssh_by_password
-}
-
-test "every way to connect fits in a small window" {
-    for via in [connections.Via.Direct, .Socket, .Ssh] {
-        let app = bloodtable.App.new()
-        app.on(.Home(.New))
-        app.on(.Form(.Via(via)))
-        // Shows every problem too.
-        app.on(.Form(.Connect))
-        app.on(.Form(.Pane(.Route)))
-        let scene = bloodtable.draw_tests.open(app, 800.0, 640.0)
-        let (.Some(panel), .Some(last)) = (scene.rect_of(bloodtable.dialog_id("form")), scene.rect_of(in_form("buttons"))) else { assert false; return }
-        assert panel.y >= 0.0 && last.y + last.h <= 640.0
-    }
 }
 
 test "a command is shown as it would run, before it runs" {

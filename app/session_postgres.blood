@@ -9,12 +9,17 @@ fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opt
         let conn = postgres_connect(url, door, name)?
         defer conn.close()
         match errand {
-            .Serve { talk, writable, manual } => {
-                let access = if writable { "off" } else { "on" }
-                let _ = conn.simple_query("set default_transaction_read_only = ${access}")?
+            .Serve { talk, writable, manual, start } => {
+                postgres_settings(mut conn, start, writable)?
+                if (try postgres_start(mut conn, start.sql, writable)) is .Err(e) { return start_failure(postgres_failure(e, true)) }
                 reply(talk, .Tables(postgres_tables(mut conn)?))
                 reply(talk, .Catalog(postgres_catalog(mut conn)))
-                serve(talk) { request => (postgres_answer(mut conn, talk, manual, request), postgres_transaction(conn)) }
+                serve(talk) { request =>
+                    let r = postgres_answer(mut conn, talk, manual, request)
+                    // It has reset all settings. If this does not work, the connection is lost, which the next request reports.
+                    if request is .Import(i) && i.into is .None && conn.tx_status() == .Idle { let _ = (try { postgres_settings(mut conn, start, writable)?; postgres_start(mut conn, [sql.clone() for sql in start.sql if is_setting(sql)], writable)? }) is .Ok(_) }
+                    (r, postgres_transaction(conn))
+                }
             }
             .Version if is_cockroach(conn) => {
                 // Such as "CockroachDB CCL v24.3.2 (…)".
@@ -35,6 +40,22 @@ fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opt
         }
     } catch { e => .Some(postgres_failure(e, false)) }
 }
+
+priv fn postgres_settings(mut conn: pg.Conn, start: Start, writable: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = conn.simple_query("set default_transaction_read_only = ${if writable { "off" } else { "on" }}")?
+    if start.limit > 0 { let _ = conn.simple_query("set statement_timeout = ${start.limit * 1000}")? }
+}
+
+/// A statement can switch the protection of a read-only connection off, so it comes back after each one.
+priv fn postgres_start(mut conn: pg.Conn, statements: [str], writable: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    for sql in statements {
+        let _ = postgres_run(mut conn, sql, 1)?
+        if !writable { let _ = conn.simple_query("set default_transaction_read_only = on")? }
+    }
+}
+
+/// Whether `sql` is only a setting, which can run again without harm.
+priv fn is_setting(sql: str) -> bool { let words = sqltext.tokens(sql, .Postgres); !words.is_empty() && one_of(sql[words[0].start..words[0].end], ["set"]) }
 
 priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str) -> pg.Conn
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
@@ -124,7 +145,7 @@ priv fn postgres_failure(e: pg.Error, connected: bool) -> Reply {
 
 priv fn postgres_error(e: pg.Error) -> str {
     match e {
-        .Server(s) if s.code == "57014" => STOPPED
+        .Server(s) if s.code == "57014" => if s.message.contains("timeout") { TOO_LONG } else { STOPPED }
         .Server(s) => {
             let out = s.message.clone()
             if s.detail != "" { out.push("\n${s.detail}") }

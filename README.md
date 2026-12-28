@@ -27,14 +27,15 @@ build/bloodtable postgres://user@localhost/shop
 build/bloodtable mysql://user@localhost/shop
 ```
 
-Without one, the app starts with your saved connections. **New connection** adds one: paste a whole
-address into **Host** to fill in the form, and press **Test** to try it before you save. Passwords go
+Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
+for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
+own. **New connection** asks for the kind of database first. Then paste a whole address into **Host** to fill in the form, and press **Test** to try it before you save. Passwords go
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
 `{host}`, `{port}`, `{user}` and `{database}` become those of the connection. The other details are in
-`~/Library/Application Support/bloodtable/connections.json`. **Same login as another connection…** and
-**Same route as another connection…** in the form use what the other one has, so that you change a password or an
+`~/Library/Application Support/bloodtable/connections.json`. **Same as another connection** in
+the form uses what the other one has, so that you change a password or an
 SSH server only once. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
@@ -43,6 +44,11 @@ Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It
 folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
 keep before anything is saved. Passwords come along from DBeaver, Navicat and projects. The app asks for the others,
 because it does not read the Keychain items of other apps. SSH keys that TablePlus copied have to be chosen again.
+
+Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
+connection comes back. If it fails, the connection does not open. In a read-only connection, it may only read and change
+settings. There are also time limits for connecting, and for each statement where the server can do it: not for
+SQL Server, Redis and PGlite. MySQL and TiDB only stop queries.
 
 Up to 16 connections can be open, each in its own tab. If a server goes away, the app keeps your rows,
 SQL and unsaved changes, and tries to connect again for about 8 minutes. It never repeats a statement
@@ -312,6 +318,7 @@ Encrypted files are not supported yet.
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
+| `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
