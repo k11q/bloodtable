@@ -15,7 +15,7 @@ priv struct Links {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sqlite.Sys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, std.tasks.PoolTasks } {
+    provide { bloodtable.session.Machine, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
         let board = try { bloodtable.lines.Board.new(std.rand.below(std.rand.Bound(1 << 62)) ?? 0)? } catch { sqlite.Error { .. } => return 1 }
         let stops = [board.stop(i) for i in 0..bloodtable.lines.LINES]
         let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
@@ -81,14 +81,23 @@ priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, m
 priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random } {
     try {
         match wish {
-            .Open(c) => app.connect(c, saved_password(c)?)
-            .Test => if app.form.clone() is .Some(form) { app.try_target(target_of(with_full_path(form.draft.connection("")), typed_password(form.draft)?)) }
+            .Open { connection, typed } => {
+                let secrets = saved_secrets(connection)?
+                if typed is .Some(password) { secrets.password = password.clone() }
+                app.connect(connection, secrets)
+            }
+            .Accept(line) => {
+                bloodtable.store.accept(bloodtable.store.known_hosts_in(std.sys.Env.var("HOME") ?? ""), line)?
+                app.accepted()
+                for next in std.mem.take(mut app.wishes) { grant(mut app, next, file) }
+            }
+            .Test => if app.form.clone() is .Some(form) { app.try_target(target_of(with_full_path(form.draft.connection("")), typed_secrets(form.draft)?)) }
             .Save { connect } => if app.form.clone() is .Some(form) {
                 let c = with_full_path(form.draft.connection(new_id()?))
-                app.connections = bloodtable.store.save(file, c, form.draft.password_change())?.connections
+                app.connections = bloodtable.store.save(file, c, form.draft.password_change(), form.draft.ssh_password_change())?.connections
                 app.saved_form(c, connect)
             }
-            .Put(c) => app.connections = bloodtable.store.save(file, c, .Keep)?.connections
+            .Put(c) => app.connections = bloodtable.store.save(file, c, .Keep, .Keep)?.connections
             .Remove(id) => app.connections = bloodtable.store.remove(file, id)?.connections
             .ChooseFile => if choose_file()? is .Some(path) { app.chose_file(path) }
         }
@@ -98,13 +107,22 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
     }
 }
 
-priv fn saved_password(c: connections.Connection) -> str needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
-    if c.engine == .Sqlite { "" } else { bloodtable.store.password(c.id)? ?? "" }
+priv fn saved_secrets(c: connections.Connection) -> connections.Secrets needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
+    // Every look into the Keychain can ask the user.
+    connections.Secrets {
+        password: if c.engine == .Sqlite || c.ask_password { "" } else { bloodtable.store.password(c.id)? ?? "" }
+        ssh: if c.route is .Ssh(ssh) && ssh.by_password { bloodtable.store.password(bloodtable.store.ssh_id(c.id))? ?? "" } else { "" }
+    }
 }
 
-/// The password to test with: the typed one, or else the saved one if it still fits.
-priv fn typed_password(d: connections.Draft) -> str needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
-    if d.password == "" && d.keeps_password() && d.saved is .Some(c) { saved_password(c)? } else { d.password.clone() }
+/// The passwords to test with: the typed ones, or else the saved ones that still fit.
+priv fn typed_secrets(d: connections.Draft) -> connections.Secrets needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
+    let out = connections.Secrets { password: d.password.clone(), ssh: d.ssh_password.clone() }
+    let .Some(old) = d.saved else { return out }
+    let saved = saved_secrets(old)?
+    if out.password == "" && d.keeps_password() { out.password = saved.password }
+    if out.ssh == "" && d.keeps_ssh_password() { out.ssh = saved.ssh }
+    out
 }
 
 priv fn new_id() -> str needs { std.sys.Random } fails { bloodtable.store.Error } {
@@ -121,10 +139,10 @@ priv fn with_full_path(c: connections.Connection) -> connections.Connection need
 /// Opens an address or a file from the command line.
 priv fn open_address(mut app: App, text: str) needs { std.sys.Env, std.sys.Fs } {
     let known = try { std.sys.Fs.exists(text)? } catch { std.sys.IoError { .. } => false }
-    if known { app.connect(with_full_path(connections.at_file(text)), ""); return }
+    if known { app.connect(with_full_path(connections.at_file(text)), connections.Secrets {}); return }
     try {
         let found = connections.read_url(text)?
-        app.connect(with_full_path(found.connection), found.password)
+        app.connect(with_full_path(found.connection), connections.Secrets { password: found.password })
     } catch { e => app.warn(e.message) }
 }
 

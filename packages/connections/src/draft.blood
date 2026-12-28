@@ -1,9 +1,12 @@
 /// A connection while it is typed in the form, and what may be saved of it.
 namespace connections
 
-@derive(Copy, Eq, Show) pub enum Field { Name, File, Host, Port, Database, User, Password, CaFile, Options, Group, Tags }
+@derive(Copy, Eq, Show) pub enum Field { Name, File, Host, Port, Database, User, Password, CaFile, Options, Socket, SshHost, SshPort, SshUser, SshPassword, SshKeyFile, SshAgent, Group, Tags }
 
 @derive(Eq, Show) pub struct Problem { pub field: Field, pub message: str }
+
+/// What leads to the server.
+@derive(Copy, Eq, Show) pub enum Via { Direct, Socket, Ssh }
 
 /// Every field as it is typed, so that nothing is lost while it is not valid yet.
 @derive(Eq, Show)
@@ -23,6 +26,16 @@ pub struct Draft {
     pub tls: Tls = .Automatic
     pub ca_file: str = ""
     pub options: str = ""
+    pub via: Via = .Direct
+    pub socket: str = ""
+    pub ssh_host: str = ""
+    pub ssh_port: str = ""
+    pub ssh_user: str = ""
+    pub ssh_by_password: bool = false
+    /// Empty also when the Keychain has one, like `password`.
+    pub ssh_password: str = ""
+    pub ssh_key_file: str = ""
+    pub ssh_agent: str = ""
     pub safety: Safety = .AskChanges
     pub environment: Environment = .None
     pub color: Color = .None
@@ -44,6 +57,8 @@ pub fn Draft.from_found(found: Found) -> Draft { Draft { password: found.passwor
 /// The form for a copy of `c`.
 pub fn Draft.duplicate(c: Connection) -> Draft { Draft { name: "${c.title()} copy", ..fill(c) } }
 
+const SSH_PORT: u16 = 22
+
 priv fn fill(c: Connection) -> Draft {
     let out = Draft {
         engine: c.engine, name: c.name.clone(), database: c.database.clone(), user: c.user.clone()
@@ -57,6 +72,14 @@ priv fn fill(c: Connection) -> Draft {
             if !c.engine.is_default(port) { out.port = "${port}" }
         }
     }
+    match c.route {
+        .Direct => {}
+        .Socket(path) => { out.via = .Socket; out.socket = path.clone() }
+        .Ssh(ssh) => out = Draft {
+            via: .Ssh, ssh_host: ssh.host.clone(), ssh_port: if ssh.port == SSH_PORT { "" } else { "${ssh.port}" }, ssh_user: ssh.user.clone()
+            ssh_by_password: ssh.by_password, ssh_key_file: ssh.key_file.clone(), ssh_agent: ssh.agent.clone(), ..out
+        }
+    }
     out
 }
 
@@ -64,23 +87,29 @@ pub fn Draft.get(d: Draft, field: Field) -> str {
     match field {
         .Name => d.name.clone(), .File => d.file.clone(), .Host => d.host.clone(), .Port => d.port.clone()
         .Database => d.database.clone(), .User => d.user.clone(), .Password => d.password.clone()
-        .CaFile => d.ca_file.clone(), .Options => d.options.clone(), .Group => d.group.clone(), .Tags => d.tags.clone()
+        .CaFile => d.ca_file.clone(), .Options => d.options.clone(), .Socket => d.socket.clone()
+        .SshHost => d.ssh_host.clone(), .SshPort => d.ssh_port.clone(), .SshUser => d.ssh_user.clone()
+        .SshPassword => d.ssh_password.clone(), .SshKeyFile => d.ssh_key_file.clone(), .SshAgent => d.ssh_agent.clone()
+        .Group => d.group.clone(), .Tags => d.tags.clone()
     }
 }
 
-/// Changes one field. An address in the host field fills in the whole form, but keeps the name.
+/// Changes one field. An address in the host field fills in the login, but keeps what it cannot say.
 pub fn Draft.set(mut d: Draft, field: Field, text: str) {
     match field {
         .Name => d.name = text.clone(), .File => d.file = text.clone(), .Port => d.port = text.clone()
         .Database => d.database = text.clone(), .User => d.user = text.clone(), .Password => d.password = text.clone()
-        .CaFile => d.ca_file = text.clone(), .Options => d.options = text.clone()
+        .CaFile => d.ca_file = text.clone(), .Options => d.options = text.clone(), .Socket => d.socket = text.clone()
+        .SshHost => d.ssh_host = text.clone(), .SshPort => d.ssh_port = text.clone(), .SshUser => d.ssh_user = text.clone()
+        .SshPassword => d.ssh_password = text.clone(), .SshKeyFile => d.ssh_key_file = text.clone(), .SshAgent => d.ssh_agent = text.clone()
         .Group => d.group = text.clone(), .Tags => d.tags = text.clone()
         .Host => {
             d.host = text.clone()
             if text.contains("://") && (try read_url(text)) is .Ok(found) && found.connection.engine != .Sqlite {
+                let new = Draft.from_found(found)
                 d = Draft {
-                    saved: d.saved.clone(), name: d.name.clone(), safety: d.safety, environment: d.environment
-                    color: d.color, group: d.group.clone(), tags: d.tags.clone(), favourite: d.favourite, ..Draft.from_found(found)
+                    engine: new.engine, host: new.host.clone(), port: new.port.clone(), database: new.database.clone(), user: new.user.clone()
+                    password: new.password.clone(), ask_password: false, tls: new.tls, ca_file: new.ca_file.clone(), options: new.options.clone(), ..d.clone()
                 }
             }
         }
@@ -94,9 +123,16 @@ pub fn Draft.problems(d: Draft) -> Vec<Problem> {
         return out
     }
     if std.text.trim(d.host).contains(" ") || d.host.contains("/") { out.push(Problem { field: .Host, message: "Enter a name such as db.example.com, or an IP address." }) }
-    if d.typed_port() is .None { out.push(Problem { field: .Port, message: "Enter a port from 1 to 65535." }) }
+    if typed_port(d.port, d.engine.info().port) is .None { out.push(Problem { field: .Port, message: BAD_PORT }) }
     if d.user == "" { out.push(Problem { field: .User, message: "Enter the user name." }) }
     if (try option_check(d.options)) is .Err(problem) { out.push(problem) }
+    if d.via == .Socket && !is_path(std.text.trim(d.socket)) { out.push(Problem { field: .Socket, message: "Enter the full path of the socket." }) }
+    if d.via == .Ssh {
+        let host = std.text.trim(d.ssh_host)
+        if host == "" || host.contains(" ") || host.contains("/") || host.contains("@") { out.push(Problem { field: .SshHost, message: "Enter a name such as ssh.example.com, or an IP address." }) }
+        if typed_port(d.ssh_port, .Some(SSH_PORT)) is .None { out.push(Problem { field: .SshPort, message: BAD_PORT }) }
+        if std.text.trim(d.ssh_user) == "" { out.push(Problem { field: .SshUser, message: "Enter the user name on the SSH server." }) }
+    }
     out
 }
 
@@ -110,9 +146,12 @@ priv fn option_check(options: str) fails { Problem } {
     }
 }
 
-priv fn Draft.typed_port(d: Draft) -> Option<u16> {
-    let text = std.text.trim(d.port)
-    if text == "" { return d.engine.info().port }
+const BAD_PORT: str = "Enter a port from 1 to 65535."
+
+/// The port in `field`, or `usual` if that is empty.
+priv fn typed_port(field: str, usual: Option<u16>) -> Option<u16> {
+    let text = std.text.trim(field)
+    if text == "" { return usual }
     let number: Option<u64> = try std.text.parse_u64(text)
     if number is .Some(n) && n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
 }
@@ -125,7 +164,8 @@ pub fn Draft.connection(d: Draft, id: str) -> Connection {
         id: if d.saved is .Some(c) { c.id.clone() } else { id.clone() }
         name: std.text.trim(d.name)
         engine: d.engine
-        place: if server { .Host { host: if host == "" { "localhost" } else { host }, port: d.typed_port() ?? 0 } } else { .File(std.text.trim(d.file)) }
+        place: if server { .Host { host: if host == "" { "localhost" } else { host }, port: typed_port(d.port, d.engine.info().port) ?? 0 } } else { .File(std.text.trim(d.file)) }
+        route: if server { d.route() } else { .Direct }
         database: if server { d.database.clone() } else { "" }
         user: if server { d.user.clone() } else { "" }
         ask_password: server && d.ask_password
@@ -138,6 +178,17 @@ pub fn Draft.connection(d: Draft, id: str) -> Connection {
         group: joined(parts(d.group, "/"), "/")
         tags: parts(d.tags, ",")
         favourite: d.favourite
+    }
+}
+
+priv fn Draft.route(d: Draft) -> Route {
+    match d.via {
+        .Direct => .Direct
+        .Socket => .Socket(std.text.trim(d.socket))
+        .Ssh => .Ssh(Ssh {
+            host: std.text.trim(d.ssh_host), port: typed_port(d.ssh_port, .Some(SSH_PORT)) ?? 0, user: std.text.trim(d.ssh_user), by_password: d.ssh_by_password
+            key_file: if d.ssh_by_password { "" } else { std.text.trim(d.ssh_key_file) }, agent: if d.ssh_by_password { "" } else { std.text.trim(d.ssh_agent) }
+        })
     }
 }
 
@@ -155,6 +206,14 @@ pub fn Draft.password_change(d: Draft) -> PasswordChange {
     if d.password != "" { return .Set(d.password.clone()) }
     if d.keeps_password() { .Keep } else { .Delete }
 }
+
+pub fn Draft.ssh_password_change(d: Draft) -> PasswordChange {
+    if d.engine == .Sqlite || d.via != .Ssh || !d.ssh_by_password { return .Delete }
+    if d.ssh_password != "" { return .Set(d.ssh_password.clone()) }
+    if d.keeps_ssh_password() { .Keep } else { .Delete }
+}
+
+pub fn Draft.keeps_ssh_password(d: Draft) -> bool { d.saved is .Some(old) && same_ssh_login(old, d.connection("")) }
 
 /// Whether the password in the Keychain, if there is one, still belongs to what is typed.
 pub fn Draft.keeps_password(d: Draft) -> bool { d.saved is .Some(old) && same_login(old, d.connection("")) }

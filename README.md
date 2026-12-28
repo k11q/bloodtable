@@ -61,6 +61,8 @@ into the app instead.
 - Only tables with a primary key can be edited in the grid. A save is refused if someone else has
   changed the same cells since they were loaded.
 - Closing the window drops unsaved changes without asking.
+- SSH: no jump hosts, no verification codes, and `~/.ssh/config` is not read. Key files must be Ed25519
+  without a passphrase; add other keys to the agent.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
 - MySQL and MariaDB: a query with its own large `limit` is still sent in full by the server.
 - Only TLS 1.3.
@@ -75,12 +77,27 @@ change that, and so can these options at the end of an address, after a `?` and 
 - **Encryption: Off**, or `sslmode=disable`, connects without TLS. Others on the network can then read
   everything.
 
+## SSH and sockets
+
+**Route** in the form is how the app gets to the server:
+
+- **By SSH** goes through an SSH server, which then connects to the host and port in **General**. You
+  log in with the keys in your agent, a key file, or a password, which is kept in your Keychain. The
+  first time, the app shows the key of the SSH server and asks. It remembers those you accept in
+  `~/Library/Application Support/bloodtable/known_hosts`, also trusts the ones in `~/.ssh/known_hosts`,
+  and refuses a server whose key has changed.
+- **By socket** uses a socket file on this Mac, such as `/tmp/.s.PGSQL.5432`.
+
+Neither uses TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
+the database is only encrypted if you choose that.
+
 ## Code
 
 | Path | Contents |
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/route.blood` | Goes to a server directly, by SSH or by a socket |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/lines.blood` | Gives each connection its own worker |
@@ -94,9 +111,9 @@ change that, and so can these options at the end of an address, after a `?` and 
 | `packages/codeedit/` | The code editor widget |
 | `packages/sqltext/` | Splits SQL into tokens and statements, and tells if one changes something |
 
-Three parts are separate packages that you can use in your own projects:
-[datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite) and
-[mysql](https://github.com/k11q/mysql).
+Four parts are separate packages that you can use in your own projects:
+[datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite),
+[mysql](https://github.com/k11q/mysql) and [sshtunnel](https://github.com/k11q/sshtunnel).
 
 `./check.sh` runs the type checks, lint and tests that must pass before each commit. It tests
 with real servers in Docker when Docker is running.

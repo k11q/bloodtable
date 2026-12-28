@@ -10,10 +10,21 @@ pub const MAX_VALUE_BYTES: u64 = 1000
 pub enum Target {
     /// A file path.
     Sqlite(str)
-    /// A `postgres://` URL.
-    Postgres(str)
-    /// A `mysql://` URL.
-    Mysql(str)
+    /// With a `postgres://` URL.
+    Postgres(Address)
+    /// With a `mysql://` URL.
+    Mysql(Address)
+}
+
+/// `url` is how the last computer on the way calls the server.
+@derive(Eq, Show) pub struct Address { pub url: str, pub route: Route = .Direct }
+
+@derive(Eq, Show)
+pub enum Route {
+    Direct
+    /// The path of a socket on this Mac.
+    Socket(str)
+    Ssh { server: connections.Ssh, password: str, to_host: str, to_port: u16 }
 }
 
 /// `schema` is empty for SQLite. `key` holds the primary key columns, if there are any.
@@ -74,6 +85,8 @@ pub enum Reply {
     Alive
     /// The answer was no.
     Failed(str)
+    /// The SSH server is not known yet. `line` is for `known_hosts`, if the user accepts it.
+    NewSshServer { name: str, fingerprint: str, line: str }
     /// There was no answer, and the worker is done. Connecting again may help.
     Lost(str)
 }
@@ -95,14 +108,35 @@ pub enum Reply {
     pub stop: Stop
 }
 
+/// All that workers need. Like `std.sys.Host`, but only a snapshot of the environment can be read by
+/// several threads.
+pub layer Machine = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+    std.sys.Env.Snapshot, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, sqlite.Sys
+}
+
+/// What to do once connected. A value and not a function, because it goes to another task.
+@derive(Copy) enum Errand {
+    /// Sends the tables, and then answers requests.
+    Serve { talk: Talk, writable: bool }
+    /// Says which server it is.
+    Version
+    /// Stops the statement of the worker that has this.
+    Halt(Stop)
+}
+
 /// Does `job`. An opened connection answers requests until they are closed, or until it is lost.
 pub fn work(talk: Talk, job: Job)
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    match job {
-        .Open { target: .Sqlite(path), writable } => sqlite_session(talk, path, writable)
-        .Open { target: .Postgres(url), writable } => postgres_session(talk, url, writable)
-        .Open { target: .Mysql(url), writable } => mysql_session(talk, url, writable)
-        .Test(target) => reply(talk, tested(target))
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let start = std.sys.Clock.now()
+    let last = match job {
+        .Open { target, writable } => bloodtable.route.run(target, .Serve { talk, writable })
+        .Test(target) => bloodtable.route.run(target, .Version)
+    }
+    match move last {
+        .None => {}
+        .Some(.Tested { server, .. }) => reply(talk, .Tested { server, ms: (std.sys.Clock.now() - start) / 1_000_000 })
+        .Some(r) => reply(talk, r)
     }
 }
 
@@ -111,44 +145,25 @@ pub struct Halt { pub target: Target, pub stop: Stop }
 
 /// Does what is in `halts`, until that is closed.
 pub fn work_halts(halts: std.sync.Channel<Halt>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
         let Halt { target, stop } = try { halts.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         // If this fails the statement goes on, and the user can press Stop again.
-        match target {
-            .Postgres(url) => { let _ = (try stop_postgres(url, stop)) is .Ok(_) }
-            .Mysql(url) => { let _ = (try stop_mysql(url, stop)) is .Ok(_) }
-            .Sqlite(_) => {}
-        }
+        let _ = bloodtable.route.run(target, .Halt(stop))
     }
 }
 
 /// A closed channel means the window is gone, so nobody needs the reply.
 priv fn reply(talk: Talk, move r: Reply) { let _ = talk.replies.send(Answer { link: talk.link, reply: move r }) }
 
-/// Answers requests on one connection.
+/// Answers requests on one connection. Returns the reply that says it is lost.
 @inline
-priv fn serve(talk: Talk, answer: |Request| -> Reply) {
+priv fn serve(talk: Talk, answer: |Request| -> Reply) -> Option<Reply> {
     loop {
-        let request = try { talk.requests.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let request = try { talk.requests.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
         let r = answer(request)
-        let lost = r is .Lost(_)
+        if r is .Lost(_) { return .Some(r) }
         reply(talk, move r)
-        if lost { return }
-    }
-}
-
-priv fn tested(target: Target) -> Reply
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let start = std.sys.Clock.now()
-    let version: Result<str, Reply> = match target {
-        .Sqlite(path) => try { .Ok(sqlite_version(path)?) } catch { e => .Err(.Failed(sqlite_error(e))) }
-        .Postgres(url) => try { .Ok(postgres_version(url)?) } catch { e => .Err(postgres_failure(e, false)) }
-        .Mysql(url) => try { .Ok(mysql_version(url)?) } catch { e => .Err(mysql_failure(e, false)) }
-    }
-    match version {
-        .Ok(server) => .Tested { server, ms: (std.sys.Clock.now() - start) / 1_000_000 }
-        .Err(failure) => failure
     }
 }
 

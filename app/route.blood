@@ -1,0 +1,79 @@
+/// Finds the way to a server: directly, through a socket, or through SSH.
+namespace bloodtable.route
+
+/// The last step to the server.
+@derive(Eq, Show)
+pub enum Door {
+    /// The host in the address.
+    Direct
+    /// A port on this Mac that leads to it.
+    Port(u16)
+    /// A socket on this Mac.
+    Path(str)
+}
+
+/// Does `errand` on `target`. Returns the last reply, if there is one.
+pub fn run(target: bloodtable.session.Target, errand: bloodtable.session.Errand) -> Option<bloodtable.session.Reply>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let route = match target {
+        .Sqlite(path) => return bloodtable.session.sqlite_errand(path, errand)
+        .Postgres(a) | .Mysql(a) => a.route.clone()
+    }
+    match route {
+        .Direct => at_door(target, .Direct, errand)
+        .Socket(path) => at_door(target, .Path(path), errand)
+        .Ssh { server, password, to_host, to_port } => {
+            let config = try { ssh_config(server, password, to_host, to_port)? } catch { e => return .Some(ssh_failure(e)) }
+            through_ssh(target, config, errand)
+        }
+    }
+}
+
+priv fn at_door(target: bloodtable.session.Target, door: Door, errand: bloodtable.session.Errand) -> Option<bloodtable.session.Reply>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match target {
+        .Postgres(a) => bloodtable.session.postgres_errand(a.url, door, errand)
+        .Mysql(a) => bloodtable.session.mysql_errand(a.url, door, errand)
+        .Sqlite(_) => .None
+    }
+}
+
+priv fn through_ssh(target: bloodtable.session.Target, config: sshtunnel.Config, errand: bloodtable.session.Errand) -> Option<bloodtable.session.Reply>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let done = try { sshtunnel.with(config) { port => at_door(target, .Port(port), errand) }? } catch { e => return .Some(ssh_failure(e)) }
+    // The database client only sees that its connection ended. The tunnel knows why.
+    if done.problem is .Some(why) && done.value is .Some(r) && (r is .Lost(_) || r is .Failed(_)) { return .Some(.Lost(why)) }
+    done.value
+}
+
+/// Uses the servers and keys that `ssh` knows, and the servers that were accepted in this app.
+fn ssh_config(server: connections.Ssh, password: str, to_host: str, to_port: u16) -> sshtunnel.Config needs { std.sys.Env, std.sys.Fs } fails { sshtunnel.Error } {
+    let usual = sshtunnel.Config.for_user(server.user, server.host, server.port, to_host, to_port)?
+    let home = std.sys.Env.var("HOME") ?? ""
+    let accepted = std.sys.Fs.read_text(bloodtable.store.known_hosts_in(home)) ?? ""
+    let known_hosts = "${usual.known_hosts}\n${accepted}"
+    if server.by_password { return sshtunnel.Config { known_hosts, agent: .None, key_files: [], password: .Some(password.clone()), ..usual } }
+    let key_files: Vec<str> = if server.key_file == "" { usual.key_files.clone() } else { [in_home(server.key_file, home)] }
+    let agent: Option<str> = if server.agent == "" { usual.agent.clone() } else { .Some(in_home(server.agent, home)) }
+    sshtunnel.Config { known_hosts, agent, key_files, ..usual }
+}
+
+/// `path`, with the home folder for a `~` in front.
+pub fn in_home(path: str, home: str) -> str { if path.starts_with("~/") { "${home}${path[1..path.len()]}" } else { path.clone() } }
+
+priv fn ssh_failure(e: sshtunnel.Error) -> bloodtable.session.Reply {
+    match e {
+        .UnknownServer { name, fingerprint, line } => .NewSshServer { name: name.clone(), fingerprint: fingerprint.clone(), line: line.clone() }
+        .Io(message) => .Lost(message.clone())
+        _ => .Failed(e.message())
+    }
+}
+
+/// Opens a door that is on this Mac. `None` for one that is not.
+pub fn open(door: Door) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    match door {
+        .Direct => .None
+        .Port(port) => .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?)
+        .Path(path) => .Some(std.sys.Unix.connect(path)?)
+    }
+}

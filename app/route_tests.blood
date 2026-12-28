@@ -1,0 +1,122 @@
+/// Tests of the ways to a server, with real ones. `check.sh` starts them; without them these are
+/// skipped.
+namespace bloodtable.route_tests
+
+priv struct Servers { ssh_port: u16, postgres: str, mysql: str, sockets: str }
+
+/// The test servers, or nothing.
+priv fn servers() -> Vec<Servers> needs { std.r#test.Asserts, std.sys.Env } {
+    let (.Some(port), .Some(postgres), .Some(mysql), .Some(sockets)) = (std.sys.Env.var("BLOODTABLE_TEST_SSH"), std.sys.Env.var("BLOODTABLE_TEST_SSH_POSTGRES"), std.sys.Env.var("BLOODTABLE_TEST_SSH_MYSQL"), std.sys.Env.var("BLOODTABLE_TEST_SOCKETS")) else {
+        std.r#test.skip("no test servers")
+        return []
+    }
+    [Servers { ssh_port: (std.text.parse_u64(port) ?? 0).to_u16(), postgres, mysql, sockets }]
+}
+
+priv fn with_key(s: Servers) -> connections.Ssh { connections.Ssh { host: "127.0.0.1", port: s.ssh_port, user: "me", key_file: "app/testdata/ssh_key", agent: "/none" } }
+
+priv fn with_password(s: Servers) -> connections.Ssh { connections.Ssh { host: "127.0.0.1", port: s.ssh_port, user: "me", by_password: true } }
+
+priv fn postgres(s: Servers, ssh: connections.Ssh, password: str) -> bloodtable.session.Target {
+    .Postgres(bloodtable.session.Address { url: "postgres://postgres:test@${s.postgres}/postgres", route: .Ssh { server: ssh.clone(), password: password.clone(), to_host: s.postgres.clone(), to_port: 5432 } })
+}
+
+priv fn mysql(s: Servers, ssh: connections.Ssh, password: str) -> bloodtable.session.Target {
+    .Mysql(bloodtable.session.Address { url: "mysql://root:test@${s.mysql}/test", route: .Ssh { server: ssh.clone(), password: password.clone(), to_host: s.mysql.clone(), to_port: 3306 } })
+}
+
+/// The only reply to a test of `target`, for a person with this home folder.
+priv fn tried(target: bloodtable.session.Target, home: str) -> bloodtable.session.Reply
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+        bloodtable.session_tests.ask(.Test(target.clone()), [])?[0].clone()
+    }
+}
+
+/// Accepts the SSH server for the person with this home folder.
+priv fn accept(s: Servers, home: str)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error, std.Malformed, bloodtable.store.Error } {
+    let reply = tried(postgres(s, with_key(s), ""), home)?
+    let .NewSshServer { name, fingerprint, line } = reply else { std.r#test.fail_msg("${reply}"); return }
+    assert name == "[127.0.0.1]:${s.ssh_port}" && fingerprint.starts_with("SHA256:")
+    bloodtable.store.accept(bloodtable.store.known_hosts_in(home), line)?
+}
+
+test "both kinds of servers answer through SSH, once its server is accepted" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            accept(s, home)?
+            for (ssh, password) in [(with_key(s), ""), (with_password(s), "secret")] {
+                let first = tried(postgres(s, ssh, password), home)?
+                assert first is .Tested { server, .. } && server.starts_with("PostgreSQL 16")
+                let second = tried(mysql(s, ssh, password), home)?
+                assert second is .Tested { server, .. } && server.starts_with("MySQL 8.4")
+            }
+        }
+    }
+}
+
+test "a problem on the way says where it is" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            accept(s, home)?
+            // Trying again would not help.
+            assert tried(postgres(s, with_password(s), "wrong"), home)? is .Failed(_)
+            assert tried(postgres(s, connections.Ssh { key_file: "~/missing", ..with_key(s) }, ""), home)? is .Failed(_)
+            // The database is not there.
+            let closed = bloodtable.session.Target.Postgres(bloodtable.session.Address { url: "postgres://me@127.0.0.1", route: .Ssh { server: with_key(s), password: "", to_host: "127.0.0.1", to_port: 1 } })
+            assert tried(closed, home)? is .Lost(why) && why.contains("127.0.0.1")
+            // The SSH server is not there.
+            assert tried(postgres(s, connections.Ssh { port: 1, ..with_key(s) }, ""), home)? is .Lost(_)
+        }
+    }
+}
+
+test "a statement is stopped through SSH" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            accept(s, home)?
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home)])?) } {
+                assert bloodtable.session_tests.run_and_stop(postgres(s, with_key(s), ""), "select pg_sleep(20)", 10)? == .Failed("Stopped.")
+            }
+        }
+    }
+}
+
+test "both kinds of servers answer through a socket" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let first = tried(.Postgres(bloodtable.session.Address { url: "postgres://postgres:test@db.example/postgres", route: .Socket("${s.sockets}/postgres") }), "/none")?
+            assert first is .Tested { server, .. } && server.starts_with("PostgreSQL 16")
+            let second = tried(.Mysql(bloodtable.session.Address { url: "mysql://root:test@db.example/test", route: .Socket("${s.sockets}/mysql") }), "/none")?
+            assert second is .Tested { server, .. } && server.starts_with("MySQL 8.4")
+            assert tried(.Postgres(bloodtable.session.Address { url: "postgres://me@db.example", route: .Socket("/none/socket") }), "/none")? is .Lost(_)
+        }
+    }
+}
+
+test "a file can be in the home folder" {
+    assert bloodtable.route.in_home("~/.ssh/key", "/Users/me") == "/Users/me/.ssh/key"
+    assert bloodtable.route.in_home("/key", "/Users/me") == "/key" && bloodtable.route.in_home("~", "/Users/me") == "~"
+}
+
+test "a password login offers no keys, and a chosen key or agent replaces the usual one" {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/none"), ("SSH_AUTH_SOCK", "/usual")])?) } {
+        let ssh = connections.Ssh { host: "bastion", user: "me" }
+        let usual = bloodtable.route.ssh_config(ssh, "", "db", 1)?
+        assert usual.agent == .Some("/usual") && usual.key_files == ["/none/.ssh/id_ed25519"] && usual.password is .None
+        let chosen = bloodtable.route.ssh_config(connections.Ssh { key_file: "~/key", agent: "~/agent", ..ssh.clone() }, "", "db", 1)?
+        assert chosen.agent == .Some("/none/agent") && chosen.key_files == ["/none/key"]
+        let typed = bloodtable.route.ssh_config(connections.Ssh { by_password: true, ..ssh.clone() }, "pw", "db", 1)?
+        assert typed.agent is .None && typed.key_files.is_empty() && typed.password == .Some("pw")
+    }
+}

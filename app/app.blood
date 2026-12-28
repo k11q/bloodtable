@@ -4,11 +4,16 @@ namespace bloodtable
 
 @derive(Copy, Eq, Show) pub enum Focus { Cell, Grid, Search, Form, Password }
 
+/// An SSH server that the user must accept first, and what to do then.
+pub struct NewServer { pub name: str, pub fingerprint: str, pub line: str, pub next: Next }
+
+pub enum Next { Test, Connect { connection: connections.Connection, secrets: connections.Secrets } }
+
 /// Something that needs files, the Keychain or a dialog.
 @derive(Eq, Show)
 pub enum Wish {
-    /// Reads the password, and connects.
-    Open(connections.Connection)
+    /// Reads the passwords from the Keychain, except the one that was `typed`, and connects.
+    Open { connection: connections.Connection, typed: Option<str> }
     /// Tests what is in the form.
     Test
     /// Saves what is in the form.
@@ -16,6 +21,8 @@ pub enum Wish {
     /// Saves a change that has nothing to do with the password.
     Put(connections.Connection)
     Remove(str)
+    /// Remembers an SSH server by its line for `known_hosts`, and goes on.
+    Accept(str)
     /// Shows the file dialog, for the form or else to open the file.
     ChooseFile
 }
@@ -33,6 +40,7 @@ pub struct App {
     pub home: Home = Home {}
     pub form: Option<Form> = .None
     pub question: Option<Question> = .None
+    pub new_server: Option<NewServer> = .None
     /// The number of form tests so far. The last one is waiting if the form says so.
     pub trials: u64 = 0
     /// What should get the keyboard next.
@@ -56,6 +64,8 @@ pub enum Msg {
     /// Opens another database on the server of the shown workspace.
     OpenDatabase(str)
     CancelAttempt
+    AcceptServer
+    RefuseServer
     ChooseFile
     /// Looks for a reply. Handled in `main`.
     Poll
@@ -86,13 +96,15 @@ pub fn App.on(mut app: App, move msg: Msg) {
         .CloseWork(i) => app.close(i)
         .OpenDatabase(name) => if app.is_open() {
             app.works[app.current].databases = .None
-            app.connect(connections.Connection { database: name, ..app.works[app.current].connection.clone() }, app.works[app.current].password.clone())
+            app.connect(connections.Connection { database: name, ..app.works[app.current].connection.clone() }, app.works[app.current].secrets.clone())
         }
         .CancelAttempt => {
             app.cancel_attempt()
             app.failed = false
             app.status = ""
         }
+        .AcceptServer => if app.new_server is .Some(n) { app.wishes.push(.Accept(n.line.clone())) }
+        .RefuseServer => app.new_server = .None
         .Home(m) => app.on_home(move m)
         .Form(m) => app.on_form(move m)
         .SaveConnection => if app.is_open() { app.show_form(connections.Draft.from_found(connections.Found { connection: app.works[app.current].connection.clone() })) }
@@ -132,11 +144,11 @@ pub fn App.take_paste(mut app: App) -> Option<codeedit.Frame> {
 }
 
 /// Connects to `c`, or shows it if it is open already.
-pub fn App.connect(mut app: App, c: connections.Connection, password: str) {
+pub fn App.connect(mut app: App, c: connections.Connection, secrets: connections.Secrets) {
     if app.show_open(c) { return }
     app.cancel_attempt()
     app.made += 1
-    let w = Workspace.open(app.made, c, password)
+    let w = Workspace.open(app.made, c, secrets)
     for call in std.mem.take(mut w.calls) { app.calls.push(call.clone()) }
     app.failed = false
     app.status = w.status.clone()
@@ -194,6 +206,12 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
         return
     }
     if app.attempt.clone() is .Some(w) && w.link == link {
+        if reply is .NewSshServer { name, fingerprint, line } {
+            app.cancel_attempt()
+            app.status = ""
+            app.new_server = .Some(NewServer { name: name.clone(), fingerprint: fingerprint.clone(), line: line.clone(), next: .Connect { connection: w.connection, secrets: w.secrets } })
+            return
+        }
         w.receive(move reply)
         if w.state == .Ready {
             app.attempt = .None
@@ -217,6 +235,16 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
     }
 }
 
+/// Goes on with an SSH server that was just accepted.
+pub fn App.accepted(mut app: App) {
+    let .Some(n) = app.new_server.clone() else { return }
+    app.new_server = .None
+    match n.next {
+        .Test => app.on_form(.Test)
+        .Connect { connection, secrets } => app.connect(connection, secrets)
+    }
+}
+
 /// Shows a problem.
 pub fn App.warn(mut app: App, message: str) {
     app.failed = true
@@ -224,10 +252,16 @@ pub fn App.warn(mut app: App, message: str) {
 }
 
 /// What the worker needs to open `c`.
-pub fn target_of(c: connections.Connection, password: str) -> bloodtable.session.Target {
+pub fn target_of(c: connections.Connection, secrets: connections.Secrets) -> bloodtable.session.Target {
+    let route: bloodtable.session.Route = match (c.route.clone(), c.place.clone()) {
+        (.Socket(path), _) => .Socket(path.clone())
+        (.Ssh(server), .Host { host, port }) => .Ssh { server: server.clone(), password: secrets.ssh.clone(), to_host: host.clone(), to_port: port }
+        _ => .Direct
+    }
+    let address = bloodtable.session.Address { url: connections.write_url(c, secrets.password), route }
     match c.engine {
-        .Sqlite => .Sqlite(connections.write_url(c, ""))
-        .Postgres => .Postgres(connections.write_url(c, password))
-        .Mysql | .Mariadb => .Mysql(connections.write_url(c, password))
+        .Sqlite => .Sqlite(address.url)
+        .Postgres => .Postgres(address)
+        .Mysql | .Mariadb => .Mysql(address)
     }
 }

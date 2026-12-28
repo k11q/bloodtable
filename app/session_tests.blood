@@ -2,7 +2,7 @@ namespace bloodtable.session_tests
 
 /// The replies to `job` and then to `requests`, from a worker that stops after the last one.
 fn ask(job: bloodtable.session.Job, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let stop = stop()?
     let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
     defer to.release()
@@ -23,6 +23,31 @@ fn stop() -> bloodtable.session.Stop needs { sqlite.Sys } fails { sqlite.Error }
     bloodtable.session.Stop { sqlite: stopper, token: 7 }
 }
 
+/// The reply to a statement that is stopped while it runs. Tests that run together need different
+/// tokens.
+fn run_and_stop(target: bloodtable.session.Target, sql: str, token: u64) -> bloodtable.session.Reply
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let stop = bloodtable.session.Stop { token, ..stop()? }
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    defer from.release()
+    scope {
+        let worker = fork { bloodtable.session.work(bloodtable.session.Talk { link: LINK, requests: to, replies: from, stop }, .Open { target: target.clone(), writable: false }) }
+        let _ = (try from.recv()) is .Ok(_)
+        let _ = to.send(.Run([sql.clone()]))
+        // The statement may not have reached the server yet.
+        let reply = from.try_recv()
+        while reply is .Err(_) {
+            let _ = bloodtable.route.run(target, .Halt(stop))
+            reply = from.try_recv()
+        }
+        to.close()
+        worker.join_ok()
+        if reply is .Ok(found) { found.reply.clone() } else { .Done(-1) }
+    }
+}
+
 /// Makes a database file from `sql`.
 priv fn make(path: str, sql: [str]) needs { sqlite.Sys } fails { sqlite.Error } {
     let db = sqlite.Db.open(path, .Create)?
@@ -33,7 +58,7 @@ priv fn make(path: str, sql: [str]) needs { sqlite.Sys } fails { sqlite.Error } 
 fn open(path: str, writable: bool) -> bloodtable.session.Job { .Open { target: .Sqlite(path.clone()), writable } }
 
 test "opening a file lists its tables and views by name" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("a.db")?
@@ -49,7 +74,7 @@ test "opening a file lists its tables and views by name" {
 }
 
 test "browsing returns a page of rows and says if there are more" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("a.db")?
@@ -66,7 +91,7 @@ test "browsing returns a page of rows and says if there are more" {
 }
 
 test "values are shown as text, and long ones are cut" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let replies = ask(open(":memory:", true), [.Run(["select null, 1, 1.5, 'é', x'0001', printf('%.*c', 5000, 'x'), printf('%.*c', 1000, 'x'), 'x' || replace(printf('%.*c', 600, 'x'), 'x', 'é')"])])?
         let .Rows(found) = replies[1].clone() else { assert false; return }
         let row = found.rows[0].clone()
@@ -78,7 +103,7 @@ test "values are shown as text, and long ones are cut" {
 }
 
 test "running statements returns the last result and stops at an error" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let replies = ask(open(":memory:", true), [
             .Run(["create table t(x)", "insert into t values (1), (2)"])
             .Run(["create table u(x)"])
@@ -95,7 +120,7 @@ test "running statements returns the last result and stops at an error" {
 }
 
 test "a read-only connection refuses changes" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("a.db")?
@@ -107,8 +132,8 @@ test "a read-only connection refuses changes" {
 }
 
 test "a worker that could not connect answers nothing else" {
-    provide { std.sys.Host, sqlite.Sys } {
-        for job in [open("/missing/a.db", false), .Open { target: .Postgres("nonsense"), writable: false }, .Open { target: .Mysql("nonsense"), writable: false }] {
+    provide { bloodtable.session.Machine } {
+        for job in [open("/missing/a.db", false), .Open { target: .Postgres(bloodtable.session.Address { url: "nonsense" }), writable: false }, .Open { target: .Mysql(bloodtable.session.Address { url: "nonsense" }), writable: false }] {
             let replies = ask(job, [.Tables])?
             assert replies.len() == 1 && replies[0] is .Failed(_)
         }
@@ -116,9 +141,9 @@ test "a worker that could not connect answers nothing else" {
 }
 
 test "a server that cannot be reached is not one that says no" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         // Nothing listens on port 1.
-        for target in [bloodtable.session.Target.Postgres("postgres://me@127.0.0.1:1/d"), .Mysql("mysql://me@127.0.0.1:1/d")] {
+        for target in [bloodtable.session.Target.Postgres(bloodtable.session.Address { url: "postgres://me@127.0.0.1:1/d" }), .Mysql(bloodtable.session.Address { url: "mysql://me@127.0.0.1:1/d" })] {
             assert ask(.Open { target: target.clone(), writable: false }, [])?[0] is .Lost(_)
             assert ask(.Test(target.clone()), [])?[0] is .Lost(_)
         }
@@ -128,7 +153,7 @@ test "a server that cannot be reached is not one that says no" {
 priv fn change(sql: str, values: [str]) -> bloodtable.session.Change { bloodtable.session.Change { sql: sql.clone(), values: [.Some(v.clone()) for v in values] } }
 
 test "saving applies all changes or none" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let good = change("update t set x = $$1 where id = $$2", ["b", "1"])
         let gone = change("delete from t where id = $$1", ["9"])
         let wide = change("update t set x = $$1", ["z"])
@@ -150,7 +175,7 @@ test "saving applies all changes or none" {
 }
 
 test "saving inside an open transaction leaves it open" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let add = change("insert into t values ($$1)", ["2"])
         let replies = ask(open(":memory:", true), [
             .Run(["create table t(x)", "begin", "insert into t values (1)"])
@@ -165,7 +190,7 @@ test "saving inside an open transaction leaves it open" {
 }
 
 test "edits made in the grid are saved" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let table = bloodtable.session.Table { name: "t", key: ["id"] }
         let loaded = bloodtable.session.Rows { columns: ["id", "n", "x"], rows: [[.Text("1"), .Text("1.5"), .Null], [.Text("2"), .Text("7.0"), .Text("é")]] }
         let e = bloodtable.edits.Edits { deleted: [1], added: 1 }
@@ -192,7 +217,7 @@ fn cells(reply: bloodtable.session.Reply) -> Vec<bloodtable.session.Cell> {
 }
 
 test "a test says what answered" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("a.db")?
