@@ -6,7 +6,10 @@ It has line numbers, coloured text, mouse and keyboard selection, undo and redo,
 indentation and macOS shortcuts, and it handles wide characters and emoji. You choose the colours,
 so it works for any language.
 
-Not included yet: search, multiple cursors, line wrapping, and showing text while an input method
+The last two lists are places to mark, such as those that a search found, and parts that can run by
+themselves. Each part has a symbol beside its first line.
+
+Not included yet: multiple cursors, line wrapping, and showing text while an input method
 is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
 lines.
 
@@ -16,7 +19,7 @@ lines.
 let editor = codeedit.Editor.new("select 1")
 
 // In `draw`, at a fixed size. `colors` is a list of `codeedit.Highlight`:
-codeedit.view(mut v, "sql", editor, 600.0, 300.0, ui.Theme.dark(), colors, { move event => Msg.Edit(event) })
+codeedit.view(mut v, "sql", editor, 600.0, 300.0, ui.Theme.dark(), colors, [], [], { move event => Msg.Edit(event) }, { i => Msg.RunPart(i) })
 
 // In `on`, when a `Msg.Edit(event)` arrives:
 editor.apply(event.action, event.frame)
