@@ -29,7 +29,10 @@ build/bloodtable mysql://user@localhost/shop
 
 Without one, the app starts with your saved connections. **New connection** adds one: paste a whole
 address into **Host** to fill in the form, and press **Test** to try it before you save. Passwords go
-in your Keychain, or are asked for every time. The other details are in
+in your Keychain. The app can also ask every time, or take the password from an environment variable, a
+file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
+connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
+`{host}`, `{port}`, `{user}` and `{database}` become those of the connection. The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
@@ -225,8 +228,9 @@ the database is only encrypted if you choose that.
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
-| `app/commands.blood` | Runs the command that leads to a server |
+| `app/commands.blood` | Runs commands that lead to a server or print a password |
 | `app/look.blood` | Which rows of a table to show, and the SQL for that |
 | `app/actions.blood` | Copying, and what to export or import |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
