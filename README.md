@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL and MariaDB databases, lists their tables, shows their
+It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB and PGlite databases, lists their tables, shows their
 rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them.
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -190,6 +190,9 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   Of `~/.ssh/config`, `Match` and `ProxyCommand` are not followed.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
 - MySQL and MariaDB: a query with its own large `limit` is still sent in full by the server.
+- MySQL, MariaDB and TiDB: a read-only connection also refuses statements that only look like a change, such as `set @a = 1`.
+- CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
+- PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
 
 ## Secure connections

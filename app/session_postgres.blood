@@ -16,13 +16,20 @@ fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opt
                 reply(talk, .Catalog(postgres_catalog(mut conn)))
                 serve(talk) { request => (postgres_answer(mut conn, talk, manual, request), postgres_transaction(conn)) }
             }
+            .Version if is_cockroach(conn) => {
+                // Such as "CockroachDB CCL v24.3.2 (…)".
+                let words = (conn.server_param("crdb_version") ?? "").split(" ")
+                .Some(.Tested { server: "${words[0]} ${if words.len() > 2 { words[2] } else { "" }}", ms: 0 })
+            }
             .Version => {
                 // Debian adds the package's version in brackets.
                 let version = conn.server_param("server_version") ?? ""
                 .Some(.Tested { server: "PostgreSQL ${version[0..version.find(" ") ?? version.len()]}", ms: 0 })
             }
             .Halt(stop) => {
-                let _ = conn.simple_query("select pg_cancel_backend(pid) from pg_stat_activity where application_name = '${app_name(stop)}'")?
+                // CockroachDB reads a cursor in a query of its own, with some signs before the name.
+                let _ = conn.simple_query(if is_cockroach(conn) { "cancel queries if exists (select query_id from [show cluster statements] where application_name like '%${app_name(stop)}')" }
+                    else { "select pg_cancel_backend(pid) from pg_stat_activity where application_name = '${app_name(stop)}'" })?
                 .None
             }
         }
@@ -49,6 +56,9 @@ priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str) -> pg
     }
 }
 
+/// CockroachDB copies PostgreSQL, but has its own way for some things.
+priv fn is_cockroach(conn: pg.Conn) -> bool { conn.server_param("crdb_version") is .Some(_) }
+
 priv fn app_name(stop: Stop) -> str { "bloodtable ${stop.token}" }
 
 priv fn postgres_transaction(conn: pg.Conn) -> Transaction { match conn.tx_status() { .Idle => .None, .Failed => .Failed, _ => .Open } }
@@ -68,6 +78,7 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
                 .Catalog(postgres_catalog(mut conn))
             }
             .Browse { table, look, offset } => postgres_run(mut conn, bloodtable.look.page_sql(table, look, .Postgres, PAGE_ROWS + 1, offset), PAGE_ROWS)?
+            .Explain { sql, measure } if is_cockroach(conn) => last_result(conn.simple_query("explain ${if measure { "analyze " } else { "" }}${sql}")?, QUERY_ROWS)
             .Explain { sql, measure } => {
                 let found = conn.simple_query("explain (format json${if measure { ", analyze" } else { "" }}) ${sql}")?
                 let json = cell_text(found[0].rows[0][0]) ?? ""
@@ -126,7 +137,8 @@ priv fn postgres_error(e: pg.Error) -> str {
 }
 
 const DATABASES_SQL: str = "select datname from pg_database where datallowconn and not datistemplate order by datname"
-const TABLES_SQL: str = "select n.nspname, c.relname, c.relkind in ('v', 'm'), c.relkind = 'm', coalesce((select array_agg(a.attname order by k.at)::text from pg_index i cross join unnest(i.indkey::int2[]) with ordinality k(num, at) join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num where i.indrelid = c.oid and i.indisprimary), '{}') from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname"
+/// CockroachDB leaves `relispartition` empty.
+const TABLES_SQL: str = "select n.nspname, c.relname, c.relkind in ('v', 'm'), c.relkind = 'm', coalesce((select array_agg(a.attname order by k.at)::text from pg_index i cross join unnest(i.indkey::int2[]) with ordinality k(num, at) join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num where i.indrelid = c.oid and i.indisprimary), '{}') from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'v', 'm', 'f') and c.relispartition is not true and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname"
 
 priv fn postgres_tables(mut conn: pg.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let out: Vec<Table> = []

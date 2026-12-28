@@ -1,0 +1,110 @@
+/// Databases that use the protocol of PostgreSQL or MySQL, but differ in what they can do.
+namespace bloodtable.lookalike_tests
+
+priv fn address(url: str) -> bloodtable.session.Address { bloodtable.session.Address { url: url.clone() } }
+
+/// The look-alikes that run now, with something to tell them apart from the originals.
+priv fn servers() -> Vec<(connections.Engine, bloodtable.session.Target)> needs { std.sys.Env } {
+    let out: Vec<(connections.Engine, bloodtable.session.Target)> = []
+    if std.sys.Env.var("BLOODTABLE_TEST_COCKROACH") is .Some(url) { out.push((.Cockroach, .Postgres(address(url)))) }
+    if std.sys.Env.var("BLOODTABLE_TEST_PGLITE") is .Some(url) { out.push((.Pglite, .Postgres(address(url)))) }
+    if std.sys.Env.var("BLOODTABLE_TEST_TIDB") is .Some(url) { out.push((.Tidb, .Mysql(address(url)))) }
+    out
+}
+
+test "each one goes to the driver of the database that it copies" {
+    for (url, wanted) in [("cockroachdb://me@h/d", "postgres://me@h:26257/d"), ("pglite://h/d", "postgres://h/d"), ("tidb://me@h:4001/d", "mysql://me@h:4001/d")] {
+        let found = connections.read_url(url)?.connection
+        assert connections.write_url(found, "") == url || url.contains("4001")
+        let target = bloodtable.target_of(found, connections.Secrets {})
+        assert target is .Postgres(a) && a.url == wanted || target is .Mysql(a) && a.url == wanted
+    }
+}
+
+test "what one cannot do is not offered" {
+    let w = bloodtable.design_tests.opened()
+    w.connection.engine = .Cockroach
+    w.on(.Menu(.New))
+    assert w.menu_actions() == [.NewView]
+    w.menu = .None
+    assert !w.can_design() && w.tab.status.contains("CockroachDB")
+    w.busy = true
+    w.calls = []
+    w.connection.engine = .Pglite
+    w.on(.Stop)
+    assert w.stopping && w.calls.is_empty() && w.tab.status.contains("PGlite cannot stop")
+}
+
+test "everyday work on real servers" {
+    provide { bloodtable.session.Machine } {
+        for (engine, target) in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = dir.join("out.csv")?
+            let table = bloodtable.session.Table { schema: if engine.speaks() == .Postgres { "public" } else { "" }, name: "like_pets", key: ["id"] }
+            let quoted = if engine.speaks() == .Postgres { "$$1" } else { "?" }
+            let replies = bloodtable.session_tests.ask(.Open { target: target.clone(), writable: true }, [
+                .Run(["drop table if exists like_pets", "create table like_pets (id int primary key, name varchar(20) default 'x', constraint named check (id > 0))", "create index by_name on like_pets (name)", "insert into like_pets values (1, 'Cat'), (2, null)"])
+                .Tables
+                .Browse { table: table.clone(), look: bloodtable.look.Look {}, offset: 0 }
+                .Save([bloodtable.session.Change { sql: "update like_pets set name = ${quoted} where id = 1", values: [.Some("Dog")] }])
+                .Structure(table.clone())
+                .Explain { sql: "select * from like_pets", measure: false }
+                .Export(bloodtable.session.Export { sql: "select * from like_pets order by id", format: .Csv, table: "x", path: path.clone() })
+                .Databases
+                .Run(["select name from like_pets where id = 1"])
+                .Run(["select nonsense"])
+                .Ping
+            ])?
+            assert replies.len() == 12 && replies[1] == .Done(2)
+            assert replies[2] is .Tables(all) && all.contains(table)
+            assert replies[3] is .Rows(rows) && rows.rows == [[.Text("1"), .Text("Cat")], [.Text("2"), .Null]]
+            assert replies[4] == .Saved && replies[9] is .Rows(rows) && rows.rows == [[.Text("Dog")]]
+            assert replies[5] is .Structure { found, sql } && [c.name.clone() for c in found.columns] == ["id", "name"] && found.key == ["id"] && found.indexes.len() == 1 && std.text.lower(sql).contains("create table")
+            assert replies[6] is .Rows(rows) && !rows.rows.is_empty()
+            assert replies[7] == .Exported(2) && std.sys.Fs.read_text(path)?.contains("2,")
+            assert replies[8] is .Databases(all) && !all.is_empty() && replies[10] is .Failed(_) && replies[11] == .Alive
+            assert bloodtable.session_tests.catalog(target)?.tables.len() > 0
+            assert bloodtable.session_tests.ask(.Test(target.clone()), [])?[0] is .Tested { server, .. } && server.starts_with("${if engine == .Pglite { "PostgreSQL" } else { engine.info().label }} ") && server.contains(".")
+        }
+    }
+}
+
+priv fn ran(target: bloodtable.session.Target, writable: bool, sql: str) -> Vec<bloodtable.session.Reply>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } { bloodtable.session_tests.ask(.Open { target: target.clone(), writable }, [.Run([sql.clone()])])? }
+
+priv fn export(sql: str) -> bloodtable.session.Request { .Export(bloodtable.session.Export { sql: sql.clone(), format: .Csv, table: "a", path: "/a" }) }
+
+test "a read-only connection changes nothing" {
+    provide { bloodtable.session.Machine } {
+        for (engine, target) in servers() {
+            let _ = ran(target, true, "create table if not exists like_locked (id int primary key)")?
+            for sql in ["insert into like_locked values (1)", "drop table like_locked", "create table like_more (id int)"] { assert ran(target, false, sql)?[1] is .Failed(_) }
+            assert ran(target, false, "select * from like_locked")?[1] is .Rows(rows) && rows.rows.is_empty()
+        }
+    }
+}
+
+test "a long statement is stopped" {
+    provide { bloodtable.session.Machine } {
+        for (engine, target) in servers() {
+            if !engine.can_stop() { continue }
+            let reply = bloodtable.session_tests.run_and_stop(target, if engine == .Cockroach { "select pg_sleep(20)" } else { "select sleep(20)" }, 21)?
+            // `sleep` answers 1 if something woke it.
+            assert reply == .Failed("Stopped.") || reply is .Rows(rows) && rows.rows == [[.Text("1")]]
+        }
+    }
+}
+
+test "what may change something is known without the server" {
+    let table = bloodtable.session.Table { name: "a" }
+    for (request, wanted) in [
+        (bloodtable.session.Request.Run(["select 1", "delete from a"]), true), (.Run(["select 1"]), false), (.RunTogether(["update a set b = 1"]), true), (.RunFully(["drop table a"]), true)
+        (.Save([]), true), (.Alter { statements: [] }, true), (.Import(bloodtable.session.Import { path: "/a" }), true), (export("select 1"), false), (export("delete from a"), true)
+        (.Explain { sql: "delete from a", measure: false }, false), (.Explain { sql: "delete from a", measure: true }, true), (.Structure(table), false), (.Ping, false)
+    ] { assert bloodtable.session.may_change(request, .Mysql) == wanted }
+}
+
+test "servers are named by what they are" {
+    for (version, name) in [("8.0.11-TiDB-v8.5.0", "TiDB 8.5.0"), ("11.8.3-MariaDB-ubu2404", "MariaDB 11.8.3"), ("8.4.3", "MySQL 8.4.3")] { assert bloodtable.session.mysql_name(version) == name }
+}

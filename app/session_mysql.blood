@@ -13,27 +13,35 @@ fn mysql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
         defer conn.close()
         match errand {
             .Serve { talk, writable, manual } => {
-                // Lets `Halt` find this connection.
-                let _ = conn.query("select get_lock('${app_name(talk.stop)}', 0)", 1)?
+                // Lets `Halt` find this connection. Its number is in the name, because TiDB does not say who has a lock.
+                let _ = conn.query("select get_lock(concat('${app_name(talk.stop)} ', connection_id()), 0)", 1)?
                 // Queries without their own limit then send no more rows than are shown.
                 let _ = conn.query(SELECT_LIMIT_SQL, 0)?
-                if !writable { let _ = conn.query("set session transaction read only", 0)? }
+                // TiDB says no to this, and others say yes and then do nothing. So this app looks at the SQL too.
+                if !writable && (try conn.query("set session transaction read only", 0)) is .Err(e) && mysql_failure(e, true) is .Lost(message) { return .Some(.Lost(message)) }
                 reply(talk, .Tables(mysql_tables(mut conn)?))
                 reply(talk, .Catalog(mysql_catalog(mut conn)))
-                serve(talk) { request => (mysql_answer(mut conn, talk, manual, request), mysql_transaction(conn)) }
+                serve(talk) { request => (if !writable && may_change(request, .Mysql) { Reply.Failed(READ_ONLY) } else { mysql_answer(mut conn, talk, manual, request) }, mysql_transaction(conn)) }
             }
             .Version => {
                 let version = cell_text(conn.query("select version()", 1)?.rows[0][0]) ?? ""
-                // MariaDB answers "11.8.3-MariaDB-ubu2404", also to a MySQL connection.
-                .Some(.Tested { server: "${if version.contains("MariaDB") { "MariaDB" } else { "MySQL" }} ${version[0..version.find("-") ?? version.len()]}", ms: 0 })
+                .Some(.Tested { server: mysql_name(version), ms: 0 })
             }
             .Halt(stop) => {
-                let found = conn.query("select is_used_lock('${app_name(stop)}')", 1)?
+                let found = conn.query("select id from information_schema.processlist where is_used_lock(concat('${app_name(stop)} ', id)) is not null", 1)?
                 if found.rows.len() == 1 && cell_text(found.rows[0][0]) is .Some(id) { let _ = conn.query("kill query ${id}", 0)? }
                 .None
             }
         }
     } catch { e => .Some(mysql_failure(e, false)) }
+}
+
+/// Names the server that calls itself `version`.
+fn mysql_name(version: str) -> str {
+    // TiDB puts the version that it copies first, as in "8.0.11-TiDB-v8.5.0".
+    if version.contains("TiDB") { let parts = version.split("-v"); return "TiDB ${parts[parts.len() - 1]}" }
+    // MariaDB answers "11.8.3-MariaDB-ubu2404", also to a MySQL connection.
+    "${if version.contains("MariaDB") { "MariaDB" } else { "MySQL" }} ${version[0..version.find("-") ?? version.len()]}"
 }
 
 priv fn mysql_connect(url: str, door: bloodtable.route.Door) -> mysql.Conn
@@ -69,7 +77,9 @@ priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply ne
             }
             .Browse { table, look, offset } => mysql_run(mut conn, bloodtable.look.page_sql(table, look, .Mysql, PAGE_ROWS + 1, offset), PAGE_ROWS)?
             .Explain { sql, .. } => {
-                let json = cell_text(conn.query("explain format=json ${sql}", 1)?.rows[0][0]) ?? ""
+                // TiDB has only its own kind of table.
+                let found = if (try conn.query("explain format=json ${sql}", 1)) is .Ok(found) { found.clone() } else { return mysql_run(mut conn, "explain ${sql}", QUERY_ROWS)? }
+                let json = cell_text(found.rows[0][0]) ?? ""
                 plan_rows(plans.mysql(json), json)
             }
             .Run(statements) | .RunTogether(statements) => mysql_run_all(mut conn, talk, statements, QUERY_ROWS)?
@@ -130,7 +140,7 @@ priv fn mysql_error(e: mysql.Error) -> str {
 
 /// One row for each table, or for each column of its primary key. Shows the schema only when no
 /// database was chosen, because then there can be several.
-const MYSQL_TABLES_SQL: str = "select if(database() is null, t.table_schema, ''), t.table_name, t.table_type = 'VIEW', k.column_name from information_schema.tables t left join information_schema.key_column_usage k on k.table_schema = t.table_schema and k.table_name = t.table_name and k.constraint_name = 'PRIMARY' where if(database() is null, t.table_schema not in ('information_schema', 'mysql', 'performance_schema', 'sys'), t.table_schema = database()) order by t.table_schema, t.table_name, k.ordinal_position limit 1000000"
+const MYSQL_TABLES_SQL: str = "select if(database() is null, t.table_schema, ''), t.table_name, t.table_type = 'VIEW', k.column_name from information_schema.tables t left join information_schema.key_column_usage k on k.table_schema = t.table_schema and k.table_name = t.table_name and k.constraint_name = 'PRIMARY' where if(database() is null, lower(t.table_schema) not in ('information_schema', 'mysql', 'performance_schema', 'sys', 'metrics_schema'), t.table_schema = database()) order by t.table_schema, t.table_name, k.ordinal_position limit 1000000"
 
 priv fn mysql_tables(mut conn: mysql.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
     let out: Vec<Table> = []

@@ -3,24 +3,41 @@
 set -eu
 cd "$(dirname "$0")"
 . tools/env.sh
+logged() { docker logs "$1" 2>&1 | grep -q "$2"; }
+# Tries a command until it works, or the container is gone.
+wait_for() {
+    container=$1; shift
+    until "$@" >/dev/null 2>&1; do
+        [ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null)" = true ] || { echo "A test server stopped: $container"; exit 1; }
+        sleep 0.3
+    done
+}
 if docker info >/dev/null 2>&1; then
     # PostgreSQL wants to own its key file.
     server=$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 -v "$PWD/app/testdata:/certs:ro" \
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
-    until docker exec "$server" pg_isready -q -h 127.0.0.1; do sleep 0.2; done
+    wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
     export BLOODTABLE_TEST_POSTGRES="postgres://postgres:test@$address/postgres?sslmode=disable"
 
     mysql=$(docker run -d --rm -e MYSQL_ROOT_PASSWORD=test -e MYSQL_DATABASE=test -p 127.0.0.1::3306 mysql:8.4)
     mariadb=$(docker run -d --rm -e MYSQL_ROOT_PASSWORD=test -e MYSQL_DATABASE=test -p 127.0.0.1::3306 mariadb:11)
-    until docker exec "$mysql" mysql -h127.0.0.1 -uroot -ptest -e 'select 1' >/dev/null 2>&1; do sleep 0.5; done
-    until docker exec "$mariadb" mariadb -h127.0.0.1 -uroot -ptest -e 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+    wait_for "$mysql" docker exec "$mysql" mysql -h127.0.0.1 -uroot -ptest -e 'select 1'
+    wait_for "$mariadb" docker exec "$mariadb" mariadb -h127.0.0.1 -uroot -ptest -e 'select 1'
     export BLOODTABLE_TEST_MYSQL="mysql://root:test@$(docker port "$mysql" 3306/tcp)/test?sslmode=disable"
     export BLOODTABLE_TEST_MARIADB="mysql://root:test@$(docker port "$mariadb" 3306/tcp)/test?sslmode=disable"
+
+    # These copy the others, but not in everything.
+    cockroach=$(docker run -d --rm -p 127.0.0.1::26257 cockroachdb/cockroach:latest-v24.3 start-single-node --insecure --store=type=mem,size=1GiB)
+    tidb=$(docker run -d --rm -p 127.0.0.1::4000 pingcap/tidb:v8.5.0)
+    wait_for "$cockroach" docker exec "$cockroach" cockroach sql --insecure -e 'select 1'
+    wait_for "$tidb" logged "$tidb" 'server is running MySQL protocol'
+    export BLOODTABLE_TEST_COCKROACH="postgres://root@$(docker port "$cockroach" 26257/tcp)/defaultdb?sslmode=disable"
+    export BLOODTABLE_TEST_TIDB="mysql://root@$(docker port "$tidb" 4000/tcp)/test?sslmode=disable"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
@@ -38,7 +55,7 @@ if docker info >/dev/null 2>&1; then
             "user.unprivileged: nobody" "client pass { from: 0.0.0.0/0 to: 0.0.0.0/0 }" "socks pass { from: 0.0.0.0/0 to: 0.0.0.0/0 }" > /etc/sockd.conf
         sockd -D
         exec /usr/sbin/sshd -D -e -h /host_key -o AllowTcpForwarding=yes -o PerSourcePenalties=no')
-    until docker logs "$ssh" 2>&1 | grep -q 'Server listening'; do sleep 0.3; done
+    wait_for "$ssh" logged "$ssh" 'Server listening'
     inside() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
     port=$(docker port "$ssh" 22/tcp)
     code_port=$(docker port "$ssh" 23/tcp)
