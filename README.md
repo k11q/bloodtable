@@ -297,7 +297,7 @@ Encrypted files are not supported yet.
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
-| `packages/macshell/` | The menu bar of macOS, with a little Objective-C |
+| `packages/macshell/` | The menu bar of macOS, and whether it is light or dark, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |

@@ -23,6 +23,12 @@ static int g_pipe[2] = {-1, -1};
     // A full pipe means that nobody reads, so nothing is lost.
     (void)!write(g_pipe[1], &id, sizeof id);
 }
+// Only wakes the app.
+- (void)colorsChanged:(NSNotification *)note {
+    (void)note;
+    uint32_t none = 0;
+    (void)!write(g_pipe[1], &none, sizeof none);
+}
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     return [item.representedObject boolValue];
 }
@@ -37,8 +43,14 @@ int32_t blood_macshell_fd(void) {
             fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
             fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC);
         }
+        g_target = [BloodMenuTarget new];
+        [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(colorsChanged:) name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     }
     return g_pipe[0];
+}
+
+int32_t blood_macshell_dark(void) {
+    return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
 }
 
 // Zero if nothing was chosen.
@@ -94,7 +106,7 @@ static void replace_view(void) {
 void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     @autoreleasepool {
         if (!NSApp.mainMenu) return;
-        if (!g_target) { g_target = [BloodMenuTarget new]; g_added = [NSMutableArray new]; replace_view(); }
+        if (!g_added) { g_added = [NSMutableArray new]; replace_view(); }
         for (NSMenuItem *item in g_added) [item.menu removeItem:item];
         [g_added removeAllObjects];
         NSMenu *menu = nil;
