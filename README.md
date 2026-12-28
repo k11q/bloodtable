@@ -209,8 +209,14 @@ change that, and so can these options at the end of an address, after a `?` and 
 - **Proxy** goes through a SOCKS5 proxy, such as `127.0.0.1:1080` or `me@proxy.example`. The proxy looks up the
   name of the server, so your network does not see it. The connection uses TLS, even to `localhost`, because a
   proxy does not encrypt.
+- **Command** runs a command that opens a port on this Mac, such as `kubectl port-forward service/pg {port}:{remotePort}`,
+  an AWS session, `cloudflared` or `cloud-sql-proxy`. The app picks a free port for `{port}`, takes `{host}` and
+  `{remotePort}` from **General**, and ends the command when you disconnect. There is no shell, so `$HOME`, `*` and
+  `|` are not special. Start with `NAME=value` to set a variable. Before a command runs for the first time, the app
+  shows it and asks, and asks again if anything in it changes. What you accept is kept in
+  `~/Library/Application Support/bloodtable/known_commands`. If the app crashes, the command can stay behind.
 
-SSH and sockets do not use TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
+SSH, sockets and commands do not use TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
 the database is only encrypted if you choose that.
 
 ## Code
@@ -219,7 +225,8 @@ the database is only encrypted if you choose that.
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
-| `app/route.blood` | Goes to a server directly, or by SSH, a socket or a proxy |
+| `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
+| `app/commands.blood` | Runs the command that leads to a server |
 | `app/look.blood` | Which rows of a table to show, and the SQL for that |
 | `app/actions.blood` | Copying, and what to export or import |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
@@ -233,6 +240,7 @@ the database is only encrypted if you choose that.
 | `app/session*.blood` | Database work, on its own thread |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
+| `packages/socks/` | Connects through a SOCKS5 proxy |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |

@@ -1,4 +1,4 @@
-/// Finds the way to a server: directly, through a socket, or through SSH.
+/// Finds the way to a server: directly, through a socket or a proxy, or through SSH or a command.
 namespace bloodtable.route
 
 /// The last step to the server.
@@ -16,7 +16,7 @@ pub enum Door {
 
 /// Does `errand` on `target`. Returns the last reply, if there is one.
 pub fn run(target: bloodtable.session.Target, errand: bloodtable.session.Errand) -> Option<bloodtable.session.Reply>
-    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let route = match target {
         .Sqlite(path) => return bloodtable.session.sqlite_errand(path, errand)
         .Postgres(a) | .Mysql(a) => a.route.clone()
@@ -25,6 +25,7 @@ pub fn run(target: bloodtable.session.Target, errand: bloodtable.session.Errand)
         .Direct => at_door(target, .Direct, errand)
         .Socket(path) => at_door(target, .Path(path), errand)
         .Socks { proxy, password, to_host, to_port } => at_door(target, .Proxy { proxy, password, to_host, to_port }, errand)
+        .Command(command) => through_command(target, command, errand)
         .Ssh { server, password, code, to_host, to_port } => {
             let hops = try { ssh_hops(server, password, to_host, to_port)? } catch { e => return .Some(ssh_failure(e)) }
             if code is .Some(c) && c.hop < hops.len() { hops[c.hop].code = .Some(c.text.clone()) }
@@ -40,6 +41,20 @@ priv fn at_door(target: bloodtable.session.Target, door: Door, errand: bloodtabl
         .Mysql(a) => bloodtable.session.mysql_errand(a.url, door, errand)
         .Sqlite(_) => .None
     }
+}
+
+/// Runs `command`, if the user has agreed to exactly this one.
+priv fn through_command(target: bloodtable.session.Target, command: str, errand: bloodtable.session.Errand) -> Option<bloodtable.session.Reply>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // More than one line could hide something, and would be accepted line by line.
+    if command.contains("\n") || command.contains("\r") { return .Some(.Failed("The command of this connection has more than one line.")) }
+    let known = std.sys.Fs.read_text(bloodtable.store.known_commands_in(std.sys.Env.var("HOME") ?? "")) ?? ""
+    if !known.split("\n").contains(command) { return .Some(.New(.Command(command.clone()))) }
+    let tunnel = try { bloodtable.commands.start(command)? } catch { e => return .Some(.Lost(e.message)) }
+    let last = at_door(target, .Port(tunnel.port), errand)
+    let left = bloodtable.commands.stop(move tunnel)
+    // What comes after the command only sees that its connection ended.
+    if left.had_ended && last is .Some(.Lost(_)) { .Some(.Lost("The command ended. ${left.said}")) } else { last }
 }
 
 /// Goes on from the server at place `at`, through a tunnel that leads there if it is not the first one.
@@ -106,7 +121,7 @@ pub fn in_home(path: str, home: str) -> str { if path.starts_with("~/") { "${hom
 
 priv fn ssh_failure(e: sshtunnel.Error) -> bloodtable.session.Reply {
     match e {
-        .UnknownServer { name, fingerprint, line } => .NewSshServer { name: name.clone(), fingerprint: fingerprint.clone(), line: line.clone() }
+        .UnknownServer { name, fingerprint, line } => .New(.Server { name: name.clone(), fingerprint: fingerprint.clone(), line: line.clone() })
         .Io(message) => .Lost(message.clone())
         _ => .Failed(e.message())
     }
