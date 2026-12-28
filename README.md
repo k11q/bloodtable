@@ -91,6 +91,9 @@ Each connection has its own tabs. A table opens beside your work if something wo
 A connection runs one thing at a time, but you can read and write in other tabs meanwhile. The tabs of
 a saved connection come back when you open it again, without their rows and unsaved changes.
 
+If closing the window or quitting would lose something, the app lists it first and asks: unsaved changes, open
+transactions, statements and imports that still run, and SQL that it does not keep.
+
 If you run several queries, each has its own result, named after the comment above it or its table. Pin
 a result to keep it when you run something else.
 
@@ -185,7 +188,6 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   changed the same cells since they were loaded.
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
-- Closing the window drops unsaved changes and open transactions without asking.
 - SSH: key files must be Ed25519 without a passphrase; add other keys to the agent.
   Of `~/.ssh/config`, `Match` and `ProxyCommand` are not followed.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
@@ -265,6 +267,7 @@ Encrypted files are not supported yet.
 | Path | Contents |
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
+| `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
