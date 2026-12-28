@@ -51,8 +51,14 @@ into the app instead.
 | Command-O | Open a SQLite file |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
+| Option-Command-Return | Run without the limit of 10,000 rows |
+| Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
 | Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
+| Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
+| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
+| Shift-Command-L | Format the selected SQL, or all of it |
+| Command-/ | Turn lines into comments and back |
 | Command-S | Save changed rows |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
@@ -80,6 +86,21 @@ does not run by itself. The history keeps the last 10,000 runs. Your queries, hi
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
 
+## Write SQL
+
+While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
+conditions from the foreign keys, and after `=` the values of an enum.
+
+A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
+are fields, and Tab goes from one to the next.
+
+Write `:country` for a value that you want to fill in. When you run the query, a field for each name
+appears below the editor. Its button switches between text, a number and NULL. The history keeps the
+names and not the values.
+
+**Explain** shows how the database would run a statement, without running it: each step, its share of the
+work, and how many rows it expects. ▲ marks steps with a large share. SQLite tells only the steps.
+
 ## Sort and filter
 
 Click on the name of a column to sort by it, again to turn the order around, and a third time to stop.
@@ -103,7 +124,8 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 
 ## Limits
 
-- Tables show 1,000 rows at a time, and queries show their first 1,000 rows.
+- Tables show 1,000 rows at a time, and queries their first 10,000. Without the limit it is a
+  million.
 - Values over 1,000 bytes are cut. Those and binary values cannot be edited in the grid.
 - Binary values survive an export and import only as SQL. CSV has them as `0x…`, and JSON as Base64.
 - An imported file is read into memory as a whole. Files with commands for `psql` are refused: use
@@ -165,7 +187,9 @@ the database is only encrypted if you choose that.
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
-| `packages/sqltext/` | Splits SQL into tokens and statements, and tells if one changes something |
+| `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
+| `packages/plans/` | Reads query plans |
+| `packages/queries/` | Saved queries and the history |
 
 Four parts are separate packages that you can use in your own projects:
 [datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite),
