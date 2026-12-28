@@ -1,0 +1,228 @@
+/// The list of tables: its sections, what is filtered, selected or hidden, and how far it is scrolled.
+namespace bloodtable
+
+/// A row with the gap below it.
+const SIDE_STEP: f32 = SIDE_ROW_H + 1.0
+
+/// The tables of a schema, or its views.
+@derive(Eq, Show) pub struct Group { pub schema: str, pub views: bool }
+
+/// Lasts while the connection is open. Only `hidden` is kept for the next time.
+pub struct Side {
+    pub filter: str = ""
+    /// The table that the arrow keys are on, as its place in `Workspace.tables`.
+    pub at: Option<u64> = .None
+    pub folded: Vec<Group> = []
+    /// Schemas that are not shown.
+    pub hidden: Vec<str> = []
+    /// Several tables to do something with, and where a range of them starts.
+    pub picked: Vec<bloodtable.session.Table> = []
+    pub anchor: Option<u64> = .None
+    pub scroll: f32 = 0.0
+    /// The schemas are shown, to choose some.
+    pub choosing: bool = false
+    /// The user asked for the list again and waits for it.
+    pub loading: bool = false
+}
+
+/// `room` is how high the list is on screen.
+pub enum SideMsg {
+    Focus
+    Type(str)
+    /// Clears the filter, or leaves it.
+    Escape
+    Move { down: bool, room: f32 }
+    /// Opens the table that the arrow keys are on.
+    Open { tab: bool }
+    Fold(Group)
+    /// Adds a table to the selected ones or takes it out, or selects all up to it.
+    Select { table: u64, range: bool }
+    Scroll { dy: f32, room: f32 }
+    Reload
+    ShowSchemas
+    HideSchemas
+    ToggleSchema(str)
+    AllSchemas
+}
+
+@derive(Copy, Eq, Show) pub enum Line { Section(u64), Table(u64) }
+
+pub struct SideSection { pub group: Group, pub title: str, pub count: u64, pub folded: bool }
+
+/// What the list shows. `lines` point into `sections` and into the tables of the workspace.
+pub struct Listing { pub sections: Vec<SideSection> = [], pub lines: Vec<Line> = [], pub schemas: Vec<str> = [] }
+
+pub fn Workspace.listing(w: Workspace) -> Listing {
+    let out = Listing {}
+    let wanted = std.text.lower(std.text.trim(w.side.filter))
+    // For each schema its tables, and then its views.
+    let found: Vec<Vec<u64>> = []
+    let at: u64 = 0
+    for i in 0..w.tables.len() {
+        let t = w.tables[i]
+        // Mostly it is the same schema as before.
+        if at >= out.schemas.len() || out.schemas[at] != t.schema {
+            at = 0
+            while at < out.schemas.len() && out.schemas[at] != t.schema { at += 1 }
+            if at == out.schemas.len() { out.schemas.push(t.schema.clone()); found.push([]); found.push([]) }
+        }
+        if (wanted == "" || fits(t, wanted)) && !w.side.hidden.contains(t.schema) { found[at * 2 + if t.is_view { 1 } else { 0 }].push(i) }
+    }
+    for i in 0..found.len() {
+        if found[i].is_empty() { continue }
+        let group = Group { schema: out.schemas[i / 2].clone(), views: i % 2 == 1 }
+        let title = if out.schemas.len() > 1 { "${group.schema}${if group.views { " · Views" } else { "" }}" } else if group.views { "Views" } else if w.dialect() == .Redis { "Keys" } else { "Tables" }
+        // What was looked for is never out of sight.
+        let folded = wanted == "" && w.side.folded.contains(group)
+        out.lines.push(.Section(out.sections.len()))
+        if !folded { for table in found[i] { out.lines.push(.Table(table)) } }
+        out.sections.push(SideSection { group, title, count: found[i].len(), folded })
+    }
+    out
+}
+
+/// `wanted` is in lower case. With a dot in it, the schema counts too.
+priv fn fits(t: bloodtable.session.Table, wanted: str) -> bool {
+    std.text.lower(if wanted.contains(".") && t.schema != "" { "${t.schema}.${t.name}" } else { t.name.clone() }).contains(wanted)
+}
+
+/// The selected tables that can be seen, in their order in the list.
+pub fn Workspace.picked(w: Workspace) -> Vec<bloodtable.session.Table> {
+    if w.side.picked.is_empty() { return [] }
+    [w.tables[i].clone() for i in tables_in(w.listing().lines) if w.side.picked.contains(w.tables[i])]
+}
+
+priv fn tables_in(lines: [Line]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for line in lines { if line is .Table(i) { out.push(i) } }
+    out
+}
+
+/// How far a list of so many lines is scrolled. It may have become shorter since.
+pub fn Side.top(s: Side, lines: u64, room: f32) -> f32 { std.f32.max(std.f32.min(s.scroll, lines.to_f32() * SIDE_STEP - room), 0.0) }
+
+fn Workspace.on_side(mut w: Workspace, move msg: SideMsg) {
+    match move msg {
+        .Focus => w.focus = .Some(.SideFilter)
+        .Type(text) => w.filter_side(text)
+        .Escape => if w.side.filter == "" { w.side.at = .None; w.focus = .Some(.Grid) } else { w.filter_side("") }
+        .Move { down, room } => w.move_side(down, room)
+        .Open { tab } => if w.side.at is .Some(table) {
+            if tab { w.open_beside(table) } else { w.pick(table) }
+            w.focus = .Some(.Grid)
+        }
+        .Fold(group) => w.side.folded = if w.side.folded.contains(group) { [g.clone() for g in w.side.folded if g != group] } else { let all = w.side.folded.clone(); all.push(group); all }
+        .Select { table, range } => w.select_table(table, range)
+        .Scroll { dy, room } => {
+            let lines = w.listing().lines.len()
+            w.side.scroll = w.side.top(lines, room) + dy
+            w.side.scroll = w.side.top(lines, room)
+        }
+        .Reload => w.reload()
+        .ShowSchemas => w.side.choosing = true
+        .HideSchemas => w.side.choosing = false
+        .ToggleSchema(name) => w.side.hidden = if w.side.hidden.contains(name) { [s.clone() for s in w.side.hidden if s != name] } else { let all = w.side.hidden.clone(); all.push(name); all }
+        .AllSchemas => w.side.hidden = []
+    }
+}
+
+priv fn Workspace.filter_side(mut w: Workspace, text: str) {
+    w.side.filter = text.clone()
+    w.side.scroll = 0.0
+    w.side.picked = []
+    let found = tables_in(w.listing().lines)
+    // Return then opens the first one.
+    w.side.at = if std.text.trim(text) == "" || found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+/// Goes to the next table, and scrolls if it is out of sight.
+priv fn Workspace.move_side(mut w: Workspace, down: bool, room: f32) {
+    let lines = w.listing().lines
+    let from = if w.side.at is .Some(_) { w.side.at } else { w.shown_table() }
+    let place: Option<u64> = .None
+    for i in 0..lines.len() { if from is .Some(table) && lines[i] == .Table(table) { place = .Some(i) } }
+    let next: Option<u64> = .None
+    if place is .Some(now) && !down { for i in 0..now { if lines[i] is .Table(_) { next = .Some(i) } } }
+    else { for i in (if place is .Some(now) { now + 1 } else { 0 })..lines.len() { if lines[i] is .Table(_) { next = .Some(i); break } } }
+    let .Some(line) = next else { return }
+    if lines[line] is .Table(table) { w.side.at = .Some(table) }
+    // With the title of its section, if that is just above.
+    let first = if line > 0 && lines[line - 1] is .Section(_) { line - 1 } else { line }
+    w.side.scroll = std.f32.max(std.f32.min(w.side.top(lines.len(), room), first.to_f32() * SIDE_STEP), (line + 1).to_f32() * SIDE_STEP - room)
+}
+
+priv fn Workspace.shown_table(w: Workspace) -> Option<u64> { if w.tab.page is .Some(p) { .Some(p.table) } else { .None } }
+
+priv fn Workspace.select_table(mut w: Workspace, table: u64, range: bool) {
+    let seen = tables_in(w.listing().lines)
+    if !seen.contains(table) { return }
+    let anchor = if w.side.anchor is .Some(_) { w.side.anchor } else { w.shown_table() }
+    w.side.at = .None
+    if range {
+        let from = table
+        if anchor is .Some(a) && seen.contains(a) { from = a }
+        let inside = false
+        let out: Vec<bloodtable.session.Table> = []
+        for i in seen {
+            let edge = i == from || i == table
+            if edge || inside { out.push(w.tables[i].clone()) }
+            if edge && from != table { inside = !inside }
+        }
+        w.side.picked = out
+        w.side.anchor = .Some(from)
+        return
+    }
+    // The shown table looks selected, so it is.
+    if w.side.picked.is_empty() && w.shown_table() is .Some(shown) && shown != table && seen.contains(shown) { w.side.picked.push(w.tables[shown].clone()) }
+    let it = w.tables[table].clone()
+    if w.side.picked.contains(it) { w.side.picked = [t.clone() for t in w.side.picked if t != it] } else { w.side.picked.push(it) }
+    w.side.anchor = .Some(table)
+}
+
+/// Selects nothing, because one table was opened.
+fn Side.let_go(mut s: Side) {
+    s.picked = []
+    s.anchor = .None
+    s.at = .None
+}
+
+/// Opens a table in a tab of its own, even if another one shows it.
+fn Workspace.open_beside(mut w: Workspace, table: u64) {
+    if table >= w.tables.len() || !w.can_ask() { return }
+    if !w.tab.is_blank() { w.add_tab() }
+    w.browse(Page { table, offset: 0 }, bloodtable.look.Look {})
+}
+
+/// Loads the list again, and the shown table unless that would lose something. A query does not run again.
+priv fn Workspace.reload(mut w: Workspace) {
+    if !w.can_ask() { return }
+    if w.tab.page is .Some(page) && w.tab.is_saved() {
+        w.tab.due = .Some(Kept { offset: page.offset, ..w.tab.kept(w.tables) })
+        if w.tab.design is .Some(_) { w.tab.wish = .Some((w.tables[page.table].clone(), .Parts)) }
+    }
+    w.asker = w.tab.id
+    w.side.loading = true
+    w.load_tables()
+}
+
+/// Says how a reload went. The rows that load next say it themselves.
+fn Workspace.reloaded(mut w: Workspace, reply: bloodtable.session.Reply) {
+    if !std.mem.replace(mut w.side.loading, false) { return }
+    if reply is .Failed(message) {
+        if w.tab.page is .Some(_) { w.tab.due = .None; w.tab.wish = .None }
+        w.warn(message)
+        return
+    }
+    if w.tab.page is .Some(_) && !w.tab.is_saved() { w.tab.status = "The list is new. These rows stay as they are until you save or discard your changes." }
+    // An error is still about the query in this tab.
+    else if !w.tab.failed { w.tab.status = "${count(w.tables.len(), "table")} loaded" }
+}
+
+/// What the pointer does in the list, other than a click: it scrolls, opens a menu, or selects tables. `on` is the
+/// table below it.
+pub fn side_input(e: ui.InputEvent, on: Option<u64>, room: f32) -> ui.Reply<Msg> {
+    if e.kind is .Wheel { dy, .. } { return .Send(Msg.Work(.Side(.Scroll { dy, room }))) }
+    if menu_spot(e) is .Some(spot) { return .Send(Msg.At { spot, then: [Msg.Work(.Menu(if on is .Some(table) { .Open(table) } else { .New }))] }) }
+    if on is .Some(table) && e.kind is .Down { button: .Left, .. } && (e.mods.cmd || e.mods.shift) { return .Send(Msg.Work(.Side(.Select { table, range: e.mods.shift }))) }
+    .Pass
+}

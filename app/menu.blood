@@ -1,12 +1,13 @@
 /// What can be done with a whole table, from the list of tables.
 namespace bloodtable
 
-@derive(Copy, Eq, Show) pub enum TableAction { NewTable, NewView, Structure, Sql, Edit, Rename, Empty, Drop, DropAll }
+@derive(Copy, Eq, Show) pub enum TableAction { Open, OpenTab, Structure, Sql, Edit, CopyName, Rename, Empty, Drop, DropAll, NewTable, NewView, Reload, Schemas }
 
-/// Without a `table`, it is about a new one. `name` is what is being typed.
-pub struct Menu { pub table: Option<bloodtable.session.Table> = .None, pub name: Option<str> = .None }
+/// Without `tables`, it is about a new one. `name` is what is being typed.
+pub struct Menu { pub tables: Vec<bloodtable.session.Table> = [], pub name: Option<str> = .None }
 
 pub enum MenuMsg {
+    /// For the table at this place, or for all that are selected if it is one of them.
     Open(u64)
     New
     Close
@@ -16,20 +17,45 @@ pub enum MenuMsg {
     Keep
 }
 
-pub fn TableAction.label(a: TableAction) -> str {
+/// `tables` in a few words, such as `orders` or `3 tables`.
+pub fn things(tables: [bloodtable.session.Table]) -> str {
+    if tables.len == 1 { return table_label(tables[0]) }
+    let views = [true for t in tables if t.is_view].len()
+    if views == 0 { count(tables.len, "table") } else if views == tables.len { count(views, "view") } else { "${tables.len} tables and views" }
+}
+
+pub fn TableAction.label(a: TableAction, tables: [bloodtable.session.Table]) -> str {
+    let many = tables.len > 1
     match a {
-        .NewTable => "New table…", .NewView => "New view", .Structure => "Show structure", .Sql => "Show SQL", .Edit => "Edit view", .Rename => "Rename…"
-        .Empty => "Remove all rows…", .Drop => "Drop…", .DropAll => "Drop, with everything that depends on it…"
+        .Open => "Open", .OpenTab => "Open in a new tab", .Structure => "Show structure", .Sql => "Show SQL", .Edit => "Edit view", .CopyName => if many { "Copy names" } else { "Copy name" }
+        .Rename => "Rename…", .Empty => if many { "Remove all rows of ${things(tables)}…" } else { "Remove all rows…" }
+        .Drop => if many { "Drop ${things(tables)}…" } else { "Drop…" }, .DropAll => "Drop, with everything that depends on ${if many { "them" } else { "it" }}…"
+        .NewTable => "New table…", .NewView => "New view", .Reload => "Reload", .Schemas => "Schemas…"
     }
 }
 
-pub fn table_actions(table: bloodtable.session.Table, dialect: sqltext.Dialect, writable: bool) -> Vec<TableAction> {
-    let out: Vec<TableAction> = [.Structure, .Sql]
-    if !writable { return out }
-    if table.is_view { out.push(.Edit) }
+/// The key that does the same, if there is one.
+pub fn TableAction.key(a: TableAction) -> str { match a { .Open => "↩", .OpenTab => "⌘↩", .Reload => "⌘R", _ => "" } }
+
+/// Actions with the same number belong together.
+fn TableAction.part(a: TableAction) -> u64 {
+    match a { .Open | .OpenTab => 0, .Structure | .Sql | .Edit | .CopyName => 1, .Rename => 2, .Empty | .Drop | .DropAll => 3, .NewTable | .NewView | .Reload | .Schemas => 4 }
+}
+
+pub fn table_actions(tables: [bloodtable.session.Table], dialect: sqltext.Dialect, writable: bool) -> Vec<TableAction> {
+    let views = [t.is_view for t in tables].contains(true)
+    let one = tables.len == 1
+    let out: Vec<TableAction> = if one { [.Open, .OpenTab] } else { [] }
+    if one && dialect != .Redis {
+        out.push(.Structure)
+        out.push(.Sql)
+        if writable && views { out.push(.Edit) }
+    }
+    out.push(.CopyName)
+    if !writable || dialect == .Redis { return out }
     // SQLite has no other names for views.
-    if !table.is_view || dialect != .Sqlite { out.push(.Rename) }
-    if !table.is_view { out.push(.Empty) }
+    if one && !(views && dialect == .Sqlite) { out.push(.Rename) }
+    if !views { out.push(.Empty) }
     out.push(.Drop)
     if dialect == .Postgres { out.push(.DropAll) }
     out
@@ -37,14 +63,25 @@ pub fn table_actions(table: bloodtable.session.Table, dialect: sqltext.Dialect, 
 
 pub fn Workspace.menu_actions(w: Workspace) -> Vec<TableAction> {
     let .Some(m) = w.menu else { return [] }
-    if m.table is .Some(table) { table_actions(table, w.dialect(), w.safety != .ReadOnly) } else if w.connection.engine.can_design() { [.NewTable, .NewView] } else { [.NewView] }
+    let writable = w.safety != .ReadOnly && w.dialect() != .Redis
+    let out = if m.tables.is_empty() { [] } else { table_actions(m.tables, w.dialect(), writable) }
+    if m.tables.len() < 2 {
+        if writable && w.connection.engine.can_design() { out.push(.NewTable) }
+        if writable && m.tables.is_empty() { out.push(.NewView) }
+        out.push(.Reload)
+        if m.tables.is_empty() && w.listing().schemas.len() > 1 { out.push(.Schemas) }
+    }
+    out
 }
 
 fn Workspace.on_menu(mut w: Workspace, move msg: MenuMsg) {
-    if w.dialect() == .Redis && !(msg is .Close) { w.warn("Change keys in the table, or with commands."); return }
     match move msg {
-        .Open(i) => if i < w.tables.len() { w.menu = .Some(Menu { table: .Some(w.tables[i].clone()) }) }
-        .New => if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes.") } else { w.menu = .Some(Menu {}) }
+        .Open(i) => if i < w.tables.len() {
+            let picked = w.picked()
+            if !picked.contains(w.tables[i]) { w.side.let_go(); picked = [w.tables[i].clone()] }
+            w.menu = .Some(Menu { tables: picked })
+        }
+        .New => w.menu = .Some(Menu {})
         .Close => w.menu = .None
         .Name(text) => w.menu = if w.menu.clone() is .Some(m) { .Some(Menu { name: .Some(text), ..m }) } else { .None }
         .Pick(action) => w.pick_action(action)
@@ -54,10 +91,18 @@ fn Workspace.on_menu(mut w: Workspace, move msg: MenuMsg) {
 
 priv fn Workspace.pick_action(mut w: Workspace, action: TableAction) {
     let menu = std.mem.replace(mut w.menu, .None)
-    if action == .NewTable { w.ask_name(Menu { name: .Some("") }); return }
-    if action == .NewView { w.open_query(Kept { sql: "create view new_view as\nselect " }); return }
-    let .Some(Menu { table: .Some(table), .. }) = menu else { return }
     match action {
+        .NewTable => { w.ask_name(Menu { name: .Some("") }); return }
+        .NewView => { w.open_query(Kept { sql: "create view new_view as\nselect " }); return }
+        .Reload => { w.on_side(.Reload); return }
+        .Schemas => { w.side.choosing = true; return }
+        _ => {}
+    }
+    let .Some(Menu { tables, .. }) = menu else { return }
+    if tables.is_empty() { return }
+    let table = tables[0].clone()
+    match action {
+        .Open | .OpenTab => for i in 0..w.tables.len() { if w.tables[i] == table { if action == .Open { w.on(.PickTable(i)) } else { w.open_beside(i) }; break } }
         .Structure | .Sql => {
             for i in 0..w.tables.len() { if w.tables[i] == table && !(w.tab.page is .Some(p) && p.table == i) { w.pick(i); break } }
             // The table did not open, and it says why.
@@ -65,11 +110,44 @@ priv fn Workspace.pick_action(mut w: Workspace, action: TableAction) {
             if w.tab.is_saved() { w.want(table, if action == .Sql { .Text } else { .Parts }) } else { w.warn("Save or discard your changes first.") }
         }
         .Edit => if w.can_ask() { w.want(table, .Query) }
-        .Rename => if w.can_alter(table) { w.ask_name(Menu { name: .Some(table.name.clone()), table: .Some(table) }) }
-        .Empty => w.alter(table, empty_sql(table, w.dialect()), .Empty)
-        .Drop | .DropAll => w.alter(table, drop_sql(table, action == .DropAll, w.dialect()), .Drop(table.clone()))
-        .NewTable | .NewView => {}
+        .CopyName => w.copied = .Some(std.text.join([table_label(t) for t in tables], "\n"))
+        .Rename => if w.can_alter([table.clone()]) { w.ask_name(Menu { name: .Some(table.name.clone()), tables: [table] }) }
+        .Empty => w.alter(tables, empty_all(w.leaving(tables), w.dialect()), .Empty, "Remove all rows of ${things(tables)}?")
+        .Drop | .DropAll => {
+            let all = action == .DropAll
+            w.alter(tables, drop_all(w.leaving(tables), all, w.dialect()), .Drop(tables.clone()), "Drop ${things(tables)}${if all { ", with everything that depends on ${if tables.len() > 1 { "them" } else { "it" }}" } else { "" }}?")
+        }
+        .NewTable | .NewView | .Reload | .Schemas => {}
     }
+}
+
+/// `tables` in an order in which they can go: views first, and each table before those that its foreign keys lead to.
+fn Workspace.leaving(w: Workspace, tables: [bloodtable.session.Table]) -> Vec<bloodtable.session.Table> {
+    // For each table, those that it leads to, and how many still lead to it.
+    let to: Vec<Vec<u64>> = [[] for _ in tables]
+    let from: Vec<u64> = [0 for _ in tables]
+    if tables.len > 1 {
+        for shape in w.catalog.tables {
+            let .Some(i) = place_of(tables, shape.schema, shape.name) else { continue }
+            for link in shape.links { if place_of(tables, link.schema, link.table) is .Some(j) && j != i { to[i].push(j); from[j] += 1 } }
+        }
+    }
+    let out = [t.clone() for t in tables if t.is_view]
+    let left = [i for i in 0..tables.len if !tables[i].is_view]
+    while !left.is_empty() {
+        // In a circle, no order is right.
+        let next: u64 = left[0]
+        for i in left { if from[i] == 0 { next = i; break } }
+        out.push(tables[next].clone())
+        for j in to[next] { from[j] -= 1 }
+        left = [i for i in left if i != next]
+    }
+    out
+}
+
+priv fn place_of(tables: [bloodtable.session.Table], schema: str, name: str) -> Option<u64> {
+    for i in 0..tables.len { if std.text.eq_ignore_ascii_case(tables[i].name, name) && std.text.eq_ignore_ascii_case(tables[i].schema, schema) { return .Some(i) } }
+    .None
 }
 
 priv fn Workspace.ask_name(mut w: Workspace, move menu: Menu) {
@@ -77,25 +155,33 @@ priv fn Workspace.ask_name(mut w: Workspace, move menu: Menu) {
     w.focus = .Some(.TableName)
 }
 
-/// Whether nothing would be lost by changing `table` as a whole. If something would, it says so.
-priv fn Workspace.can_alter(mut w: Workspace, table: bloodtable.session.Table) -> bool {
+/// Whether nothing would be lost by changing `tables` as a whole. If something would, it says so.
+priv fn Workspace.can_alter(mut w: Workspace, tables: [bloodtable.session.Table]) -> bool {
     if !w.can_ask() || !w.is_settled() { return false }
-    if !w.each({ tab => tab.is_saved() || !(tab.page is .Some(p) && w.tables[p.table] == table) }).contains(false) { return true }
-    w.warn("Save or discard your changes to ${table.name} first.")
-    false
+    for table in tables {
+        if w.each({ tab => !tab.is_saved() && tab.page is .Some(p) && w.tables[p.table] == table }).contains(true) {
+            w.warn("Save or discard your changes to ${table.name} first.")
+            return false
+        }
+    }
+    true
 }
 
-priv fn Workspace.alter(mut w: Workspace, table: bloodtable.session.Table, sql: str, move kind: bloodtable.session.Altering) {
-    if w.can_alter(table) { w.send_safely(.Alter { statements: [sql.clone()], kind }, "Changing ${table.name}…", [sql.clone()]) }
+/// `title` is the question, if there has to be one.
+priv fn Workspace.alter(mut w: Workspace, tables: [bloodtable.session.Table], statements: Vec<str>, move kind: bloodtable.session.Altering, title: str) {
+    if !w.can_alter(tables) { return }
+    w.send_safely(.Alter { statements: statements.clone(), kind }, "Changing ${things(tables)}…", statements.clone())
+    if w.confirm.clone() is .Some(c) { w.confirm = .Some(Confirm { title: title.clone(), ..c }) }
 }
 
 priv fn Workspace.keep_name(mut w: Workspace) {
-    let .Some(Menu { table, name: .Some(typed) }) = w.menu.clone() else { return }
+    let .Some(Menu { tables, name: .Some(typed) }) = w.menu.clone() else { return }
     let name = std.text.trim(typed).clone()
     if name == "" { return }
     w.menu = .None
-    if table is .Some(old) {
-        if name != old.name { w.alter(old, rename_sql(old, name, w.dialect()), .Rename { table: old.clone(), to: name.clone() }) }
+    if !tables.is_empty() {
+        let old = tables[0].clone()
+        if name != old.name { w.alter(tables, [rename_sql(old, name, w.dialect())], .Rename { table: old, to: name.clone() }, "Rename ${things(tables)} to ${name}?") }
         return
     }
     let schema = if w.tab.page is .Some(p) { w.tables[p.table].schema.clone() } else if w.dialect() == .Postgres { "public" } else if w.dialect() == .Mssql { "dbo" } else { "" }
@@ -126,9 +212,9 @@ fn Workspace.take_altered(mut w: Workspace) {
             w.tab.status = "${table.name} is ${to} now"
         }
         .Empty => { w.tab.status = "All rows removed"; w.expire() }
-        .Drop(table) => {
-            w.on_page_of(table) { mut tab => tab.page = .None; tab.look = bloodtable.look.Look {}; tab.filter = .None; tab.design = .None; tab.show(bloodtable.session.Rows {}) }
-            w.tab.status = "${table.name} dropped"
+        .Drop(tables) => {
+            for table in tables { w.on_page_of(table) { mut tab => tab.page = .None; tab.look = bloodtable.look.Look {}; tab.filter = .None; tab.design = .None; tab.show(bloodtable.session.Rows {}) } }
+            w.tab.status = "${things(tables)} dropped"
         }
     }
     w.load_tables()
@@ -156,8 +242,28 @@ pub fn rename_sql(table: bloodtable.session.Table, to: str, dialect: sqltext.Dia
 pub fn empty_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> str { "${if dialect == .Sqlite { "delete from" } else { "truncate table" }} ${short_name(table, table.name, dialect)}" }
 
 pub fn drop_sql(table: bloodtable.session.Table, all: bool, dialect: sqltext.Dialect) -> str {
-    "drop ${if table.is_stored { "materialized view" } else if table.is_view { "view" } else { "table" }} ${short_name(table, table.name, dialect)}${if all { " cascade" } else { "" }}"
+    "drop ${kind_of(table)} ${short_name(table, table.name, dialect)}${if all { " cascade" } else { "" }}"
 }
+
+/// PostgreSQL only empties tables that lead to each other if it is one statement.
+fn empty_all(tables: [bloodtable.session.Table], dialect: sqltext.Dialect) -> Vec<str> {
+    if dialect == .Postgres && tables.len > 1 { [in_one("truncate table", tables, dialect)] } else { [empty_sql(t, dialect) for t in tables] }
+}
+
+/// One statement for each kind of table where that is all or nothing.
+fn drop_all(tables: [bloodtable.session.Table], all: bool, dialect: sqltext.Dialect) -> Vec<str> {
+    if tables.len == 1 || dialect != .Postgres && dialect != .Mysql { return [drop_sql(t, all, dialect) for t in tables] }
+    let out: Vec<str> = []
+    for kind in ["materialized view", "view", "table"] {
+        let some = [t.clone() for t in tables if kind_of(t) == kind]
+        if !some.is_empty() { out.push("${in_one("drop ${kind}", some, dialect)}${if all { " cascade" } else { "" }}") }
+    }
+    out
+}
+
+priv fn in_one(start: str, tables: [bloodtable.session.Table], dialect: sqltext.Dialect) -> str { "${start}\n  ${std.text.join([short_name(t, t.name, dialect) for t in tables], ",\n  ")}" }
+
+priv fn kind_of(table: bloodtable.session.Table) -> str { if table.is_stored { "materialized view" } else if table.is_view { "view" } else { "table" } }
 
 /// What someone can change and run to replace a view, where `sql` makes it.
 pub fn edit_sql(table: bloodtable.session.Table, sql: str, dialect: sqltext.Dialect) -> str {

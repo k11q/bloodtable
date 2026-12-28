@@ -77,6 +77,9 @@ into the app instead.
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
+| Command-R | Load the list of tables and the shown table again. Unsaved changes stay, and no query runs again |
+| Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
+| Command-click, Shift-click | Select several tables in the list |
 | Shift-Command-O | Find a table, a saved query or an earlier one |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
@@ -135,8 +138,9 @@ at once.
 it. Change them like rows: double-click a cell, press **Add** or **Remove**, and save. Under **More** are the
 parts of a column that have no place of their own, such as `auto_increment` or `collate`.
 
-**⋯** beside a table renames it, removes its rows, drops it, or opens a view to edit. **+ New** makes a table
-or a view.
+Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
+tables selected, this is for all of them, after one question. The **⋯** below the list makes a table or a view, loads
+the list again, and hides schemas that you do not need. **Find** still looks in those.
 
 You see the SQL of each change first. Afterwards:
 
@@ -274,6 +278,7 @@ Encrypted files are not supported yet.
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
+| `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
