@@ -23,6 +23,10 @@ for token in sqltext.tokens(sql, .Postgres) {
 
 `sqltext.statement_at(sql, dialect, cursor)` finds the statement to run for a cursor position.
 
+`sqltext.effect(sql, dialect)` tells whether a statement `Reads`, `Changes` something, or `Destroys`
+a lot, such as a `delete` without `where`. It goes by the text alone: a function called by a query can
+still change something.
+
 ## Test
 
 ```sh

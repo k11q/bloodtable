@@ -23,30 +23,82 @@ priv fn write(mut app: bloodtable.App, text: str) { app.on(.Edit(codeedit.Event 
 
 priv fn act(mut app: bloodtable.App, move action: codeedit.Action) { app.on(.Edit(codeedit.Event { action, frame: FRAME })) }
 
-test "opening a database connects read-only" {
+test "opening a database shows its tables" {
     let app = bloodtable.App.new()
     app.connect(connections.at_file("/data/shop.db"), "")
-    assert app.outbox == [.Open { target: .Sqlite("/data/shop.db"), writable: false }]
+    assert app.outbox == [.Open { target: .Sqlite("/data/shop.db"), writable: true }]
     assert app.busy && app.tables.is_empty()
     app.receive(.Tables([table("orders")]))
     assert !app.busy && app.tables == [table("orders")] && app.status == "1 table"
 }
 
-test "allowing changes reconnects, and opening another database forbids them again" {
+test "the server refuses changes only when that is asked for" {
     let app = opened()
-    app.on(.ToggleWritable)
-    assert app.outbox == [.Open { target: .Sqlite("/data/shop.db"), writable: true }]
-    app.receive(.Tables([]))
-    app.outbox = []
-    app.connect(connections.at_file("/data/other.db"), "")
+    for (safety, opens) in [(connections.Safety.Off, 0u64), (.ReadOnly, 1), (.ReadOnly, 0), (.AskAll, 1), (.AskChanges, 0)] {
+        app.on(.SetSafety(safety))
+        assert app.safety == safety && app.outbox.len() == opens
+        if opens == 1 {
+            assert app.outbox == [.Open { target: .Sqlite("/data/shop.db"), writable: safety != .ReadOnly }]
+            app.receive(.Tables([]))
+            app.outbox = []
+        }
+    }
+    app.on(.SetSafety(.Off))
+    app.connect(connections.Connection { safety: .ReadOnly, ..connections.at_file("/data/other.db") }, "")
     assert app.outbox == [.Open { target: .Sqlite("/data/other.db"), writable: false }]
 }
 
-test "changes cannot be allowed before a database is open" {
+test "nothing happens before a database is open" {
     let app = bloodtable.App.new()
-    app.on(.ToggleWritable)
+    app.on(.SetSafety(.Off))
     app.on(.Run)
-    assert app.outbox.is_empty() && !app.writable
+    assert app.outbox.is_empty() && app.safety == .AskChanges
+}
+
+test "each level asks before some statements" {
+    let reading: u64 = 0
+    let changing: u64 = 1
+    let dropping: u64 = 2
+    for (safety, which, asks) in [
+        (connections.Safety.Off, reading, false), (.Off, changing, false), (.Off, dropping, true)
+        (.AskChanges, reading, false), (.AskChanges, changing, true), (.AskChanges, dropping, true)
+        (.AskAll, reading, true), (.AskAll, changing, true), (.ReadOnly, dropping, false)
+    ] {
+        let app = opened()
+        app.safety = safety
+        let sql = ["select 1", "insert into orders values (1)", "drop table orders"][which].clone()
+        write(mut app, sql)
+        app.on(.Run)
+        assert (app.confirm is .Some(_)) == asks && app.busy == !asks
+        if app.confirm is .Some(c) {
+            assert c.statements == [sql.clone()] && c.destroys == (which == dropping)
+            app.on(.Confirm)
+            assert app.outbox == [.Run([sql.clone()])] && app.confirm is .None
+        }
+    }
+}
+
+test "a refused statement is not run, and the page stays" {
+    let app = opened()
+    app.on(.PickTable(0))
+    app.receive(numbers(1, 3, false))
+    app.outbox = []
+    write(mut app, "drop table orders")
+    app.on(.Run)
+    app.on(.CancelConfirm)
+    app.on(.Confirm)
+    assert app.outbox.is_empty() && !app.busy && app.page is .Some(_)
+}
+
+test "saving the grid asks too" {
+    let app = editing()
+    app.safety = .AskChanges
+    app.grid.apply(.Select(at(0, 1)), VIEW)
+    app.on(.DeleteRow)
+    app.on(.Save)
+    assert app.outbox.is_empty() && app.confirm is .Some(c) && c.statements.len() == 1 && !c.destroys
+    app.on(.Confirm)
+    assert app.outbox.len() == 1 && app.outbox[0] is .Save(_)
 }
 
 test "picking a table loads its first page" {
@@ -90,10 +142,10 @@ test "nothing is sent while waiting for a reply" {
     write(mut app, "select 1")
     app.on(.PickTable(0))
     app.outbox = []
-    for msg in [bloodtable.Msg.PickTable(1), .NextPage, .Run, .ToggleWritable] { app.on(msg.clone()) }
+    for msg in [bloodtable.Msg.PickTable(1), .NextPage, .Run, .SetSafety(.ReadOnly)] { app.on(msg.clone()) }
     app.connect(connections.at_file("/data/other.db"), "")
     assert app.outbox.is_empty()
-    assert !app.writable && app.target == .Some(.Sqlite("/data/shop.db"))
+    assert app.safety != .ReadOnly && app.target == .Some(.Sqlite("/data/shop.db"))
 }
 
 test "running sends the statement at the cursor" {
@@ -215,7 +267,7 @@ const VIEW: datagrid.Size = datagrid.Size { w: 400.0, h: 240.0 }
 /// An app that allows changes and shows a table with a key and three rows.
 fn editing() -> bloodtable.App {
     let app = opened()
-    app.on(.ToggleWritable)
+    app.on(.SetSafety(.Off))
     let users = bloodtable.session.Table { name: "users", key: ["id"] }
     app.receive(.Tables([users, bloodtable.session.Table { name: "other", key: ["id"] }]))
     app.on(.PickTable(0))
@@ -305,12 +357,12 @@ test "cells that cannot be changed say why" {
     let app = editing()
     open_cell(mut app, at(2, 1))
     assert app.cell is .None && app.failed
-    app.writable = false
+    app.safety = .ReadOnly
     open_cell(mut app, at(0, 1))
     app.on(.DeleteRow)
     app.on(.AddRow(VIEW))
-    assert app.cell is .None && app.edits.is_empty() && app.status == "Press Read-only first to allow changes."
-    app.writable = true
+    assert app.cell is .None && app.edits.is_empty() && app.status == "Press Read-only to allow changes."
+    app.safety = .Off
     app.page = .None
     open_cell(mut app, at(0, 1))
     assert app.cell is .None && app.status == "Only tables can be edited, not query results."
@@ -360,13 +412,13 @@ test "a row can be added to an empty table" {
 test "unsaved changes keep the page open" {
     let app = changed_cell()
     write(mut app, "select 1")
-    for msg in [bloodtable.Msg.PickTable(1), .Run, .ToggleWritable] {
+    for msg in [bloodtable.Msg.PickTable(1), .Run, .SetSafety(.ReadOnly)] {
         app.failed = false
         app.on(msg.clone())
         assert app.failed
     }
     app.connect(connections.at_file("/data/other.db"), "")
-    assert app.outbox.is_empty() && app.writable && app.page == .Some(bloodtable.Page { table: 0, offset: 0 })
+    assert app.outbox.is_empty() && app.safety == .Off && app.page == .Some(bloodtable.Page { table: 0, offset: 0 })
 }
 
 test "discarding goes back to the loaded rows" {

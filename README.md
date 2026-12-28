@@ -3,9 +3,13 @@
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
 It opens SQLite files, and PostgreSQL, MySQL and MariaDB databases, lists their tables, shows their
-rows, and runs SQL from an editor. Connections are read-only until you press **Read-only** to allow changes. After
-that you can also edit, add and delete rows in the grid. Nothing is written until you save, and a
-save applies all of your changes or none of them.
+rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
+written until you save, and a save applies all of your changes or none of them.
+
+Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
+everything, ask only before something that removes a lot, or be read-only, which the server itself
+then enforces. Asking goes by the text of a statement, so a query that calls a function which changes
+data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
 servers that matter.
@@ -28,6 +32,9 @@ address into **Host** to fill in the form, and press **Test** to try it before y
 in your Keychain, or are asked for every time. The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
+
+Connections can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
+search finds all of these.
 
 An address given this way is visible to other programs on your Mac, so type one that has a password
 into the app instead.
@@ -78,7 +85,7 @@ change that, and so can these options at the end of an address, after a `?` and 
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
-| `packages/sqltext/` | Splits SQL into tokens and statements |
+| `packages/sqltext/` | Splits SQL into tokens and statements, and tells if one changes something |
 
 Three parts are separate packages that you can use in your own projects:
 [datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite) and

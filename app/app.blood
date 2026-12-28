@@ -13,6 +13,15 @@ pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor }
 
 @derive(Copy, Eq, Show) pub enum Focus { Cell, Grid, Search, Form, Password }
 
+/// A request that waits for the user's consent.
+pub struct Confirm {
+    pub request: bloodtable.session.Request
+    pub status: str
+    pub statements: Vec<str>
+    /// It removes a lot.
+    pub destroys: bool
+}
+
 /// Something that needs files, the Keychain or a dialog.
 @derive(Eq, Show)
 pub enum Wish {
@@ -22,6 +31,8 @@ pub enum Wish {
     Test
     /// Saves what is in the form.
     Save { connect: bool }
+    /// Saves a change that has nothing to do with the password.
+    Put(connections.Connection)
     Remove(str)
     /// Shows the file dialog, for the form or else to open the file.
     ChooseFile
@@ -32,7 +43,11 @@ pub struct App {
     pub connection: Option<connections.Connection> = .None
     /// The same, with its password.
     pub target: Option<bloodtable.session.Target> = .None
-    pub writable: bool = false
+    /// What to ask before running something. Starts as `connection` says.
+    pub safety: connections.Safety = .AskChanges
+    /// The levels of `safety` are shown, to choose one.
+    pub choosing_safety: bool = false
+    pub confirm: Option<Confirm> = .None
     /// The saved connections.
     pub connections: Vec<connections.Connection> = []
     pub home: Home = Home {}
@@ -80,7 +95,12 @@ pub enum Msg {
     Form(FormMsg)
     /// Shows the form for the open connection, which is not saved yet.
     SaveConnection
-    ToggleWritable
+    ShowSafety
+    SetSafety(connections.Safety)
+    HideSafety
+    /// Runs what is in `confirm`.
+    Confirm
+    CancelConfirm
     PickTable(u64)
     NextPage
     PrevPage
@@ -123,7 +143,14 @@ pub fn App.on(mut app: App, move msg: Msg) {
         .Form(m) => app.on_form(move m)
         .SaveConnection => if app.connection.clone() is .Some(c) { app.show_form(connections.Draft.from_found(connections.Found { connection: c })) }
         .ChooseFile => if app.is_free() { app.wishes.push(.ChooseFile) }
-        .ToggleWritable => app.toggle_writable()
+        .ShowSafety => app.choosing_safety = true
+        .HideSafety => app.choosing_safety = false
+        .SetSafety(safety) => app.set_safety(safety)
+        .Confirm => if app.confirm.clone() is .Some(c) {
+            app.confirm = .None
+            app.send(c.request, c.status)
+        }
+        .CancelConfirm => app.confirm = .None
         .PickTable(table) => app.browse(Page { table, offset: 0 })
         .NextPage => if app.page is .Some(p) && app.rows.more { app.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }) }
         .PrevPage => if app.page is .Some(p) && p.offset > 0 { app.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }) }
@@ -144,19 +171,23 @@ pub fn App.on(mut app: App, move msg: Msg) {
     }
 }
 
-/// Connects to `c`. New connections always start read-only.
+/// Connects to `c`.
 pub fn App.connect(mut app: App, c: connections.Connection, password: str) {
     if !app.is_free() { return }
     app.connection = .Some(c.clone())
     app.target = .Some(target_of(c, password))
-    app.writable = false
+    app.safety = c.safety
     app.reopen()
 }
 
-priv fn App.toggle_writable(mut app: App) {
+/// Until the connection is opened again. Its form changes it for good.
+priv fn App.set_safety(mut app: App, safety: connections.Safety) {
+    app.choosing_safety = false
     if app.target is .None || !app.is_free() { return }
-    app.writable = !app.writable
-    app.reopen()
+    // Only the server can be sure that nothing changes.
+    let reopen = (safety == .ReadOnly) != (app.safety == .ReadOnly)
+    app.safety = safety
+    if reopen { app.reopen() }
 }
 
 priv fn App.reopen(mut app: App) {
@@ -165,7 +196,7 @@ priv fn App.reopen(mut app: App) {
     app.show(bloodtable.session.Rows {})
     app.page = .None
     app.opening = true
-    app.send(.Open { target, writable: app.writable }, "Connecting to ${app.title()}…")
+    app.send(.Open { target, writable: app.safety != .ReadOnly }, "Connecting to ${app.title()}…")
 }
 
 priv fn App.browse(mut app: App, page: Page) {
@@ -185,8 +216,22 @@ priv fn App.run(mut app: App) {
         if sqltext.statement_at(sql, dialect, app.editor.selection().1) is .Some(span) { spans.push(span) }
     }
     if spans.is_empty() { return }
-    app.page = .None
-    app.send(.Run([sql[s.start..s.end].clone() for s in spans]), "Running…")
+    let statements = [sql[s.start..s.end].clone() for s in spans]
+    app.send_safely(.Run(statements.clone()), "Running…", statements)
+}
+
+/// Sends `request`, which runs `statements`, or asks first if that is needed.
+priv fn App.send_safely(mut app: App, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
+    let changes = false
+    let destroys = false
+    for sql in statements {
+        let effect = sqltext.effect(sql, app.dialect())
+        changes = changes || effect != .Reads
+        destroys = destroys || effect == .Destroys
+    }
+    let ask = match app.safety { .Off => destroys, .AskChanges => changes, .AskAll => true, .ReadOnly => false }
+    if ask { app.confirm = .Some(Confirm { request: move request, status: status.clone(), statements: move statements, destroys }) }
+    else { app.send(move request, status) }
 }
 
 pub fn App.dialect(app: App) -> sqltext.Dialect {
@@ -240,8 +285,8 @@ priv fn App.can_change(mut app: App, row: u64) -> bool {
         app.warn("Only tables can be edited, not query results.")
         return false
     }
-    if !app.writable {
-        app.warn("Press Read-only first to allow changes.")
+    if app.safety == .ReadOnly {
+        app.warn("Press Read-only to allow changes.")
         return false
     }
     if bloodtable.edits.locked(app.tables[page.table], app.rows, row) is .Some(reason) {
@@ -309,7 +354,9 @@ priv fn App.save(mut app: App) {
     app.apply_cell()
     if app.busy || app.edits.is_empty() { return }
     let .Some(page) = app.page else { return }
-    app.send(.Save(app.edits.changes(app.tables[page.table], app.rows, app.dialect())), "Saving…")
+    let changes = app.edits.changes(app.tables[page.table], app.rows, app.dialect())
+    let statements = [c.sql.clone() for c in changes]
+    app.send_safely(.Save(changes), "Saving…", statements)
 }
 
 priv fn App.discard(mut app: App) {
@@ -322,6 +369,8 @@ priv fn App.discard(mut app: App) {
 }
 
 priv fn App.send(mut app: App, move request: bloodtable.session.Request, status: str) {
+    // The rows are about to be replaced by a result.
+    if request is .Run(_) { app.page = .None }
     app.outbox.push(move request)
     app.busy = true
     app.failed = false
