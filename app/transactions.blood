@@ -1,0 +1,44 @@
+/// When the worker begins and ends transactions by itself.
+namespace bloodtable.session
+
+const UNDONE: str = "Everything before it was undone."
+
+/// Changes that wait for the user to commit them.
+priv enum Wait { No, Yes, Impossible }
+
+priv fn waits(request: Request, dialect: sqltext.Dialect) -> Wait {
+    match request {
+        .Save(_) | .Import(_) => .Yes
+        .Run(all) | .RunFully(all) | .RunTogether(all) => {
+            if ![sqltext.effect(sql, dialect) == .Reads for sql in all].contains(false) || [sqltext.controls_transaction(sql, dialect) for sql in all].contains(true) { return .No }
+            if ![sqltext.fits_transaction(sql, dialect) for sql in all].contains(false) { .Yes } else if all.len() == 1 { .No } else { .Impossible }
+        }
+        _ => .No
+    }
+}
+
+/// Answers `request` in a transaction if it needs one of its own. `state` is the one before, and `step`
+/// runs a statement, or without one the request. With `manual`, the transaction stays open afterwards.
+priv fn within(state: Transaction, manual: bool, request: Request, dialect: sqltext.Dialect, step: |Option<str>| -> Reply) -> Reply {
+    if request is .EndTransaction { commit } {
+        if state == .None { return .Ended { commit } }
+        let r = step(.Some(if commit { "commit" } else { "rollback" }))
+        return if r is .Done(_) { .Ended { commit } } else { r }
+    }
+    if state != .None { return step(.None) }
+    let wait: Wait = if manual { waits(request, dialect) } else { .No }
+    if wait is .Impossible { return .Failed("One of these statements cannot wait for a commit. Run it by itself.") }
+    let together = request is .RunTogether(_)
+    if !together && wait is .No { return step(.None) }
+    let begun = step(.Some("begin"))
+    if !(begun is .Done(_)) { return begun }
+    let r = step(.None)
+    if together && !manual && !(r is .Failed(_)) && !(r is .Lost(_)) {
+        let ended = step(.Some("commit"))
+        if !(ended is .Done(_)) { r = ended }
+    }
+    let .Failed(message) = r else { return r }
+    let ended = step(.Some("rollback"))
+    if ended is .Lost(_) { return ended }
+    .Failed(if together { "${message}\n${UNDONE}" } else { message.clone() })
+}

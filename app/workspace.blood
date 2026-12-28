@@ -143,6 +143,9 @@ pub struct Workspace {
     pub ran: Vec<Ran> = []
     /// How many milliseconds the last reply took.
     pub took: u64 = 0
+    pub transaction: bloodtable.session.Transaction = .None
+    /// Changes wait for a commit.
+    pub manual: bool = false
     /// Text to put on the clipboard.
     pub copied: Option<str> = .None
     /// The editor wants the clipboard's text.
@@ -193,6 +196,9 @@ pub enum WorkMsg {
     HideDatabases
     ShowSafety
     SetSafety(connections.Safety)
+    SetManual(bool)
+    /// Commits, or rolls back.
+    EndTransaction(bool)
     HideSafety
     /// Runs what is in `confirm`.
     Confirm
@@ -222,7 +228,7 @@ pub enum WorkMsg {
 
 /// Starts connecting to `c`. `id` must be new.
 pub fn Workspace.open(id: u64, c: connections.Connection, secrets: connections.Secrets) -> Workspace {
-    let w = Workspace { link: bloodtable.session.Link { work: id, attempt: 0 }, connection: c.clone(), secrets: secrets.clone(), safety: c.safety, tab: Tab.new(0) }
+    let w = Workspace { link: bloodtable.session.Link { work: id, attempt: 0 }, connection: c.clone(), secrets: secrets.clone(), safety: c.safety, manual: c.manual_commit && c.engine.can_wait(), tab: Tab.new(0) }
     w.dial()
     w
 }
@@ -262,6 +268,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .ShowSafety => w.choosing_safety = true
         .HideSafety => w.choosing_safety = false
         .SetSafety(safety) => w.set_safety(safety)
+        .SetManual(on) => w.set_manual(on)
+        .EndTransaction(commit) => w.end_transaction(commit)
         .Confirm => {
             let confirmed = w.confirm.clone()
             w.confirm = .None
@@ -310,9 +318,10 @@ pub fn Workspace.target(w: Workspace) -> bloodtable.session.Target { target_of(w
 priv fn Workspace.dial(mut w: Workspace) {
     w.link.attempt += 1
     w.state = .Connecting
+    w.transaction = .None
     w.pinging = false
     w.idle = 0
-    w.calls.push(.Start { link: w.link, job: .Open { target: w.target(), writable: w.safety != .ReadOnly } })
+    w.calls.push(.Start { link: w.link, job: .Open { target: w.target(), writable: w.safety != .ReadOnly, manual: w.manual } })
     w.busy = true
     w.asker = w.tab.id
     w.stopping = false
@@ -334,10 +343,24 @@ priv fn Workspace.set_safety(mut w: Workspace, safety: connections.Safety) {
     if !w.is_free() { return }
     // Only the server can be sure that nothing changes.
     let reopen = (safety == .ReadOnly) != (w.safety == .ReadOnly)
+    if reopen && !w.is_settled() { return }
     w.safety = safety
-    if !reopen { return }
+    if reopen { w.reopen() }
+}
+
+priv fn Workspace.reopen(mut w: Workspace) {
     w.calls.push(.End(w.link))
     w.dial()
+}
+
+/// Until the connection is opened again, like `set_safety`.
+priv fn Workspace.set_manual(mut w: Workspace, on: bool) {
+    w.choosing_safety = false
+    if !w.connection.engine.can_wait() { return }
+    if !w.is_saved() { w.warn("Save or discard your changes first."); return }
+    if !w.is_free() || !w.is_settled() { return }
+    w.manual = on
+    w.reopen()
 }
 
 priv fn Workspace.stop(mut w: Workspace) {
@@ -358,6 +381,7 @@ priv fn Workspace.stop(mut w: Workspace) {
 priv fn Workspace.close(mut w: Workspace, message: str) {
     w.calls.push(.Cut(w.link))
     w.state = .Closed
+    w.transaction = .None
     w.busy = false
     w.warn(message)
 }
@@ -646,7 +670,7 @@ priv fn Workspace.discard(mut w: Workspace) {
 }
 
 fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
-    w.tab.running = match request { .Run(statements) | .RunFully(statements) => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
+    w.tab.running = match request { .Run(statements) | .RunFully(statements) | .RunTogether(statements) => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
     w.tab.explains = request is .Explain { .. }
     w.tab.began = false
     if request is .Browse { table, look, offset } {
@@ -722,6 +746,13 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         }
         .Done(changed) => w.finish("Done, ${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
         .RanFile(statements) => w.finish("Done, ${count(statements, "statement")} run")
+        .Ended { commit } => {
+            w.tab.status = if commit { "Committed" } else { "Rolled back" }
+            if commit { return }
+            w.expire()
+            if w.tab.due is .Some(_) { w.tab.note = "Rolled back. " }
+            w.load_tables()
+        }
         .Exported(rows) => w.tab.status = "${count(rows, "row")} exported"
         .Imported(rows) => if w.tab.page is .Some(page) {
             w.browse(page, w.tab.look.clone())

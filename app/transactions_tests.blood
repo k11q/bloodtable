@@ -1,0 +1,154 @@
+/// Transactions: on each database, in the app, and on screen.
+namespace bloodtable.transactions_tests
+
+priv fn answers(target: bloodtable.session.Target, manual: bool, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Answer>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let all = bloodtable.session_tests.answers(.Open { target: target.clone(), writable: true, manual }, move requests)?
+    [all[i].clone() for i in 1..all.len()]
+}
+
+priv fn number(a: bloodtable.session.Answer) -> str { if a.reply is .Rows(rows) && rows.rows[0][0] is .Text(text) { text.clone() } else { "" } }
+
+test "the state of a transaction comes with each answer" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "tx_state")? {
+            let count = "select count(*) from ${p.copy}"
+            let a = answers(p.target, false, [
+                .Run(["drop table if exists ${p.copy}", "create table ${p.copy}(id int primary key)"]), .Run(["begin", "insert into ${p.copy} values (1)"]), .Run(["select nothing_here"])
+                .EndTransaction { commit: false }, .Run([count.clone()]), .Run(["begin", "insert into ${p.copy} values (2)"]), .EndTransaction { commit: true }, .Run([count.clone()]), .Run(["drop table ${p.copy}"])
+            ])?
+            let failed: bloodtable.session.Transaction = if p.dialect == .Postgres { .Failed } else { .Open }
+            assert [x.transaction ?? .None for x in a] == [.None, .Open, failed, .None, .None, .Open, .None, .None, .None]
+            assert a[3].reply == .Ended { commit: false } && number(a[4]) == "0" && a[6].reply == .Ended { commit: true } && number(a[7]) == "1"
+        }
+    }
+}
+
+test "statements that run together are all undone if one fails" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "tx_all")? {
+            let (one, two, bad) = ("insert into ${p.copy} values (1)", "insert into ${p.copy} values (2)", "insert into ${p.copy} values (1)")
+            let count = "select count(*) from ${p.copy}"
+            let a = answers(p.target, false, [
+                .Run(["drop table if exists ${p.copy}", "create table ${p.copy}(id int primary key)"]), .RunTogether([one.clone(), two.clone(), bad]), .Run([count.clone()])
+                .RunTogether([one, two]), .Run([count.clone()])
+                // It joins an open one, which stays open.
+                .Run(["begin"]), .RunTogether(["insert into ${p.copy} values (3)", "insert into ${p.copy} values (4)"]), .EndTransaction { commit: false }, .Run([count.clone()]), .Run(["drop table ${p.copy}"])
+            ])?
+            assert a[1].reply is .Failed(message) && message.contains("undone") && a[1].transaction == .Some(.None) && number(a[2]) == "0"
+            assert a[3].transaction == .Some(.None) && number(a[4]) == "2" && a[6].transaction == .Some(.Open) && number(a[8]) == "2"
+        }
+    }
+}
+
+test "with manual commit, the first change begins a transaction" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "tx_manual")? {
+            if p.dialect == .Mysql { continue }
+            let count = "select count(*) from ${p.copy}"
+            let insert = bloodtable.session.Change { sql: "insert into ${p.copy} values (2)" }
+            let a = answers(p.target, true, [
+                .Run(["drop table if exists ${p.copy}", "create table ${p.copy}(id int primary key)"]), .EndTransaction { commit: true }, .Run([count.clone()])
+                .Run(["insert into ${p.copy} values (1)"]), .Save([insert.clone()]), .EndTransaction { commit: false }, .Run([count.clone()])
+                // What fails at once leaves nothing open.
+                .Run(["insert into ${p.copy} values ('x', 'y')"]), .Save([insert]), .EndTransaction { commit: true }, .Run([count.clone()])
+                .Run(["vacuum", "drop table ${p.copy}"]), .Run(["vacuum"]), .RunTogether(["drop table ${p.copy}", "select 1"]), .EndTransaction { commit: true }
+            ])?
+            assert [x.transaction ?? .None for x in a] == [.Open, .None, .None, .Open, .Open, .None, .None, .None, .Open, .None, .None, .None, .None, .Open, .None]
+            assert number(a[2]) == "0" && a[4].reply == .Saved && number(a[6]) == "0" && a[7].reply is .Failed(_) && number(a[10]) == "1" && a[11].reply is .Failed(_) && a[12].reply == .Done(0)
+        }
+    }
+}
+
+priv fn opened(engine: connections.Engine) -> bloodtable.Workspace {
+    let place: connections.Place = if engine == .Sqlite { .File("/a.db") } else { .Host { host: "db", port: 5432 } }
+    bloodtable.workspace_tests.opened_at(connections.Connection { engine, place, user: "me", safety: .Off, ..connections.at_file("") })
+}
+
+priv fn asked(w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> { bloodtable.workspace_tests.asked(w) }
+
+test "running everything runs it together, if that is possible" {
+    for (engine, sql, together) in [
+        (connections.Engine.Postgres, "insert into a values (1); drop table b", true), (.Postgres, "select 1; select 2", false), (.Postgres, "begin; delete from a where b = 1; commit", false)
+        (.Postgres, "vacuum; insert into a values (1)", false), (.Postgres, "insert into a values (1)", false), (.Mysql, "insert into a values (1); create table b(c int)", false), (.Mysql, "insert into a values (1); select 1", true)
+    ] {
+        let w = opened(engine)
+        w.safety = .ReadOnly
+        w.tab.editor = codeedit.Editor.new(sql)
+        w.on(.RunAll)
+        assert asked(w).len() == 1 && (asked(w)[0] is .RunTogether(_)) == together
+    }
+}
+
+test "commit and roll back" {
+    let w = opened(.Postgres)
+    w.on(.EndTransaction(true))
+    assert w.calls.is_empty()
+    w.on(.PickTable(0))
+    w.receive(bloodtable.workspace_tests.numbers(1, 3, false))
+    w.transaction = .Failed
+    w.calls = []
+    w.on(.EndTransaction(true))
+    assert w.calls.is_empty()
+    w.on(.EndTransaction(false))
+    assert asked(w) == [.EndTransaction { commit: false }]
+    // The rows and the tables can be others now.
+    w.calls = []
+    w.transaction = .None
+    w.receive(.Ended { commit: false })
+    assert asked(w) == [.Tables]
+    w.receive(.Tables([bloodtable.session.Table { name: "orders" }]))
+    assert asked(w).len() == 2 && asked(w)[1] is .Browse { .. }
+    w.receive(bloodtable.workspace_tests.numbers(1, 2, false))
+    assert w.tab.status == "Rolled back. 2 rows"
+    w.transaction = .Open
+    w.calls = []
+    w.on(.EndTransaction(true))
+    w.receive(.Ended { commit: true })
+    assert asked(w) == [.EndTransaction { commit: true }] && w.tab.status == "Committed" && !w.busy
+}
+
+test "nothing that ends the connection loses an open transaction by accident" {
+    let app = bloodtable.app_tests.showing(opened(.Postgres))
+    app.works[0].transaction = .Open
+    app.on(.CloseWork(0))
+    app.on(.Work(.SetSafety(.ReadOnly)))
+    app.on(.Work(.SetManual(true)))
+    assert app.works.len() == 1 && app.calls.is_empty() && app.works[0].tab.status == "Commit or roll back first." && !app.works[0].manual && app.works[0].safety == .Off
+    // The server undoes it when the connection is gone.
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Lost("gone") })
+    assert app.works[0].transaction == .None
+}
+
+test "manual commit is for databases that can undo everything" {
+    let w = opened(.Sqlite)
+    w.on(.SetManual(true))
+    assert w.manual && w.calls[1] is .Start { job: .Open { manual, .. }, .. } && manual
+    let my = opened(.Mysql)
+    my.on(.SetManual(true))
+    assert !my.manual && my.calls.is_empty()
+    assert opened_with_manual().manual
+}
+
+priv fn opened_with_manual() -> bloodtable.Workspace { bloodtable.workspace_tests.opened_at(connections.Connection { manual_commit: true, ..connections.at_file("/a.db") }) }
+
+test "the bar commits" {
+    let app = bloodtable.app_tests.showing(opened(.Postgres))
+    let main = bloodtable.root().child("body").child("main")
+    assert bloodtable.draw_tests.open(app, 1000.0, 600.0).rect_of(main.child("transaction")) is .None
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Alive, transaction: .Some(.Open) })
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    bloodtable.draw_tests.click(mut scene, mut app, main.child("transaction").child("commit"))
+    assert app.works[0].busy
+    // Nothing can be kept after an error.
+    app.works[0].receive(.Ended { commit: true })
+    app.works[0].transaction = .Failed
+    let failed = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    assert failed.rect_of(main.child("transaction").child("commit")) is .None && failed.rect_of(main.child("transaction").child("undo")) is .Some(_)
+}

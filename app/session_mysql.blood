@@ -12,7 +12,7 @@ fn mysql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
         let conn = mysql_connect(url, door)?
         defer conn.close()
         match errand {
-            .Serve { talk, writable } => {
+            .Serve { talk, writable, manual } => {
                 // Lets `Halt` find this connection.
                 let _ = conn.query("select get_lock('${app_name(talk.stop)}', 0)", 1)?
                 // Queries without their own limit then send no more rows than are shown.
@@ -20,7 +20,7 @@ fn mysql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
                 if !writable { let _ = conn.query("set session transaction read only", 0)? }
                 reply(talk, .Tables(mysql_tables(mut conn)?))
                 reply(talk, .Catalog(mysql_catalog(mut conn)))
-                serve(talk) { request => mysql_answer(mut conn, talk, request) }
+                serve(talk) { request => (mysql_answer(mut conn, talk, manual, request), mysql_transaction(conn)) }
             }
             .Version => {
                 let version = cell_text(conn.query("select version()", 1)?.rows[0][0]) ?? ""
@@ -51,7 +51,15 @@ priv fn mysql_connect(url: str, door: bloodtable.route.Door) -> mysql.Conn
     }
 }
 
-priv fn mysql_answer(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn mysql_transaction(conn: mysql.Conn) -> Transaction { if conn.in_transaction() { .Open } else { .None } }
+
+priv fn mysql_answer(mut conn: mysql.Conn, talk: Talk, manual: bool, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    within(mysql_transaction(conn), manual, request, .Mysql) { sql =>
+        if sql is .Some(text) { try { let _ = conn.query(text, 0)?; .Done(0) } catch { e => mysql_failure(e, true) } } else { mysql_do(mut conn, talk, request) }
+    }
+}
+
+priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         match request {
             .Tables => {
@@ -64,7 +72,7 @@ priv fn mysql_answer(mut conn: mysql.Conn, talk: Talk, request: Request) -> Repl
                 let json = cell_text(conn.query("explain format=json ${sql}", 1)?.rows[0][0]) ?? ""
                 plan_rows(plans.mysql(json), json)
             }
-            .Run(statements) => mysql_run_all(mut conn, talk, statements, QUERY_ROWS)?
+            .Run(statements) | .RunTogether(statements) => mysql_run_all(mut conn, talk, statements, QUERY_ROWS)?
             .RunFully(statements) => {
                 let _ = conn.query(NO_LIMIT_SQL, 0)?
                 let reply = try { mysql_run_all(mut conn, talk, statements, ALL_ROWS)? } catch { problem => mysql_failure(problem, true) }
@@ -77,6 +85,7 @@ priv fn mysql_answer(mut conn: mysql.Conn, talk: Talk, request: Request) -> Repl
             .Import(i) => mysql_import(mut conn, i)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.query("show databases", std.u64.MAX)?.rows])
             .Ping => { let _ = conn.query("select 1", 1)?; .Alive }
+            .EndTransaction { commit } => .Ended { commit }
         }
     } catch { e => mysql_failure(e, true) }
 }

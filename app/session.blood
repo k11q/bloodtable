@@ -42,7 +42,8 @@ pub enum Route {
 @derive(Eq, Show)
 pub enum Job {
     /// Connects, replies with the list of tables, and then answers requests.
-    Open { target: Target, writable: bool }
+    /// With `manual`, changes wait for a commit.
+    Open { target: Target, writable: bool, manual: bool = false }
     /// Connects, says what answered, and leaves again.
     Test(Target)
 }
@@ -58,6 +59,9 @@ pub enum Request {
     Run(Vec<str>)
     /// The same with up to `ALL_ROWS`.
     RunFully(Vec<str>)
+    /// Like `Run`, but in one transaction, so that a failure undoes all of them.
+    RunTogether(Vec<str>)
+    EndTransaction { commit: bool }
     /// Shows the steps of a statement. To `measure` them, it runs.
     Explain { sql: str, measure: bool }
     /// Applies all changes, or none of them.
@@ -119,6 +123,7 @@ pub enum Reply {
     /// A statement without a result finished, and changed this many rows.
     Done(i64)
     Saved
+    Ended { commit: bool }
     /// How many rows are in the file.
     Exported(u64)
     /// How many rows were added.
@@ -136,8 +141,11 @@ pub enum Reply {
     Lost(str)
 }
 
-/// `ms` is how long the worker needed for it, if someone waited.
-@derive(Eq, Show) pub struct Answer { pub link: Link, pub reply: Reply, pub ms: u64 = 0 }
+/// Whether changes wait for a commit. After an error, PostgreSQL only lets go of them.
+@derive(Copy, Eq, Show) pub enum Transaction { None, Open, Failed }
+
+/// `transaction` is there if the worker looked. `ms` is how long the worker needed for it, if someone waited.
+@derive(Eq, Show) pub struct Answer { pub link: Link, pub reply: Reply, pub ms: u64 = 0, pub transaction: Option<Transaction> = .None }
 
 /// How to stop the worker's running statement from another thread.
 @derive(Copy) pub struct Stop {
@@ -164,7 +172,7 @@ pub layer Machine = {
 /// What to do once connected. A value and not a function, because it goes to another task.
 @derive(Copy) enum Errand {
     /// Sends the tables, and then answers requests.
-    Serve { talk: Talk, writable: bool }
+    Serve { talk: Talk, writable: bool, manual: bool }
     /// Says which server it is.
     Version
     /// Stops the statement of the worker that has this.
@@ -176,7 +184,7 @@ pub fn work(talk: Talk, job: Job)
     needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let start = std.sys.Clock.now()
     let last = match job {
-        .Open { target, writable } => bloodtable.route.run(target, .Serve { talk, writable })
+        .Open { target, writable, manual } => bloodtable.route.run(target, .Serve { talk, writable, manual })
         .Test(target) => bloodtable.route.run(target, .Version)
     }
     match move last {
@@ -207,13 +215,13 @@ priv fn send_part(talk: Talk, i: u64, last: Reply) { if last is .Rows(rows) { re
 
 /// Answers requests on one connection. Returns the reply that says it is lost.
 @inline
-priv fn serve(talk: Talk, answer: |Request| -> Reply) -> Option<Reply> needs { std.sys.Clock } {
+priv fn serve(talk: Talk, answer: |Request| -> (Reply, Transaction)) -> Option<Reply> needs { std.sys.Clock } {
     loop {
         let request = try { talk.requests.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
         let start = std.sys.Clock.now()
-        let r = answer(request)
+        let (r, transaction) = answer(request)
         if r is .Lost(_) { return .Some(r) }
-        let _ = talk.replies.send(Answer { link: talk.link, reply: move r, ms: (std.sys.Clock.now() - start) / 1_000_000 })
+        let _ = talk.replies.send(Answer { link: talk.link, reply: move r, ms: (std.sys.Clock.now() - start) / 1_000_000, transaction: .Some(transaction) })
     }
 }
 

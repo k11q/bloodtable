@@ -110,6 +110,18 @@ Hold Option to sort by several columns.
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode.
 
+## Transactions
+
+After a `begin`, a bar shows that a transaction is open, with **Commit** and **Roll back**. Saving rows and
+importing files then become part of it.
+
+If you run everything in the editor and it changes something, it runs in one transaction: if a statement
+fails, all of it is undone. That does not happen if the SQL has its own `begin`, or a statement that cannot
+be undone, such as `vacuum`, or `create table` in MySQL and MariaDB.
+
+With **Wait for Commit**, beside the levels of Safe Mode, your first change begins a transaction by itself.
+MySQL and MariaDB do not have this, because they commit some statements on their own.
+
 ## Copy, export and import
 
 **Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
@@ -134,7 +146,7 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   changed the same cells since they were loaded.
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
-- Closing the window drops unsaved changes without asking.
+- Closing the window drops unsaved changes and open transactions without asking.
 - SSH: no jump hosts, no verification codes, and `~/.ssh/config` is not read. Key files must be Ed25519
   without a passphrase; add other keys to the agent.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
