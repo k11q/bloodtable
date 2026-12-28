@@ -1,0 +1,151 @@
+/// Writes a command as the statement that a person would type, the other way round of `read`.
+namespace mongosh
+
+/// The statement that sends `command` to `database`, for a prompt where `db` stands for `current`. It reads back as the
+/// same command. Those without a short form are written with `runCommand`.
+pub fn write(database: str, command: mongo.Doc, current: str) -> str {
+    let db = if database == current { "db" } else { "db.getSiblingDB(${quoted(database)})" }
+    if short(database, command, current, db) is .Some(text) && reads_as(text, database, command, current) { return text }
+    let method = if database == "admin" && current != "admin" { "db.adminCommand" } else { "${db}.runCommand" }
+    let text = "${method}(${command.to_text(.Shell)})"
+    // JSON has quotes around every name, also around one with special spaces in it.
+    if reads_as(text, database, command, current) { text } else { "${method}(${command.to_text(.Relaxed)})" }
+}
+
+priv fn reads_as(text: str, database: str, command: mongo.Doc, current: str) -> bool {
+    (try read(text, current)) is .Ok(.Send(r)) && r.database == database && is_same_command(r.command, command)
+}
+
+/// The order of the options does not matter, but the name of the command comes first.
+priv fn is_same_command(a: mongo.Doc, b: mongo.Doc) -> bool {
+    if mongo.Value.Doc(a.clone()).is_same(.Doc(b.clone())) { return true }
+    if a.fields.len() != b.fields.len() || a.fields.len() > MOST_OPTIONS || a.fields[0].0 != b.fields[0].0 { return false }
+    for (name, v) in a.fields { if !(b.get_view(name) is .Some(other) && v.is_same(other)) { return false } }
+    true
+}
+
+/// No short form has as many.
+priv const MOST_OPTIONS: u64 = 30
+
+/// The short form, if there is one. It may leave something out, so the caller must read it back.
+priv fn short(database: str, command: mongo.Doc, current: str, db: str) -> Option<str> {
+    if command.fields.is_empty() || command.fields.len() > MOST_OPTIONS { return .None }
+    let (name, about) = command.fields[0]
+    let rest = mongo.Doc { fields: [(n.clone(), v.clone()) for (n, v) in command.fields[1..command.fields.len()]] }
+    if name == "dropDatabase" { return .Some("${db}.dropDatabase(${call_text([take(mut rest, "writeConcern")])})") }
+    let .Text(collection) = about else { return if name == "aggregate" { aggregated(db, rest) } else { .None } }
+    if name == "create" { return .Some("${db}.createCollection(${call_text([.Some(about.clone()), some_doc(rest)])})") }
+    if name == "renameCollection" { return renamed(collection, rest, current) }
+    let on = "${db}${place_of(collection)}"
+    match name {
+        "find" => {
+            let args = [take(mut rest, "filter"), take(mut rest, "projection")].to_vec()
+            let (chain, options) = ("", mongo.Doc {})
+            for (n, v) in rest.fields {
+                match n {
+                    "sort" | "skip" | "limit" | "hint" | "collation" | "maxTimeMS" | "batchSize" | "comment" | "min" | "max" | "allowDiskUse" => chain = "${chain}.${n}(${v.to_text(.Shell)})"
+                    _ => options.fields.push((n.clone(), v.clone()))
+                }
+            }
+            args.push(some_doc(options))
+            .Some("${on}.find(${call_text(args)})${chain}")
+        }
+        "aggregate" => aggregated(on, rest)
+        "count" => .Some("${on}.estimatedDocumentCount(${call_text([some_doc(rest)])})")
+        "distinct" => .Some("${on}.distinct(${call_text([take(mut rest, "key"), take(mut rest, "query"), some_doc(rest)])})")
+        "insert" | "update" | "delete" => changed(on, name, rest)
+        "createIndexes" => {
+            let .Some(.List(all)) = take(mut rest, "indexes") else { return .None }
+            if all.len() != 1 { return .None }
+            let .Doc(index) = all[0] else { return .None }
+            let options = index.clone()
+            let .Some(.Doc(keys)) = take(mut options, "key") else { return .None }
+            if index.get_view("name") is .Some(.Text(given)) && (try index_name(keys, 0)) is .Ok(usual) && given == usual { let _ = take(mut options, "name") }
+            add(mut options, rest)
+            .Some("${on}.createIndex(${call_text([.Some(.Doc(keys.clone())), some_doc(options)])})")
+        }
+        "dropIndexes" => match take(mut rest, "index") {
+            .Some(.Text("*")) => .Some("${on}.dropIndexes()")
+            .Some(.List(all)) => .Some("${on}.dropIndexes(${mongo.Value.List(all.clone()).to_text(.Shell)})")
+            which => .Some("${on}.dropIndex(${call_text([which])})")
+        }
+        "listIndexes" => .Some("${on}.getIndexes()")
+        "drop" => .Some("${on}.drop(${call_text([some_doc(rest)])})")
+        _ => .None
+    }
+}
+
+/// The values of a call, without the missing ones at the end.
+priv fn call_text(all: [Option<mongo.Value>]) -> str {
+    let count = all.len()
+    while count > 0 && all[count - 1] is .None { count -= 1 }
+    std.text.join([if all[i] is .Some(v) { v.to_text(.Shell) } else { "null" } for i in 0..count], ", ")
+}
+
+priv fn some_doc(d: mongo.Doc) -> Option<mongo.Value> { if d.fields.is_empty() { .None } else { .Some(.Doc(d.clone())) } }
+
+priv fn add(mut d: mongo.Doc, more: mongo.Doc) { for (name, v) in more.fields { d.fields.push((name.clone(), v.clone())) } }
+
+priv fn aggregated(on: str, rest: mongo.Doc) -> Option<str> {
+    let options = rest.clone()
+    let stages = take(mut options, "pipeline")
+    if options.get_view("cursor") is .Some(.Doc(cursor)) && cursor.fields.is_empty() { let _ = take(mut options, "cursor") }
+    .Some("${on}.aggregate(${call_text([stages, some_doc(options)])})")
+}
+
+priv fn renamed(from: str, rest: mongo.Doc, current: str) -> Option<str> {
+    let .Ok(dot) = try from.find(".") else { return .None }
+    let (database, collection) = (from[0..dot].clone(), from[dot + 1..from.len()].clone())
+    let .Some(.Text(to)) = rest.get_view("to") else { return .None }
+    if !to.starts_with("${database}.") { return .None }
+    let db = if database == current { "db" } else { "db.getSiblingDB(${quoted(database)})" }
+    .Some("${db}${place_of(collection)}.renameCollection(${call_text([.Some(.Text(to[dot + 1..to.len()].clone())), rest.get("dropTarget")])})")
+}
+
+/// `insert`, `update` and `delete`, with one item or several.
+priv fn changed(on: str, kind: str, command: mongo.Doc) -> Option<str> {
+    let rest = command.clone()
+    let .Some(.List(items)) = take(mut rest, if kind == "insert" { "documents" } else { "${kind}s" }) else { return .None }
+    // Only the methods for several know this option.
+    let alone = items.len() == 1 && rest.get_view("ordered") is .None
+    if kind == "insert" { return .Some(if alone { "${on}.insertOne(${call_text([.Some(items[0].clone()), some_doc(rest)])})" } else { "${on}.insertMany(${call_text([.Some(.List(items.clone())), some_doc(rest)])})" }) }
+    let operations: Vec<mongo.Value> = []
+    for item in items {
+        let .Doc(d) = item else { return .None }
+        let options = d.clone()
+        let filter = take(mut options, "q")?
+        if kind == "delete" {
+            let method = if take(mut options, "limit") is .Some(.Int(1)) { "deleteOne" } else { "deleteMany" }
+            if alone { add(mut options, rest); return .Some("${on}.${method}(${call_text([.Some(filter), some_doc(options)])})") }
+            operations.push(.Doc(named(method, .Doc(joined([("filter", filter)], options)))))
+            continue
+        }
+        let change = take(mut options, "u")?
+        let replaces = change is .Doc(c) && !(c.fields.len() > 0 && c.fields[0].0.starts_with("$$"))
+        let method = if take(mut options, "multi") is .Some(_) { "updateMany" } else if replaces { "replaceOne" } else { "updateOne" }
+        if alone { add(mut options, rest); return .Some("${on}.${method}(${call_text([.Some(filter), .Some(change), some_doc(options)])})") }
+        operations.push(.Doc(named(method, .Doc(joined([("filter", filter), (if replaces { "replacement" } else { "update" }, change)], options)))))
+    }
+    .Some("${on}.bulkWrite(${call_text([.Some(.List(operations)), some_doc(rest)])})")
+}
+
+priv fn joined(move first: Vec<(str, mongo.Value)>, more: mongo.Doc) -> mongo.Doc {
+    let out = mongo.Doc { fields: first }
+    add(mut out, more)
+    out
+}
+
+priv fn quoted(text: str) -> str { mongo.Value.Text(text.clone()).to_text(.Shell) }
+
+/// How a collection is written behind `db`: `.name`, or with `getCollection` if `mongosh` would see something else in that.
+priv fn place_of(collection: str) -> str {
+    let plain = !collection.starts_with("_")
+    for part in collection.split(".") {
+        if part == "" || part.byte(0) >= '0' && part.byte(0) <= '9' || has_word(METHODS, part) { plain = false }
+        for b in std.bytes.of_str(part) { if !is_letter(b) || b >= 128 { plain = false } }
+    }
+    if plain { ".${collection}" } else { ".getCollection(${quoted(collection)})" }
+}
+
+/// What databases and collections already have in `mongosh` under these names.
+priv const METHODS: str = "adminCommand aggregate analyzeShardKey auth bulkWrite changeUserPassword checkMetadataConsistency cloneDatabase commandHelp compactStructuredEncryptionData configureQueryAnalyzer constructor convertToCapped copyDatabase count countDocuments createCollection createEncryptedCollection createIndex createIndexes createRole createSearchIndex createSearchIndexes createUser createView currentOp dataSize deleteMany deleteOne disableFreeMonitoring distinct drop dropAllRoles dropAllUsers dropDatabase dropIndex dropIndexes dropRole dropSearchIndex dropUser enableFreeMonitoring ensureIndex estimatedDocumentCount eval exists explain find findAndModify findOne findOneAndDelete findOneAndReplace findOneAndUpdate fsyncLock fsyncUnlock getCollection getCollectionInfos getCollectionNames getDB getFreeMonitoringStatus getFullName getIndexKeys getIndexSpecs getIndexes getIndices getLastError getLastErrorObj getLogComponents getMongo getName getPlanCache getProfilingStatus getReplicationInfo getRole getRoles getSearchIndexes getShardDistribution getShardLocation getShardVersion getSiblingDB getUser getUsers grantPrivilegesToRole grantRolesToRole grantRolesToUser hasOwnProperty hello help hideIndex hostInfo initializeOrderedBulkOp initializeUnorderedBulkOp insert insertMany insertOne isCapped isMaster killOp latencyStats listCommands logout mapReduce printCollectionStats printReplicationInfo printSecondaryReplicationInfo printShardingStatus printSlaveReplicationInfo reIndex remove renameCollection replaceOne revokePrivilegesFromRole revokeRolesFromRole revokeRolesFromUser rotateCertificates runCommand save serverBits serverBuildInfo serverCmdLineOpts serverStatus setLogLevel setProfilingLevel shutdownServer sql stats storageSize toJSON toLocaleString toString totalIndexSize totalSize unhideIndex update updateMany updateOne updateRole updateSearchIndex updateUser validate valueOf version watch"

@@ -1,0 +1,374 @@
+/// The methods of a collection, and those that can follow them.
+namespace mongosh
+
+/// Options that belong to the whole command.
+priv const COMMON: str = "writeConcern comment maxTimeMS"
+priv const WRITE: str = "writeConcern comment maxTimeMS bypassDocumentValidation let"
+/// Options that belong to one of the changes in a command.
+priv const UPDATE_ITEM: str = "upsert arrayFilters collation hint sort"
+priv const DELETE_ITEM: str = "collation hint"
+priv const INDEX_ITEM: str = "background unique partialFilterExpression sparse expireAfterSeconds hidden storageEngine weights default_language language_override textIndexVersion 2dsphereIndexVersion bits min max collation wildcardProjection"
+priv const FIND: str = "sort projection hint collation min max let comment readConcern allowDiskUse allowPartialResults noCursorTimeout returnKey showRecordId singleBatch tailable awaitData"
+
+fn collection_call(path: Path, call: Call) -> Draft fails { Problem } {
+    let name = mongo.Value.Text(path.collection.clone())
+    let at = call.at
+    let method = call.name
+    let draft = Draft { database: path.database.clone(), command: mongo.Doc {}, answer: .Reply }
+    match method {
+        "find" | "findOne" => {
+            count_args(call, 0, 3)?
+            draft.command = named("find", name)
+            if maybe_doc(call, 0)? is .Some(d) { put(mut draft.command, "filter", .Doc(d), at)? }
+            if maybe_doc(call, 1)? is .Some(d) { put(mut draft.command, "projection", .Doc(d), at)? }
+            for (option, v) in options_of(call, 2)?.fields { find_option(mut draft.command, option, v, at_arg(call, 2))? }
+            draft.answer = if method == "find" { .Rows } else { .First }
+            draft.chains = method == "find"
+            if method == "findOne" { find_option(mut draft.command, "limit", .Int(1), at)? }
+        }
+        "aggregate" => aggregate(mut draft, name, call)?
+        "countDocuments" => {
+            count_args(call, 0, 2)?
+            draft.command = named("aggregate", name)
+            let stages: Vec<mongo.Value> = [.Doc(named("$$match", .Doc(options_of(call, 0)?)))]
+            let options = options_of(call, 1)?
+            // The order matters: a limit counts what is left after the skipped ones.
+            for option in ["skip", "limit"] {
+                if take(mut options, option) is .Some(v) { whole(v, 0, at_arg(call, 1))?; stages.push(.Doc(named("$$${option}", v))) }
+            }
+            stages.push(.Doc(named("$$group", .Doc(mongo.Doc { fields: [("_id", .Int(1)), ("n", .Doc(named("$$sum", .Int(1))))] }))))
+            put(mut draft.command, "pipeline", .List(stages), at)?
+            put(mut draft.command, "cursor", .Doc(mongo.Doc {}), at)?
+            place(options, at_arg(call, 1), "", mut mongo.Doc {}, "hint collation maxTimeMS comment readConcern", mut draft.command)?
+            draft.answer = .Count
+        }
+        "estimatedDocumentCount" => {
+            draft.command = named("count", name)
+            only_options(mut draft, call, 0, "maxTimeMS comment readConcern")?
+            draft.answer = .Field("n")
+        }
+        "distinct" => {
+            count_args(call, 1, 3)?
+            let .Text(key) = call.args[0].value else { fail Problem { at: call.args[0].at, message: "The name of a field in quotes is needed here." } }
+            draft.command = mongo.Doc { fields: [("distinct", name), ("key", .Text(key.clone()))] }
+            if maybe_doc(call, 1)? is .Some(d) { put(mut draft.command, "query", .Doc(d), at)? }
+            place(options_of(call, 2)?, at_arg(call, 2), "", mut mongo.Doc {}, "collation maxTimeMS comment readConcern hint", mut draft.command)?
+            draft.answer = .Field("values")
+        }
+        "insertOne" | "insertMany" => {
+            count_args(call, 1, 2)?
+            let v = call.args[0].value
+            let docs = if method == "insertMany" { docs_of(v, call.args[0].at)? } else { [mongo.Value.Doc(doc_of(v, call.args[0].at)?)].to_vec() }
+            if docs.is_empty() { fail Problem { at: call.args[0].at, message: "This list has no documents." } }
+            write_items(mut draft, "insert", name, docs)
+            place(options_of(call, 1)?, at_arg(call, 1), "", mut mongo.Doc {}, if method == "insertMany" { "ordered ${WRITE}" } else { WRITE }, mut draft.command)?
+        }
+        "updateOne" | "updateMany" | "replaceOne" => {
+            count_args(call, 2, 3)?
+            let item = update_item(method, call.args[0], call.args[1])?
+            let common = mongo.Doc {}
+            place(options_of(call, 2)?, at_arg(call, 2), UPDATE_ITEM, mut item, WRITE, mut common)?
+            write_items(mut draft, "update", name, [.Doc(item)])
+            for (option, v) in common.fields { put(mut draft.command, option, v, at)? }
+        }
+        "deleteOne" | "deleteMany" => {
+            count_args(call, 1, 2)?
+            let item = delete_item(method, call.args[0])?
+            let common = mongo.Doc {}
+            place(options_of(call, 1)?, at_arg(call, 1), DELETE_ITEM, mut item, "${COMMON} let", mut common)?
+            write_items(mut draft, "delete", name, [.Doc(item)])
+            for (option, v) in common.fields { put(mut draft.command, option, v, at)? }
+        }
+        "bulkWrite" => bulk(mut draft, name, call)?
+        "findOneAndUpdate" | "findOneAndReplace" | "findOneAndDelete" => find_and_change(mut draft, name, call)?
+        "createIndex" | "createIndexes" => create_indexes(mut draft, name, call)?
+        "dropIndex" => {
+            count_args(call, 1, 1)?
+            let which = call.args[0].value
+            if which is .Text("*") { fail Problem { at: call.args[0].at, message: "To drop all indexes, use dropIndexes()." } }
+            if !(which is .Text(_) | .Doc(_)) { fail Problem { at: call.args[0].at, message: "The name or the keys of an index are needed here." } }
+            draft.command = mongo.Doc { fields: [("dropIndexes", name), ("index", which.clone())] }
+        }
+        "dropIndexes" => {
+            count_args(call, 0, 1)?
+            let which = if call.args.is_empty() { mongo.Value.Text("*") } else { call.args[0].value.clone() }
+            if !(which is .Text(_) | .Doc(_) | .List(_)) { fail Problem { at: at_arg(call, 0), message: "The name or the keys of an index are needed here." } }
+            draft.command = mongo.Doc { fields: [("dropIndexes", name), ("index", which)] }
+        }
+        "getIndexes" => {
+            count_args(call, 0, 0)?
+            draft.command = named("listIndexes", name)
+            draft.answer = .Rows
+        }
+        "drop" => {
+            draft.command = named("drop", name)
+            only_options(mut draft, call, 0, "writeConcern comment")?
+        }
+        "renameCollection" => {
+            count_args(call, 1, 2)?
+            let .Text(to) = call.args[0].value else { fail Problem { at: call.args[0].at, message: "The new name in quotes is needed here." } }
+            if to == "" { fail Problem { at: call.args[0].at, message: "The new name is empty." } }
+            draft.command = mongo.Doc { fields: [("renameCollection", .Text("${path.database}.${path.collection}")), ("to", .Text("${path.database}.${to}"))] }
+            draft.database = "admin"
+            if call.args.len() == 2 {
+                if !(call.args[1].value is .Bool(_)) { fail Problem { at: call.args[1].at, message: "Whether to drop the other collection is true or false." } }
+                put(mut draft.command, "dropTarget", call.args[1].value, at)?
+            }
+        }
+        "stats" => {
+            draft.command = named("collStats", name)
+            scale(mut draft, call, "scale")?
+        }
+        _ => fail unknown_method(call)
+    }
+    draft
+}
+
+fn unknown_method(call: Call) -> Problem {
+    let advice = match call.name {
+        "insert" | "save" => "Use insertOne, insertMany or replaceOne."
+        "update" => "Use updateOne or updateMany."
+        "remove" => "Use deleteOne or deleteMany."
+        "count" => "Use countDocuments."
+        "findAndModify" => "Use findOneAndUpdate, findOneAndReplace or findOneAndDelete."
+        "forEach" | "map" | "next" | "hasNext" => NO_SCRIPT
+        _ => "Every command works with db.runCommand({…})."
+    }
+    Problem { at: call.at, message: "The method ${call.name} is not known here. ${advice}" }
+}
+
+/// Options at the place `i`, all of them for the command.
+fn only_options(mut draft: Draft, call: Call, i: u64, known: str) fails { Problem } {
+    count_args(call, 0, i + 1)?
+    place(options_of(call, i)?, at_arg(call, i), "", mut mongo.Doc {}, known, mut draft.command)?
+}
+
+/// `stats(1024)` or `stats({scale: 1024})`.
+fn scale(mut draft: Draft, call: Call, known: str) fails { Problem } {
+    if call.args.len() == 1 && call.args[0].value.as_i64() is .Some(_) { put(mut draft.command, "scale", call.args[0].value, call.args[0].at)? }
+    else { only_options(mut draft, call, 0, known)? }
+}
+
+/// `name` is the collection, or 1 for the database. The stages come in a list, or one by one without options.
+fn aggregate(mut draft: Draft, name: mongo.Value, call: Call) fails { Problem } {
+    draft.command = named("aggregate", name)
+    draft.answer = .Rows
+    draft.chains = true
+    let options = mongo.Doc {}
+    let stages: Vec<mongo.Value> = []
+    if call.args.len() > 0 && call.args[0].value is .List(_) {
+        count_args(call, 1, 2)?
+        stages = docs_of(call.args[0].value, call.args[0].at)?
+        options = options_of(call, 1)?
+    } else { for arg in call.args { stages.push(.Doc(doc_of(arg.value, arg.at)?)) } }
+    let at = at_arg(call, 1)
+    let cursor = take(mut options, "cursor") ?? .Doc(mongo.Doc {})
+    if take(mut options, "batchSize") is .Some(v) {
+        let inner = doc_of(cursor, at)?
+        put(mut inner, "batchSize", v, at)?
+        cursor = .Doc(inner)
+    }
+    let verbosity = take(mut options, "explain")
+    put(mut draft.command, "pipeline", .List(stages), at)?
+    put(mut draft.command, "cursor", cursor, at)?
+    place(options, at, "", mut mongo.Doc {}, "allowDiskUse collation hint readConcern ${WRITE}", mut draft.command)?
+    if verbosity is .Some(v) { explain(mut draft, v, at)? }
+}
+
+/// An option of `find`, or the method with the same name after it.
+priv fn find_option(mut command: mongo.Doc, name: str, v: mongo.Value, at: u64) fails { Problem } {
+    match name {
+        "limit" => {
+            let n = whole(v, -std.i64.MAX, at)?
+            // As in `mongosh`, a negative limit is for one batch only.
+            put(mut command, "limit", if n < 0 { .Long(-n) } else { v.clone() }, at)?
+            if n < 0 { put(mut command, "singleBatch", .Bool(true), at)? }
+        }
+        "skip" | "batchSize" | "maxTimeMS" => { whole(v, 0, at)?; put(mut command, name, v, at)? }
+        _ => if has_word(FIND, name) { put(mut command, name, v, at)? } else { fail unknown_option(name, at) }
+    }
+}
+
+/// Adds a method that follows another one.
+fn chain(mut draft: Draft, call: Call) fails { Problem } {
+    if !draft.chains { fail Problem { at: call.at, message: "${call.name} cannot follow here. ${NO_SCRIPT}" } }
+    let finds = draft.command.fields[0].0 == "find"
+    match call.name {
+        "toArray" | "pretty" => count_args(call, 0, 0)?
+        "explain" => explain(mut draft, verbosity_of(call)?, call.at)?
+        "count" | "size" if finds => { count_args(call, 0, 0)?; count_found(mut draft, call.at)? }
+        "allowDiskUse" if finds => { count_args(call, 0, 1)?; put(mut draft.command, "allowDiskUse", if call.args.is_empty() { .Bool(true) } else { call.args[0].value.clone() }, call.at)? }
+        "sort" | "projection" | "project" | "collation" | "min" | "max" if finds => {
+            count_args(call, 1, 1)?
+            doc_of(call.args[0].value, call.args[0].at)?
+            find_option(mut draft.command, if call.name == "project" { "projection" } else { call.name }, call.args[0].value, call.args[0].at)?
+        }
+        "limit" | "skip" | "batchSize" | "maxTimeMS" | "hint" | "comment" if finds => { count_args(call, 1, 1)?; find_option(mut draft.command, call.name, call.args[0].value, call.args[0].at)? }
+        "sort" | "limit" | "skip" | "project" | "projection" | "match" | "group" => fail Problem { at: call.at, message: "Write ${call.name} as a stage of the pipeline." }
+        "maxTimeMS" => { count_args(call, 1, 1)?; whole(call.args[0].value, 0, call.args[0].at)?; put(mut draft.command, "maxTimeMS", call.args[0].value, call.args[0].at)? }
+        _ => fail unknown_method(call)
+    }
+}
+
+/// `find(…).count()` is a command of its own. `sort` and the like do not change the number.
+priv fn count_found(mut draft: Draft, at: u64) fails { Problem } {
+    let out = mongo.Doc {}
+    for (name, v) in draft.command.fields {
+        match name {
+            "find" => put(mut out, "count", v, at)?
+            "filter" => put(mut out, "query", v, at)?
+            "limit" | "skip" | "hint" | "collation" | "maxTimeMS" | "comment" | "readConcern" => put(mut out, name, v, at)?
+            "sort" | "projection" | "batchSize" | "singleBatch" | "allowDiskUse" | "noCursorTimeout" => {}
+            _ => fail Problem { at, message: "count does not work with ${name}." }
+        }
+    }
+    draft.command = out
+    draft.answer = .Field("n")
+    draft.chains = false
+}
+
+fn verbosity_of(call: Call) -> mongo.Value fails { Problem } {
+    count_args(call, 0, 1)?
+    if call.args.is_empty() { .Text("queryPlanner") } else { call.args[0].value.clone() }
+}
+
+/// Asks how the server would run the command, instead of running it.
+fn explain(mut draft: Draft, verbosity: mongo.Value, at: u64) fails { Problem } {
+    let level = match verbosity {
+        .Bool(all) => if all { "allPlansExecution" } else { "queryPlanner" }
+        .Text(t) => t.clone()
+        _ => fail Problem { at, message: "explain needs a text such as \"executionStats\"." }
+    }
+    if !has_word("find aggregate count distinct update delete findAndModify", draft.command.fields[0].0) { fail Problem { at, message: "explain does not work with this." } }
+    draft.command = mongo.Doc { fields: [("explain", .Doc(draft.command.clone())), ("verbosity", .Text(level))] }
+    draft.answer = .Reply
+    draft.chains = false
+}
+
+/// Makes the command for changes of one kind: `insert`, `update` or `delete`.
+priv fn write_items(mut draft: Draft, kind: str, name: mongo.Value, items: Vec<mongo.Value>) {
+    draft.command = mongo.Doc { fields: [(kind.clone(), name.clone()), ((if kind == "insert" { "documents" } else { "${kind}s" }), .List(items.clone()))] }
+    draft.answer = .Changes
+}
+
+priv fn update_item(method: str, filter: Arg, change: Arg) -> mongo.Doc fails { Problem } {
+    check_change(method == "replaceOne", change)?
+    let item = mongo.Doc { fields: [("q", .Doc(doc_of(filter.value, filter.at)?)), ("u", change.value.clone())] }
+    if method == "updateMany" { item.fields.push(("multi", .Bool(true))) }
+    item
+}
+
+priv fn delete_item(method: str, filter: Arg) -> mongo.Doc fails { Problem } {
+    mongo.Doc { fields: [("q", .Doc(doc_of(filter.value, filter.at)?)), ("limit", .Int(if method == "deleteOne" { 1 } else { 0 }))] }
+}
+
+/// The server would take an update without operators for a new document, and throw away the old one.
+priv fn check_change(replaces: bool, change: Arg) fails { Problem } {
+    if !replaces && change.value is .List(stages) {
+        if stages.is_empty() { fail Problem { at: change.at, message: "This update has no stages." } }
+        for one in stages { check_change(false, Arg { value: .Doc(doc_of(one, change.at)?), at: change.at })? }
+        return
+    }
+    let d = doc_of(change.value, change.at)?
+    if !replaces && d.fields.is_empty() { fail Problem { at: change.at, message: "An update needs operators, as in {$$set: {…}}." } }
+    for (name, _) in d.fields {
+        if replaces && name.starts_with("$$") { fail Problem { at: change.at, message: "A whole document cannot have ${name}. Use an update for that." } }
+        if !replaces && !name.starts_with("$$") { fail Problem { at: change.at, message: "An update needs operators, as in {$$set: {…}}. To replace the whole document, use a replace method." } }
+    }
+}
+
+/// Only operations of one kind, because each kind is a command of its own.
+priv fn bulk(mut draft: Draft, name: mongo.Value, call: Call) fails { Problem } {
+    count_args(call, 1, 2)?
+    let at = call.args[0].at
+    let kind = ""
+    let items: Vec<mongo.Value> = []
+    for one in docs_of(call.args[0].value, at)? {
+        let op = doc_of(one, at)?
+        if op.fields.len() != 1 { fail Problem { at, message: "Each operation is written as {updateOne: {…}}." } }
+        let method = op.fields[0].0.clone()
+        let options = doc_of(op.fields[0].1, at)?
+        let this = match method {
+            "insertOne" => "insert"
+            "updateOne" | "updateMany" | "replaceOne" => "update"
+            "deleteOne" | "deleteMany" => "delete"
+            _ => fail Problem { at, message: "The operation ${method} is not known here." }
+        }
+        if kind != "" && kind != this { fail Problem { at, message: "One command cannot insert, update and delete. Write these as separate statements." } }
+        kind = this
+        let item = match kind {
+            "insert" => doc_of(needed(mut options, "document", at)?.value, at)?
+            "update" => {
+                let filter = needed(mut options, "filter", at)?
+                update_item(method, filter, needed(mut options, if method == "replaceOne" { "replacement" } else { "update" }, at)?)?
+            }
+            _ => delete_item(method, needed(mut options, "filter", at)?)?
+        }
+        place(options, at, match kind { "insert" => "", "update" => UPDATE_ITEM, _ => DELETE_ITEM }, mut item, "", mut mongo.Doc {})?
+        items.push(.Doc(item))
+    }
+    if items.is_empty() { fail Problem { at, message: "This list has no operations." } }
+    write_items(mut draft, kind, name, items)
+    place(options_of(call, 1)?, at_arg(call, 1), "", mut mongo.Doc {}, "ordered ${WRITE}", mut draft.command)?
+}
+
+priv fn needed(mut options: mongo.Doc, name: str, at: u64) -> Arg fails { Problem } {
+    if take(mut options, name) is .Some(value) { Arg { value, at } } else { fail Problem { at, message: "An operation needs ${name}." } }
+}
+
+priv fn find_and_change(mut draft: Draft, name: mongo.Value, call: Call) fails { Problem } {
+    let deletes = call.name == "findOneAndDelete"
+    let most: u64 = if deletes { 2 } else { 3 }
+    count_args(call, most - 1, most)?
+    draft.command = mongo.Doc { fields: [("findAndModify", name.clone()), ("query", .Doc(doc_of(call.args[0].value, call.args[0].at)?))] }
+    draft.answer = .Field("value")
+    if deletes { put(mut draft.command, "remove", .Bool(true), call.at)? }
+    else {
+        check_change(call.name == "findOneAndReplace", call.args[1])?
+        put(mut draft.command, "update", call.args[1].value, call.at)?
+    }
+    let at = at_arg(call, most - 1)
+    let options = options_of(call, most - 1)?
+    if take(mut options, "projection") is .Some(v) { put(mut draft.command, "fields", v, at)? }
+    if !deletes {
+        if take(mut options, "returnDocument") is .Some(v) {
+            if !(v is .Text("after") | .Text("before")) { fail Problem { at, message: "returnDocument is \"before\" or \"after\"." } }
+            put(mut draft.command, "new", .Bool(v is .Text("after")), at)?
+        }
+        if take(mut options, "returnNewDocument") is .Some(v) { put(mut draft.command, "new", v, at)? }
+    }
+    place(options, at, "", mut mongo.Doc {}, "sort collation hint ${if deletes { "let ${COMMON}" } else { "upsert arrayFilters ${WRITE}" }}", mut draft.command)?
+}
+
+/// `createIndex(keys, options, commitQuorum)`, or the same with a list of keys.
+priv fn create_indexes(mut draft: Draft, name: mongo.Value, call: Call) fails { Problem } {
+    count_args(call, 1, 3)?
+    let at = call.args[0].at
+    let all = if call.name == "createIndexes" { docs_of(call.args[0].value, at)? } else { [mongo.Value.Doc(doc_of(call.args[0].value, at)?)].to_vec() }
+    if all.is_empty() { fail Problem { at, message: "This list has no keys." } }
+    let options = options_of(call, 1)?
+    let given = take(mut options, "name")
+    let shared = mongo.Doc {}
+    draft.command = named("createIndexes", name)
+    place(options, at_arg(call, 1), INDEX_ITEM, mut shared, "commitQuorum ${COMMON}", mut draft.command)?
+    if call.args.len() == 3 { put(mut draft.command, "commitQuorum", call.args[2].value, call.args[2].at)? }
+    let indexes: Vec<mongo.Value> = []
+    for keys in all {
+        let name: mongo.Value = if given is .Some(v) { v.clone() } else { .Text(index_name(doc_of(keys, at)?, at)?) }
+        let item = mongo.Doc { fields: [("key", keys.clone()), ("name", name)] }
+        for (option, v) in shared.fields { item.fields.push((option.clone(), v.clone())) }
+        indexes.push(.Doc(item))
+    }
+    put(mut draft.command, "indexes", .List(indexes), at)?
+}
+
+/// The name that every client gives to an index without one, such as `age_1_name_-1`.
+fn index_name(keys: mongo.Doc, at: u64) -> str fails { Problem } {
+    if keys.fields.is_empty() { fail Problem { at, message: "An index needs a field, as in {name: 1}." } }
+    let parts: Vec<str> = []
+    for (field, v) in keys.fields {
+        parts.push(field.clone())
+        parts.push(if v is .Text(t) { t.clone() } else if v.as_i64() is .Some(n) { "${n}" } else { fail Problem { at, message: "The order of ${field} is 1, -1 or a text such as \"text\"." } })
+    }
+    std.text.join(parts, "_")
+}
