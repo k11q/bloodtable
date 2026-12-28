@@ -1,0 +1,358 @@
+/// Answers requests from a Redis or Valkey server.
+namespace bloodtable.session
+
+/// Listing more would make the server and the user wait.
+const MAX_KEYS: u64 = 50000
+/// How many entries of a hash, list or set the table shows.
+const MAX_ENTRIES: u64 = 100
+/// How many can be shown when someone asks for all.
+const MAX_WHOLE_ENTRIES: u64 = 10000
+
+/// Where the connection is, and where the commands of the user belong.
+@derive(Copy) priv struct At { now: u64, own: u64 }
+
+fn redis_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let name = match errand { .Serve { talk, .. } => redis_name(talk.stop), .Version | .Halt(_) => "bloodtable" }
+    try {
+        let (config, roots) = redis_config(url, door, name)?
+        let own = config.db.to_u64()
+        let c = redis_connect(config, move roots, door)?
+        defer c.close()
+        match errand {
+            .Serve { talk, writable, .. } => {
+                let at = At { now: own, own }
+                reply(talk, .Tables(redis_tables(mut c, mut at)?))
+                serve(talk) { request => (if !writable && may_change(request, .Redis) { Reply.Failed(READ_ONLY) } else { redis_answer(mut c, mut at, talk, request) }, .None) }
+            }
+            .Version => {
+                let info = redis_text(ask(mut c, ["INFO", "server"])?)
+                let valkey = info_line(info, "valkey_version:")
+                .Some(.Tested { server: if valkey != "" { "Valkey ${valkey}" } else { "Redis ${info_line(info, "redis_version:")}" }, ms: 0 })
+            }
+            .Halt(stop) => {
+                // Only commands that wait for something can be stopped.
+                for line in redis_text(ask(mut c, ["CLIENT", "LIST"])?).split("\n") {
+                    if line.contains(" name=${redis_name(stop)} ") && line.starts_with("id=") { let _ = ask(mut c, ["CLIENT", "UNBLOCK", line[3..line.find(" ") ?? 3].clone(), "ERROR"])? }
+                }
+                .None
+            }
+        }
+    } catch { e => .Some(redis_failure(e)) }
+}
+
+/// Without a space, which names of clients cannot have.
+priv fn redis_name(stop: Stop) -> str { "bloodtable-${stop.token}" }
+
+priv fn redis_config(url: str, door: bloodtable.route.Door, name: str) -> (redis.Config, tls.TrustStore) needs { std.sys.Fs, std.sys.TlsRoots } fails { redis.Error } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail redis.Error.Config(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail redis.Error.Config("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    if encrypted && !(door is .Direct) { fail redis.Error.Config("Redis cannot be encrypted on this way. Set encryption to Off if the way itself is safe.") }
+    let db = if c.database == "" { 0 } else { try { std.text.parse_u64(c.database)? } catch { _ => fail redis.Error.Config("A database of Redis is a number, such as 0.") } }
+    let roots = if server.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail redis.Error.Tls("${e}") } }
+        else if encrypted { try { tls.TrustStore.system()? } catch { e => fail redis.Error.Tls("${e}") } }
+        else { tls.TrustStore.new() }
+    // Version 2 of the protocol works with every server.
+    (redis.Config { host, port, username: c.user.clone(), password: found.password, db: db.to_u32(), protocol: .Resp2, client_name: name.clone(), tls: if encrypted { .VerifyFull } else { .Disable } }, roots)
+}
+
+priv fn redis_connect(config: redis.Config, move roots: tls.TrustStore, door: bloodtable.route.Door) -> redis.Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { redis.Error } {
+    let socket = try { bloodtable.route.open(door)? } catch { e => fail redis.Error.Io("${e}") }
+    match move socket {
+        .Some(fd) => redis.Client.connect_with_fd(config, move fd)?
+        .None => redis.Client.connect_with_roots(config, move roots)?
+    }
+}
+
+priv fn redis_failure(e: redis.Error) -> Reply {
+    match e {
+        .Closed => .Lost("The server closed the connection.")
+        .Io(m) | .Timeout(m) | .BufferLimit(m) => .Lost(m.clone())
+        .Protocol(_) => .Lost("The server sent something that is not Redis.")
+        .Server(s) => .Failed(if s.raw.starts_with("UNBLOCKED") { STOPPED } else { s.raw.clone() })
+        .Config(m) | .Auth(m) | .Tls(m) | .Unsupported(m) => .Failed(m.clone())
+        .TypeMismatch { got, .. } => .Failed("The server gave an answer that was not expected: ${got}.")
+    }
+}
+
+priv fn ask(mut c: redis.Client, words: [str]) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } { c.cmd_strs(words)? }
+
+priv fn go(mut c: redis.Client, mut at: At, db: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    if at.now == db { return }
+    let _ = ask(mut c, ["SELECT", "${db}"])?
+    at.now = db
+}
+
+priv fn redis_answer(mut c: redis.Client, mut at: At, talk: Talk, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match request {
+            .Tables => {
+                reply(talk, .Tables(redis_tables(mut c, mut at)?))
+                .Catalog(sqltext.Catalog {})
+            }
+            .Databases => .Databases(["${i}" for i in 0..redis_databases(mut c)])
+            .Browse { table, look, offset } => {
+                if bloodtable.keys.problem(look) is .Some(message) { return .Failed(message) }
+                go(mut c, mut at, bloodtable.keys.database(table.schema))?
+                redis_page(mut c, table.name, look, offset)?
+            }
+            .Run(lines) | .RunFully(lines) | .RunTogether(lines) => {
+                let last = Reply.Done(0)
+                for i in 0..lines.len() {
+                    send_part(talk, i, last)
+                    last = redis_run(mut c, mut at, lines[i], if request is .RunFully(_) { ALL_ROWS } else { QUERY_ROWS })?
+                    if last is .Failed(_) { break }
+                }
+                last
+            }
+            .Save(changes) => redis_save(mut c, mut at, changes)?
+            .Whole(line) => redis_whole(mut c, mut at, line)?
+            .Ping => { let _ = ask(mut c, ["PING"])?; .Alive }
+            .EndTransaction { commit } => .Ended { commit }
+            .Explain { .. } => .Failed("Redis has no plans.")
+            .Structure(_) => .Failed("Keys have no structure.")
+            .Alter { .. } => .Failed("Change keys with commands.")
+            .Export(_) | .Import(_) => .Failed("Files are not supported for Redis yet. Rows can be copied.")
+        }
+    } catch { e => redis_failure(e) }
+}
+
+/// 16 is what servers have that do not say.
+priv fn redis_databases(mut c: redis.Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let found: Option<redis.Value> = try ask(mut c, ["CONFIG", "GET", "databases"])
+    if found is .Some(.Array(pair)) && pair.len() == 2 { std.num.parse_u64(redis_text(pair[1])) ?? 16 } else { 16 }
+}
+
+/// Every database that has keys, and the folders in it.
+priv fn redis_tables(mut c: redis.Client, mut at: At) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let out: Vec<Table> = []
+    for line in redis_text(ask(mut c, ["INFO", "keyspace"])?).split("\n") {
+        if !line.starts_with("db") { continue }
+        let db = bloodtable.keys.database(line[0..line.find(":") ?? 0])
+        out.push(bloodtable.keys.table(db, "*"))
+        go(mut c, mut at, db)?
+        let keys = [std.text.from_utf8_lossy(k) for k in redis_keys(mut c, "*")?]
+        for folder in bloodtable.keys.folders(keys) { out.push(bloodtable.keys.table(db, folder)) }
+    }
+    out
+}
+
+/// At most `MAX_KEYS`, in order. The server can name a key twice.
+priv fn redis_keys(mut c: redis.Client, pattern: str) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let out: Vec<Vec<u8>> = []
+    let cursor = "0"
+    loop {
+        let found = ask(mut c, ["SCAN", cursor, "MATCH", pattern.clone(), "COUNT", "1000"])?.into_array()?
+        cursor = redis_text(found[0])
+        for key in found[1].clone().into_array()? { out.push(key.clone().into_bytes()?) }
+        if cursor == "0" || out.len() >= MAX_KEYS { break }
+    }
+    out.sort()
+    out.dedup()
+    out.truncate(MAX_KEYS)
+    out
+}
+
+/// What `type` and `ttl` say about each key.
+priv fn redis_facts(mut c: redis.Client, keys: [Vec<u8>]) -> Vec<(str, i64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let p = redis.Pipeline.new()
+    for k in keys { p.cmd([.Str("TYPE"), .Bytes(k.clone())]); p.cmd([.Str("TTL"), .Bytes(k.clone())]) }
+    let found = c.exec_pipeline(move p)?
+    [(answer_text(found[i * 2]), std.num.parse_i64(answer_text(found[i * 2 + 1])) ?? -1) for i in 0..keys.len]
+}
+
+priv fn answer_text(r: Result<redis.Value, redis.ServerError>) -> str { match r { .Ok(v) => redis_text(v), .Err(e) => e.raw.clone() } }
+
+priv fn redis_page(mut c: redis.Client, pattern: str, look: bloodtable.look.Look, offset: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let keys = redis_keys(mut c, pattern)?
+    let by_key = look.sort.is_empty() || look.sort[0].column == "key"
+    // Only asks about every key if it matters which ones are shown.
+    if !by_key || [cond.on && cond.column == "type" for cond in look.conditions].contains(true) {
+        let facts = redis_facts(mut c, keys)?
+        let all = [(keys[i].clone(), facts[i].0.clone(), facts[i].1) for i in 0..keys.len()]
+        if !by_key { if look.sort[0].column == "ttl" { all.sort_by_key { x => x.2 } } else { all.sort_by_key { x => x.1.clone() } } }
+        keys = [key.clone() for (key, kind, _) in all if bloodtable.keys.fits(look, std.text.from_utf8_lossy(key), kind)]
+    } else { keys = [k.clone() for k in keys if bloodtable.keys.fits(look, std.text.from_utf8_lossy(k), "")] }
+    if !look.sort.is_empty() && look.sort[0].descending { keys.reverse() }
+    let end = std.num.min(offset + PAGE_ROWS, keys.len())
+    let shown = keys[std.num.min(offset, end)..end].to_vec()
+    let facts = redis_facts(mut c, shown)?
+    let p = redis.Pipeline.new()
+    for i in 0..shown.len() {
+        let (length, some) = readers(facts[i].0, MAX_ENTRIES, MAX_VALUE_BYTES)
+        for words in [length, some] {
+            let args: Vec<redis.Arg> = [.Str(words[0].clone()), .Bytes(shown[i].clone())]
+            for w in words[1..words.len()] { args.push(.Str(w.clone())) }
+            p.cmd(args)
+        }
+    }
+    let found = c.exec_pipeline(move p)?
+    let rows: Vec<Vec<Cell>> = []
+    for i in 0..shown.len() {
+        let (kind, ttl) = facts[i].clone()
+        let length = answer_text(found[i * 2])
+        let value = match found[i * 2 + 1] {
+            .Ok(v) => { let (text, whole) = entries(kind, v); if whole && covers(kind, v, length) { text_cell(text) } else { Cell.Partial(bloodtable.shortened(text, MAX_VALUE_BYTES)) } }
+            .Err(_) => Cell.Partial(kind.clone())
+        }
+        rows.push([key_cell(shown[i]), .Text(kind), if ttl < 0 { .Null } else { .Text("${ttl}") }, if found[i * 2] is .Ok(.Int(_)) { .Text(length) } else { .Null }, value])
+    }
+    .Rows(Rows { columns: bloodtable.keys.columns(), kinds: [.Text, .Text, .Number, .Number, .Text], rows, more: end < keys.len() })
+}
+
+/// A key that is not text is shown, but cannot be changed.
+priv fn key_cell(key: Vec<u8>) -> Cell { let text = std.text.from_utf8_lossy(key); if std.bytes.of_str(text) == key { .Text(text) } else { .Partial(sqltext.redis_line([key.clone()])) } }
+
+/// The commands that tell the length of a value, and read up to `most` of its entries. The key comes after the first word.
+priv fn readers(kind: str, most: u64, bytes: u64) -> (Vec<str>, Vec<str>) {
+    let last = "${most - 1}"
+    match kind {
+        "string" => (["STRLEN"], ["GETRANGE", "0", "${bytes}"])
+        "hash" => (["HLEN"], ["HSCAN", "0", "COUNT", "${most}"])
+        "list" => (["LLEN"], ["LRANGE", "0", last])
+        "set" => (["SCARD"], ["SSCAN", "0", "COUNT", "${most}"])
+        "zset" => (["ZCARD"], ["ZRANGE", "0", last, "WITHSCORES"])
+        "stream" => (["XLEN"], ["XRANGE", "-", "+", "COUNT", "20"])
+        // A module made it.
+        _ => (["TYPE"], ["TYPE"])
+    }
+}
+
+/// The answer to the second of `readers` as text, and whether all of it was text.
+priv fn entries(kind: str, v: redis.Value) -> (str, bool) {
+    let whole = is_text(v)
+    match kind {
+        "string" => (redis_text(v), whole)
+        "hash" => (object(scanned(v)), whole)
+        "set" => (std.json.Value.encode(json(.Array(scanned(v)))), whole)
+        "zset" => {
+            let all = if v is .Array(items) { items.clone() } else { [] }
+            let pairs: Vec<redis.Value> = [.Array([all[i * 2].clone(), all[i * 2 + 1].clone()]) for i in 0..all.len() / 2]
+            (json(.Array(pairs)).encode(), whole)
+        }
+        "list" | "stream" => (json(v).encode(), whole)
+        _ => (kind.clone(), false)
+    }
+}
+
+/// Whether what was read is everything.
+priv fn covers(kind: str, v: redis.Value, length: str) -> bool {
+    let read = match kind { "string" => return true, "hash" => scanned(v).len() / 2, "set" => scanned(v).len(), "zset" => if v is .Array(all) { all.len() / 2 } else { 0 }, _ => if v is .Array(all) { all.len() } else { 0 } }
+    "${read}" == length
+}
+
+/// The entries of an answer to `HSCAN` or `SSCAN`, without the cursor.
+priv fn scanned(v: redis.Value) -> Vec<redis.Value> { if v is .Array(pair) && pair.len() == 2 && pair[1] is .Array(all) { all.clone() } else { [] } }
+
+priv fn object(all: Vec<redis.Value>) -> str {
+    let out = "{"
+    for i in 0..all.len() / 2 { out.push("${if i > 0 { "," } else { "" }}${json(all[i * 2]).encode()}:${json(all[i * 2 + 1]).encode()}") }
+    out.push("}")
+    out
+}
+
+priv fn json(v: redis.Value) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Array(all) | .Set(all) | .Push(all) => std.json.Value.parse("[${std.text.join([json(item).encode() for item in all], ",")}]") ?? .Null
+        _ => .Str { value: redis_text(v) }
+    }
+}
+
+priv fn is_text(v: redis.Value) -> bool {
+    match v {
+        .Bulk(bytes) => std.bytes.of_str(std.text.from_utf8_lossy(bytes)) == bytes
+        .Array(all) => ![is_text(item) for item in all].contains(false)
+        _ => true
+    }
+}
+
+priv fn redis_text(v: redis.Value) -> str {
+    match v {
+        .Null => "", .SimpleString(text) | .BigNumber(text) => text.clone(), .Int(n) => "${n}", .Bool(b) => "${b}", .Double(n) => "${n}"
+        .Bulk(bytes) => std.text.from_utf8_lossy(bytes), .SimpleError(e) | .BulkError(e) => e.raw.clone()
+        _ => json(v).encode()
+    }
+}
+
+/// What comes after `name` in the answer to `INFO`.
+priv fn info_line(info: str, name: str) -> str {
+    for line in info.split("\n") { if line.starts_with(name) { return std.text.trim(line[name.len()..line.len()]).clone() } }
+    ""
+}
+
+/// Commands after which the connection only listens, or belongs to a transaction or another user.
+priv fn takes_over(word: str) -> bool {
+    let all: Vec<str> = ["subscribe", "psubscribe", "ssubscribe", "monitor", "multi", "exec", "discard", "watch", "quit", "reset", "hello", "sync", "psync", "auth"]
+    all.contains(word)
+}
+
+priv fn redis_run(mut c: redis.Client, mut at: At, line: str, limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let .Some(words) = sqltext.redis_words(line) else { return .Failed("A quote is not closed, or has something right behind it.") }
+    if words.is_empty() { return .Done(0) }
+    let first = std.text.lower(std.text.from_utf8_lossy(words[0]))
+    if takes_over(first) || first == "client" && words.len() > 1 && std.text.lower(std.text.from_utf8_lossy(words[1])) == "reply" { return .Failed("${std.text.upper(first)} is not supported here.") }
+    go(mut c, mut at, at.own)?
+    let answer = c.cmd([.Bytes(w.clone()) for w in words])?
+    if first == "select" && words.len() == 2 { at.own = std.num.parse_u64(std.text.from_utf8_lossy(words[1])) ?? at.own; at.now = at.own }
+    let pairs = first == "hgetall" || first == "config" || [std.text.lower(std.text.from_utf8_lossy(w)) == "withscores" for w in words].contains(true)
+    let .Array(all) = answer else { return .Rows(Rows { columns: ["result"], kinds: [if answer is .Int(_) { .Number } else { .Text }], rows: [[value_cell(answer)]] }) }
+    let wide: u64 = if pairs && all.len() % 2 == 0 { 2 } else { 1 }
+    let count = std.num.min(all.len() / wide, limit)
+    let rows: Vec<Vec<Cell>> = [[value_cell(all[row * wide + col]) for col in 0..wide] for row in 0..count]
+    .Rows(Rows { columns: if wide == 2 { ["name", "value"].to_vec() } else { ["result"] }, kinds: [.Text for _ in 0..wide], rows, more: count < all.len() / wide })
+}
+
+priv fn value_cell(v: redis.Value) -> Cell {
+    if v is .Null { return .Null }
+    if is_text(v) { text_cell(redis_text(v)) } else if v is .Bulk(bytes) { .Partial("${bytes.len()} bytes") } else { .Partial(bloodtable.shortened(redis_text(v), MAX_VALUE_BYTES)) }
+}
+
+/// Reads all of the value that `line` names, by its database and its key.
+priv fn redis_whole(mut c: redis.Client, mut at: At, line: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let words = sqltext.redis_words(line) ?? []
+    go(mut c, mut at, bloodtable.keys.database(std.text.from_utf8_lossy(words[0])))?
+    let key: redis.Arg = .Bytes(words[1].clone())
+    let kind = redis_text(c.cmd([.Str("TYPE"), key.clone()])?)
+    if kind == "none" { return .Failed(NO_ROW) }
+    let (length, some) = readers(kind, MAX_WHOLE_ENTRIES, MAX_WHOLE_BYTES)
+    let size = redis_text(c.cmd([.Str(length[0].clone()), key.clone()])?)
+    let args: Vec<redis.Arg> = [.Str(some[0].clone()), key]
+    for w in some[1..some.len()] { args.push(.Str(w.clone())) }
+    let v = c.cmd(args)?
+    let (text, readable) = entries(kind, v)
+    if !readable { return .Whole(.None) }
+    if covers(kind, v, size) { whole(text) } else { .Failed("This value has too many entries to show them all. Use a command to read a part.") }
+}
+
+/// Runs `changes` together, unless a key is not as it was.
+priv fn redis_save(mut c: redis.Client, mut at: At, changes: [Change]) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    // The first one says which database.
+    let lines = [sqltext.redis_words(change.sql) ?? [] for change in changes]
+    go(mut c, mut at, std.num.parse_u64(std.text.from_utf8_lossy(lines[0][1])) ?? 0)?
+    for change in changes { for check in change.checks { let _ = ask(mut c, ["WATCH", check.key()])? } }
+    for change in changes {
+        for check in change.checks {
+            let kept = match check {
+                .Exists(key) => ask(mut c, ["EXISTS", key.clone()])? == .Int(1)
+                .Absent(key) => ask(mut c, ["EXISTS", key.clone()])? == .Int(0)
+                .Same { key, value } => redis_text(ask(mut c, ["GET", key.clone()])?) == value
+            }
+            if !kept { let _ = ask(mut c, ["UNWATCH"])?; return .Failed(if check is .Absent(key) { "There is a key ${key} already, so nothing was saved." } else { CONFLICT }) }
+        }
+    }
+    let _ = ask(mut c, ["MULTI"])?
+    for words in lines[1..lines.len()] {
+        if (try c.cmd([.Bytes(w.clone()) for w in words])) is .Err(e) { let _ = ask(mut c, ["DISCARD"])?; return .Failed("${redis_message(e)}\nNothing was saved.") }
+    }
+    let .Array(answers) = c.cmd_raw([.Str("EXEC")])? else { return .Failed(CONFLICT) }
+    // Redis goes on after an error.
+    for a in answers { if a.is_error() { return .Failed("${redis_text(a)}\nThe other changes were saved.") } }
+    .Saved
+}
+
+priv fn redis_message(e: redis.Error) -> str { match redis_failure(e) { .Failed(m) | .Lost(m) => m, _ => "" } }

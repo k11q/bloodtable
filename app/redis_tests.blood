@@ -1,0 +1,145 @@
+/// Redis and Valkey. Each test has a database of its own, because they run together.
+namespace bloodtable.redis_tests
+
+priv fn servers(db: u64) -> Vec<bloodtable.session.Target> needs { std.r#test.Asserts, std.sys.Env } {
+    let out: Vec<bloodtable.session.Target> = []
+    for name in ["BLOODTABLE_TEST_REDIS", "BLOODTABLE_TEST_VALKEY"] { if std.sys.Env.var(name) is .Some(url) { out.push(.Redis(bloodtable.session.Address { url: "${url}/${db}" })) } }
+    if out.is_empty() { std.r#test.skip("no test servers") }
+    out
+}
+
+/// The last reply to each request.
+priv fn ask(target: bloodtable.session.Target, writable: bool, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let all = bloodtable.session_tests.ask(.Open { target: target.clone(), writable }, move requests)?
+    [r.clone() for r in all[1..all.len()] if !(r is .Part { .. })]
+}
+
+priv fn page(db: u64, pattern: str, look: bloodtable.look.Look) -> bloodtable.session.Request { .Browse { table: bloodtable.keys.table(db, pattern), look: look.clone(), offset: 0 } }
+
+priv fn rows(r: bloodtable.session.Reply) -> Vec<Vec<bloodtable.session.Cell>> { if r is .Rows(found) { found.rows.clone() } else { [] } }
+
+priv fn firsts(r: bloodtable.session.Reply) -> Vec<str> { [if row[0] is .Text(text) { text.clone() } else { "" } for row in rows(r)] }
+
+test "keys of every type are listed with their value" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(1) {
+            let all = ask(target, true, [
+                .Run(["flushdb", "set user:1 x EX 1000", "hset user:2 name \"L u\" n 1", "rpush l a b", "sadd s a", "zadd z 1.5 a 2 b", "set bytes \"\\xff\\x00\"", "xadd x 1-1 f v", "set \"\\xfe\" 1"])
+                page(1, "*", bloodtable.look.Look {})
+                page(1, "user:*", bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "key", descending: true }] })
+                page(1, "*", bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "type", value: "hash" }] })
+                page(1, "*", bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "value", value: "x" }] })
+                .Tables
+            ])?
+            let found = rows(all[1])
+            assert firsts(all[1]) == ["bytes", "l", "s", "user:1", "user:2", "x", "z", ""]
+            assert found[1] == [.Text("l"), .Text("list"), .Null, .Text("2"), .Text("[\"a\",\"b\"]")] && found[2][4] == .Text("[\"a\"]") && found[6][4] == .Text("[[\"a\",\"1.5\"],[\"b\",\"2\"]]")
+            assert found[3][1] == .Text("string") && found[3][2] is .Text(_) && found[3][4] == .Text("x")
+            assert found[4][3] == .Text("2") && found[4][4] == .Text("{\"name\":\"L u\",\"n\":\"1\"}") && found[5][4] == .Text("[[\"1-1\",[\"f\",\"v\"]]]")
+            // What is not text is not shown as if it were.
+            assert found[0][4] is .Partial(_) && found[7][0] is .Partial(_)
+            assert firsts(all[2]) == ["user:2", "user:1"] && firsts(all[3]) == ["user:2"] && all[4] is .Failed(_)
+            assert all[5] is .Tables(tables) && tables.contains(bloodtable.keys.table(1, "*")) && tables.contains(bloodtable.keys.table(1, "user:*"))
+        }
+    }
+}
+
+test "pages, long values and all of a value" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(2) {
+            let all = ask(target, true, [
+                .Run(["flushdb", "eval \"for i = 1, 1500 do redis.call('set', string.format('k%04d', i), i) end\" 0", "eval \"for i = 1, 150 do redis.call('rpush', 'list', i) end redis.call('set', 'long', string.rep('a', 3000))\" 0"])
+                page(2, "k*", bloodtable.look.Look {})
+                .Browse { table: bloodtable.keys.table(2, "k*"), look: bloodtable.look.Look {}, offset: 1000 }
+                page(2, "l*", bloodtable.look.Look {})
+                .Whole("db2 list"), .Whole("db2 long"), .Whole("db2 gone")
+            ])?
+            assert all[1] is .Rows(first) && first.rows.len() == 1000 && first.more && all[2] is .Rows(second) && second.rows.len() == 500 && !second.more && second.rows[0][0] == .Text("k1001")
+            assert rows(all[3])[0][4] is .Partial(_) && rows(all[3])[1][4] is .Partial(_) && rows(all[3])[1][3] == .Text("3000")
+            assert all[4] is .Whole(.Some(text)) && text.ends_with("\"150\"]") && all[5] is .Whole(.Some(long)) && long.len() == 3000 && all[6] is .Failed(_)
+        }
+    }
+}
+
+test "commands show what the server says" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(3) {
+            let all = ask(target, true, [.Run(["flushdb"]), .Run(["hset h a 1 b 2"]), .Run(["hgetall h"]), .Run(["get none"]), .Run(["mget none x"]), .Run(["nonsense"]), .Run(["get \"a"]), .Run(["subscribe a"]), .Run(["client reply off"]), .Run(["select 4"]), .Run(["client info"]), page(3, "h", bloodtable.look.Look {}), .Run(["client info"]), .Ping, .Databases])?
+            assert rows(all[1]) == [[.Text("2")]] && rows(all[2]) == [[.Text("a"), .Text("1")], [.Text("b"), .Text("2")]] && rows(all[3]) == [[.Null]] && rows(all[4]).len() == 2
+            for i in 5..9 { assert all[i] is .Failed(_) }
+            // Looking at a table does not move the user to another database.
+            assert firsts(all[11]) == ["h"] && firsts(all[10])[0].contains(" db=4 ") && firsts(all[12])[0].contains(" db=4 ")
+            assert all[13] == .Alive && all[14] is .Databases(names) && names.len() == 16
+        }
+    }
+}
+
+test "changes are saved together, or not at all" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(5) {
+            let _ = ask(target, true, [.Run(["flushdb", "set a x EX 1000", "set b y", "set c z"])])?
+            let seen = ask(target, true, [page(5, "*", bloodtable.look.Look {})])?
+            assert seen[0] is .Rows(found) && found.rows.len() == 3
+            if !(seen[0] is .Rows(_)) { continue }
+            let loaded = if seen[0] is .Rows(r) { r.clone() } else { bloodtable.session.Rows {} }
+            let e = bloodtable.edits.Edits { deleted: [2], added: 1 }
+            e.set(loaded, 0, 4, .Some("new"))
+            e.set(loaded, 1, 0, .Some("d"))
+            e.set(loaded, 3, 0, .Some("h"))
+            e.set(loaded, 3, 1, .Some("hash"))
+            e.set(loaded, 3, 4, .Some("{\"f\":\"v\"}"))
+            let changes = e.changes(bloodtable.keys.table(5, "*"), loaded, .Redis)
+            // Someone else was here first.
+            let first = ask(target, true, [.Run(["set a other"]), .Save(changes.clone()), page(5, "*", bloodtable.look.Look {}), .Run(["set a x EX 1000"]), .Save(changes.clone()), page(5, "*", bloodtable.look.Look {}), .Run(["ttl a"]), .Save(changes.clone())])?
+            assert first[1] == .Failed(bloodtable.session.CONFLICT) && firsts(first[2]) == ["a", "b", "c"]
+            assert first[4] == .Saved && firsts(first[5]) == ["a", "d", "h"] && rows(first[5])[0][4] == .Text("new") && rows(first[5])[2][4] == .Text("{\"f\":\"v\"}")
+            // It still expires.
+            assert rows(first[6]) != [[.Text("-1")]] && first[7] is .Failed(_)
+            let taken = bloodtable.edits.Edits {}
+            let now = if first[5] is .Rows(r) { r.clone() } else { loaded.clone() }
+            taken.set(now, 0, 0, .Some("d"))
+            assert ask(target, true, [.Save(taken.changes(bloodtable.keys.table(5, "*"), now, .Redis))])?[0] is .Failed(message) && message.contains("d already")
+            // A command that the server does not take changes nothing.
+            let bad: Vec<bloodtable.session.Change> = [bloodtable.session.Change { sql: "SELECT 5" }, bloodtable.session.Change { sql: "SET a bad" }, bloodtable.session.Change { sql: "NONSENSE" }]
+            let last = ask(target, true, [.Save(bad), page(5, "a", bloodtable.look.Look {}), .Ping])?
+            assert last[0] is .Failed(_) && rows(last[1])[0][4] == .Text("new") && last[2] == .Alive
+        }
+    }
+}
+
+test "a read-only connection to keys changes nothing" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(6) {
+            let _ = ask(target, true, [.Run(["flushdb", "set a 1"])])?
+            let all = ask(target, false, [.Run(["set a 2"]), .Run(["get a", "del a"]), .Run(["eval \"return redis.call('del', 'a')\" 0"]), .Save([]), .Run(["get a"])])?
+            for i in 0..4 { assert all[i] is .Failed(_) }
+            assert rows(all[4]) == [[.Text("1")]]
+        }
+    }
+}
+
+test "a command that waits is stopped" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(7) { assert bloodtable.session_tests.run_and_stop(target, "xread block 20000 streams nothing 0", 31)? == .Failed("Stopped.") }
+    }
+}
+
+test "a server says what it is, and a wrong password or address is a clear answer" {
+    provide { bloodtable.session.Machine } {
+        for target in servers(0) { assert bloodtable.session_tests.ask(.Test(target.clone()), [])?[0] is .Tested { server, .. } && (server.starts_with("Redis 8") || server.starts_with("Valkey 8")) }
+        if std.sys.Env.var("BLOODTABLE_TEST_REDIS") is .Some(url) {
+            for bad in [url.replace(":test@", ":wrong@"), "${url}/shop"] { assert bloodtable.session_tests.ask(.Test(.Redis(bloodtable.session.Address { url: bad.clone() })), [])?[0] is .Failed(_) }
+        }
+    }
+}
+
+test "an encrypted server needs a certificate that is trusted" {
+    provide { bloodtable.session.Machine } {
+        let url = std.sys.Env.var("BLOODTABLE_TEST_REDIS_TLS") ?? ""
+        if url == "" { std.r#test.skip("no test servers") }
+        assert bloodtable.session_tests.ask(.Test(.Redis(bloodtable.session.Address { url: url.clone() })), [])?[0] is .Failed(_)
+        let trusted = bloodtable.session_tests.ask(.Test(.Redis(bloodtable.session.Address { url: "${url.replace("127.0.0.1", "localhost")}?sslrootcert=app/testdata/ca.pem" })), [])?[0].clone()
+        assert trusted is .Tested { .. }
+    }
+}

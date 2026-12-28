@@ -1,0 +1,128 @@
+/// The keys of Redis as tables, so that they can be shown and changed like rows.
+namespace bloodtable.keys
+
+/// Each key is a row with these.
+pub fn columns() -> Vec<str> { ["key", "type", "ttl", "length", "value"] }
+
+const KEY: u64 = 0
+const TYPE: u64 = 1
+const TTL: u64 = 2
+const VALUE: u64 = 4
+
+/// The keys of a database that have the pattern `name`. A database is `db0`, and so on.
+pub fn table(database: u64, name: str) -> bloodtable.session.Table { bloodtable.session.Table { schema: "db${database}", name: name.clone(), key: ["key"] } }
+
+/// The number in `db0`.
+pub fn database(schema: str) -> u64 { std.num.parse_u64(if schema.starts_with("db") { schema[2..schema.len()].clone() } else { "0" }) ?? 0 }
+
+/// A pattern for each start that several of `keys` share, such as `user:*`.
+pub fn folders(keys: [str]) -> Vec<str> {
+    let starts: Vec<str> = []
+    for k in keys { let end = k.find(":") ?? 0; if end > 0 { starts.push(k[0..end + 1].clone()) } }
+    starts.sort()
+    let out: Vec<str> = []
+    for i in 1..starts.len() { if starts[i] == starts[i - 1] && (out.is_empty() || out[out.len() - 1] != starts[i]) { out.push(starts[i].clone()) } }
+    ["${plain(start)}*" for start in out]
+}
+
+/// `text` for a pattern that means just this.
+priv fn plain(text: str) -> str {
+    let out = text.replace("\\", "\\\\")
+    for mark in ["*", "?", "[", "]"] { out = out.replace(mark, "\\${mark}") }
+    out
+}
+
+/// Why `look` cannot be used for keys, if it cannot.
+pub fn problem(look: bloodtable.look.Look) -> Option<str> {
+    if look.sql is .Some(_) { return .Some("Redis has no SQL to filter with.") }
+    for c in look.conditions { if c.on && c.column != "key" && c.column != "type" { return .Some("Redis can only filter by key and type.") } }
+    for s in look.sort { if s.column == "length" || s.column == "value" { return .Some("Redis can only sort by key, type and ttl.") } }
+    .None
+}
+
+/// Whether a key is to be shown.
+pub fn fits(look: bloodtable.look.Look, key: str, kind: str) -> bool {
+    let all = [fits_one(c, if c.column == "key" { key } else { kind }) for c in look.conditions if c.on]
+    if look.any { all.is_empty() || all.contains(true) } else { !all.contains(false) }
+}
+
+priv fn fits_one(c: bloodtable.look.Condition, text: str) -> bool {
+    match c.compare {
+        .Equals => text == c.value, .NotEquals => text != c.value
+        .Contains => text.contains(c.value), .NotContains => !text.contains(c.value)
+        .StartsWith => text.starts_with(c.value), .EndsWith => text.ends_with(c.value)
+        .InList => [std.text.trim(v) == text for v in c.value.split(",")].contains(true)
+        .NotInList => ![std.text.trim(v) == text for v in c.value.split(",")].contains(true)
+        // `compares` does not offer the others.
+        _ => false
+    }
+}
+
+/// Why a cell cannot be changed, if it cannot. A row that is not loaded is a new one.
+pub fn locked(rows: bloodtable.session.Rows, cell: datagrid.Cell) -> Option<str> {
+    if rows.columns[cell.col] == "length" { return .Some("The length follows from the value.") }
+    if cell.row >= rows.rows.len() { return .None }
+    if cell.col == TYPE { return .Some("The type of a key cannot be changed. Add another key.") }
+    if cell.col == VALUE && rows.rows[cell.row][TYPE] != .Text("string") { return .Some("Only strings can be changed here. Use a command, such as HSET.") }
+    .None
+}
+
+/// The commands that save `e`. What is checked first is in `checks`.
+pub fn changes(e: bloodtable.edits.Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let out: Vec<bloodtable.session.Change> = [change(["SELECT", "${database(table.schema)}"], [])]
+    let loaded = rows.rows.len()
+    for row in e.deleted { if row < loaded && rows.rows[row][KEY] is .Text(key) { out.push(change(["DEL", key.clone()], [.Exists(key.clone())])) } }
+    for row in 0..loaded {
+        if e.is_deleted(row) { continue }
+        let .Text(key) = rows.rows[row][KEY].clone() else { continue }
+        if e.get(row, VALUE) is .Some(edit) {
+            let before: bloodtable.session.KeyCheck = if rows.rows[row][VALUE] is .Text(old) { .Same { key: key.clone(), value: old.clone() } } else { .Exists(key.clone()) }
+            out.push(change(["SET", key.clone(), edit.value ?? "", "KEEPTTL"], [before]))
+        }
+        if e.get(row, TTL) is .Some(edit) {
+            let ttl = edit.value ?? ""
+            out.push(change(if ttl == "" { ["PERSIST", key.clone()].to_vec() } else { ["EXPIRE", key.clone(), ttl] }, [.Exists(key.clone())]))
+        }
+        // Last, because the others use the old name.
+        if e.get(row, KEY) is .Some(edit) { let name = edit.value ?? ""; out.push(change(["RENAMENX", key.clone(), name.clone()], [.Exists(key), .Absent(name)])) }
+    }
+    for row in loaded..loaded + e.added {
+        if e.is_deleted(row) { continue }
+        let (key, ttl) = (typed(e, row, KEY), typed(e, row, TTL))
+        out.push(change(add(key, std.text.lower(typed(e, row, TYPE)), typed(e, row, VALUE)), [.Absent(key.clone())]))
+        if ttl != "" { out.push(change(["EXPIRE", key, ttl], [])) }
+    }
+    out
+}
+
+priv fn typed(e: bloodtable.edits.Edits, row: u64, col: u64) -> str { if e.get(row, col) is .Some(edit) { edit.value ?? "" } else { "" } }
+
+priv fn change(words: Vec<str>, checks: Vec<bloodtable.session.KeyCheck>) -> bloodtable.session.Change { bloodtable.session.Change { sql: sqltext.redis_line([std.bytes.of_str(w) for w in words]), checks: checks.clone() } }
+
+/// The command that makes a key. `value` is written like the table shows it, or is the only entry.
+priv fn add(key: str, kind: str, value: str) -> Vec<str> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(value)
+    let items: Vec<str> = if parsed is .Some(.List { items }) { [plain_text(items[i]) for i in 0..items.len()] } else { [value.clone()].to_vec() }
+    match kind {
+        "hash" => {
+            let out = ["HSET", key.clone()].to_vec()
+            if parsed is .Some(.Object { keys, values }) { for i in 0..keys.len() { out.push(keys[i].clone()); out.push(plain_text(values[i])) } } else { out.push("value"); out.push(value.clone()) }
+            out
+        }
+        "list" | "set" => {
+            let out = [if kind == "list" { "RPUSH" } else { "SADD" }, key.clone()].to_vec()
+            for item in items { out.push(item.clone()) }
+            out
+        }
+        "zset" => {
+            let out = ["ZADD", key.clone()].to_vec()
+            if parsed is .Some(.List { items }) { for i in 0..items.len() { if items[i] is .List { items: pair } && pair.len() == 2 { out.push(plain_text(pair[1])); out.push(plain_text(pair[0])) } } } else { out.push("0"); out.push(value.clone()) }
+            out
+        }
+        "string" | "" => ["SET", key.clone(), value.clone()]
+        // The server says that there is no such command.
+        _ => ["ADD-${kind}", key.clone(), value.clone()]
+    }
+}
+
+priv fn plain_text(v: std.json.Value) -> str { if v.as_str() is .Some(text) { text } else { v.encode() } }

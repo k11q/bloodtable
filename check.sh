@@ -18,7 +18,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -38,6 +38,14 @@ if docker info >/dev/null 2>&1; then
     wait_for "$tidb" logged "$tidb" 'server is running MySQL protocol'
     export BLOODTABLE_TEST_COCKROACH="postgres://root@$(docker port "$cockroach" 26257/tcp)/defaultdb?sslmode=disable"
     export BLOODTABLE_TEST_TIDB="mysql://root@$(docker port "$tidb" 4000/tcp)/test?sslmode=disable"
+
+    redis=$(docker run -d --rm -p 127.0.0.1::6379 -p 127.0.0.1::6380 -v "$PWD/app/testdata:/certs:ro" --entrypoint sh redis:8-alpine -c 'install -m 644 /certs/server.key /tmp/server.key &&
+        exec redis-server --requirepass test --save "" --tls-port 6380 --tls-cert-file /certs/server.pem --tls-key-file /tmp/server.key --tls-ca-cert-file /certs/server.pem --tls-auth-clients no')
+    valkey=$(docker run -d --rm -p 127.0.0.1::6379 valkey/valkey:8-alpine valkey-server --save "")
+    wait_for "$redis" docker exec "$redis" redis-cli -a test ping
+    wait_for "$valkey" docker exec "$valkey" valkey-cli ping
+    export BLOODTABLE_TEST_REDIS="redis://:test@$(docker port "$redis" 6379/tcp)" BLOODTABLE_TEST_VALKEY="redis://$(docker port "$valkey" 6379/tcp)"
+    export BLOODTABLE_TEST_REDIS_TLS="rediss://:test@$(docker port "$redis" 6380/tcp)"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
