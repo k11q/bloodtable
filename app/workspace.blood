@@ -80,9 +80,10 @@ pub struct Tab {
     /// The fields of a saved query that Tab goes to next.
     pub fields: Vec<queries.Field> = []
     pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
-    /// What the table is made of, while that is shown instead of the rows. `altered` means that it was just changed.
+    /// What the table is made of, while that is shown instead of the rows.
     pub design: Option<Design> = .None
-    pub altered: bool = false
+    /// A table to ask about, and what to do with the answer.
+    pub wish: Option<(bloodtable.session.Table, Shows)> = .None
     pub cell: Option<CellEditor> = .None
     /// The cell whose whole value is loading, and whether to change it then.
     pub wanted: Option<(datagrid.Cell, bool)> = .None
@@ -118,6 +119,9 @@ pub struct Workspace {
     /// The databases on the server are shown, to choose one.
     pub databases: Option<Vec<str>> = .None
     pub confirm: Option<Confirm> = .None
+    pub menu: Option<Menu> = .None
+    /// What the last `Alter` was for.
+    pub altering: bloodtable.session.Altering = .Design
     /// What the tables have, for writing SQL. It can be a little older than `tables`.
     pub catalog: sqltext.Catalog = sqltext.Catalog {}
     /// The saved queries that can be used here.
@@ -225,6 +229,7 @@ pub enum WorkMsg {
     Value(ValueMsg)
     Inspect(InspectMsg)
     Design(DesignMsg)
+    Menu(MenuMsg)
     /// Goes to the row that a foreign key means, and back.
     Follow
     Back
@@ -302,6 +307,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Value(m) => w.tab.on_value(move m)
         .Inspect(m) => w.on_inspect(move m)
         .Design(m) => w.on_design(move m)
+        .Menu(m) => w.on_menu(move m)
         .Follow => w.follow()
         .Back => w.back()
         .Results(m) => w.tab.on_results(m)
@@ -482,7 +488,7 @@ priv fn Workspace.sort(mut w: Workspace, col: u64, add: bool) {
 
 priv fn Workspace.on_filter(mut w: Workspace, move msg: FilterMsg) {
     let .Some(f) = w.tab.filter.clone() else {
-        if msg is .Toggle && w.tab.page is .Some(_) && !w.tab.rows.columns.is_empty() {
+        if msg is .Toggle && w.tab.design is .None && w.tab.page is .Some(_) && !w.tab.rows.columns.is_empty() {
             let look = w.tab.look.clone()
             if look.conditions.is_empty() { look.conditions.push(w.new_condition()) }
             w.tab.filter = .Some(Filter { look })
@@ -600,7 +606,7 @@ pub fn Workspace.paste(mut w: Workspace, text: str, frame: codeedit.Frame) {
 
 /// Whether a row on this page can be changed. If not, it says why.
 priv fn Workspace.can_change(mut w: Workspace, row: u64) -> bool {
-    if w.busy || w.tab.cell is .Some(_) { return false }
+    if w.busy || w.tab.cell is .Some(_) || w.tab.design is .Some(_) { return false }
     let .Some(page) = w.tab.page else {
         w.warn("Only tables can be edited, not query results.")
         return false
@@ -699,11 +705,14 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
     w.tab.running = match request { .Run(statements) | .RunFully(statements) | .RunTogether(statements) => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
     w.tab.explains = request is .Explain { .. }
     w.tab.began = false
+    // The results take its place.
+    if !w.tab.running.is_empty() { w.tab.design = .None }
+    if request is .Alter { kind, .. } { w.altering = kind.clone() }
     if request is .Browse { table, look, offset } {
         w.tab.before = .Some((w.tab.page, w.tab.look.clone()))
         // The bar is about the columns of the old table.
         let same = w.tab.page is .Some(p) && w.tables[p.table] == table
-        if !same { w.tab.filter = .None }
+        if !same { w.tab.filter = .None; w.tab.design = .None }
         for i in 0..w.tables.len() { if w.tables[i] == table { w.tab.page = .Some(Page { table: i, offset }) } }
         w.tab.look = look.clone()
     }
@@ -719,9 +728,12 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
 pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Catalog(catalog) { w.catalog = catalog.clone(); return }
     let shown = w.visit_asker()
+    let count = w.count()
     w.take(move reply)
-    w.go(shown)
+    // An answer that opened a tab is what the user waits for.
+    if w.count() == count { w.go(shown) }
     w.load_due()
+    w.load_wish()
 }
 
 priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
@@ -781,7 +793,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         }
         .Whole(value) => w.take_whole(value)
         .Structure { found, sql } => w.take_structure(found, sql)
-        .Altered => if w.tab.page is .Some(page) { w.tab.altered = true; w.send(.Structure(w.tables[page.table].clone()), "Loading…") }
+        .Altered => w.take_altered()
         .Exported(rows) => w.tab.status = "${count(rows, "row")} exported"
         .Imported(rows) => if w.tab.page is .Some(page) {
             w.browse(page, w.tab.look.clone())
@@ -794,6 +806,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         }
         .Failed(message) => {
             w.keep_rows()
+            w.tab.wish = .None
             w.tab.note = ""
             w.warn(message)
             // Those before the one that failed are done.

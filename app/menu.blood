@@ -1,0 +1,165 @@
+/// What can be done with a whole table, from the list of tables.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum TableAction { NewTable, NewView, Structure, Sql, Edit, Rename, Empty, Drop, DropAll }
+
+/// Without a `table`, it is about a new one. `name` is what is being typed.
+pub struct Menu { pub table: Option<bloodtable.session.Table> = .None, pub name: Option<str> = .None }
+
+pub enum MenuMsg {
+    Open(u64)
+    New
+    Close
+    Pick(TableAction)
+    Name(str)
+    /// Takes the name.
+    Keep
+}
+
+pub fn TableAction.label(a: TableAction) -> str {
+    match a {
+        .NewTable => "New table…", .NewView => "New view", .Structure => "Show structure", .Sql => "Show SQL", .Edit => "Edit view", .Rename => "Rename…"
+        .Empty => "Remove all rows…", .Drop => "Drop…", .DropAll => "Drop, with everything that depends on it…"
+    }
+}
+
+pub fn table_actions(table: bloodtable.session.Table, dialect: sqltext.Dialect, writable: bool) -> Vec<TableAction> {
+    let out: Vec<TableAction> = [.Structure, .Sql]
+    if !writable { return out }
+    if table.is_view { out.push(.Edit) }
+    // SQLite has no other names for views.
+    if !table.is_view || dialect != .Sqlite { out.push(.Rename) }
+    if !table.is_view { out.push(.Empty) }
+    out.push(.Drop)
+    if dialect == .Postgres { out.push(.DropAll) }
+    out
+}
+
+pub fn Workspace.menu_actions(w: Workspace) -> Vec<TableAction> {
+    let .Some(m) = w.menu else { return [] }
+    if m.table is .Some(table) { table_actions(table, w.dialect(), w.safety != .ReadOnly) } else { [.NewTable, .NewView] }
+}
+
+fn Workspace.on_menu(mut w: Workspace, move msg: MenuMsg) {
+    match move msg {
+        .Open(i) => if i < w.tables.len() { w.menu = .Some(Menu { table: .Some(w.tables[i].clone()) }) }
+        .New => if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes.") } else { w.menu = .Some(Menu {}) }
+        .Close => w.menu = .None
+        .Name(text) => w.menu = if w.menu.clone() is .Some(m) { .Some(Menu { name: .Some(text), ..m }) } else { .None }
+        .Pick(action) => w.pick_action(action)
+        .Keep => w.keep_name()
+    }
+}
+
+priv fn Workspace.pick_action(mut w: Workspace, action: TableAction) {
+    let menu = std.mem.replace(mut w.menu, .None)
+    if action == .NewTable { w.ask_name(Menu { name: .Some("") }); return }
+    if action == .NewView { w.open_query(Kept { sql: "create view new_view as\nselect " }); return }
+    let .Some(Menu { table: .Some(table), .. }) = menu else { return }
+    match action {
+        .Structure | .Sql => {
+            for i in 0..w.tables.len() { if w.tables[i] == table && !(w.tab.page is .Some(p) && p.table == i) { w.pick(i); break } }
+            // The table did not open, and it says why.
+            if !(w.tab.page is .Some(p) && w.tables[p.table] == table) { return }
+            if w.tab.is_saved() { w.want(table, if action == .Sql { .Text } else { .Parts }) } else { w.warn("Save or discard your changes first.") }
+        }
+        .Edit => if w.can_ask() { w.want(table, .Query) }
+        .Rename => if w.can_alter(table) { w.ask_name(Menu { name: .Some(table.name.clone()), table: .Some(table) }) }
+        .Empty => w.alter(table, empty_sql(table, w.dialect()), .Empty)
+        .Drop | .DropAll => w.alter(table, drop_sql(table, action == .DropAll, w.dialect()), .Drop(table.clone()))
+        .NewTable | .NewView => {}
+    }
+}
+
+priv fn Workspace.ask_name(mut w: Workspace, move menu: Menu) {
+    w.menu = .Some(menu)
+    w.focus = .Some(.TableName)
+}
+
+/// Whether nothing would be lost by changing `table` as a whole. If something would, it says so.
+priv fn Workspace.can_alter(mut w: Workspace, table: bloodtable.session.Table) -> bool {
+    if !w.can_ask() || !w.is_settled() { return false }
+    if !w.each({ tab => tab.is_saved() || !(tab.page is .Some(p) && w.tables[p.table] == table) }).contains(false) { return true }
+    w.warn("Save or discard your changes to ${table.name} first.")
+    false
+}
+
+priv fn Workspace.alter(mut w: Workspace, table: bloodtable.session.Table, sql: str, move kind: bloodtable.session.Altering) {
+    if w.can_alter(table) { w.send_safely(.Alter { statements: [sql.clone()], kind }, "Changing ${table.name}…", [sql.clone()]) }
+}
+
+priv fn Workspace.keep_name(mut w: Workspace) {
+    let .Some(Menu { table, name: .Some(typed) }) = w.menu.clone() else { return }
+    let name = std.text.trim(typed).clone()
+    if name == "" { return }
+    w.menu = .None
+    if table is .Some(old) {
+        if name != old.name { w.alter(old, rename_sql(old, name, w.dialect()), .Rename { table: old.clone(), to: name.clone() }) }
+        return
+    }
+    let schema = if w.tab.page is .Some(p) { w.tables[p.table].schema.clone() } else if w.dialect() == .Postgres { "public" } else { "" }
+    if !w.tab.is_blank() { w.add_tab() }
+    let d = Design { old: structure.Structure { schema: schema.clone(), name: name.clone() }, new: fresh_table(bloodtable.session.Table { schema, name }, w.dialect()), sql: "", grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
+    d.fit()
+    w.tab.design = .Some(d)
+    w.tab.status = "Add columns, then save."
+}
+
+/// A new table with a number for each row.
+pub fn fresh_table(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> structure.Structure {
+    let more = match dialect { .Sqlite => "", .Postgres => "generated always as identity", .Mysql => "auto_increment" }
+    structure.Structure { schema: table.schema.clone(), name: table.name.clone(), columns: [structure.Column { name: "id", kind: if dialect == .Sqlite { "integer" } else { "bigint" }, nullable: false, key: true, more }] }
+}
+
+/// Shows what a change to a whole table did.
+fn Workspace.take_altered(mut w: Workspace) {
+    match w.altering.clone() {
+        .Design => { if w.tab.page is .Some(page) { w.want(w.tables[page.table].clone(), .Changed) }; return }
+        .Create(table) => {
+            w.tab.design = .None
+            w.tab.due = .Some(Kept { table: .Some(table) })
+        }
+        .Rename { table, to } => {
+            for i in 0..w.tables.len() { if w.tables[i] == table { w.tables[i].name = to.clone() } }
+            w.on_page_of(bloodtable.session.Table { name: to.clone(), ..table.clone() }) { mut tab => tab.design = .None }
+            w.tab.status = "${table.name} is ${to} now"
+        }
+        .Empty => { w.tab.status = "All rows removed"; w.expire() }
+        .Drop(table) => {
+            w.on_page_of(table) { mut tab => tab.page = .None; tab.look = bloodtable.look.Look {}; tab.filter = .None; tab.design = .None; tab.show(bloodtable.session.Rows {}) }
+            w.tab.status = "${table.name} dropped"
+        }
+    }
+    w.load_tables()
+}
+
+/// Runs `f` with each tab that shows `table`.
+priv fn Workspace.on_page_of(mut w: Workspace, table: bloodtable.session.Table, f: |mut Tab|) {
+    let shown = w.place()
+    for i in 0..w.count() {
+        w.go(i)
+        if w.tab.page is .Some(p) && w.tables[p.table] == table { f(mut w.tab) }
+    }
+    w.go(shown)
+}
+
+priv fn short_name(table: bloodtable.session.Table, name: str, dialect: sqltext.Dialect) -> str { structure.Structure { schema: table.schema.clone(), name: name.clone() }.named(dialect) }
+
+pub fn rename_sql(table: bloodtable.session.Table, to: str, dialect: sqltext.Dialect) -> str {
+    let from = short_name(table, table.name, dialect)
+    // Without its database, MySQL would move it to the one that is open.
+    if dialect == .Mysql { "rename table ${from} to ${short_name(table, to, dialect)}" } else { "alter table ${from} rename to ${sqltext.name_as(to, dialect)}" }
+}
+
+pub fn empty_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> str { "${if dialect == .Sqlite { "delete from" } else { "truncate table" }} ${short_name(table, table.name, dialect)}" }
+
+pub fn drop_sql(table: bloodtable.session.Table, all: bool, dialect: sqltext.Dialect) -> str {
+    "drop ${if table.is_stored { "materialized view" } else if table.is_view { "view" } else { "table" }} ${short_name(table, table.name, dialect)}${if all { " cascade" } else { "" }}"
+}
+
+/// What someone can change and run to replace a view, where `sql` makes it.
+pub fn edit_sql(table: bloodtable.session.Table, sql: str, dialect: sqltext.Dialect) -> str {
+    if dialect == .Mysql && sql.starts_with("CREATE ") { return "create or replace ${sql[7..sql.len()]}" }
+    // These cannot be replaced in one step.
+    if dialect == .Sqlite || table.is_stored { "${drop_sql(table, false, dialect)};\n\n${sql}" } else { sql.clone() }
+}
