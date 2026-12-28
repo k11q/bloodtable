@@ -1,0 +1,232 @@
+/// Lays out SQL. Only spaces, line breaks and the case of keywords change.
+namespace sqltext
+
+const STEP: u64 = 2
+
+/// `sql` with a line for each clause. Statements that this does not know stay as they are.
+pub fn format(sql: str, dialect: Dialect) -> str {
+    let out = ""
+    let at: u64 = 0
+    for span in statements(sql, dialect) {
+        out.push(between(sql[at..span.start], dialect, at == 0, false))
+        out.push(format_one(sql[span.start..span.end].clone(), dialect))
+        at = span.end
+    }
+    if at == 0 { return sql.clone() }
+    out.push(between(sql[at..sql.len()], dialect, false, true))
+    // Nothing may get lost, whatever strange SQL this was.
+    if meaning(out, dialect) == meaning(sql, dialect) { out } else { sql.clone() }
+}
+
+/// All that must not change: the words, and which signs are one operator.
+priv fn meaning(sql: str, dialect: Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    // How many signs come right before this, without a space.
+    let signs: u64 = 0
+    for t in tokens(sql, dialect) {
+        if t.kind == .Space { signs = 0; continue }
+        let text = sql[t.start..t.end].clone()
+        let sign = is_sign(text)
+        // `a=-1` is the same as `a = -1`, but `!=-` can be an operator.
+        if sign && signs > 0 && !(signs == 1 && out[out.len() - 1] == "=" && is_one(text, ["-", "+"])) { out.push("joined") }
+        out.push(if t.kind == .Keyword { std.text.ascii_lower_str(text) } else { text })
+        signs = if sign { signs + 1 } else { 0 }
+    }
+    out
+}
+
+priv fn is_sign(text: str) -> bool { text.len() == 1 && "+-*/%<>=!|&^~@#?".contains(text) }
+
+/// The semicolons and comments between two statements, with an empty line where one ends.
+priv fn between(text: str, dialect: Dialect, first: bool, last: bool) -> str {
+    let out = ""
+    // How many line breaks come before the next thing, and whether a statement ended here.
+    let (breaks, ended): (u64, bool) = (0, false)
+    for t in tokens(text, dialect) {
+        let part = text[t.start..t.end].clone()
+        if t.kind == .Space { breaks = std.bytes.count_byte(part, '\n'); continue }
+        if part != ";" && !(first && out == "") { out.push(if breaks == 0 { " " } else if ended || breaks > 1 { "\n\n" } else { "\n" }) }
+        out.push(part)
+        ended = part == ";" || ended && breaks == 0
+        breaks = 0
+    }
+    if last || first && out == "" { return out }
+    "${out}${if ended || breaks > 1 { "\n\n" } else { "\n" }}"
+}
+
+/// A word of a statement. `text` is as it was written, and `word` in small letters. `breaks` are the line breaks before it.
+priv struct Part { text: str, word: str, kind: Kind, spaced: bool, breaks: u64 }
+
+/// What brackets hold: a query, one thing on each line, or things that stay on one line.
+@derive(Copy, Eq) priv enum Holds { Query, List, Line }
+
+/// `base` is where clauses start, `item` where the things in a list do, and `outer` where the line of the bracket does.
+@derive(Copy) priv struct Level { holds: Holds, base: u64, item: u64, outer: u64, between: bool = false, cases: u64 = 0 }
+
+priv struct Printer {
+    parts: Vec<Part>
+    out: str = ""
+    levels: Vec<Level> = [Level { holds: .Query, base: 0, item: 0, outer: 0 }]
+    /// Nothing is on this line yet, or an opening bracket was just written.
+    joined: bool = true
+    /// The next thing starts a line, this far in.
+    wanted: Option<u64> = .None
+    /// The next thing is the first in a list.
+    listing: bool = false
+    /// An operator was just written that has something on its left side.
+    binary: bool = false
+}
+
+priv fn format_one(move sql: str, dialect: Dialect) -> str {
+    let p = Printer { parts: [] }
+    let gap = ""
+    for t in tokens(sql, dialect) {
+        let text = sql[t.start..t.end].clone()
+        if t.kind == .Space { gap = text; continue }
+        p.parts.push(Part { word: std.text.ascii_lower_str(text), text, kind: t.kind, spaced: gap != "", breaks: std.bytes.count_byte(gap, '\n') })
+        gap = ""
+    }
+    if !is_one(p.parts[0].word, ["select", "insert", "update", "delete", "with", "values", "explain"]) && !p.makes_table() { return sql.clone() }
+    for i in 0..p.parts.len() { if p.parts[i].kind == .Comment { p.comment(i) } else { p.put(i) } }
+    p.out
+}
+
+priv fn Printer.makes_table(p: Printer) -> bool { p.word(0) == "create" && (p.word(1) == "table" || p.word(2) == "table") }
+
+/// The word at `i`, or nothing past the end.
+priv fn Printer.word(p: Printer, i: u64) -> str { if i < p.parts.len() { p.parts[i].word.clone() } else { "" } }
+
+/// The word before `i`, or nothing at the start.
+priv fn Printer.before(p: Printer, i: u64) -> str { if i > 0 { p.parts[i - 1].word.clone() } else { "" } }
+
+/// Starts a line, unless this is the start of one.
+priv fn Printer.line(mut p: Printer, indent: u64) {
+    let end = p.out.len()
+    while end > 0 && p.out.byte(end - 1) == ' ' { end -= 1 }
+    p.out = p.out[0..end].clone()
+    if end > 0 && p.out.byte(end - 1) != '\n' { p.out.push("\n") }
+    if end > 0 { p.out.push(" ".repeat(indent)) }
+    p.joined = true
+    p.wanted = .None
+}
+
+priv fn Printer.comment(mut p: Printer, i: u64) {
+    let now = p.levels.len() - 1
+    if p.listing { p.levels[now].item = column(p.out) + 1; p.listing = false }
+    let item = p.levels[now].item
+    if p.parts[i].breaks > 0 { p.line(item) } else if !p.joined || p.before(i) == "," { p.out.push(" ") }
+    p.out.push(p.parts[i].text)
+    p.joined = false
+    p.binary = false
+    if p.parts[i].word.starts_with("--") || p.parts[i].word.starts_with("#") || p.wanted is .Some(_) { p.wanted = .Some(item) }
+}
+
+priv fn Printer.put(mut p: Printer, i: u64) {
+    let word = p.word(i)
+    let keyword = p.is_keyword(i)
+    let level = p.levels[p.levels.len() - 1]
+    if keyword && level.holds == .Query && level.cases == 0 { p.start_clause(i, level) }
+    if word == ")" && p.levels.len() > 1 {
+        let _ = (try p.levels.pop()) is .Ok(_)
+        if level.holds != .Line { p.line(level.outer) }
+    }
+    if p.wanted is .Some(indent) { p.line(indent) }
+    if !p.joined && p.needs_space(i) { p.out.push(" ") }
+    let now = p.levels.len() - 1
+    if p.listing { p.levels[now].item = column(p.out); p.listing = false }
+    p.binary = is_sign(word) && (p.binary && is_sign(p.before(i)) && !p.parts[i].spaced || p.ends_value(i))
+    p.out.push(if keyword { std.text.upper(word) } else { p.parts[i].text.clone() })
+    p.joined = word == "("
+    if keyword {
+        if word == "case" { p.levels[now].cases += 1 }
+        if word == "end" { p.levels[now].cases = p.levels[now].cases.saturating_sub(1) }
+        if word == "between" { p.levels[now].between = true }
+        if word == "and" { p.levels[now].between = false }
+        p.listing = is_one(word, ["select", "from", "by", "set", "values", "returning"])
+    }
+    if word == "(" { p.open(i) }
+    if word == "," && level.holds != .Line { p.wanted = .Some(if p.word(0) == "with" && level.item == 0 { level.base } else { level.item }) }
+}
+
+/// Whether the word at `i` is a keyword, and not a name that looks like one.
+priv fn Printer.is_keyword(p: Printer, i: u64) -> bool {
+    if p.parts[i].kind != .Keyword || p.before(i) == "." || p.word(i + 1) == "." { return false }
+    !is_one(p.before(i), ["as", "from", "join", "into", "table"]) || is_one(p.word(i), ["select", "with", "values", "not", "materialized", "if", "only", "lateral", "table"])
+}
+
+/// Starts a line if the word at `i` is the first of a clause.
+priv fn Printer.start_clause(mut p: Printer, i: u64, level: Level) {
+    let (last, next) = (p.before(i), p.word(i + 1))
+    let joining = is_one(last, ["left", "right", "full", "inner", "outer", "cross", "natural"])
+    let word = p.word(i)
+    let clause = match word {
+        "select" | "where" | "having" | "limit" | "union" | "intersect" | "except" | "values" | "returning" | "window" => true
+        "from" => last != "delete" && last != "distinct"
+        "set" => last != "update"
+        "group" | "order" => next == "by"
+        "join" => !joining
+        "left" | "right" | "full" | "inner" | "cross" | "natural" => !joining && (next == "join" || next == "outer" || p.word(i + 2) == "join")
+        "on" => next == "conflict" || next == "duplicate"
+        _ => false
+    }
+    if clause { p.line(level.base); p.levels[p.levels.len() - 1].item = level.base }
+    else if word == "on" && last != "distinct" || word == "or" || word == "and" && !level.between { p.line(level.base + STEP) }
+}
+
+/// Starts what is in the bracket at `i`.
+priv fn Printer.open(mut p: Printer, i: u64) {
+    let outer = indent(p.out)
+    let holds: Holds = if is_one(p.word(i + 1), ["select", "with"]) { .Query } else if p.levels.len() == 1 && p.makes_table() && !p.has_bracket(i) { .List } else { .Line }
+    let base = if holds == .Line { column(p.out) } else { outer + STEP }
+    p.levels.push(Level { holds, base, item: base, outer })
+    if holds != .Line { p.wanted = .Some(base) }
+}
+
+/// Whether there is a bracket before `i`.
+priv fn Printer.has_bracket(p: Printer, i: u64) -> bool { [p.word(j) == "(" for j in 0..i].contains(true) }
+
+/// Whether a value or a name ends before the word at `i`, so that an operator there has two sides.
+priv fn Printer.ends_value(p: Printer, i: u64) -> bool {
+    if i == 0 { return false }
+    match p.parts[i - 1].kind {
+        .Name | .Text | .Number | .Param => true
+        .Keyword => !p.is_keyword(i - 1) || is_one(p.before(i), ["null", "true", "false", "end"])
+        _ => p.before(i) == ")" || p.before(i) == "]"
+    }
+}
+
+priv fn Printer.needs_space(p: Printer, i: u64) -> bool {
+    let (last, word, spaced) = (p.before(i), p.word(i), p.parts[i].spaced)
+    if is_one(word, [",", ";", ")", "]", "."]) || last == "." || last == "[" { return false }
+    if word == ":" || last == ":" || word == "[" { return spaced }
+    if last == "," { return true }
+    if word == "(" {
+        return spaced || p.binary || p.levels.len() == 1 && p.makes_table() && !p.has_bracket(i)
+            || p.is_keyword(i - 1) && is_one(last, ["in", "values", "as", "on", "and", "or", "not", "where", "exists", "using", "over", "filter", "from", "join", "select", "by", "having", "when", "then", "else", "set", "distinct"])
+    }
+    // Signs that are written together can be one operator.
+    if is_sign(last) && is_sign(word) { return spaced || last == "=" && (i < 2 || !is_sign(p.word(i - 2)) || p.parts[i - 1].spaced) && is_one(word, ["-", "+"]) }
+    if is_sign(last) {
+        // The last sign of several can belong to the number after it.
+        let own = i > 1 && is_one(last, ["-", "+"]) && is_sign(p.word(i - 2)) && !p.parts[i - 1].spaced
+        return spaced || p.binary && !own
+    }
+    if is_sign(word) { return spaced || p.ends_value(i) || p.is_keyword(i - 1) }
+    true
+}
+
+/// How far the end of `text` is from the start of its line.
+priv fn column(text: str) -> u64 { text.len() - line_of(text) }
+
+priv fn line_of(text: str) -> u64 {
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+/// The spaces at the start of the last line.
+priv fn indent(text: str) -> u64 {
+    let at = line_of(text)
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    at - line_of(text)
+}
