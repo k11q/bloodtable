@@ -59,6 +59,12 @@ pub struct Tab {
     /// The statements that are running now, and names for them.
     pub running: Vec<str> = []
     pub names: Vec<str> = []
+    /// The same statements without the values that were filled in.
+    pub written: Vec<str> = []
+    /// They are only explained.
+    pub explains: bool = false
+    /// Values for the names in the SQL.
+    pub values: Vec<Value> = []
     /// One of them succeeded, so what was shown before is gone.
     pub began: bool = false
     /// What was done before the rows are loaded again, to say it with them.
@@ -80,7 +86,7 @@ pub struct Tab {
 
 pub fn Tab.new(id: u64) -> Tab { Tab { id, grid: grid_for(bloodtable.session.Rows {}), editor: codeedit.Editor.new("") } }
 
-pub struct Ran { pub sql: str, pub failed: bool }
+pub struct Ran { pub sql: str, pub failed: bool, pub ms: u64 = 0 }
 
 pub struct Workspace {
     /// Its number, and that of its current worker.
@@ -133,6 +139,8 @@ pub struct Workspace {
     pub calls: Vec<bloodtable.lines.Call> = []
     /// The queries that finished, for the history.
     pub ran: Vec<Ran> = []
+    /// How many milliseconds the last reply took.
+    pub took: u64 = 0
     /// Text to put on the clipboard.
     pub copied: Option<str> = .None
     /// The editor wants the clipboard's text.
@@ -193,6 +201,10 @@ pub enum WorkMsg {
     Run
     /// Runs every statement in the editor.
     RunAll
+    /// Without the usual limit on rows.
+    RunFully
+    Explain { measure: bool }
+    Value(ValueMsg)
     Results(ResultMsg)
     /// Stops what is running. A second time gives up on the server.
     Stop
@@ -252,8 +264,11 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Tabs(m) => w.on_tabs(move m)
         .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }, w.tab.look.clone()) }
         .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }, w.tab.look.clone()) }
-        .Run => w.run(false)
-        .RunAll => w.run(true)
+        .Run => w.run(false, false)
+        .RunAll => w.run(true, false)
+        .RunFully => w.run(false, true)
+        .Explain { measure } => w.explain(measure)
+        .Value(m) => w.tab.on_value(move m)
         .Results(m) => w.tab.on_results(m)
         .Stop => {
             let shown = w.visit_asker()
@@ -466,22 +481,6 @@ priv fn Workspace.apply_filter(mut w: Workspace, wanted: bloodtable.look.Look) {
     w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.tab.look.sort.clone(), ..wanted.clone() })
 }
 
-/// Runs everything, or the selected statements, or else the one at the cursor.
-priv fn Workspace.run(mut w: Workspace, everything: bool) {
-    if !w.is_free() { return }
-    let dialect = w.dialect()
-    let sql = if everything { w.tab.editor.text().to_owned() } else { w.tab.editor.selected() }
-    let spans = sqltext.statements(sql, dialect)
-    if sql == "" {
-        sql = w.tab.editor.text().to_owned()
-        if sqltext.statement_at(sql, dialect, w.tab.editor.selection().1) is .Some(span) { spans.push(span) }
-    }
-    if spans.is_empty() { return }
-    let statements = [sql[s.start..s.end].clone() for s in spans]
-    w.tab.names = sqltext.titles(sql, spans, dialect)
-    w.send_safely(.Run(statements.clone()), "Running…", statements)
-}
-
 /// Sends `request`, which runs `statements`, or asks first if that is needed.
 fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
     let changes = false
@@ -639,7 +638,8 @@ priv fn Workspace.discard(mut w: Workspace) {
 }
 
 fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
-    w.tab.running = if request is .Run(statements) { statements.clone() } else { [] }
+    w.tab.running = match request { .Run(statements) | .RunFully(statements) => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
+    w.tab.explains = request is .Explain { .. }
     w.tab.began = false
     if request is .Browse { table, look, offset } {
         w.tab.before = .Some((w.tab.page, w.tab.look.clone()))
@@ -668,11 +668,11 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
 
 priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Alive { w.pinging = false; return }
-    if !w.reloading && !w.tab.running.is_empty() && (reply is .Rows(_) || reply is .Done(_) || reply is .Failed(_) || reply is .Lost(_)) {
-        w.ran.push(Ran { sql: std.text.join(w.tab.running, ";\n"), failed: reply is .Failed(_) || reply is .Lost(_) })
+    if !w.reloading && !w.tab.running.is_empty() && !w.tab.explains && (reply is .Rows(_) || reply is .Done(_) || reply is .Failed(_) || reply is .Lost(_)) {
+        w.ran.push(Ran { ms: w.took, sql: std.text.join(w.tab.written, ";\n"), failed: reply is .Failed(_) || reply is .Lost(_) })
     }
     if reply is .Lost(message) { w.lose(message); return }
-    if reply is .Part { at, rows } { w.tab.add_result(at, rows.clone()); return }
+    if reply is .Part { at, rows } { w.tab.add_result(at, rows.clone(), ""); return }
     w.busy = false
     w.stopping = false
     if w.state == .Connecting {
@@ -691,7 +691,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         return
     }
     if reply is .Rows(rows) && !w.tab.running.is_empty() {
-        w.tab.add_result(w.tab.running.len() - 1, rows.clone())
+        w.tab.add_result(w.tab.running.len() - 1, rows.clone(), time_text(w.took, w.tab.running.len()))
         if w.may_have_changed() { w.load_tables() }
         return
     }
@@ -705,14 +705,14 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             w.tab.status = if rows.rows.is_empty() { if w.tab.page is .Some(_) && w.tab.is_filtered() { "No rows match the filter" } else { "No rows" } }
                 else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
                 else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
-            w.tab.status = "${std.mem.replace(mut w.tab.note, "")}${w.tab.status}"
+            w.tab.status = "${std.mem.replace(mut w.tab.note, "")}${w.tab.status}${time_text(w.took, 1)}"
             if w.tab.saved && rows.columns == w.tab.rows.columns {
                 w.tab.rows = rows
                 w.fit_rows()
             } else if same { w.show_again(rows) } else { w.tab.show(rows) }
             w.tab.saved = false
         }
-        .Done(changed) => w.finish("Done, ${count(changed.to_u64(), "row")} changed")
+        .Done(changed) => w.finish("Done, ${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
         .RanFile(statements) => w.finish("Done, ${count(statements, "statement")} run")
         .Exported(rows) => w.tab.status = "${count(rows, "row")} exported"
         .Imported(rows) => if w.tab.page is .Some(page) {
@@ -751,7 +751,7 @@ priv fn Workspace.load_tables(mut w: Workspace) {
 }
 
 /// Whether the statements that ran can have made or removed tables.
-priv fn Workspace.may_have_changed(w: Workspace) -> bool { [sqltext.effect(sql, w.dialect()) == .Reads for sql in w.tab.running].contains(false) }
+priv fn Workspace.may_have_changed(w: Workspace) -> bool { !w.tab.explains && [sqltext.effect(sql, w.dialect()) == .Reads for sql in w.tab.running].contains(false) }
 
 priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]) {
     w.set_tables(tables)

@@ -3,7 +3,8 @@ namespace bloodtable.session
 
 /// The server's code for a statement that was stopped.
 const MYSQL_STOPPED: u16 = 1317
-const SELECT_LIMIT_SQL: str = "set session sql_select_limit = ${PAGE_ROWS + 1}"
+const SELECT_LIMIT_SQL: str = "set session sql_select_limit = ${QUERY_ROWS + 1}"
+const NO_LIMIT_SQL: str = "set session sql_select_limit = default"
 
 fn mysql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
@@ -58,14 +59,18 @@ priv fn mysql_answer(mut conn: mysql.Conn, talk: Talk, request: Request) -> Repl
                 reply(talk, .Tables(tables))
                 .Catalog(mysql_catalog(mut conn))
             }
-            .Browse { table, look, offset } => mysql_run(mut conn, bloodtable.look.page_sql(table, look, .Mysql, PAGE_ROWS + 1, offset))?
-            .Run(statements) => {
-                let last = Reply.Done(0)
-                for i in 0..statements.len() {
-                    send_part(talk, i, last)
-                    last = mysql_run(mut conn, statements[i])?
-                }
-                last
+            .Browse { table, look, offset } => mysql_run(mut conn, bloodtable.look.page_sql(table, look, .Mysql, PAGE_ROWS + 1, offset), PAGE_ROWS)?
+            .Explain { sql, .. } => {
+                let json = cell_text(conn.query("explain format=json ${sql}", 1)?.rows[0][0]) ?? ""
+                plan_rows(plans.mysql(json), json)
+            }
+            .Run(statements) => mysql_run_all(mut conn, talk, statements, QUERY_ROWS)?
+            .RunFully(statements) => {
+                let _ = conn.query(NO_LIMIT_SQL, 0)?
+                let reply = try { mysql_run_all(mut conn, talk, statements, ALL_ROWS)? } catch { problem => mysql_failure(problem, true) }
+                if reply is .Lost(_) { return reply }
+                let _ = conn.query(SELECT_LIMIT_SQL, 0)?
+                reply
             }
             .Save(changes) => mysql_save(mut conn, changes)?
             .Export(e) => mysql_export(mut conn, e)?
@@ -74,6 +79,15 @@ priv fn mysql_answer(mut conn: mysql.Conn, talk: Talk, request: Request) -> Repl
             .Ping => { let _ = conn.query("select 1", 1)?; .Alive }
         }
     } catch { e => mysql_failure(e, true) }
+}
+
+priv fn mysql_run_all(mut conn: mysql.Conn, talk: Talk, statements: [str], limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let last = Reply.Done(0)
+    for i in 0..statements.len {
+        send_part(talk, i, last)
+        last = mysql_run(mut conn, statements[i], limit)?
+    }
+    last
 }
 
 /// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
@@ -126,7 +140,7 @@ priv fn mysql_save(mut conn: mysql.Conn, changes: [Change]) -> Reply needs { std
 priv fn mysql_kind(c: mysql.Column) -> Kind { if c.is_number() { .Number } else { .Text } }
 
 priv fn mysql_export(mut conn: mysql.Conn, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
-    let _ = conn.query("set session sql_select_limit = default", 0)?
+    let _ = conn.query(NO_LIMIT_SQL, 0)?
     let reply = try { mysql_write(mut conn, e)? } catch { problem => mysql_failure(problem, true) }
     if reply is .Lost(_) { return reply }
     let _ = conn.query(SELECT_LIMIT_SQL, 0)?
@@ -171,8 +185,8 @@ priv fn mysql_run_file(mut conn: mysql.Conn, mut file: bloodtable.files.In) need
     if file.together && conn.in_transaction() { let _ = conn.query(if alone { "commit" } else { "release savepoint bloodtable_save" }, 0)? }
 }
 
-priv fn mysql_run(mut conn: mysql.Conn, sql: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
-    let found = conn.query(sql, PAGE_ROWS)?
+priv fn mysql_run(mut conn: mysql.Conn, sql: str, limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let found = conn.query(sql, limit)?
     if found.columns.is_empty() { return .Done(found.changed.to_i64()) }
     let rows: Vec<Vec<Cell>> = [[mysql_cell(found.columns[i], row[i]) for i in 0..row.len()] for row in found.rows]
     .Rows(Rows { columns: [c.name.clone() for c in found.columns], kinds: [mysql_kind(c) for c in found.columns], rows, more: found.more })
