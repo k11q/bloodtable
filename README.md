@@ -81,6 +81,7 @@ into the app instead.
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
+| Option-Command-1 and 2 | Show the data of a table, or its structure |
 | Option-Command-I | Show the whole row beside the grid |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
