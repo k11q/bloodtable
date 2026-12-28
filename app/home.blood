@@ -5,6 +5,15 @@ pub struct Home {
     /// Covers the open connections, if there are any.
     pub shown: bool = true
     pub search: str = ""
+    /// The connection that the arrow keys are on.
+    pub at: Option<str> = .None
+    /// How far the list has moved up.
+    pub scroll: f32 = 0.0
+    pub only: Only = .All
+    /// Sorted by when they were last opened, and not by name.
+    pub by_use: bool = false
+    /// The menu that sorts is open.
+    pub sorting: bool = false
     /// The connection whose menu is open.
     pub menu: Option<str> = .None
     /// The groups that do not show their connections.
@@ -15,6 +24,9 @@ pub struct Home {
     pub removing: Option<str> = .None
 }
 
+/// Which connections the list shows.
+@derive(Eq, Show) pub enum Only { All, Group(str), Tag(str) }
+
 /// A connection whose password must be typed before it opens.
 pub struct Question { pub connection: connections.Connection, pub password: ui.TextField = ui.TextField {} }
 
@@ -23,12 +35,20 @@ pub enum HomeMsg {
     Show
     Close
     Search(str)
+    Only(Only)
+    ShowSorting(bool)
+    Sort { by_use: bool }
+    Select(str)
+    /// To the next connection in the list, or the one before. `h` is how much of the list is on screen.
+    Move { down: bool, h: f32 }
+    Scroll { by: f32, h: f32 }
+    OpenSelected
     New
     Open(str)
     Edit(str)
     Duplicate(str)
     CopyAddress(str)
-    ToggleMenu(str)
+    ShowMenu(Option<str>)
     ToggleFavourite(str)
     /// Opens or closes a group in the list.
     ToggleGroup(str)
@@ -41,11 +61,20 @@ pub enum HomeMsg {
 }
 
 fn App.on_home(mut app: App, move msg: HomeMsg) {
-    if !(msg is .ToggleMenu(_)) { app.home.menu = .None }
+    app.home.menu = .None
+    app.home.sorting = false
     match move msg {
         .Show => { app.home.shown = true; app.focus = .Some(.Search) }
         .Close => app.home.shown = !app.is_open()
-        .Search(text) => app.home.search = text
+        .Search(text) => { app.home.search = text; app.home.at = .None; app.home.scroll = 0.0 }
+        .Only(only) => { app.home.only = only; app.home.at = .None; app.home.scroll = 0.0 }
+        .ShowSorting(on) => app.home.sorting = on
+        .Sort { by_use } => { app.home.by_use = by_use; app.home.scroll = 0.0 }
+        // The next letters go to the search.
+        .Select(id) => { app.home.at = .Some(id); app.focus = .Some(.Search) }
+        .Move { down, h } => app.move_in_list(down, h)
+        .Scroll { by, h } => app.home.scroll = std.f32.max(std.f32.min(app.home.scroll + by, height_of(app.home_rows()) - h), 0.0)
+        .OpenSelected => if app.selected() is .Some(id) { app.on_home(.Open(id)) }
         .New => app.show_form(connections.Draft { engine: .Postgres })
         .Open(id) => if app.find(id) is .Some(c) { app.start(c) }
         .Edit(id) => if app.find(id) is .Some(c) { app.show_form(connections.Draft.edit(c)) }
@@ -55,7 +84,7 @@ fn App.on_home(mut app: App, move msg: HomeMsg) {
             app.failed = false
             app.status = "Copied the address, without the password"
         }
-        .ToggleMenu(id) => app.home.menu = if app.home.menu == .Some(id.clone()) { .None } else { .Some(id) }
+        .ShowMenu(id) => app.home.menu = id
         .ToggleFavourite(id) => if app.find(id) is .Some(c) { app.wishes.push(.Put(connections.Connection { favourite: !c.favourite, ..c })) }
         .ToggleGroup(name) => app.home.closed = if app.home.closed.contains(name) { [g.clone() for g in app.home.closed if g != name] } else { let all = app.home.closed.clone(); all.push(name); all }
         .AskRemove(id) => {
@@ -101,37 +130,145 @@ pub fn password_id(c: connections.Connection) -> str { if c.login_from == "" { c
 /// The same for the password of an SSH server or a proxy.
 pub fn way_password_id(c: connections.Connection) -> str { bloodtable.store.ssh_id(if c.route_from == "" { c.id } else { c.route_from }) }
 
-/// A part of the list. Favourites and connections without a group have their own.
+/// A part of the list. Favourites, what was opened last, and connections without a group have their own.
 pub struct Section { pub name: str, pub connections: Vec<connections.Connection> }
 
 const FAVOURITES: str = "Favourites"
+const RECENT: str = "Recent"
 const UNGROUPED: str = "Connections"
+/// How many are in `RECENT`.
+const RECENT_COUNT: u64 = 3
 
-/// The found connections, first the favourites, then by group, then those without one.
+/// The found connections, each one once. A chosen group or tag has only itself.
 pub fn App.sections(app: App) -> Vec<Section> {
-    let names: Vec<str> = []
     let found = app.found()
-    for c in found { if !c.favourite && c.group != "" && !names.contains(c.group) { names.push(c.group.clone()) } }
-    names.sort()
+    match app.only() {
+        .All => {}
+        .Group(name) | .Tag(name) => return if found.is_empty() { [] } else { [Section { name: name.clone(), connections: found }] }
+    }
     let out: Vec<Section> = [Section { name: FAVOURITES, connections: [c.clone() for c in found if c.favourite] }]
-    for name in names { out.push(Section { name: name.clone(), connections: [c.clone() for c in found if !c.favourite && c.group == name] }) }
-    out.push(Section { name: UNGROUPED, connections: [c.clone() for c in found if !c.favourite && c.group == ""] })
+    let rest = [c.clone() for c in found if !c.favourite]
+    if app.home.search == "" && !app.home.by_use {
+        let used = [c.clone() for c in rest if c.used_at > 0]
+        used.sort_by({ a, b => b.used_at.cmp(a.used_at) })
+        let recent = [c.clone() for c in used[0..std.num.min(used.len(), RECENT_COUNT)]]
+        rest = [c.clone() for c in rest if !recent.contains(c)]
+        out.push(Section { name: RECENT, connections: recent })
+    }
+    let names: Vec<str> = []
+    for c in rest { if c.group != "" && !names.contains(c.group) { names.push(c.group.clone()) } }
+    names.sort()
+    for name in names { out.push(Section { name: name.clone(), connections: [c.clone() for c in rest if c.group == name] }) }
+    out.push(Section { name: UNGROUPED, connections: [c.clone() for c in rest if c.group == ""] })
     [s.clone() for s in out if !s.connections.is_empty()]
 }
 
-/// The connections that have every word of the search, by title.
+/// The connections that have every word of the search, in order.
 pub fn App.found(app: App) -> Vec<connections.Connection> {
     let words = std.text.lower(app.home.search)
+    let only = app.only()
     let out: Vec<connections.Connection> = []
     for c in app.connections {
         let text = "${c.title()} ${c.summary()} ${c.database} ${c.user} ${c.group}"
         text.push(" ${c.environment.label()}")
         for tag in c.tags { text.push(" ${tag}") }
         text = std.text.lower(text)
-        let fits = true
+        let fits = match only { .All => true, .Group(name) => c.group == name || c.group.starts_with("${name}/"), .Tag(name) => c.tags.contains(name) }
         for word in words.split(" ") { fits = fits && text.contains(word) }
         if fits { out.push(c.clone()) }
     }
-    out.sort_by({ a, b => std.text.lower(a.title()).cmp(std.text.lower(b.title())) })
+    let by_use = app.home.by_use
+    out.sort_by({ a, b => if by_use && a.used_at != b.used_at { b.used_at.cmp(a.used_at) } else { std.text.lower(a.title()).cmp(std.text.lower(b.title())) } })
     out
+}
+
+pub fn App.groups(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in app.connections { if c.group != "" && !out.contains(c.group) { out.push(c.group.clone()) } }
+    out.sort()
+    out
+}
+
+pub fn App.tags(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in app.connections { for tag in c.tags { if !out.contains(tag) { out.push(tag.clone()) } } }
+    out.sort()
+    out
+}
+
+/// What was chosen, unless its last connection is gone.
+fn App.only(app: App) -> Only {
+    let there = match app.home.only { .All => true, .Group(name) => app.groups().contains(name), .Tag(name) => app.tags().contains(name) }
+    if there { app.home.only.clone() } else { .All }
+}
+
+/// A line of the list.
+pub enum HomeRow { Head(str), Entry(connections.Connection) }
+
+const HEAD_H: f32 = 36.0
+const ENTRY_H: f32 = 52.0
+
+fn HomeRow.height(r: HomeRow) -> f32 { if r is .Head(_) { HEAD_H } else { ENTRY_H } }
+
+fn height_of(rows: [HomeRow]) -> f32 {
+    let out: f32 = 0.0
+    for r in rows { out += r.height() }
+    out
+}
+
+/// The search also looks into closed groups.
+pub fn App.home_rows(app: App) -> Vec<HomeRow> {
+    let out: Vec<HomeRow> = []
+    for s in app.sections() {
+        out.push(.Head(s.name.clone()))
+        if app.home.closed.contains(s.name) && app.home.search == "" { continue }
+        for c in s.connections { out.push(.Entry(c.clone())) }
+    }
+    out
+}
+
+/// What Return opens. During a search that is the first one, until another is selected.
+pub fn App.selected(app: App) -> Option<str> {
+    let ids = app.listed()
+    if app.home.at is .Some(id) && ids.contains(id) { return .Some(id.clone()) }
+    if app.home.search != "" && !ids.is_empty() { .Some(ids[0].clone()) } else { .None }
+}
+
+/// The `id` of each connection in the list, from the top.
+priv fn App.listed(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.home_rows() { if r is .Entry(c) { out.push(c.id.clone()) } }
+    out
+}
+
+priv fn App.move_in_list(mut app: App, down: bool, h: f32) {
+    let ids = app.listed()
+    if ids.is_empty() { return }
+    let to: u64 = 0
+    if app.selected() is .Some(now) {
+        let i = [i for i in 0..ids.len() if ids[i] == now][0]
+        to = if down { std.num.min(i + 1, ids.len() - 1) } else { i.saturating_sub(1) }
+    }
+    app.home.at = .Some(ids[to].clone())
+    // The heading of the first one is worth seeing too.
+    let top: f32 = 0.0
+    for r in app.home_rows() {
+        if r is .Entry(c) && c.id == ids[to] { break }
+        top += r.height()
+    }
+    let above = if to == 0 { 0.0 } else { top }
+    app.home.scroll = std.f32.max(std.f32.min(app.home.scroll, above), top + ENTRY_H - h)
+}
+
+/// What can be done with `c`, for its menu.
+fn home_items(c: connections.Connection) -> Vec<(MenuItem, HomeMsg)> {
+    let id = c.id.clone()
+    [
+        (MenuItem { label: "Open", key: "↩" }, .Open(id.clone()))
+        (MenuItem { label: "Edit…" }, .Edit(id.clone()))
+        (MenuItem { label: "Duplicate…" }, .Duplicate(id.clone()))
+        (MenuItem { label: "Copy address without password" }, .CopyAddress(id.clone()))
+        (MenuItem { label: if c.favourite { "Remove from favourites" } else { "Add to favourites" }, line: true }, .ToggleFavourite(id.clone()))
+        (MenuItem { label: "Remove…", danger: true, line: true }, .AskRemove(id.clone()))
+    ]
 }
