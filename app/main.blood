@@ -3,40 +3,58 @@ namespace bloodtable
 
 const POLL_MS: i64 = 10
 
+/// Carries messages between the window and the threads that do slow work.
+@derive(Copy) priv struct Links {
+    requests: view std.sync.Channel<bloodtable.session.Request>
+    replies: view std.sync.Channel<bloodtable.session.Reply>
+    /// Addresses of PostgreSQL servers to stop the running statement on.
+    stops: view std.sync.Channel<str>
+    stop: bloodtable.session.Stop
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, sqlite.Sys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+        let stopper = try { sqlite.Stopper.new()? } catch { sqlite.Error { .. } => return 1 }
+        let stop = bloodtable.session.Stop { sqlite: stopper, token: std.rand.below(std.rand.Bound(1 << 62)) ?? 0 }
         let requests = std.sync.Channel.unbounded<bloodtable.session.Request>()
         defer requests.release()
         let replies = std.sync.Channel.unbounded<bloodtable.session.Reply>()
         defer replies.release()
+        let stops = std.sync.Channel.unbounded<str>()
+        defer stops.release()
         let app = App.new()
         let args = std.os.args()
         if !args.is_empty() { app.open(target_for(args[0])) }
         scope {
-            let worker = fork { bloodtable.session.work(requests, replies) }
-            run_window(mut app, requests, replies)
+            let worker = fork { bloodtable.session.work(requests, replies, stop) }
+            let stop_worker = fork { bloodtable.session.work_stops(stops, stop) }
+            run_window(mut app, Links { requests, replies, stops, stop })
             requests.close()
+            stops.close()
             worker.join_ok()
+            stop_worker.join_ok()
         }
         0
     }
 }
 
-priv fn run_window(mut app: App, requests: std.sync.Channel<bloodtable.session.Request>, replies: std.sync.Channel<bloodtable.session.Reply>)
-    needs { ui.WindowHost, ui.desktop.Host } {
-    post(mut app, requests)
+priv fn run_window(mut app: App, links: Links) needs { ui.WindowHost, ui.desktop.Host, sqlite.Sys } {
+    post(mut app, links)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    while r.next(mut app, declare, { _, app, mut v => draw(app, mut v) }, { mut app, move msg, mut _cmds => handle(mut app, move msg, requests, replies) }) {
+    while r.next(mut app, declare, { _, app, mut v => draw(app, mut v) }, { mut app, move msg, mut cmds => handle(mut app, move msg, mut cmds, links) }) {
         let window = r.window_handle(ui.app.MAIN)
         if app.copied is .Some(text) { let _ = ui.engine.host_clipboard_write(window, text) }
         app.copied = .None
         if app.pasting.clone() is .Some(frame) {
             app.pasting = .None
-            if ui.engine.host_clipboard_read(window) is .Some(text) { app.editor.apply(.Insert(text), frame) }
+            if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste(text, frame) }
             r.invalidate_all()
         }
     }
+    // Otherwise the app would stay open, without a window, until the statement ends.
+    // A save is short, and must not be lost.
+    if app.busy && app.edits.is_empty() { stop_worker(app, links) }
 }
 
 /// The window, and a timer that looks for the reply while a request is waiting.
@@ -45,18 +63,25 @@ priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
     if app.busy { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
 }
 
-priv fn handle(mut app: App, move msg: Msg, requests: std.sync.Channel<bloodtable.session.Request>, replies: std.sync.Channel<bloodtable.session.Reply>)
-    needs { ui.desktop.Host } {
+priv fn handle(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, sqlite.Sys } {
     if msg is .ChooseFile { choose_file(mut app) }
-    if msg is .Poll && replies.try_recv() is .Ok(reply) { app.receive(reply) }
-    app.on(move msg)
-    post(mut app, requests)
+    if msg is .Poll && links.replies.try_recv() is .Ok(reply) { app.receive(reply) }
+    let was_stopping = app.stopping
+    app.update(move msg, mut cmds)
+    if app.stopping && !was_stopping { stop_worker(app, links) }
+    post(mut app, links)
 }
 
 /// Hands the app's requests to the worker.
-priv fn post(mut app: App, requests: std.sync.Channel<bloodtable.session.Request>) {
-    for request in app.outbox { let _ = requests.send(request.clone()) }
+priv fn post(mut app: App, links: Links) needs { sqlite.Sys } {
+    if !app.outbox.is_empty() { links.stop.sqlite.reset() }
+    for request in app.outbox { let _ = links.requests.send(request.clone()) }
     app.outbox = []
+}
+
+priv fn stop_worker(app: App, links: Links) needs { sqlite.Sys } {
+    links.stop.sqlite.stop()
+    if app.target is .Some(.Postgres(url)) { let _ = links.stops.send(url.clone()) }
 }
 
 priv fn choose_file(mut app: App) needs { ui.desktop.Host } {

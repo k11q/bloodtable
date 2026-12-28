@@ -5,8 +5,6 @@ namespace bloodtable.session
 pub const PAGE_ROWS: u64 = 1000
 /// Longer values are cut, so that one huge value cannot fill the memory.
 pub const MAX_VALUE_BYTES: u64 = 1000
-/// Stops runaway statements, because they cannot be cancelled yet.
-const TIME_LIMIT_MS: u64 = 60000
 
 @derive(Eq, Show)
 pub enum Target {
@@ -16,7 +14,7 @@ pub enum Target {
     Postgres(str)
 }
 
-/// `schema` is empty for SQLite. `key` holds the primary key columns, and is empty for SQLite.
+/// `schema` is empty for SQLite. `key` holds the primary key columns, if there are any.
 @derive(Eq, Show) pub struct Table { pub schema: str = "", pub name: str, pub is_view: bool = false, pub key: Vec<str> = [] }
 
 @derive(Eq, Show)
@@ -27,10 +25,24 @@ pub enum Request {
     Browse { table: Table, offset: u64 }
     /// Runs statements in order until one fails. The reply is the result of the last one.
     Run(Vec<str>)
+    /// Applies all changes, or none of them.
+    Save(Vec<Change>)
 }
 
-/// `None` is NULL. `more` means that rows were left out.
-@derive(Eq, Show) pub struct Rows { pub columns: Vec<str> = [], pub rows: Vec<Vec<Option<str>>> = [], pub more: bool = false }
+/// A statement that must change exactly one row. `$1` in it is the first of `values`.
+@derive(Eq, Show) pub struct Change { pub sql: str, pub values: Vec<Option<str>> = [] }
+
+@derive(Eq, Show)
+pub enum Cell {
+    Null
+    /// The whole value.
+    Text(str)
+    /// Part of a value that is too long, or a description of one that is not text.
+    Partial(str)
+}
+
+/// `more` means that rows were left out.
+@derive(Eq, Show) pub struct Rows { pub columns: Vec<str> = [], pub rows: Vec<Vec<Cell>> = [], pub more: bool = false }
 
 @derive(Eq, Show)
 pub enum Reply {
@@ -38,22 +50,40 @@ pub enum Reply {
     Rows(Rows)
     /// A statement without a result finished, and changed this many rows.
     Done(i64)
+    Saved
     Failed(str)
 }
 
+/// How to stop the worker's running statement from another thread.
+@derive(Copy) pub struct Stop {
+    pub sqlite: sqlite.Stopper
+    /// Marks this app's connections among all others on a PostgreSQL server.
+    pub token: u64
+}
+
 /// Answers requests until `requests` is closed.
-pub fn work(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>)
+pub fn work(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>, stop: Stop)
     needs { sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let next = receive(requests)
     while move next is .Some(request) {
         next = match move request {
-            .Open { target: .Sqlite(path), writable } => sqlite_session(path, writable, requests, replies)
-            .Open { target: .Postgres(url), writable } => postgres_session(url, writable, requests, replies)
+            .Open { target: .Sqlite(path), writable } => sqlite_session(path, writable, stop, requests, replies)
+            .Open { target: .Postgres(url), writable } => postgres_session(url, writable, stop, requests, replies)
             _ => {
                 reply(replies, .Failed("Open a database first."))
                 receive(requests)
             }
         }
+    }
+}
+
+/// Stops the running statement on each PostgreSQL server in `urls`, until `urls` is closed.
+pub fn work_stops(urls: std.sync.Channel<str>, stop: Stop)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let url = try { urls.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        // If this fails the statement goes on, and the user can press Stop again.
+        let _ = (try stop_postgres(url, stop)) is .Ok(_)
     }
 }
 
@@ -75,10 +105,13 @@ priv fn serve(requests: std.sync.Channel<Request>, replies: std.sync.Channel<Rep
     .None
 }
 
-/// `text` cut to `MAX_VALUE_BYTES`, with a mark to show it.
-priv fn shorten(text: str) -> str {
-    if text.len() <= MAX_VALUE_BYTES { return text.clone() }
+const STOPPED: str = "Stopped."
+const CONFLICT: str = "A row was changed or deleted since it was loaded, so nothing was saved."
+
+/// `text`, cut to `MAX_VALUE_BYTES` with a mark to show it.
+priv fn text_cell(text: str) -> Cell {
+    if text.len() <= MAX_VALUE_BYTES { return .Text(text.clone()) }
     let end = MAX_VALUE_BYTES
     while !text.is_char_boundary(end) { end -= 1 }
-    "${text[0..end]}…"
+    .Partial("${text[0..end]}…")
 }

@@ -1,0 +1,127 @@
+/// Unsaved changes to one page of a table, and the SQL that saves them.
+namespace bloodtable.edits
+
+/// `row` counts from the top of the page. Added rows come after the loaded ones.
+@derive(Eq, Show) pub struct Edit { pub row: u64, pub col: u64, pub value: Option<str> }
+
+@derive(Eq, Show) pub struct Edits { pub cells: Vec<Edit> = [], pub deleted: Vec<u64> = [], pub added: u64 = 0 }
+
+pub fn Edits.is_empty(e: Edits) -> bool { e.cells.is_empty() && e.deleted.is_empty() && e.added == 0 }
+
+/// The new value of a cell, if it has one.
+pub fn Edits.get(e: Edits, row: u64, col: u64) -> Option<Edit> {
+    for edit in e.cells { if edit.row == row && edit.col == col { return .Some(edit.clone()) } }
+    .None
+}
+
+/// Sets a cell's new value. Setting the value it was loaded with forgets the edit.
+pub fn Edits.set(mut e: Edits, rows: bloodtable.session.Rows, row: u64, col: u64, value: Option<str>) {
+    e.cells = [edit.clone() for edit in e.cells if edit.row != row || edit.col != col]
+    if row < rows.rows.len() && rows.rows[row][col] == cell_of(value) { return }
+    e.cells.push(Edit { row, col, value: value.clone() })
+}
+
+priv fn cell_of(value: Option<str>) -> bloodtable.session.Cell { if value is .Some(text) { .Text(text.clone()) } else { .Null } }
+
+pub fn Edits.is_deleted(e: Edits, row: u64) -> bool { e.deleted.contains(row) }
+
+/// Marks a row to be deleted, or keeps it after all.
+pub fn Edits.toggle_deleted(mut e: Edits, row: u64) {
+    if e.is_deleted(row) { e.deleted = [r for r in e.deleted if r != row] } else { e.deleted.push(row) }
+}
+
+/// Why a row cannot be changed, if it cannot. Without a whole primary key, a change could reach
+/// other rows too.
+pub fn locked(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64) -> Option<str> {
+    if table.is_view { return .Some("Views cannot be edited.") }
+    if table.key.is_empty() { return .Some("This table has no primary key, so its rows cannot be edited.") }
+    if row >= rows.rows.len() { return .None }
+    for name in table.key {
+        let .Some(col) = column(rows, name) else { return .Some("The primary key is not in these rows.") }
+        if rows.rows[row][col] is .Partial(_) { return .Some("This row's primary key is too long to edit it.") }
+    }
+    .None
+}
+
+priv fn column(rows: bloodtable.session.Rows, name: str) -> Option<u64> {
+    for i in 0..rows.columns.len() { if rows.columns[i] == name { return .Some(i) } }
+    .None
+}
+
+/// One statement for each changed row: deletes, then updates, then inserts. Each must change exactly
+/// one row, or the row is no longer what the user saw.
+pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows, dialect: sqltext.Dialect) -> Vec<bloodtable.session.Change> {
+    let name = if table.schema == "" { quote(table.name) } else { "${quote(table.schema)}.${quote(table.name)}" }
+    let loaded = rows.rows.len()
+    let out: Vec<bloodtable.session.Change> = []
+    for row in e.deleted {
+        if row >= loaded { continue }
+        let c = bloodtable.session.Change { sql: "delete from ${name}" }
+        add_key(mut c, table, rows, row)
+        out.push(c)
+    }
+    for row in 0..loaded {
+        let edits = e.of_row(row)
+        if edits.is_empty() || e.is_deleted(row) { continue }
+        let c = bloodtable.session.Change { sql: "update ${name} set " }
+        for i in 0..edits.len() {
+            if i > 0 { c.sql.push(", ") }
+            c.sql.push("${quote(rows.columns[edits[i].col])} = ${bind(mut c.values, edits[i].value)}")
+        }
+        add_key(mut c, table, rows, row)
+        for edit in edits { add_unchanged(mut c, rows, edit, dialect) }
+        out.push(c)
+    }
+    for row in loaded..loaded + e.added {
+        if e.is_deleted(row) { continue }
+        let edits = e.of_row(row)
+        let c = bloodtable.session.Change { sql: "insert into ${name}" }
+        if edits.is_empty() { c.sql.push(" default values") } else {
+            let (names, values) = ("", "")
+            for i in 0..edits.len() {
+                if i > 0 { names.push(", "); values.push(", ") }
+                names.push(quote(rows.columns[edits[i].col]))
+                values.push(bind(mut c.values, edits[i].value))
+            }
+            c.sql.push(" (${names}) values (${values})")
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn Edits.of_row(e: Edits, row: u64) -> Vec<Edit> { [edit.clone() for edit in e.cells if edit.row == row] }
+
+/// SQLite and PostgreSQL quote names the same way.
+priv fn quote(name: str) -> str { sqlite.quote_name(name) }
+
+/// Adds a parameter and returns its place in the SQL.
+priv fn bind(mut values: Vec<Option<str>>, value: Option<str>) -> str {
+    values.push(value.clone())
+    // Two dollar signs write one.
+    "$$${values.len()}"
+}
+
+priv fn add_key(mut c: bloodtable.session.Change, table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64) {
+    for i in 0..table.key.len() {
+        c.sql.push(if i == 0 { " where " } else { " and " })
+        let value: bloodtable.session.Cell = if column(rows, table.key[i]) is .Some(col) { rows.rows[row][col].clone() } else { .Null }
+        // SQLite allows NULL in a primary key.
+        if value is .Text(text) { c.sql.push("${quote(table.key[i])} = ${bind(mut c.values, .Some(text.clone()))}") }
+        else { c.sql.push("${quote(table.key[i])} is null") }
+    }
+}
+
+/// Requires the cell to still have the value that was loaded. It compares text, because that is what
+/// the user saw, and types such as `json` cannot be compared at all.
+priv fn add_unchanged(mut c: bloodtable.session.Change, rows: bloodtable.session.Rows, edit: Edit, dialect: sqltext.Dialect) {
+    let name = quote(rows.columns[edit.col])
+    match rows.rows[edit.row][edit.col] {
+        .Null => c.sql.push(" and ${name} is null")
+        .Text(old) => {
+            let text = if dialect == .Postgres { "format('%s', ${name})" } else { "cast(${name} as text)" }
+            c.sql.push(" and ${text} = ${bind(mut c.values, .Some(old.clone()))}")
+        }
+        .Partial(_) => {}
+    }
+}

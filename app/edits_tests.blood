@@ -1,0 +1,94 @@
+namespace bloodtable.edits_tests
+
+priv fn users() -> bloodtable.session.Table { bloodtable.session.Table { name: "users", key: ["id"] } }
+
+/// Three rows: a name, a NULL, and a value that was cut.
+priv fn rows() -> bloodtable.session.Rows {
+    bloodtable.session.Rows { columns: ["id", "na\"me"], rows: [[.Text("1"), .Text("Ann")], [.Text("2"), .Null], [.Text("3"), .Partial("long…")]] }
+}
+
+priv fn sql(e: bloodtable.edits.Edits, table: bloodtable.session.Table, dialect: sqltext.Dialect) -> Vec<str> {
+    [c.sql.clone() for c in e.changes(table, rows(), dialect)]
+}
+
+test "setting a cell, changing it again, and setting it back" {
+    let e = bloodtable.edits.Edits {}
+    e.set(rows(), 0, 1, .Some("Bob"))
+    e.set(rows(), 0, 1, .Some("Cat"))
+    assert e.cells == [bloodtable.edits.Edit { row: 0, col: 1, value: .Some("Cat") }]
+    assert e.get(0, 1) is .Some(_) && e.get(0, 0) == .None && e.get(1, 1) == .None
+    e.set(rows(), 0, 1, .Some("Ann"))
+    assert e.is_empty()
+    e.set(rows(), 1, 1, .None)
+    assert e.is_empty()
+    e.set(rows(), 1, 1, .Some(""))
+    assert !e.is_empty()
+}
+
+test "an update finds the row by key and checks the old value" {
+    let e = bloodtable.edits.Edits {}
+    e.set(rows(), 0, 1, .Some("Bob"))
+    assert e.changes(users(), rows(), .Sqlite) == [bloodtable.session.Change {
+        sql: "update \"users\" set \"na\"\"me\" = $$1 where \"id\" = $$2 and cast(\"na\"\"me\" as text) = $$3"
+        values: [.Some("Bob"), .Some("1"), .Some("Ann")]
+    }]
+    assert sql(e, users(), .Postgres) == ["update \"users\" set \"na\"\"me\" = $$1 where \"id\" = $$2 and format('%s', \"na\"\"me\") = $$3"]
+}
+
+test "changing the key still finds the row by its old key" {
+    let e = bloodtable.edits.Edits {}
+    e.set(rows(), 1, 0, .Some("9"))
+    e.set(rows(), 1, 1, .Some("Bob"))
+    let changes = e.changes(users(), rows(), .Sqlite)
+    assert changes.len() == 1
+    assert changes[0].sql == "update \"users\" set \"id\" = $$1, \"na\"\"me\" = $$2 where \"id\" = $$3 and cast(\"id\" as text) = $$4 and \"na\"\"me\" is null"
+    assert changes[0].values == [.Some("9"), .Some("Bob"), .Some("2"), .Some("2")]
+}
+
+test "deletes come first, and a deleted row is not updated" {
+    let e = bloodtable.edits.Edits {}
+    e.set(rows(), 0, 1, .Some("Bob"))
+    e.set(rows(), 1, 1, .None)
+    e.set(rows(), 1, 1, .Some("Cat"))
+    e.toggle_deleted(1)
+    let changes = e.changes(users(), rows(), .Sqlite)
+    assert changes.len() == 2
+    assert changes[0] == bloodtable.session.Change { sql: "delete from \"users\" where \"id\" = $$1", values: [.Some("2")] }
+    assert changes[1].sql.starts_with("update")
+    e.toggle_deleted(1)
+    assert !e.is_deleted(1)
+}
+
+test "added rows insert only the cells that were set" {
+    let e = bloodtable.edits.Edits { added: 3 }
+    e.set(rows(), 3, 1, .Some("New"))
+    e.set(rows(), 3, 0, .None)
+    e.toggle_deleted(5)
+    let changes = e.changes(users(), rows(), .Sqlite)
+    assert changes == [
+        bloodtable.session.Change { sql: "insert into \"users\" (\"na\"\"me\", \"id\") values ($$1, $$2)", values: [.Some("New"), .None] }
+        bloodtable.session.Change { sql: "insert into \"users\" default values" }
+    ]
+}
+
+test "keys with several columns or NULL, and tables in a schema" {
+    let table = bloodtable.session.Table { schema: "a.b", name: "t", key: ["na\"me", "id"] }
+    let e = bloodtable.edits.Edits { deleted: [0, 1] }
+    assert sql(e, table, .Postgres) == [
+        "delete from \"a.b\".\"t\" where \"na\"\"me\" = $$1 and \"id\" = $$2"
+        "delete from \"a.b\".\"t\" where \"na\"\"me\" is null and \"id\" = $$1"
+    ]
+}
+
+test "rows without a whole key are locked" {
+    assert bloodtable.edits.locked(users(), rows(), 0) == .None
+    assert bloodtable.edits.locked(users(), rows(), 3) == .None
+    for table in [
+        bloodtable.session.Table { name: "v", is_view: true, key: ["id"] }
+        bloodtable.session.Table { name: "t" }
+        bloodtable.session.Table { name: "t", key: ["missing"] }
+    ] { assert bloodtable.edits.locked(table, rows(), 0) is .Some(_) }
+    let by_name = bloodtable.session.Table { name: "t", key: ["na\"me"] }
+    assert bloodtable.edits.locked(by_name, rows(), 0) == .None
+    assert bloodtable.edits.locked(by_name, rows(), 2) is .Some(_)
+}

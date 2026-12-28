@@ -3,7 +3,9 @@
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
 It opens SQLite files and PostgreSQL databases, lists their tables, shows their rows, and runs SQL
-from an editor. Connections are read-only until you press **Read-only** to allow changes.
+from an editor. Connections are read-only until you press **Read-only** to allow changes. After
+that you can also edit, add and delete rows in the grid. Nothing is written until you save, and a
+save applies all of your changes or none of them.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
 PostgreSQL servers that matter.
@@ -27,13 +29,17 @@ into the app instead.
 |---|---|
 | Command-O | Open a SQLite file |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
+| Command-Period | Stop the running statement |
+| Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
+| Command-S | Save changed rows |
 
 ## Limits
 
 - Tables show 1,000 rows at a time, and queries show their first 1,000 rows.
-- Values over 1,000 bytes are cut, and rows cannot be edited in the grid.
-- Statements stop after 60 seconds, and cannot be cancelled before that. Closing the window while
-  one is running waits for it.
+- Values over 1,000 bytes are cut. Those and binary values cannot be edited in the grid.
+- Only tables with a primary key can be edited in the grid. A save is refused if someone else has
+  changed the same cells since they were loaded.
+- Closing the window drops unsaved changes without asking.
 - PostgreSQL: IPv4 only, no MD5 passwords, and only TLS 1.3 with a certificate your Mac trusts.
   Add `?sslmode=disable` for a server without TLS that asks for a plain password.
 
@@ -42,6 +48,7 @@ into the app instead.
 | Path | Contents |
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
+| `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/draw.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |

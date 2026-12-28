@@ -1,12 +1,12 @@
 /// Answers requests from a SQLite file.
 namespace bloodtable.session
 
-priv fn sqlite_session(path: str, writable: bool, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
+priv fn sqlite_session(path: str, writable: bool, stop: Stop, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
     needs { sqlite.Sys } {
     try {
         let db = sqlite.Db.open(path, if writable { .ReadWrite } else { .ReadOnly })?
         defer db.close()
-        db.set_time_limit(TIME_LIMIT_MS)
+        db.set_stopper(stop.sqlite)
         reply(replies, .Tables(sqlite_tables(db)?))
         serve(requests, replies) { request => sqlite_answer(db, request) }
     } catch {
@@ -30,12 +30,13 @@ priv fn sqlite_answer(db: sqlite.Db, request: Request) -> Reply needs { sqlite.S
                 for sql in statements { last = sqlite_run(db, sql)? }
                 last
             }
+            .Save(changes) => sqlite_save(db, changes)?
         }
     } catch { e => .Failed(sqlite_error(e)) }
 }
 
 priv fn sqlite_error(e: sqlite.Error) -> str {
-    if e.timed_out() { "Stopped after ${TIME_LIMIT_MS / 1000} seconds." } else { e.message.clone() }
+    if e.stopped() { STOPPED } else { e.message.clone() }
 }
 
 priv fn sqlite_tables(db: sqlite.Db) -> Vec<Table> needs { sqlite.Sys } fails { sqlite.Error } {
@@ -44,9 +45,53 @@ priv fn sqlite_tables(db: sqlite.Db) -> Vec<Table> needs { sqlite.Sys } fails { 
     let out: Vec<Table> = []
     while found.step()? {
         let .Text(name) = found.value(0) else { continue }
-        out.push(Table { name, is_view: found.value(1) == .Int(1) })
+        // This fails for a view of a missing table, which must not hide the other tables.
+        let key = sqlite_key(db, name) ?? []
+        out.push(Table { name, is_view: found.value(1) == .Int(1), key })
     }
     out
+}
+
+priv fn sqlite_key(db: sqlite.Db, table: str) -> Vec<str> needs { sqlite.Sys } fails { sqlite.Error } {
+    let found = db.prepare("select name from pragma_table_info(?) where pk > 0 order by pk")?
+    defer found.finalize()
+    found.bind(1, .Text(table.clone()))?
+    let out: Vec<str> = []
+    while found.step()? { if found.value(0) is .Text(name) { out.push(name.clone()) } }
+    out
+}
+
+/// A savepoint works both inside the user's own transaction and without one.
+priv fn sqlite_save(db: sqlite.Db, changes: [Change]) -> Reply needs { sqlite.Sys } fails { sqlite.Error } {
+    db.run("savepoint bloodtable_save")?
+    try {
+        for change in changes { sqlite_change(db, change)? }
+        db.run("release bloodtable_save")?
+        .Saved
+    } catch {
+        e => {
+            // Fails when SQLite has already rolled everything back, as it may after a stop.
+            let _ = (try undo_save(db)) is .Ok(_)
+            fail e
+        }
+    }
+}
+
+priv fn undo_save(db: sqlite.Db) needs { sqlite.Sys } fails { sqlite.Error } {
+    db.run("rollback to bloodtable_save")?
+    db.run("release bloodtable_save")?
+}
+
+priv fn sqlite_change(db: sqlite.Db, change: Change) needs { sqlite.Sys } fails { sqlite.Error } {
+    let stmt = db.prepare(change.sql)?
+    defer stmt.finalize()
+    for i in 0..change.values.len() {
+        let value: sqlite.Value = if change.values[i] is .Some(text) { .Text(text.clone()) } else { .Null }
+        stmt.bind((i + 1).to_i32(), value)?
+    }
+    while stmt.step()? {}
+    // Unlike `total_changes`, this leaves out rows changed by triggers.
+    if db.changes() != 1 { fail sqlite.Error { code: 0, message: CONFLICT } }
 }
 
 priv fn sqlite_run(db: sqlite.Db, sql: str) -> Reply needs { sqlite.Sys } fails { sqlite.Error } {
@@ -61,12 +106,12 @@ priv fn sqlite_run(db: sqlite.Db, sql: str) -> Reply needs { sqlite.Sys } fails 
     if out.columns.is_empty() { .Done(total_changes(db)? - before) } else { .Rows(out) }
 }
 
-priv fn sqlite_cell(stmt: sqlite.Stmt, col: i32) -> Option<str> needs { sqlite.Sys } {
+priv fn sqlite_cell(stmt: sqlite.Stmt, col: i32) -> Cell needs { sqlite.Sys } {
     match stmt.kind(col) {
-        .Null => .None
-        .Blob => .Some("blob, ${stmt.size(col)} bytes")
-        // One byte over the limit is enough for `shorten` to notice.
-        _ => .Some(shorten(stmt.preview(col, MAX_VALUE_BYTES + 4)))
+        .Null => .Null
+        .Blob => .Partial("blob, ${stmt.size(col)} bytes")
+        // A little over the limit is enough for `text_cell` to notice.
+        _ => text_cell(stmt.preview(col, MAX_VALUE_BYTES + 4))
     }
 }
 

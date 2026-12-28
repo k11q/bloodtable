@@ -1,13 +1,13 @@
 /// Answers requests from a PostgreSQL server.
 namespace bloodtable.session
 
-priv fn postgres_session(url: str, writable: bool, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
+priv fn postgres_session(url: str, writable: bool, stop: Stop, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
-        let conn = pg.connect(pg.Config { application_name: "bloodtable", ..pg.Config.from_url(url)? })?
+        let conn = pg.connect(pg.Config { application_name: app_name(stop), ..pg.Config.from_url(url)? })?
         defer conn.close()
         let access = if writable { "off" } else { "on" }
-        let _ = conn.simple_query("set statement_timeout = ${TIME_LIMIT_MS}; set default_transaction_read_only = ${access}")?
+        let _ = conn.simple_query("set default_transaction_read_only = ${access}")?
         reply(replies, .Tables(postgres_tables(mut conn)?))
         serve(requests, replies) { request => postgres_answer(mut conn, request) }
     } catch {
@@ -16,6 +16,15 @@ priv fn postgres_session(url: str, writable: bool, requests: std.sync.Channel<Re
             receive(requests)
         }
     }
+}
+
+priv fn app_name(stop: Stop) -> str { "bloodtable ${stop.token}" }
+
+/// Cancels the statement that the worker with the same `stop` is running on this server.
+pub fn stop_postgres(url: str, stop: Stop) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let conn = pg.connect(pg.Config.from_url(url)?)?
+    defer conn.close()
+    let _ = conn.simple_query("select pg_cancel_backend(pid) from pg_stat_activity where application_name = '${app_name(stop)}'")?
 }
 
 priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll } {
@@ -28,6 +37,7 @@ priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { st
                 for sql in statements { last = postgres_run(mut conn, sql)? }
                 last
             }
+            .Save(changes) => postgres_save(mut conn, changes)?
         }
     } catch { e => .Failed(postgres_error(e)) }
 }
@@ -46,6 +56,7 @@ priv fn browse_sql(table: Table) -> str fails { pg.Error } {
 
 priv fn postgres_error(e: pg.Error) -> str {
     match e {
+        .Server(s) if s.code == "57014" => STOPPED
         .Server(s) => {
             let out = s.message.clone()
             if s.detail != "" { out.push("\n${s.detail}") }
@@ -69,6 +80,18 @@ priv fn postgres_tables(mut conn: pg.Conn) -> Vec<Table> needs { std.sys.Net, st
         }
     }
     out
+}
+
+priv fn postgres_save(mut conn: pg.Conn, changes: [Change]) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let alone = conn.tx_status() == .Idle
+    let _ = conn.simple_query(if alone { "begin" } else { "savepoint bloodtable_save" })?
+    errdefer { let _ = (try conn.simple_query(if alone { "rollback" } else { "rollback to bloodtable_save; release bloodtable_save" })) is .Ok(_) }
+    for change in changes {
+        let params: Vec<pg.Param> = [if v is .Some(text) { pg.Param.text(text) } else { pg.Param.null() } for v in change.values]
+        if conn.exec(change.sql, params, 0, .None)? != 1 { fail pg.Error.Unsupported(CONFLICT) }
+    }
+    let _ = conn.simple_query(if alone { "commit" } else { "release bloodtable_save" })?
+    .Saved
 }
 
 /// Reads long results through a cursor, because the client otherwise loads every row.
@@ -111,10 +134,12 @@ priv fn last_result(results: [pg.QueryResult]) -> Reply {
     let result = results[results.len() - 1]
     if result.fields.is_empty() && result.rows.is_empty() { return .Done(result.rows_affected) }
     let count = std.num.min(result.rows.len(), PAGE_ROWS)
-    let rows: Vec<Vec<Option<str>>> = [[cell_text(cell) for cell in row] for row in result.rows[0..count]]
+    let rows: Vec<Vec<Cell>> = [[postgres_cell(cell) for cell in row] for row in result.rows[0..count]]
     .Rows(Rows { columns: [f.name.clone() for f in result.fields], rows, more: result.rows.len() > PAGE_ROWS })
 }
 
 priv fn cell_text(cell: Option<Vec<u8>>) -> Option<str> {
-    if cell is .Some(bytes) { .Some(shorten(std.text.from_utf8_lossy(bytes))) } else { .None }
+    if cell is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
 }
+
+priv fn postgres_cell(cell: Option<Vec<u8>>) -> Cell { if cell_text(cell) is .Some(text) { text_cell(text) } else { .Null } }

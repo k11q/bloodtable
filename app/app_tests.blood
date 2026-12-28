@@ -16,7 +16,7 @@ fn opened() -> bloodtable.App {
 
 /// Rows of one column, numbered from `first`.
 fn numbers(first: u64, len: u64, more: bool) -> bloodtable.session.Reply {
-    .Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Some("${first + i}")] for i in 0..len], more })
+    .Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Text("${first + i}")] for i in 0..len], more })
 }
 
 priv fn write(mut app: bloodtable.App, text: str) { app.on(.Edit(codeedit.Event { action: .Insert(text.clone()), frame: FRAME })) }
@@ -237,4 +237,256 @@ test "an argument is a PostgreSQL address or a file" {
     assert bloodtable.target_for("postgres://h/d") == .Postgres("postgres://h/d")
     assert bloodtable.target_for("postgresql://h/d") == .Postgres("postgresql://h/d")
     assert bloodtable.target_for("postgres.db") == .Sqlite("postgres.db")
+}
+
+const VIEW: datagrid.Size = datagrid.Size { w: 400.0, h: 240.0 }
+
+/// An app that allows changes and shows a table with a key and three rows.
+fn editing() -> bloodtable.App {
+    let app = opened()
+    app.on(.ToggleWritable)
+    let users = bloodtable.session.Table { name: "users", key: ["id"] }
+    app.receive(.Tables([users, bloodtable.session.Table { name: "other", key: ["id"] }]))
+    app.on(.PickTable(0))
+    app.receive(.Rows(people()))
+    app.outbox = []
+    app
+}
+
+priv fn people() -> bloodtable.session.Rows {
+    bloodtable.session.Rows { columns: ["id", "name"], rows: [[.Text("1"), .Text("Ann")], [.Text("2"), .Null], [.Text("3"), .Partial("long…")]] }
+}
+
+priv fn at(row: u64, col: u64) -> datagrid.Cell { datagrid.Cell { row, col } }
+
+priv fn open_cell(mut app: bloodtable.App, cell: datagrid.Cell) { app.on(.Grid { action: .Open(cell), view: VIEW }) }
+
+/// Types into the open cell, after what is already there.
+priv fn type_cell(mut app: bloodtable.App, text: str) { app.on(.EditCell(codeedit.Event { action: .Insert(text.clone()), frame: FRAME })) }
+
+/// An app with one unsaved change: the second row's name is now "Bob".
+priv fn changed_cell() -> bloodtable.App {
+    let app = editing()
+    open_cell(mut app, at(1, 1))
+    type_cell(mut app, "Bob")
+    app.on(.ApplyCell)
+    app
+}
+
+test "a changed cell is kept until it is saved" {
+    let app = changed_cell()
+    assert app.cell is .None && app.outbox.is_empty()
+    assert app.cell_at(at(1, 1)) == .Text("Bob")
+    app.on(.Save)
+    let .Save(changes) = app.outbox[0].clone() else { assert false; return }
+    assert changes.len() == 1 && changes[0].values == [.Some("Bob"), .Some("2")]
+}
+
+test "saving includes the cell that is still open" {
+    let app = editing()
+    open_cell(mut app, at(1, 1))
+    type_cell(mut app, "Bob")
+    app.on(.Save)
+    assert app.outbox.len() == 1 && app.outbox[0] is .Save(_) && app.cell is .None
+}
+
+test "cancelling, or leaving a cell as it was, changes nothing" {
+    let app = editing()
+    open_cell(mut app, at(0, 1))
+    type_cell(mut app, "x")
+    app.on(.CancelCell)
+    assert app.cell is .None && app.edits.is_empty()
+    for row in 0..2 {
+        open_cell(mut app, at(row, 1))
+        app.on(.ApplyCell)
+    }
+    assert app.edits.is_empty()
+    app.on(.Save)
+    assert app.outbox.is_empty() && !app.busy
+}
+
+test "a cell can be set to NULL" {
+    let app = editing()
+    open_cell(mut app, at(0, 1))
+    app.on(.SetNull)
+    assert app.cell_at(at(0, 1)) == .Null && !app.edits.is_empty()
+}
+
+test "opening another cell keeps what was typed" {
+    let app = editing()
+    open_cell(mut app, at(1, 1))
+    type_cell(mut app, "Bob")
+    open_cell(mut app, at(0, 1))
+    assert app.cell_at(at(1, 1)) == .Text("Bob")
+    let .Some(open) = app.cell.clone() else { assert false; return }
+    assert open.cell == at(0, 1) && open.editor.text() == "Ann"
+}
+
+test "rows stay as they are while a cell is open" {
+    let app = editing()
+    open_cell(mut app, at(0, 1))
+    app.on(.DeleteRow)
+    app.on(.AddRow(VIEW))
+    assert app.edits.is_empty() && app.cell is .Some(_)
+}
+
+test "cells that cannot be changed say why" {
+    let app = editing()
+    open_cell(mut app, at(2, 1))
+    assert app.cell is .None && app.failed
+    app.writable = false
+    open_cell(mut app, at(0, 1))
+    app.on(.DeleteRow)
+    app.on(.AddRow(VIEW))
+    assert app.cell is .None && app.edits.is_empty() && app.status == "Press Read-only first to allow changes."
+    app.writable = true
+    app.page = .None
+    open_cell(mut app, at(0, 1))
+    assert app.cell is .None && app.status == "Only tables can be edited, not query results."
+}
+
+test "rows of a table without a key cannot be changed" {
+    let app = editing()
+    app.tables[0].key = []
+    open_cell(mut app, at(0, 1))
+    app.on(.DeleteRow)
+    app.on(.AddRow(VIEW))
+    assert app.cell is .None && app.edits.is_empty() && app.failed
+}
+
+test "nothing can be changed while waiting" {
+    let app = editing()
+    app.on(.PickTable(1))
+    open_cell(mut app, at(0, 1))
+    app.on(.DeleteRow)
+    app.on(.AddRow(VIEW))
+    assert app.cell is .None && app.edits.is_empty()
+}
+
+test "rows are deleted and added" {
+    let app = editing()
+    app.on(.DeleteRow)
+    assert app.edits.is_deleted(0)
+    app.on(.AddRow(VIEW))
+    assert app.grid.cursor == at(3, 0) && app.grid.layout.rows() == 4
+    open_cell(mut app, at(3, 1))
+    type_cell(mut app, "New")
+    app.on(.Save)
+    let .Save(changes) = app.outbox[0].clone() else { assert false; return }
+    assert [c.sql.clone() for c in changes] == ["delete from \"users\" where \"id\" = $$1", "insert into \"users\" (\"name\") values ($$1)"]
+}
+
+test "a row can be added to an empty table" {
+    let app = editing()
+    app.on(.PickTable(0))
+    app.receive(.Rows(bloodtable.session.Rows { columns: ["id", "name"] }))
+    app.on(.DeleteRow)
+    assert app.edits.is_empty()
+    app.on(.AddRow(VIEW))
+    assert app.grid.cursor == at(0, 0) && app.grid.layout.rows() == 1
+}
+
+test "unsaved changes keep the page open" {
+    let app = changed_cell()
+    write(mut app, "select 1")
+    for msg in [bloodtable.Msg.PickTable(1), .Run, .ToggleWritable] {
+        app.failed = false
+        app.on(msg.clone())
+        assert app.failed
+    }
+    app.open(.Sqlite("/data/other.db"))
+    assert app.outbox.is_empty() && app.writable && app.page == .Some(bloodtable.Page { table: 0, offset: 0 })
+}
+
+test "discarding goes back to the loaded rows" {
+    let app = changed_cell()
+    app.on(.AddRow(VIEW))
+    app.on(.Discard)
+    assert app.edits.is_empty() && app.grid.layout.rows() == 3 && app.grid.cursor.row == 2
+    assert app.cell_at(at(1, 1)) == .Null
+}
+
+test "after a save the page loads again, in the same place" {
+    let app = changed_cell()
+    app.grid.layout.resize_col(1, 300.0)
+    app.on(.Save)
+    app.outbox = []
+    app.receive(.Saved)
+    assert app.edits.is_empty() && app.outbox == [.Browse { table: app.tables[0].clone(), offset: 0 }]
+    app.receive(.Rows(people()))
+    assert app.grid.cursor == at(1, 1) && app.grid.layout.col_w(1) == 300.0
+    app.on(.PickTable(1))
+    app.receive(.Rows(people()))
+    assert app.grid.cursor == at(0, 0) && app.grid.layout.col_w(1) != 300.0
+}
+
+test "loading again after a save copes with new columns and errors" {
+    let app = changed_cell()
+    app.on(.Save)
+    app.receive(.Saved)
+    app.receive(numbers(1, 1, false))
+    assert app.grid.layout.cols() == 1 && app.grid.cursor == at(0, 0)
+
+    let app = changed_cell()
+    app.on(.Save)
+    app.receive(.Saved)
+    app.receive(.Failed("disk I/O error"))
+    app.on(.PickTable(1))
+    app.receive(.Rows(people()))
+    assert app.grid.cursor == at(0, 0)
+}
+
+test "the grid shows rows when a save leaves fewer of them" {
+    let app = editing()
+    app.receive(numbers(1, 1000, false))
+    app.grid.apply(.Select(at(999, 0)), VIEW)
+    app.on(.PickTable(0))
+    app.saved = true
+    app.receive(numbers(1, 2, false))
+    assert app.grid.cursor.row == 1 && app.grid.scroll.y <= 24.0
+}
+
+test "a failed save keeps the changes" {
+    let app = changed_cell()
+    app.on(.Save)
+    app.receive(.Failed("NOT NULL constraint failed"))
+    assert app.failed && !app.edits.is_empty() && app.page is .Some(_)
+    app.outbox = []
+    app.on(.Save)
+    app.on(.Save)
+    assert app.outbox.len() == 1
+}
+
+test "rows left from another table cannot be edited after an error" {
+    let app = editing()
+    app.on(.PickTable(1))
+    app.receive(.Failed("disk I/O error"))
+    app.on(.DeleteRow)
+    open_cell(mut app, at(0, 1))
+    assert app.edits.is_empty() && app.cell is .None
+}
+
+test "the clipboard goes to the editor that is open" {
+    let app = editing()
+    app.paste("sql", FRAME)
+    open_cell(mut app, at(0, 1))
+    app.on(.EditCell(codeedit.Event { action: .SelectAll, frame: FRAME }))
+    app.on(.EditCell(codeedit.Event { action: .Copy, frame: FRAME }))
+    assert app.copied == .Some("Ann")
+    app.on(.EditCell(codeedit.Event { action: .Paste, frame: FRAME }))
+    assert app.pasting == .Some(FRAME)
+    app.paste("Zoe", FRAME)
+    app.on(.ApplyCell)
+    assert app.cell_at(at(0, 1)) == .Text("Zoe") && app.editor.text() == "sql"
+}
+
+test "only a waiting request can be stopped" {
+    let app = editing()
+    app.on(.Stop)
+    assert !app.stopping
+    app.on(.PickTable(0))
+    app.on(.Stop)
+    assert app.stopping
+    app.receive(.Failed("Stopped."))
+    assert !app.stopping && !app.busy
 }

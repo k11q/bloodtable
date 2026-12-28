@@ -1,19 +1,28 @@
 /// Tests against a real server. `check.sh` starts one; without it they are skipped.
 namespace bloodtable.postgres_tests
 
+/// The test server's address. Without one, the test is skipped.
+priv fn server() -> Option<str> needs { std.r#test.Asserts, std.sys.Env } {
+    let url = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES")
+    if url is .None { std.r#test.skip("no test server") }
+    url
+}
+
 /// The replies to `requests` after opening the test server, without the first list of tables.
 /// `None` when there is no test server.
 priv fn ask(writable: bool, move requests: Vec<bloodtable.session.Request>) -> Option<Vec<bloodtable.session.Reply>>
     needs { std.r#test.Asserts, std.sys.Env, sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") else { std.r#test.skip("no test server"); return .None }
+    let .Some(url) = server() else { return .None }
     let all: Vec<bloodtable.session.Request> = [.Open { target: .Postgres(url), writable }]
     for request in requests { all.push(request.clone()) }
-    let replies = bloodtable.session_tests.ask(move all)
+    let replies = try { bloodtable.session_tests.ask(move all)? } catch {
+        sqlite.Error { message, .. } => { std.r#test.fail_msg(message); return .None }
+    }
     if replies[0] is .Failed(message) { std.r#test.fail_msg(message) }
     .Some([replies[i].clone() for i in 1..replies.len()])
 }
 
-priv fn row(cells: [str]) -> Vec<Option<str>> { [.Some(c.clone()) for c in cells] }
+priv fn row(cells: [str]) -> Vec<bloodtable.session.Cell> { [.Text(c.clone()) for c in cells] }
 
 test "tables are listed with their schema and primary key" {
     provide { std.sys.Host, sqlite.Sys } {
@@ -54,7 +63,7 @@ test "values keep PostgreSQL's own text" {
         let .Some(replies) = ask(false, [.Run(["select null as a, 12345678901234567890.123456789 as b, 'é' as c, true as d, '{1,2}'::int[] as e, '' as f"])]) else { return }
         let .Rows(found) = replies[0].clone() else { assert false; return }
         assert found.columns == ["a", "b", "c", "d", "e", "f"]
-        assert found.rows == [[.None, .Some("12345678901234567890.123456789"), .Some("é"), .Some("t"), .Some("{1,2}"), .Some("")]]
+        assert found.rows == [[.Null, .Text("12345678901234567890.123456789"), .Text("é"), .Text("t"), .Text("{1,2}"), .Text("")]]
     }
 }
 
@@ -119,10 +128,73 @@ test "select into makes a table" {
     }
 }
 
-test "statements have a time limit" {
+test "edits made in the grid are saved, all or none" {
     provide { std.sys.Host, sqlite.Sys } {
-        let .Some(replies) = ask(false, [.Run(["show statement_timeout"])]) else { return }
-        let .Rows(found) = replies[0].clone() else { assert false; return }
-        assert found.rows == [row(["1min"])]
+        let table = bloodtable.session.Table { schema: "public", name: "edited", key: ["id"] }
+        let loaded = bloodtable.session.Rows { columns: ["id", "j", "b", "at", "f", "c"], rows: [
+            [.Text("1"), .Text("{\"a\": 1}"), .Text("t"), .Text("2026-01-02 03:04:05"), .Text("0.1"), .Text("x  ")]
+            [.Text("2"), .Null, .Null, .Null, .Null, .Null]
+        ] }
+        let e = bloodtable.edits.Edits { deleted: [1], added: 1 }
+        for (col, value) in [(1u64, "{\"a\": 2}"), (2, "f"), (3, "2027-01-01 00:00:00"), (4, "0.2"), (5, "y")] { e.set(loaded, 0, col, .Some(value.clone())) }
+        e.set(loaded, 2, 0, .Some("3"))
+        let changes = e.changes(table, loaded, .Postgres)
+        let broken = changes.clone()
+        broken.push(bloodtable.session.Change { sql: "insert into edited(id) values ($$1)", values: [.Some("3")] })
+        let .Some(replies) = ask(true, [
+            .Run(["drop table if exists edited", "create table edited(id int primary key, j json, b bool, at timestamp, f float8, c char(3))", "insert into edited values (1, '{\"a\": 1}', true, '2026-01-02 03:04:05', 0.1, 'x')", "insert into edited(id) values (2)"])
+            .Save(broken)
+            .Browse { table: table.clone(), offset: 0 }
+            .Save(changes.clone())
+            .Browse { table, offset: 0 }
+            .Save(changes.clone())
+            .Run(["begin", "insert into edited(id) values (4)"])
+            .Save([bloodtable.session.Change { sql: "update edited set b = true" }])
+            .Run(["select count(*) from edited"])
+            .Run(["rollback", "drop table edited"])
+        ]) else { return }
+        assert replies[1] is .Failed(_)
+        assert replies[2] == .Rows(loaded.clone())
+        assert replies[3] == .Saved
+        assert replies[4] == .Rows(bloodtable.session.Rows { columns: loaded.columns.clone(), rows: [
+            [.Text("1"), .Text("{\"a\": 2}"), .Text("f"), .Text("2027-01-01 00:00:00"), .Text("0.2"), .Text("y  ")]
+            [.Text("3"), .Null, .Null, .Null, .Null, .Null]
+        ] })
+        assert replies[5] == .Failed(bloodtable.session.CONFLICT) && replies[7] == .Failed(bloodtable.session.CONFLICT)
+        assert bloodtable.session_tests.cells(replies[8]) == [.Text("3")]
+    }
+}
+
+test "a running statement can be stopped" {
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
+        let reply = run_and_stop("select pg_sleep(20)")
+        assert reply == .None || reply == .Some(.Failed("Stopped."))
+    }
+}
+
+/// The reply to a statement that is stopped while it runs. `None` when there is no test server.
+priv fn run_and_stop(sql: str) -> Option<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.sys.Env, std.tasks.Tasks, sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(url) = server() else { return .None }
+    // Its own token, so that it does not stop the other tests.
+    let stop = try { bloodtable.session.Stop { token: 8, ..bloodtable.session_tests.stop()? } } catch { sqlite.Error { .. } => return .None }
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Reply>()
+    defer from.release()
+    scope {
+        let worker = fork { bloodtable.session.work(to, from, stop) }
+        let _ = to.send(.Open { target: .Postgres(url.clone()), writable: false })
+        let _ = from.recv() ?? .Done(-1)
+        let _ = to.send(.Run([sql.clone()]))
+        // The statement may not have reached the server yet.
+        let reply = from.try_recv()
+        while reply is .Err(_) {
+            let _ = (try bloodtable.session.stop_postgres(url, stop)) is .Ok(_)
+            reply = from.try_recv()
+        }
+        to.close()
+        worker.join_ok()
+        if reply is .Ok(found) { .Some(found.clone()) } else { .None }
     }
 }

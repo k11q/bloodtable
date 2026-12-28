@@ -1,5 +1,5 @@
 /// What the window shows, and how it reacts. Nothing here touches files, networks or the clipboard:
-/// `outbox`, `copied` and `pasting` ask `main` to do that.
+/// `outbox`, `copied`, `pasting` and `stopping` ask `main` to do that.
 namespace bloodtable
 
 const ROW_H: f64 = 24.0
@@ -7,6 +7,11 @@ const COL_W: f64 = 160.0
 
 /// A page of a table: its place in `App.tables`, and the first row.
 @derive(Copy, Eq, Show) pub struct Page { pub table: u64, pub offset: u64 }
+
+/// The cell being changed, and its text.
+pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor }
+
+@derive(Copy, Eq, Show) pub enum Focus { Cell, Grid }
 
 pub struct App {
     pub target: Option<bloodtable.session.Target> = .None
@@ -17,6 +22,10 @@ pub struct App {
     pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
     pub grid: datagrid.Grid
     pub editor: codeedit.Editor
+    pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
+    pub cell: Option<CellEditor> = .None
+    /// What should get the keyboard next.
+    pub focus: Option<Focus> = .None
     /// The PostgreSQL address being typed, while its field is open.
     pub url: Option<str> = .None
     pub status: str = "Open a SQLite file or connect to PostgreSQL."
@@ -25,6 +34,10 @@ pub struct App {
     pub busy: bool = false
     /// The waiting request reloads the tables after a change, and must not disturb the message.
     pub reloading: bool = false
+    /// The waiting request loads the page again after a save, and must not move the grid.
+    pub saved: bool = false
+    /// The user wants the waiting request stopped.
+    pub stopping: bool = false
     pub outbox: Vec<bloodtable.session.Request> = []
     /// Text to put on the clipboard.
     pub copied: Option<str> = .None
@@ -47,6 +60,15 @@ pub enum Msg {
     NextPage
     PrevPage
     Run
+    Stop
+    EditCell(codeedit.Event)
+    ApplyCell
+    SetNull
+    CancelCell
+    AddRow(datagrid.Size)
+    DeleteRow
+    Save
+    Discard
 }
 
 pub fn App.new() -> App { App { grid: empty_grid(), editor: codeedit.Editor.new("") } }
@@ -58,9 +80,19 @@ priv fn grid_for(rows: bloodtable.session.Rows) -> datagrid.Grid {
     datagrid.Grid.new(datagrid.Layout.new(widths, rows.rows.len(), ROW_H))
 }
 
+/// Reacts to a message, and moves the keyboard if that is needed.
+pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    app.on(move msg)
+    if app.focus is .Some(focus) { cmds.focus(focus_id(focus)) }
+    app.focus = .None
+}
+
 pub fn App.on(mut app: App, move msg: Msg) {
     match move msg {
-        .Grid { action, view } => app.grid.apply(action, view)
+        .Grid { action, view } => {
+            app.grid.apply(action, view)
+            if action is .Open(cell) { app.open_cell(cell) }
+        }
         .Edit(event) => app.edit(event)
         .ShowConnect => app.url = if app.url is .Some(_) { .None } else { .Some("postgres://") }
         .Url(text) => app.url = .Some(text)
@@ -70,20 +102,32 @@ pub fn App.on(mut app: App, move msg: Msg) {
         .NextPage => if app.page is .Some(p) && app.rows.more { app.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }) }
         .PrevPage => if app.page is .Some(p) && p.offset > 0 { app.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }) }
         .Run => app.run()
+        .Stop => if app.busy { app.stopping = true }
+        .EditCell(event) => app.edit_cell(event)
+        .ApplyCell => app.apply_cell()
+        .SetNull => if app.cell.clone() is .Some(c) { app.set_cell(c.cell, .None) }
+        .CancelCell => app.close_cell()
+        .AddRow(view) => app.add_row(view)
+        .DeleteRow => {
+            let row = app.grid.cursor.row
+            if row < app.grid.layout.rows() && app.can_change(row) { app.edits.toggle_deleted(row) }
+        }
+        .Save => app.save()
+        .Discard => app.discard()
         .ChooseFile | .Poll => {}
     }
 }
 
 /// Connects to `target`. New connections always start read-only.
 pub fn App.open(mut app: App, target: bloodtable.session.Target) {
-    if app.busy { return }
+    if !app.is_free() { return }
     app.target = .Some(target.clone())
     app.writable = false
     app.reopen()
 }
 
 priv fn App.toggle_writable(mut app: App) {
-    if app.busy || app.target is .None { return }
+    if app.target is .None || !app.is_free() { return }
     app.writable = !app.writable
     app.reopen()
 }
@@ -97,15 +141,15 @@ priv fn App.reopen(mut app: App) {
 }
 
 priv fn App.browse(mut app: App, page: Page) {
-    if app.busy || page.table >= app.tables.len() { return }
+    if page.table >= app.tables.len() || !app.is_free() { return }
     app.page = .Some(page)
     app.send(.Browse { table: app.tables[page.table].clone(), offset: page.offset }, "Loading…")
 }
 
 /// Runs the selected statements, or else the one at the cursor.
 priv fn App.run(mut app: App) {
-    if app.busy || app.target is .None { return }
-    let dialect: sqltext.Dialect = if app.target is .Some(.Postgres(_)) { .Postgres } else { .Sqlite }
+    if app.target is .None || !app.is_free() { return }
+    let dialect = app.dialect()
     let sql = app.editor.selected()
     let spans = sqltext.statements(sql, dialect)
     if sql == "" {
@@ -117,14 +161,132 @@ priv fn App.run(mut app: App) {
     app.send(.Run([sql[s.start..s.end].clone() for s in spans]), "Running…")
 }
 
+pub fn App.dialect(app: App) -> sqltext.Dialect { if app.target is .Some(.Postgres(_)) { .Postgres } else { .Sqlite } }
+
+/// Whether a new request can be sent. It says why not when there are unsaved changes.
+priv fn App.is_free(mut app: App) -> bool {
+    if app.busy { return false }
+    if app.cell is .None && app.edits.is_empty() { return true }
+    app.warn("Save or discard your changes first.")
+    false
+}
+
+priv fn App.warn(mut app: App, message: str) {
+    app.failed = true
+    app.status = message.clone()
+}
+
 priv fn App.edit(mut app: App, event: codeedit.Event) {
-    if event.action == .Paste { app.pasting = .Some(event.frame) }
-    if event.action == .Copy || event.action == .Cut {
-        let selected = app.editor.selected()
-        // Like other Mac apps, copying nothing keeps the clipboard as it is.
-        if selected != "" { app.copied = .Some(selected) }
-    }
+    app.use_clipboard(event, app.editor.selected())
     app.editor.apply(event.action, event.frame)
+}
+
+priv fn App.edit_cell(mut app: App, event: codeedit.Event) {
+    if app.cell.clone() is .Some(c) {
+        app.use_clipboard(event, c.editor.selected())
+        c.editor.apply(event.action, event.frame)
+        app.cell = .Some(c)
+    }
+}
+
+priv fn App.use_clipboard(mut app: App, event: codeedit.Event, selected: str) {
+    if event.action == .Paste { app.pasting = .Some(event.frame) }
+    // Like other Mac apps, copying nothing keeps the clipboard as it is.
+    if (event.action == .Copy || event.action == .Cut) && selected != "" { app.copied = .Some(selected.clone()) }
+}
+
+/// Inserts the clipboard's text into the editor that asked for it.
+pub fn App.paste(mut app: App, text: str, frame: codeedit.Frame) {
+    let event = codeedit.Event { action: .Insert(text.clone()), frame }
+    if app.cell is .Some(_) { app.edit_cell(event) } else { app.edit(event) }
+}
+
+/// Whether a row on this page can be changed. If not, it says why.
+priv fn App.can_change(mut app: App, row: u64) -> bool {
+    if app.busy || app.cell is .Some(_) { return false }
+    let .Some(page) = app.page else {
+        app.warn("Only tables can be edited, not query results.")
+        return false
+    }
+    if !app.writable {
+        app.warn("Press Read-only first to allow changes.")
+        return false
+    }
+    if bloodtable.edits.locked(app.tables[page.table], app.rows, row) is .Some(reason) {
+        app.warn(reason)
+        return false
+    }
+    app.failed = false
+    true
+}
+
+priv fn App.open_cell(mut app: App, cell: datagrid.Cell) {
+    // Moving to another cell keeps what was typed, as in a spreadsheet.
+    app.apply_cell()
+    if !app.can_change(cell.row) { return }
+    let text = match app.cell_at(cell) {
+        .Null => ""
+        .Text(text) => text
+        .Partial(_) => { app.warn("This value is too long or not text, so it cannot be edited here."); return }
+    }
+    app.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(text) })
+    app.focus = .Some(.Cell)
+}
+
+/// What a cell shows, with any unsaved change.
+pub fn App.cell_at(app: App, cell: datagrid.Cell) -> bloodtable.session.Cell {
+    if app.edits.get(cell.row, cell.col) is .Some(edit) { return if edit.value is .Some(text) { .Text(text) } else { .Null } }
+    if cell.row < app.rows.rows.len() { app.rows.rows[cell.row][cell.col].clone() } else { .Null }
+}
+
+priv fn App.apply_cell(mut app: App) {
+    if app.cell.clone() is .Some(c) { app.set_cell(c.cell, .Some(c.editor.text().to_owned())) }
+}
+
+priv fn App.set_cell(mut app: App, cell: datagrid.Cell, value: Option<str>) {
+    // Opening a NULL and leaving it empty is not a change.
+    let untouched = app.cell_at(cell) == .Null && value == .Some("")
+    if !untouched { app.edits.set(app.rows, cell.row, cell.col, value) }
+    app.close_cell()
+}
+
+priv fn App.close_cell(mut app: App) {
+    app.cell = .None
+    app.focus = .Some(.Grid)
+}
+
+priv fn App.add_row(mut app: App, view: datagrid.Size) {
+    // Rows past the loaded ones need no key yet.
+    if !app.can_change(app.rows.rows.len()) { return }
+    app.edits.added += 1
+    app.fit_rows()
+    app.grid.apply(.Select(datagrid.Cell { row: app.grid.layout.rows() - 1, col: 0 }), view)
+}
+
+/// Gives the grid a row for each loaded and added one. Keeps the column widths and, where it still
+/// can, the place.
+priv fn App.fit_rows(mut app: App) {
+    let widths = [app.grid.layout.col_w(col) for col in 0..app.grid.layout.cols()]
+    let rows = app.rows.rows.len() + app.edits.added
+    app.grid.layout = datagrid.Layout.new(widths, rows, ROW_H)
+    app.grid.cursor = datagrid.Cell { row: std.num.min(app.grid.cursor.row, std.num.max(rows, 1) - 1), ..app.grid.cursor }
+    app.grid.scroll = datagrid.Point { y: std.f64.min(app.grid.scroll.y, app.grid.layout.row_y(app.grid.cursor.row)), ..app.grid.scroll }
+}
+
+priv fn App.save(mut app: App) {
+    app.apply_cell()
+    if app.busy || app.edits.is_empty() { return }
+    let .Some(page) = app.page else { return }
+    app.send(.Save(app.edits.changes(app.tables[page.table], app.rows, app.dialect())), "Saving…")
+}
+
+priv fn App.discard(mut app: App) {
+    if app.busy { return }
+    app.cell = .None
+    app.edits = bloodtable.edits.Edits {}
+    app.fit_rows()
+    app.failed = false
+    app.status = "Changes discarded"
 }
 
 priv fn App.send(mut app: App, move request: bloodtable.session.Request, status: str) {
@@ -137,6 +299,7 @@ priv fn App.send(mut app: App, move request: bloodtable.session.Request, status:
 /// Shows the answer to the last request.
 pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
     app.busy = false
+    app.stopping = false
     if app.reloading {
         app.reloading = false
         if reply is .Tables(tables) { app.tables = tables.clone() }
@@ -153,7 +316,11 @@ pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
             app.status = if rows.rows.is_empty() { "No rows" }
                 else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
                 else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
-            app.show(rows)
+            if app.saved && rows.columns == app.rows.columns {
+                app.rows = rows
+                app.fit_rows()
+            } else { app.show(rows) }
+            app.saved = false
         }
         .Done(changed) => {
             app.show(bloodtable.session.Rows {})
@@ -162,9 +329,17 @@ pub fn App.receive(mut app: App, move reply: bloodtable.session.Reply) {
             app.busy = true
             app.reloading = true
         }
+        .Saved => {
+            app.edits = bloodtable.edits.Edits {}
+            app.saved = true
+            if app.page is .Some(page) { app.browse(page) }
+        }
         .Failed(message) => {
-            app.failed = true
-            app.status = message
+            app.saved = false
+            // The rows are not from the page that failed to load, so they must not be edited as if
+            // they were. With unsaved changes, it was the save that failed.
+            if app.edits.is_empty() { app.page = .None }
+            app.warn(message)
         }
     }
 }
