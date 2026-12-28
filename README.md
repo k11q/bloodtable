@@ -88,6 +88,7 @@ into the app instead.
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
+| Command-[ and ] | Show the page of a table before or after, in a tab without SQL |
 | Command-R | Load the list of tables and the shown table again. Unsaved changes stay, and no query runs again |
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |

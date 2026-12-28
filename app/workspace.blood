@@ -73,6 +73,11 @@ pub struct Tab {
     /// How the columns of the table are shown, and their names as the database has them.
     pub columns: Columns = Columns {}
     pub order: Vec<str> = []
+    /// How many rows the table has for this `look`, and whether that was asked for.
+    pub total: Option<bloodtable.session.Total> = .None
+    pub counted: bool = false
+    /// Once they are counted, the last page is wanted.
+    pub to_last: bool = false
     /// What the last run gave, and which one is shown. Empty for a table.
     pub results: Vec<Result> = []
     pub result: u64 = 0
@@ -149,6 +154,8 @@ pub struct Workspace {
     pub idle: u64 = 0
     /// A check is waiting for its answer.
     pub pinging: bool = false
+    /// The rows of a table are counted without being asked for. The user can go on.
+    pub counting: bool = false
     /// What to ask before running something. Starts as `connection` says.
     pub safety: connections.Safety
     /// The levels of `safety` are shown, to choose one.
@@ -273,6 +280,7 @@ pub enum WorkMsg {
     PickTable(u64)
     NextPage
     PrevPage
+    Page(PageMsg)
     Run
     /// Runs the statement that starts at this place.
     RunAt(u64)
@@ -369,6 +377,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Tabs(m) => w.on_tabs(move m)
         .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + w.settings.page_rows, ..p }, w.tab.look.clone()) }
         .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset.saturating_sub(w.settings.page_rows), ..p }, w.tab.look.clone()) }
+        .Page(m) => w.on_page(m)
         .Run => w.run(false, false)
         .RunAt(at) => { w.tab.editor.select(at, at); w.run(false, false) }
         .RunAll => w.run(true, false)
@@ -409,6 +418,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         }
         .Discard => w.discard()
     }
+    w.count_soon()
     w.settle_closing()
     w.notice()
 }
@@ -424,6 +434,7 @@ priv fn Workspace.dial(mut w: Workspace) {
     w.state = .Connecting
     w.transaction = .None
     w.pinging = false
+    w.counting = false
     w.idle = 0
     w.calls.push(.Start { link: w.link, job: .Open { target: w.target(), writable: w.safety != .ReadOnly, manual: w.manual, start: w.start() } })
     w.coded = w.secrets.code is .Some(_)
@@ -518,7 +529,7 @@ pub fn Workspace.tick(mut w: Workspace) {
                 w.lose("The server does not answer.")
                 w.go(shown)
             }
-            else if !w.busy {
+            else if !w.busy && !w.counting {
                 w.idle += 1
                 if w.idle >= PING_TICKS {
                     w.idle = 0
@@ -623,6 +634,8 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
         // The bar is about the columns of the old table.
         let same = w.tab.page is .Some(p) && w.tables[p.table] == table
         if !same { w.tab.filter = .None; w.tab.design = .None; w.tab.columns = Columns {} }
+        // Another page or order has as many rows, and the same one again is there to see what is new.
+        if !same || !w.tab.look.finds_like(look) || w.tab.page is .Some(p) && p.offset == offset && w.tab.look.sort == look.sort { w.tab.forget_total() }
         for i in 0..w.tables.len() { if w.tables[i] == table { w.tab.page = .Some(Page { table: i, offset }) } }
         w.tab.look = look.clone()
     }
@@ -647,10 +660,20 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
     w.notice()
     w.load_due()
     w.load_wish()
+    w.count_soon()
 }
 
 priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Alive { w.pinging = false; return }
+    if reply is .Counted { table, look, total, exact } {
+        w.take_total(table, look, total)
+        if !exact {
+            w.counting = false
+            // That was stopped, and not what the user waits for.
+            if w.stopping && w.busy { w.calls.push(.Stop { link: w.link, target: w.target() }) }
+            return
+        }
+    }
     if !w.reloading && !w.tab.running.is_empty() && !w.tab.explains && w.tab.fetching is .None && (reply is .Rows(_) || reply is .Done(_) || reply is .Failed(_) || reply is .Lost(_)) {
         for sql in w.tab.written { if !w.tab.did.contains(sql) { w.tab.did.push(sql.clone()) } }
         w.ran.push(Ran { ms: w.took, sql: std.text.join(w.tab.written, ";\n"), failed: reply is .Failed(_) || reply is .Lost(_) })
@@ -690,16 +713,15 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             let rows = w.tab.arrange(found)
             let same = w.tab.before is .Some((.Some(old), _)) && w.tab.page is .Some(new) && old.table == new.table && rows.columns == w.tab.rows.columns
             w.tab.before = .None
-            let first = if w.tab.page is .Some(p) { p.offset } else { 0 }
             w.tab.status = if rows.rows.is_empty() { if w.tab.page is .Some(_) && w.tab.is_filtered() { "No rows match the filter" } else { "No rows" } }
-                else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
-                else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
+                else { count(rows.rows.len(), "row") }
             w.tab.status = "${std.mem.replace(mut w.tab.note, "")}${w.tab.status}${time_text(w.took, 1)}"
             if w.tab.saved && rows.columns == w.tab.rows.columns {
                 w.tab.rows = rows
                 w.fit_rows()
             } else if same { w.show_again(rows) } else { w.tab.show(rows) }
             if w.tab.page is .Some(p) { w.tab.grid.numbers = .Some(p.offset + 1) }
+            w.tab.learn_total()
             w.tab.saved = false
         }
         .Done(changed) => w.finish("${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
@@ -711,6 +733,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.due is .Some(_) { w.tab.note = "Rolled back. " }
             w.load_tables()
         }
+        .Counted { total, .. } => w.take_count(total)
         .Whole(value) => w.take_whole(value)
         .Structure { found, sql } => w.take_structure(found, sql)
         .Altered => w.take_altered()
