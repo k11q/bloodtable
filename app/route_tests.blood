@@ -112,11 +112,62 @@ test "a file can be in the home folder" {
 test "a password login offers no keys, and a chosen key or agent replaces the usual one" {
     provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/none"), ("SSH_AUTH_SOCK", "/usual")])?) } {
         let ssh = connections.Ssh { host: "bastion", user: "me" }
-        let usual = bloodtable.route.ssh_config(ssh, "", "db", 1)?
+        let usual = bloodtable.route.ssh_hops(ssh, "", "db", 1)?[0]
         assert usual.agent == .Some("/usual") && usual.key_files == ["/none/.ssh/id_ed25519"] && usual.password is .None
-        let chosen = bloodtable.route.ssh_config(connections.Ssh { key_file: "~/key", agent: "~/agent", ..ssh.clone() }, "", "db", 1)?
+        let chosen = bloodtable.route.ssh_hops(connections.Ssh { key_file: "~/key", agent: "~/agent", ..ssh.clone() }, "", "db", 1)?[0]
         assert chosen.agent == .Some("/none/agent") && chosen.key_files == ["/none/key"]
-        let typed = bloodtable.route.ssh_config(connections.Ssh { by_password: true, ..ssh.clone() }, "pw", "db", 1)?
+        let typed = bloodtable.route.ssh_hops(connections.Ssh { by_password: true, ..ssh.clone() }, "pw", "db", 1)?[0]
         assert typed.agent is .None && typed.key_files.is_empty() && typed.password == .Some("pw")
+    }
+}
+
+/// A home folder whose `~/.ssh/config` is `text`.
+priv fn home_with(dir: std.r#test.TempDir, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = dir.join("home")?
+    std.sys.Fs.make_dir_all("${home}/.ssh")?
+    std.sys.Fs.write_atomic("${home}/.ssh/config", std.bytes.of_str(text))?
+    home
+}
+
+test "the way through several servers comes from the form or from ssh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home_with(dir, "Host db\nHostName db.inner\nPort 2200\nUser dbuser\nIdentityFile ~/dbkey\nIdentityAgent none\nProxyJump middle\nHost middle\nProxyJump first:2201\nHost tool\nProxyCommand nc\nHost loop\nProxyJump loop")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("USER", "me"), ("SSH_AUTH_SOCK", "/usual")])?) } {
+            let hops = bloodtable.route.ssh_hops(connections.Ssh { host: "db", user: "" }, "", "10.0.0.9", 5432)?
+            assert ["${h.user}@${h.host}:${h.port} to ${h.to_host}:${h.to_port}" for h in hops] == ["me@first:2201 to middle:22", "me@middle:22 to db.inner:2200", "dbuser@db.inner:2200 to 10.0.0.9:5432"]
+            assert hops[0].agent == .Some("/usual") && hops[2].agent is .None && hops[2].key_files == ["${home}/dbkey"]
+            // What is typed wins, and only the last server gets the password.
+            let typed = bloodtable.route.ssh_hops(connections.Ssh { host: "db", port: 7, user: "you", by_password: true, jumps: "a@b" }, "pw", "x", 1)?
+            assert typed.len() == 2 && typed[0].user == "a" && typed[0].password is .None && typed[1].user == "you" && typed[1].port == 7 && typed[1].password == .Some("pw")
+            assert bloodtable.route.ssh_hops(connections.Ssh { host: "db", user: "", jumps: "none" }, "", "x", 1)?.len() == 1
+            assert bloodtable.route.ssh_hops(connections.Ssh { host: "tool", user: "", jumps: "none" }, "", "x", 1)?.len() == 1
+            for bad in [connections.Ssh { host: "tool", user: "" }, connections.Ssh { host: "loop", user: "" }, connections.Ssh { host: "x", user: "", jumps: "a," }] {
+                assert (try bloodtable.route.ssh_hops(bad, "", "x", 1)) is .Err(sshtunnel.Error.Config(_))
+            }
+        }
+    }
+}
+
+test "a database answers through two SSH servers, and each one is asked about" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            // The test server is also the one behind it, where it has another name.
+            let home = home_with(dir, "Host *\nUser me\nIdentityFile app/testdata/ssh_key\nHost first\nHostName 127.0.0.1\nPort ${s.ssh_port}\nHost second\nHostName 127.0.0.1\nProxyJump first")?
+            let target = postgres(s, connections.Ssh { host: "second", user: "", agent: "none" }, "")
+            for expected in ["[127.0.0.1]:${s.ssh_port}", "127.0.0.1"] {
+                let reply = tried(target, home)?
+                let .NewSshServer { name, line, .. } = reply else { std.r#test.fail_msg("${reply}"); return }
+                assert name == expected
+                bloodtable.store.accept(bloodtable.store.known_hosts_in(home), line)?
+            }
+            assert tried(target, home)? is .Tested { server, .. } && server.starts_with("PostgreSQL 16")
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+                assert bloodtable.session_tests.run_and_stop(target, "select pg_sleep(20)", 10)? == .Failed("Stopped.")
+            }
+        }
     }
 }

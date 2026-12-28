@@ -175,8 +175,8 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
 - Closing the window drops unsaved changes and open transactions without asking.
-- SSH: no jump hosts, no verification codes, and `~/.ssh/config` is not read. Key files must be Ed25519
-  without a passphrase; add other keys to the agent.
+- SSH: no verification codes. Key files must be Ed25519 without a passphrase; add other keys to the agent.
+  Of `~/.ssh/config`, `Match` and `ProxyCommand` are not followed.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
 - MySQL and MariaDB: a query with its own large `limit` is still sent in full by the server.
 - Only TLS 1.3.
@@ -200,6 +200,10 @@ change that, and so can these options at the end of an address, after a `?` and 
   first time, the app shows the key of the SSH server and asks. It remembers those you accept in
   `~/Library/Application Support/bloodtable/known_hosts`, also trusts the ones in `~/.ssh/known_hosts`,
   and refuses a server whose key has changed.
+  **SSH server** can also be a name from `~/.ssh/config`, which then fills in what you leave empty.
+  **Through** lists the servers on the way, such as `me@first.example:2222, second.example`. You log in
+  to those with keys, and accept the key of each one. `none` goes there directly, whatever
+  `~/.ssh/config` says.
 - **By socket** uses a socket file on this Mac, such as `/tmp/.s.PGSQL.5432`.
 
 Neither uses TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
