@@ -84,6 +84,7 @@ into the app instead.
 | Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
 | Command-C | Copy the selected cells |
 | Shift-Command-E | Copy in another format, export or import |
+| Command-Comma | Settings |
 | Option-Command-/ | Show all keys |
 
 The menu bar has the same commands.
@@ -270,6 +271,7 @@ Encrypted files are not supported yet.
 | Path | Contents |
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
+| `app/settings.blood`, `app/draw_settings.blood` | What can be set for the whole app |
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
