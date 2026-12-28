@@ -33,7 +33,9 @@ in your Keychain. The app can also ask every time, or take the password from an 
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
 `{host}`, `{port}`, `{user}` and `{database}` become those of the connection. The other details are in
-`~/Library/Application Support/bloodtable/connections.json`. If you change where a connection goes,
+`~/Library/Application Support/bloodtable/connections.json`. **Same login as another connection…** and
+**Same route as another connection…** in the form use what the other one has, so that you change a password or an
+SSH server only once. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
 Up to 16 connections can be open, each in its own tab. If a server goes away, the app keeps your rows,
