@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey and ClickHouse databases,
+It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse and Microsoft SQL Server databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis and Valkey cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey and SQL Server cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -201,6 +201,10 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   refused, also in files. Nothing can be undone: if a save or a file fails in the middle, what came before stays, and the app says so.
   A change that someone else makes in the moment between the check and the save is not noticed. Columns of the sorting
   key, and lists, are changed with a query, and so are tables. Bytes that are not text cannot be exported; use `hex`.
+- SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
+  that you trust with **Encryption: Off**. You log in with a user and password, not with Windows or Microsoft Entra. A save refuses
+  letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
+  What `print` writes is not shown.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.

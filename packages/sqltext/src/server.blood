@@ -1,0 +1,129 @@
+/// What is special in the SQL of Microsoft SQL Server. There semicolons are optional, variables end with their
+/// batch, and `GO` on a line of its own ends a batch.
+namespace sqltext
+
+/// Each batch, split at its semicolons unless its parts need each other.
+priv fn server_statements(sql: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let batch: Vec<Token> = []
+    for t in tokens(sql, .Mssql) {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        if ends_batch(sql, t) { add_batch(sql, batch, mut out); batch = [] } else { batch.push(t) }
+    }
+    add_batch(sql, batch, mut out)
+    out
+}
+
+priv fn add_batch(sql: str, batch: [Token], mut out: Vec<Span>) {
+    let whole = belongs_together(server_words(sql, batch))
+    let open: Option<Span> = .None
+    for t in batch {
+        let start = if open is .Some(s) { s.start } else { t.start }
+        if sql.byte(t.start) != ';' { open = .Some(Span { start, end: t.end }); continue }
+        if whole { continue }
+        if open is .Some(span) { out.push(span) }
+        open = .None
+    }
+    if open is .Some(span) { out.push(span) }
+}
+
+/// Whether `t` is `GO` alone on its line. A comment may follow.
+priv fn ends_batch(sql: str, t: Token) -> bool {
+    if !std.text.eq_ignore_ascii_case(sql[t.start..t.end], "go") { return false }
+    let before = t.start
+    while before > 0 && sql.byte(before - 1) != '\n' { before -= 1; if !is_space(sql.byte(before)) { return false } }
+    let after = t.end
+    while after < sql.len() && sql.byte(after) != '\n' && is_space(sql.byte(after)) { after += 1 }
+    after == sql.len() || sql.byte(after) == '\n' || sql[after..sql.len()].starts_with("--") || sql[after..sql.len()].starts_with("/*")
+}
+
+/// The words that are not quoted. Variables are left out.
+priv fn server_words(sql: str, all: [Token]) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let depth: u64 = 0
+    for t in all {
+        let text = sql[t.start..t.end]
+        if text == "(" { depth += 1 }
+        if text == ")" { depth = depth.saturating_sub(1) }
+        if (t.kind == .Keyword || t.kind == .Name) && is_name(text.byte(0)) { out.push(Word { text: std.text.lower(text), depth }) }
+    }
+    out
+}
+
+/// Variables, what `scope_identity` finds, and blocks end with the batch.
+priv fn belongs_together(words: [Word]) -> bool {
+    if defines_code(words) { return true }
+    for i in 0..words.len {
+        if one_of(words[i].text, ["declare", "scope_identity", "goto"]) || words[i].text == "begin" && !begins_transaction(words, i) { return true }
+    }
+    false
+}
+
+/// Whether the batch makes something with statements inside, which do not run yet.
+priv fn defines_code(words: [Word]) -> bool {
+    if words.is_empty() || !one_of(words[0].text, ["create", "alter"]) { return false }
+    let at: u64 = if words.len > 3 && words[1].text == "or" { 3 } else { 1 }
+    at < words.len && one_of(words[at].text, ["proc", "procedure", "function", "trigger"])
+}
+
+priv fn begins_transaction(words: [Word], at: u64) -> bool { words[at].text == "begin" && at + 1 < words.len && one_of(words[at + 1].text, ["tran", "transaction", "distributed"]) }
+
+priv fn one_of(word: str, words: [str]) -> bool { for w in words { if w == word { return true } }; false }
+
+/// The strongest effect of all statements in `sql`.
+priv fn server_effect(sql: str) -> Effect {
+    let words = server_words(sql, tokens(sql, .Mssql))
+    if words.is_empty() { return .Reads }
+    if defines_code(words) { return .Changes }
+    // Anything else in the first place can be a procedure, which needs no `exec` there.
+    let out = if one_of(words[0].text, ["select", "with", "declare", "if", "begin", "set", "use", "print", "while", "commit", "rollback", "save", "throw", "raiserror", "waitfor"]) { Effect.Reads } else { Effect.Changes }
+    for i in 0..words.len() {
+        let before = if i == 0 { "" } else { words[i - 1].text.clone() }
+        let after = if i + 1 == words.len() { "" } else { words[i + 1].text.clone() }
+        match words[i].text {
+            "drop" | "truncate" => return .Destroys
+            "alter" => { if after == "column" { return .Destroys }; out = .Changes }
+            "delete" | "update" => {
+                // As in `on delete cascade`, `for update` and `merge`.
+                let part = one_of(before, ["on", "for", "then"]) || after == "statistics"
+                if !part && !is_limited(words, i) { return .Destroys }
+                out = .Changes
+            }
+            "insert" | "merge" | "into" | "create" | "exec" | "execute" | "grant" | "revoke" | "deny" | "kill" | "backup" | "restore" | "dbcc" | "reconfigure" | "shutdown" => out = .Changes
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the statement at `at` has its own `where`.
+priv fn is_limited(words: [Word], at: u64) -> bool {
+    for i in at + 1..words.len {
+        if words[i].depth < words[at].depth { return false }
+        if words[i].depth > words[at].depth { continue }
+        if words[i].text == "where" { return true }
+        if one_of(words[i].text, ["select", "insert", "update", "delete", "merge", "exec", "execute", "declare", "while"]) { return false }
+    }
+    false
+}
+
+priv fn server_controls(sql: str) -> bool {
+    let words = server_words(sql, tokens(sql, .Mssql))
+    if defines_code(words) { return false }
+    for i in 0..words.len() { if one_of(words[i].text, ["commit", "rollback", "save", "implicit_transactions"]) || begins_transaction(words, i) { return true } }
+    false
+}
+
+/// Words that cannot be names there, besides those of `is_keyword` and `is_reserved`.
+priv fn is_server_word(word: str) -> bool {
+    match std.text.ascii_lower_str(word) {
+        "authorization" | "backup" | "break" | "browse" | "bulk" | "catch" | "checkpoint" | "close" | "clustered" | "coalesce" | "compute" | "contains" | "containstable"
+        | "dbcc" | "deallocate" | "declare" | "deny" | "disk" | "distributed" | "double" | "dump" | "errlvl" | "exec" | "execute" | "external" | "file" | "fillfactor"
+        | "freetext" | "freetexttable" | "go" | "goto" | "holdlock" | "identity" | "identity_insert" | "identitycol" | "kill" | "lineno" | "merge" | "national" | "nocheck"
+        | "nonclustered" | "nullif" | "off" | "offsets" | "open" | "opendatasource" | "openquery" | "openrowset" | "openxml" | "output" | "percent" | "pivot" | "plan"
+        | "print" | "proc" | "public" | "raiserror" | "readtext" | "reconfigure" | "replication" | "restore" | "return" | "revert" | "rowcount" | "rowguidcol" | "rule"
+        | "save" | "securityaudit" | "semantickeyphrasetable" | "semanticsimilaritydetailstable" | "semanticsimilaritytable" | "setuser" | "shutdown" | "statistics"
+        | "textsize" | "throw" | "top" | "tran" | "try" | "try_convert" | "tsequal" | "unpivot" | "updatetext" | "use" | "waitfor" | "while" | "within" | "writetext" => true
+        _ => false
+    }
+}

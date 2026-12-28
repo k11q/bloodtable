@@ -30,7 +30,7 @@ pub fn create(s: Structure, dialect: sqltext.Dialect) -> Vec<str> {
 pub fn changes(old: Structure, new: Structure, dialect: sqltext.Dialect) -> Vec<str> fails { Problem } {
     check(new, dialect)?
     if old.columns.is_empty() { return create(new, dialect) }
-    match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new), .Redis | .Clickhouse => [] }
+    match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new), .Mssql => server(old, new)?, .Redis | .Clickhouse => [] }
 }
 
 /// Whether `statements` put another table in the place of an old one.
@@ -91,7 +91,9 @@ priv fn check_sql(sql: str, dialect: sqltext.Dialect) fails { Problem } {
 priv fn body(s: Structure, dialect: sqltext.Dialect) -> str {
     let out = [column_sql(c, dialect) for c in s.columns if !c.gone]
     let key = key_of(s, dialect)
-    if key != "" { out.push("primary key (${key})") }
+    // Only one can be clustered, and the key would be.
+    let kind = if dialect == .Mssql && [i.kind == "clustered" && !i.gone for i in s.indexes].contains(true) { " nonclustered" } else { "" }
+    if key != "" { out.push("primary key${kind} (${key})") }
     for i in s.indexes { if !i.gone && (i.inline || dialect == .Mysql) { out.push(inline_index(i, dialect)) } }
     for c in s.checks { if !c.gone { out.push(check_part(c, dialect)) } }
     for l in s.links { if !l.gone { out.push(link_part(l, dialect)) } }
@@ -144,19 +146,21 @@ priv fn formula_end(more: str, dialect: sqltext.Dialect) -> u64 {
         let text = std.text.lower(more[t.start..t.end])
         if text == "(" { depth += 1 }
         if text == ")" { depth = depth.saturating_sub(1); if depth == 0 && end == 0 { end = t.end } }
-        else if end > 0 && t.kind != .Space { return if text == "stored" || text == "virtual" || text == "persistent" { t.end } else { end } }
+        else if end > 0 && t.kind != .Space { return if text == "stored" || text == "virtual" || text == "persistent" || text == "persisted" { t.end } else { end } }
     }
     if end == 0 { more.len() } else { end }
 }
 
 priv fn inline_index(i: Index, dialect: sqltext.Dialect) -> str {
-    if dialect != .Mysql { return "${named(i.name, dialect)}unique (${i.columns})${after(i.more)}" }
+    if dialect != .Mysql { return "${named(i.name, dialect)}unique${after(i.kind)} (${i.columns})${after(i.more)}" }
     let kind = if i.kind != "" { "${i.kind} " } else if i.unique { "unique " } else { "" }
     "${kind}key ${sqltext.name_as(i.name, dialect)} (${i.columns})${after(i.more)}"
 }
 
 priv fn index_sql(i: Index, table: str, dialect: sqltext.Dialect) -> str {
-    "create ${if i.unique { "unique " } else { "" }}index ${sqltext.name_as(i.name, dialect)} on ${table}${after(i.more)} (${i.columns})${if i.condition == "" { "" } else { " where ${i.condition}" }}"
+    let end = if i.condition == "" { "" } else { " where ${i.condition}" }
+    if dialect == .Mssql { return "create ${if i.unique { "unique " } else { "" }}${if i.kind == "" { "" } else { "${i.kind} " }}index ${sqltext.name_as(i.name, dialect)} on ${table} (${i.columns})${after(i.more)}${end}" }
+    "create ${if i.unique { "unique " } else { "" }}index ${sqltext.name_as(i.name, dialect)} on ${table}${after(i.more)} (${i.columns})${end}"
 }
 
 priv fn check_part(c: Check, dialect: sqltext.Dialect) -> str { "${named(c.name, dialect)}check (${c.sql})" }
@@ -271,6 +275,76 @@ priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
     for l in diff.links.1 { parts.push("add ${link_part(l, d)}") }
     let table = table_name(old, d)
     ["alter table ${table}\n  ${std.text.join(p, ",\n  ")}" for p in [first, parts] if !p.is_empty()]
+}
+
+priv fn server(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
+    let d = sqltext.Dialect.Mssql
+    let table = table_name(old, d)
+    let diff = difference(old, new)
+    let out: Vec<str> = []
+    for l in diff.links.0 { out.push("alter table ${table} drop constraint ${sqltext.name_as(l.name, d)}") }
+    for c in diff.checks.0 { out.push("alter table ${table} drop constraint ${sqltext.name_as(c.name, d)}") }
+    // An index holds on to its columns, so those of a changed column are made again.
+    let altered = [old.columns[c.was ?? 0].name.clone() for c in new.columns if c.was is .Some(i) && !c.gone && needs_alter(old.columns[i], c)]
+    let added = diff.indexes.1.clone()
+    for i in diff.indexes.0 {
+        // Only another name, which needs no new index.
+        let renamed = [a.name.clone() for a in added if a.name != i.name && Index { name: i.name.clone(), was: .None, ..a.clone() } == i]
+        if !renamed.is_empty() && !has_any(i, altered) {
+            out.push("exec sp_rename ${part_of(table, i.name)}, ${sqltext.literal(renamed[0], d)}, N'INDEX'")
+            added = [a.clone() for a in added if a.name != renamed[0]]
+        } else { out.push(drop_index(i, table)) }
+    }
+    let again = [i.clone() for i in old.indexes if !diff.indexes.0.contains(i) && has_any(i, altered)]
+    for i in again { out.push(drop_index(i, table)) }
+    let (new_key, key_again) = (has_new_key(old, new), [altered.contains(k) for k in old.key].contains(true))
+    if (new_key || key_again) && !old.key.is_empty() { out.push("alter table ${table} drop constraint ${sqltext.name_as(old.key_name, d)}") }
+    for c in new.columns {
+        let .Some(i) = c.was else { continue }
+        let o = old.columns[i]
+        let name = sqltext.name_as(o.name, d)
+        if !c.gone && c.more != o.more { fail problem("SQL Server cannot change this part of ${o.name}: ${if c.more == "" { o.more } else { c.more }}") }
+        // It holds on to its column.
+        if o.default != "" && (c.gone || c.default != o.default || c.kind != o.kind) { out.push(drop_default(table, o.name)) }
+        if c.gone { out.push("alter table ${table} drop column ${name}"); continue }
+        if needs_alter(o, c) { out.push("alter table ${table} alter column ${name} ${c.kind} ${if c.nullable && !c.key { "null" } else { "not null" }}") }
+        if c.default != "" && (c.default != o.default || c.kind != o.kind) { out.push("alter table ${table} add default ${c.default} for ${name}") }
+    }
+    for i in again { out.push(make_index(i, table)) }
+    // New names come after what is made again with the old ones.
+    for c in new.columns { if c.was is .Some(i) && !c.gone && c.name != old.columns[i].name { out.push("exec sp_rename ${part_of(table, old.columns[i].name)}, ${sqltext.literal(c.name, d)}, N'COLUMN'") } }
+    for c in new.columns { if !c.gone && c.was is .None { out.push("alter table ${table} add ${column_sql(c, d)}") } }
+    let key = key_of(new, d)
+    if key_again && !new_key { out.push("alter table ${table} add constraint ${sqltext.name_as(old.key_name, d)} primary key (${key})") }
+    if new_key && key != "" { out.push("alter table ${table} add primary key (${key})") }
+    for i in added { out.push(make_index(i, table)) }
+    for c in diff.checks.1 { out.push("alter table ${table} add ${check_part(c, d)}") }
+    for l in diff.links.1 { out.push("alter table ${table} add ${link_part(l, d)}") }
+    out
+}
+
+priv fn needs_alter(old: Column, new: Column) -> bool { new.kind != old.kind || (new.nullable && !new.key) != old.nullable }
+
+/// Whether an index of SQL Server has one of these columns.
+priv fn has_any(i: Index, names: [str]) -> bool {
+    let columns = ", ${i.columns.replace(" desc", "")}, ${i.more.replace("include (", "").replace(")", "")}, "
+    [columns.contains(", ${sqltext.name_as(n, .Mssql)}, ") for n in names].contains(true)
+}
+
+priv fn drop_index(i: Index, table: str) -> str {
+    let name = sqltext.name_as(i.name, .Mssql)
+    if i.inline { "alter table ${table} drop constraint ${name}" } else { "drop index ${name} on ${table}" }
+}
+
+priv fn make_index(i: Index, table: str) -> str { if i.inline { "alter table ${table} add ${inline_index(i, .Mssql)}" } else { index_sql(i, table, .Mssql) } }
+
+/// How procedures of SQL Server name a part of a table.
+priv fn part_of(table: str, name: str) -> str { sqltext.literal("${table}.${sqltext.quote(name, .Mssql)}", .Mssql) }
+
+/// Every default has a name there, which is made up if nobody gave it one.
+priv fn drop_default(table: str, column: str) -> str {
+    let place = "object_id(${sqltext.literal(table, .Mssql)})"
+    "declare @sql nvarchar(max) = (select ${sqltext.literal("alter table ${table} drop constraint ", .Mssql)} + quotename(name) from sys.default_constraints where parent_object_id = ${place} and parent_column_id = columnproperty(${place}, ${sqltext.literal(column, .Mssql)}, 'ColumnId')); exec(@sql)"
 }
 
 priv fn sqlite(old: Structure, new: Structure) -> Vec<str> fails { Problem } {

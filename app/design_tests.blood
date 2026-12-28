@@ -9,7 +9,7 @@ test "a table is read, changed and read again on every database" {
         defer dir.close_quiet()
         for p in bloodtable.files_tests.places(dir.join("a.db")?, "designed")? {
             let (t, other) = (p.copy.clone(), "${p.copy}_other")
-            let table = bloodtable.session.Table { schema: if p.dialect == .Postgres { "public" } else { "" }, name: t.clone(), key: ["id"] }
+            let table = bloodtable.session.Table { schema: match p.dialect { .Postgres => "public", .Mssql => "dbo", _ => "" }, name: t.clone(), key: ["id"] }
             let d = p.dialect
             let start: Vec<str> = [
                 "drop table if exists ${t}", "drop table if exists ${other}", "create table ${other}(id int primary key)", "insert into ${other} values (1)"
@@ -18,9 +18,9 @@ test "a table is read, changed and read again on every database" {
             ]
             let old = found(bloodtable.files_tests.ask(p, [.Run(start), .Structure(table.clone())])?[1])
             assert [c.name.clone() for c in old.columns] == ["id", "a", "b", "c"] && [c.nullable for c in old.columns] == [false, true, false, true] && [c.key for c in old.columns] == [true, false, false, false]
-            assert old.columns[1].default.starts_with("'it''s'") && old.indexes.len() >= 1 && old.checks.len() == 1
+            assert old.columns[1].default.contains("'it''s'") && old.indexes.len() >= 1 && old.checks.len() == 1
             assert [i.columns.clone() for i in old.indexes if i.unique].len() == 1 && std.text.lower([i.columns.clone() for i in old.indexes if i.unique][0]) == "a, b desc"
-            assert old.links == [structure.Link { name: "${t}_f", columns: "c", table: other.clone(), to: "id", on_delete: old.links[0].on_delete.clone() }] && std.text.lower(old.links[0].on_delete) == "cascade"
+            assert old.links == [structure.Link { name: "${t}_f", columns: "c", table: if d == .Mssql { "dbo.${other}" } else { other.clone() }, to: "id", on_delete: old.links[0].on_delete.clone() }] && std.text.lower(old.links[0].on_delete) == "cascade"
             // A read table is no change.
             assert (structure.changes(old, old.draft(), d) ?? ["failed"]).is_empty()
 
@@ -35,7 +35,7 @@ test "a table is read, changed and read again on every database" {
             let replies = bloodtable.files_tests.ask(p, [.Alter { statements: structure.changes(old, new, d) ?? [] }, .Structure(table.clone()), .Run(["select a, b, c, ${sqltext.quote("sel ect", d)} from ${t} order by id"])])?
             assert replies[0] == .Altered
             let now = found(replies[1])
-            assert [c.name.clone() for c in now.columns] == ["id", "a", "b", "c", "sel ect"] && !now.columns[1].nullable && now.columns[1].default.starts_with("'z'") && now.columns[2].kind.starts_with("bigint") && now.columns[4].default.contains("7")
+            assert [c.name.clone() for c in now.columns] == ["id", "a", "b", "c", "sel ect"] && !now.columns[1].nullable && now.columns[1].default.contains("'z'") && now.columns[2].kind.starts_with("bigint") && now.columns[4].default.contains("7")
             assert now.checks.is_empty() && std.text.lower(now.links[0].on_delete) == "set null" && [i.name.clone() for i in now.indexes].contains("${t}_j") && [c.key for c in now.columns][0]
             assert replies[2] is .Rows(rows) && rows.rows == [[.Text("x"), .Text("5"), .Text("1"), .Text("7")], [.Text("y"), .Text("6"), .Null, .Text("7")]]
 
@@ -243,4 +243,55 @@ test "a query or another table takes the place of the structure" {
     let w = opened()
     w.on(.PickTable(0))
     assert w.tab.design is .None && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. }
+}
+
+test "everything about a SQL Server table is read, and changed without losing what depends on it" {
+    provide { bloodtable.session.Machine } {
+        let url = std.sys.Env.var("BLOODTABLE_TEST_MSSQL")
+        if url is .None { std.r#test.skip("no test server") }
+        let job = bloodtable.session.Job.Open { target: .Mssql(bloodtable.session.Address { url: url ?? "" }), writable: true }
+        let table = bloodtable.session.Table { schema: "de]sign", name: "t" }
+        let rel = bloodtable.look.table_name(table, .Mssql)
+        let replies = bloodtable.session_tests.ask(job, [
+            .Run(["drop view if exists [de]]sign].v; drop table if exists ${rel}; drop schema if exists [de]]sign]; drop type if exists dbo.phone", "create schema [de]]sign]", "create type dbo.phone from varchar(20)"
+                "create table ${rel}(id int identity(5,2), [X y] nvarchar(9) collate Latin1_General_BIN not null, twice as (id * 2) persisted, p dbo.phone, s datetime2(3) default sysdatetime(), n decimal(9,2), constraint t_key primary key nonclustered (id, [X y]), constraint t_one unique (n))"
+                "create clustered index part on ${rel}([X y] desc)", "create index more on ${rel}(n) include (s, p) where n > 1", "create trigger [de]]sign].tr on ${rel} after insert as select 1", "create view [de]]sign].v as select id from ${rel}"
+                "insert ${rel}([X y], n) values (N'a', 1.5)"])
+            .Structure(table.clone()), .Structure(bloodtable.session.Table { schema: "de]sign", name: "v", is_view: true }), .Structure(bloodtable.session.Table { schema: "dbo", name: "no such" })
+        ])?
+        let t = found(replies[2])
+        assert [c.more.clone() for c in t.columns] == ["identity(5,2)", "", "as ([id]*(2)) persisted", "", "", ""] && t.key == ["id", "X y"] && t.key_name == "t_key"
+        assert [c.kind.clone() for c in t.columns] == ["int", "nvarchar(9) collate Latin1_General_BIN", "", "[dbo].[phone]", "datetime2(3)", "decimal(9,2)"]
+        assert [i.name.clone() for i in t.indexes] == ["more", "part", "t_one"] && t.indexes[0].more == "include (s, p)" && t.indexes[0].condition == "([n]>(1))" && t.indexes[1].kind == "clustered" && t.indexes[1].columns == "[X y] desc" && t.indexes[2].inline
+        assert t.triggers.len() == 1 && replies[2] is .Structure { sql, .. } && sql.contains("\nGO\ncreate trigger")
+        assert replies[3] is .Structure { sql: view, .. } && view.starts_with("create view") && replies[4] is .Failed(_)
+        assert (structure.changes(t, t.draft(), .Mssql) ?? ["failed"]).is_empty()
+
+        let new = t.draft()
+        new.columns[1].name = "it's"
+        new.columns[1].kind = "nvarchar(30)"
+        new.columns[5].kind = "decimal(12,3)"
+        new.columns[4].default = ""
+        new.indexes[0].name = "mo]re"
+        // What it was made from can make it again under another name.
+        let copy = structure.Structure { name: "t2", key_name: "", ..t.clone() }
+        copy.indexes = [structure.Index { name: "${i.name}2", ..i.clone() } for i in t.indexes]
+        copy.triggers = []
+        let more = bloodtable.session_tests.ask(job, [
+            .Alter { statements: structure.changes(t, new, .Mssql) ?? [] }, .Structure(table.clone()), .Run(["select [it's], n from ${rel}"])
+            .Alter { statements: structure.create(copy, .Mssql) }, .Structure(bloodtable.session.Table { schema: "de]sign", name: "t2" })
+            .Run(["drop view [de]]sign].v", "drop table ${rel}, [de]]sign].t2", "drop schema [de]]sign]", "drop type dbo.phone"])
+        ])?
+        if more[1] != .Altered || more[4] != .Altered || more[6] != .Done(0) { std.r#test.fail_msg("${more[1]} ${more[4]} ${more[6]}") }
+        let now = found(more[2])
+        assert now.columns[1].name == "it's" && now.columns[1].kind == "nvarchar(30)" && now.columns[4].default == "" && now.columns[5].kind == "decimal(12,3)" && now.key == ["id", "it's"] && now.key_name == "t_key"
+        assert [i.name.clone() for i in now.indexes] == ["mo]re", "part", "t_one"] && now.indexes[0].more == "include (s, p)" && now.indexes[1].columns == "[it's] desc" && now.indexes[1].kind == "clustered"
+        assert more[3] is .Rows(rows) && rows.rows == [[.Text("a"), .Text("1.500")]]
+        let again = found(more[5])
+        assert again.columns == t.columns && [i.columns.clone() for i in again.indexes] == [i.columns.clone() for i in t.indexes]
+
+        let wrong = t.draft()
+        wrong.columns[0].more = ""
+        assert (try structure.changes(t, wrong, .Mssql)) is .Err(_)
+    }
 }

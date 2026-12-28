@@ -74,6 +74,7 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
         }
         add_key(mut c, table, rows, row, dialect)
         for edit in edits { add_unchanged(mut c, rows, edit, dialect) }
+        if dialect == .Mssql { c.row = .Some(bloodtable.session.RowCheck { table: table.clone(), sets: sets_of(rows, edits) }) }
         out.push(c)
     }
     for row in loaded..loaded + e.added {
@@ -89,6 +90,7 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
             }
             c.sql.push(" (${names}) values (${values})")
         }
+        if dialect == .Mssql { c.row = .Some(bloodtable.session.RowCheck { table: table.clone(), sets: sets_of(rows, edits) }) }
         out.push(c)
     }
     out
@@ -107,7 +109,7 @@ priv fn Edits.house_changes(e: Edits, table: bloodtable.session.Table, rows: blo
     for row in 0..loaded + e.added {
         let edits = e.of_row(row)
         if e.is_deleted(row) || (row < loaded && edits.is_empty()) { continue }
-        let sets = [(rows.columns[edit.col].clone(), edit.value.clone()) for edit in edits]
+        let sets = sets_of(rows, edits)
         let names = [sqltext.quote(column, .Clickhouse) for (column, _) in sets]
         let values = [if value is .Some(text) { sqltext.literal(text, .Clickhouse) } else { "null" } for (_, value) in sets]
         if row < loaded {
@@ -147,9 +149,12 @@ pub fn whole_row(rows: bloodtable.session.Rows, row: u64) -> str {
 
 priv fn Edits.of_row(e: Edits, row: u64) -> Vec<Edit> { [edit.clone() for edit in e.cells if edit.row == row] }
 
+priv fn sets_of(rows: bloodtable.session.Rows, edits: [Edit]) -> Vec<(str, Option<str>)> { [(rows.columns[edit.col].clone(), edit.value.clone()) for edit in edits] }
+
 /// Adds a parameter and returns its place in the SQL.
 priv fn bind(mut values: Vec<Option<str>>, value: Option<str>, dialect: sqltext.Dialect) -> str {
     values.push(value.clone())
+    if dialect == .Mssql { return "@p${values.len()}" }
     // Two dollar signs write one.
     if dialect == .Mysql { "?" } else { "$$${values.len()}" }
 }
@@ -164,6 +169,8 @@ priv fn add_key(mut c: bloodtable.session.Change, table: bloodtable.session.Tabl
         c.sql.push("${name} = ${bind(mut c.values, .Some(text.clone()), dialect)}")
         // MySQL compares a large number with text only roughly. The first check still finds the row fast.
         if dialect == .Mysql { add_same_text(mut c, name, text, dialect) }
+        // SQL Server ignores spaces at the end, and often upper and lower case.
+        if dialect == .Mssql && !is_exact(rows, table.key[i]) { add_same_text(mut c, name, text, dialect) }
     }
 }
 
@@ -171,11 +178,16 @@ priv fn add_key(mut c: bloodtable.session.Change, table: bloodtable.session.Tabl
 priv fn add_unchanged(mut c: bloodtable.session.Change, rows: bloodtable.session.Rows, edit: Edit, dialect: sqltext.Dialect) {
     let name = sqltext.quote(rows.columns[edit.col], dialect)
     match rows.rows[edit.row][edit.col] {
+        // What such a value means tells more than how it is written.
+        .Text(old) if dialect == .Mssql && is_exact(rows, rows.columns[edit.col]) => c.sql.push(" and ${name} = ${bind(mut c.values, .Some(old.clone()), dialect)}")
         .Null => c.sql.push(" and ${name} is null")
         .Text(old) => add_same_text(mut c, name, old, dialect)
         .Partial(_) => {}
     }
 }
+
+/// Whether the values of a column are only written as text, such as numbers and dates.
+priv fn is_exact(rows: bloodtable.session.Rows, name: str) -> bool { column(rows, name) is .Some(col) && col < rows.kinds.len() && rows.kinds[col] != .Text }
 
 /// Compares text, because that is what the user saw, and types such as `json` cannot be compared.
 priv fn add_same_text(mut c: bloodtable.session.Change, name: str, text: str, dialect: sqltext.Dialect) {
@@ -183,6 +195,8 @@ priv fn add_same_text(mut c: bloodtable.session.Change, name: str, text: str, di
     c.sql.push(match dialect {
         // Never here: `keys.changes` writes those of Redis, and `house_changes` those of ClickHouse.
         .Redis | .Clickhouse => ""
+        // The dot keeps spaces at the end.
+        .Mssql => " and cast(${name} as nvarchar(max)) collate Latin1_General_100_BIN2 + N'.' = ${value} + N'.'"
         .Sqlite => " and cast(${name} as text) = ${value}"
         .Postgres => " and format('%s', ${name}) = ${value}"
         // As bytes, because in MySQL `a` equals `A`.

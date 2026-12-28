@@ -11,6 +11,7 @@ fn places(file: str, copy: str) -> Vec<Place> needs { std.sys.Env, sqlite.Sys } 
     for name in ["BLOODTABLE_TEST_MYSQL", "BLOODTABLE_TEST_MARIADB"] {
         if std.sys.Env.var(name) is .Some(url) { out.push(Place { copy: copy.clone(), target: .Mysql(bloodtable.session.Address { url }), dialect: .Mysql, bytes: "blob", quoted: "`copy me`" }) }
     }
+    if std.sys.Env.var("BLOODTABLE_TEST_MSSQL") is .Some(url) { out.push(Place { copy: copy.clone(), target: .Mssql(bloodtable.session.Address { url }), dialect: .Mssql, bytes: "varbinary(max)", quoted: "[copy me]" }) }
     out
 }
 
@@ -22,17 +23,20 @@ fn ask(p: Place, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtab
     [replies[i].clone() for i in 1..replies.len()]
 }
 
+/// What begins a transaction.
+fn Place.begin(p: Place) -> str { if p.dialect == .Mssql { "begin transaction" } else { "begin" } }
+
 /// Creates a table for `ROWS`, after removing an old one.
 priv fn create(p: Place, name: str) -> bloodtable.session.Request {
-    .Run(["drop table if exists ${name}", "create table ${name}(id bigint primary key, note text, price decimal(30, 2), raw ${p.bytes})"])
+    .Run(["drop table if exists ${name}", "create table ${name}(id bigint primary key, note ${if p.dialect == .Mssql { "nvarchar(max)" } else { "text" }}, price decimal(30, 2), raw ${p.bytes})"])
 }
 
 /// More rows than are fetched at once, and some with values that are easy to get wrong.
 priv fn fill(p: Place) -> bloodtable.session.Request {
     let note = sqltext.literal("it's \"a\", b\n\\c;\té", p.dialect)
     let rows: Vec<str> = ["(${i}, 'n${i}', ${i}.50, null)" for i in 5..2505]
-    let bytes = if p.dialect == .Postgres { "decode('00ff', 'hex')" } else { "x'00ff'" }
-    .Run(["insert into ${p.quoted} values (1, ${note}, 12345678901234567.25, ${bytes}), (2, '', -1, null), (3, null, null, null), (4, 'NULL', 0, null)", "insert into ${p.quoted} values ${std.text.join(rows, ", ")}"])
+    let bytes = rowtext.value_sql(.Bytes([0, 255]), p.dialect)
+    .Run(["insert into ${p.quoted} values (1, ${note}, 12345678901234567.25, ${bytes}), (2, '', -1, null), (3, null, null, null), (4, 'NULL', 0, null)", "insert into ${p.quoted} ${if p.dialect == .Mssql { "select * from (values ${std.text.join(rows, ", ")}) x(a, b, c, d)" } else { "values ${std.text.join(rows, ", ")}" }}"])
 }
 
 /// How many rows differ between the two tables.
@@ -165,7 +169,7 @@ test "a failed import leaves the user's own transaction alone" {
         for p in places(dir.join("a.db")?, "own_work")? {
             let replies = ask(p, [
                 create(p, p.copy)
-                .Run(["begin", "insert into ${p.copy}(id) values (1)"])
+                .Run([p.begin(), "insert into ${p.copy}(id) values (1)"])
                 import(path, into(p, .Csv))
                 import(good, into(p, .Csv))
                 .Run(["select count(*) from ${p.copy}"])
@@ -184,10 +188,10 @@ test "a file with its own transaction is run as it is" {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let (good, bad) = (dir.join("good.sql")?, dir.join("bad.sql")?)
-        std.sys.Fs.write_atomic(good, "-- a dump\nbegin;\ninsert into own_begin(id) values (1);\ncommit;\n")?
-        std.sys.Fs.write_atomic(bad, "begin;\ninsert into own_begin(id) values (2);\ninsert into missing_table values (1);\ncommit;\n")?
         for p in places(dir.join("a.db")?, "own_begin")? {
-            let replies = ask(p, [create(p, p.copy), import(good, .None), import(bad, .None), .Run(["begin", "rollback"]), .Run(["select id from ${p.copy}"]), .Run(["drop table ${p.copy}"])])?
+            std.sys.Fs.write_atomic(good, "-- a dump\n${p.begin()};\ninsert into own_begin(id) values (1);\ncommit;\n")?
+            std.sys.Fs.write_atomic(bad, "${p.begin()};\ninsert into own_begin(id) values (2);\ninsert into missing_table values (1);\ncommit;\n")?
+            let replies = ask(p, [create(p, p.copy), import(good, .None), import(bad, .None), .Run([p.begin(), "rollback"]), .Run(["select id from ${p.copy}"]), .Run(["drop table ${p.copy}"])])?
             assert replies[1] == .RanFile(3) && replies[2] is .Failed(message) && message.starts_with("Statement 3: ")
             assert replies[3] is .Done(_) && bloodtable.session_tests.cells(replies[4]) == [.Text("1")]
         }
