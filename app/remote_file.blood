@@ -1,0 +1,259 @@
+/// A SQLite file on a server. Either a program there runs the SQL, or a copy of the file is made here.
+namespace bloodtable.session
+
+/// Reads one JSON object for each statement, and answers with its columns, its rows, and how it went. It works with
+/// Python 3.6. While a statement runs, `stop` ends it.
+priv fn helper() -> str {
+    std.text.join([
+        "import sys, json, sqlite3, threading, queue"
+        "from urllib.parse import quote"
+        "path, mode, token = sys.argv[1:]"
+        "source, out = sys.stdin.buffer, sys.stdout.buffer"
+        "if source.readline().decode().strip() != token: sys.exit(1)"
+        "def say(x): out.write(json.dumps(x, ensure_ascii=False).encode('utf-8', 'replace') + b'\\n')"
+        "try:"
+        // SQLite can remove the log of a file that it cannot read, such as an encrypted one.
+        "  with open(path, 'rb') as file: head = file.read(15)"
+        "  if head and head != b'SQLite format 3': raise Exception('file is not a database')"
+        "  db = sqlite3.connect('file:' + quote(path) + '?mode=' + mode, uri=True, isolation_level=None, check_same_thread=False)"
+        // Blobs stay `bytes`.
+        "  db.text_factory = bytearray"
+        "  db.execute('pragma schema_version').fetchall()"
+        "except Exception as e:"
+        "  say({'error': str(e)}); out.flush(); sys.exit(0)"
+        "say({'error': ''}); out.flush()"
+        "todo = queue.Queue()"
+        "def listen():"
+        "  for line in source:"
+        "    if line == b'stop\\n': db.interrupt()"
+        "    else: todo.put(json.loads(line.decode()))"
+        "  todo.put(None); db.interrupt()"
+        "threading.Thread(target=listen, daemon=True).start()"
+        "def field(v, cut):"
+        "  if v is None: return None"
+        "  if isinstance(v, int): return ['int', str(v), 0]"
+        "  if isinstance(v, float): return ['real', repr(v), 0]"
+        "  if isinstance(v, bytes): return ['blob', v.hex() if cut < 0 else '', len(v)]"
+        "  if 0 <= cut < len(v): return ['text', bytes(v[:cut]).decode('utf-8', 'ignore'), len(v)]"
+        "  return ['text', bytes(v).decode('utf-8', 'replace'), len(v)]"
+        "while True:"
+        "  ask = todo.get()"
+        "  if ask is None: break"
+        "  end = {'error': '', 'more': False}"
+        "  try:"
+        "    rows = db.execute(ask['sql'], {str(i + 1): v for i, v in enumerate(ask['values'])})"
+        "    say([c[0] for c in rows.description or []])"
+        "    n = 0"
+        "    for row in rows:"
+        "      if n == ask['most']: end['more'] = True; break"
+        "      n += 1"
+        "      say([field(v, ask['cut']) for v in row])"
+        "    rows.close()"
+        "  except Exception as e: end['error'] = str(e) or 'The statement failed.'"
+        "  end['changes'] = db.execute('select changes()').fetchone()[0]"
+        "  end['total'] = db.total_changes"
+        "  end['open'] = db.in_transaction"
+        "  say(end); out.flush()"
+        "db.close()"
+    ], "\n")
+}
+
+/// Prints the size of a file and then the file, or a snapshot of it if the server can make one.
+priv fn copier() -> str {
+    std.text.join([
+        "read -r said; [ \"$$said\" = \"$$2\" ] || exit 1"
+        "[ -f \"$$1\" ] && [ -r \"$$1\" ] || { echo \"$$1 is not there, or cannot be read.\" >&2; exit 1; }"
+        "copy=; trap 'rm -f \"$$copy\"' EXIT"
+        // See `helper` for the first test.
+        "if [ \"$$(head -c 15 \"$$1\")\" = 'SQLite format 3' ] && command -v sqlite3 >/dev/null 2>&1 && copy=$$(mktemp) && sqlite3 \"$$1\" \".backup '$$copy'\" >/dev/null 2>&1; then from=$$copy"
+        "elif [ -s \"$$1-wal\" ] || [ -s \"$$1-journal\" ]; then echo 'Another program is using this file, and sqlite3 on the server could not copy it safely.' >&2; exit 1"
+        "else from=$$1; fi"
+        "wc -c < \"$$from\" && cat \"$$from\""
+    ], "\n")
+}
+
+/// `text` as one word for the shell of a server.
+fn shell_word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The same for a path, which can start in the home folder.
+fn shell_path(path: str) -> str { if path.starts_with("~/") { "\"$$HOME\"/${shell_word(path[2..path.len()])}" } else { shell_word(path) } }
+
+/// What the server must run for `file`. It does nothing until it reads the token, because other programs on this Mac can
+/// use the way to it too.
+pub fn RemoteFile.command(file: RemoteFile, writable: bool) -> str {
+    if file.copied { "sh -c ${shell_word(copier())} sh ${shell_path(file.path)} ${file.token}" }
+    else { "python3 -c ${shell_word(helper())} ${shell_path(file.path)} ${if writable { "rw" } else { "ro" }} ${file.token}" }
+}
+
+/// Does `errand` for a file that `port` leads to.
+fn remote_errand(file: RemoteFile, port: u16, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let remote = Remote.open(port, file.token, errand)?
+        if !file.copied {
+            try { if remote.line()?.error() is .Some(message) { fail sqlite.Error { code: 0, message } } } catch { e => { remote.close(); fail e } }
+            return sqlite_serve(.Remote(move remote), errand)
+        }
+        let dir = "${std.sys.temp_dir()}/bloodtable-${file.token}"
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)) is .Ok(_) }
+        let path = "${dir}/copy.db"
+        let copied = try remote.download(dir, path)
+        remote.close()
+        if copied is .Err(e) { fail e }
+        // In the other mode, SQLite wants to write even to read.
+        let own = sqlite.Db.open(path, .ReadWrite)?
+        let plain = try own.run("pragma journal_mode = delete")
+        own.close()
+        if plain is .Err(e) { fail e }
+        sqlite_errand(path, match errand { .Serve { talk, manual, .. } => .Serve { talk, writable: false, manual }, other => other })
+    } catch { e => .Some(sqlite_failure(e)) }
+}
+
+/// The code of an error that means that the server is gone.
+const GONE: i32 = -1
+
+fn sqlite_failure(e: sqlite.Error) -> Reply { if e.code == GONE { .Lost(e.message.clone()) } else if e.stopped() { .Failed(STOPPED) } else { .Failed(e.message.clone()) } }
+
+priv fn gone() -> sqlite.Error { sqlite.Error { code: GONE, message: "The SSH server ended the connection." } }
+
+/// The program on the server.
+linear struct Remote {
+    fd: std.os.Fd
+    poll: std.sys.Poller
+    /// What arrived and was not read yet.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far `input` has no end of a line.
+    seen: u64 = 0
+    stop: Option<sqlite.Stopper>
+    /// What it said last.
+    changes: i64 = 0
+    total: i64 = 0
+    is_open: bool = false
+}
+
+fn Remote.open(port: u16, token: str, errand: Errand) -> Remote needs { std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str("${token}\n"))?
+        let poll = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        Remote { fd, poll, stop: match errand { .Serve { talk, .. } => .Some(talk.stop.sqlite), .Version | .Halt(_) => .None } }
+    } catch { std.sys.IoError { .. } => fail gone() }
+}
+
+fn Remote.close(move r: Remote) needs { std.sys.Net, std.sys.Poll } {
+    let Remote { fd, poll, .. } = move r
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Remote.send(r: Remote, text: str) needs { std.sys.Net } fails { sqlite.Error } {
+    try { std.sys.Net.send(r.fd, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail gone() }
+}
+
+/// Waits for more, and passes on that the user wants to stop.
+priv fn Remote.fill(mut r: Remote) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let ready = try { std.sys.Poll.wait(mut r.poll, mut events, .Some(100_000_000))? } catch { e => if e.is_interrupted() { 0 } else { fail gone() } }
+        if ready > 0 { break }
+        if r.stop is .Some(stop) && stop.is_stopped() { r.send("stop\n")? }
+    }
+    let got = try { std.sys.Net.recv_upto(r.fd, mut r.input, 262144)? } catch { std.sys.IoError { .. } => fail gone() }
+    if got == 0 { fail gone() }
+}
+
+/// The next line, which is JSON.
+priv fn Remote.line(mut r: Remote) -> Line needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    let text = r.text()?
+    try { Line { json: std.json.Value.parse(text)? } } catch { _ => fail sqlite.Error { code: GONE, message: "The server sent something that is not an answer." } }
+}
+
+priv fn Remote.text(mut r: Remote) -> str needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    loop {
+        while r.seen < r.input.len() && r.input.byte(r.seen) != '\n' { r.seen += 1 }
+        if r.seen < r.input.len() { break }
+        r.fill()?
+    }
+    let text = std.text.from_utf8_lossy(r.input.view_range(0, r.seen))
+    r.input.consume(r.seen + 1)
+    r.seen = 0
+    text
+}
+
+/// Writes the file that the server sends to `path`, in a new folder that only this person can read.
+priv fn Remote.download(mut r: Remote, dir: str, path: str) needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    let left = std.num.parse_u64(std.text.trim(r.text()?)) ?? fail gone()
+    let failed = sqlite.Error { code: 0, message: "The copy could not be written. Is there enough room?" }
+    try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? } catch { std.sys.IoError { .. } => fail failed.clone() }
+    let file = try { std.sys.AtomicFile.create(path, 0o600u32)? } catch { std.sys.IoError { .. } => fail failed.clone() }
+    try {
+        while left > 0 {
+            if r.input.is_empty() { r.fill()? }
+            let part = std.num.min(left, r.input.len())
+            try { file.write_all(r.input.view_range(0, part))? } catch { std.sys.IoError { .. } => fail failed.clone() }
+            r.input.consume(part)
+            left -= part
+        }
+    } catch { e => { (move file).abort(); fail e } }
+    try { (move file).commit()? } catch { std.sys.IoError { .. } => fail failed }
+}
+
+/// Something that the program on the server said.
+priv struct Line { json: std.json.Value }
+
+priv fn Line.error(l: Line) -> Option<str> { if l.json.get_view("error") is .Some(v) && v.as_str() is .Some(text) && text != "" { .Some(text) } else { .None } }
+
+priv fn Line.number(l: Line, name: str) -> i64 { if l.json.get_view(name) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+priv fn Line.is_true(l: Line, name: str) -> bool { l.json.get_view(name) is .Some(v) && v.as_bool() == .Some(true) }
+
+/// Asks for something, without waiting for the answer.
+fn Remote.ask(r: Remote, q: Query) needs { std.sys.Net } fails { sqlite.Error } {
+    let values = [if v is .Some(text) { std.json.Value.Str { value: text.clone() }.encode() } else { "null" } for v in q.values]
+    let most = if q.most is .Some(n) { "${n}" } else { "-1" }
+    let cut = if q.cut is .Some(n) { "${n}" } else { "-1" }
+    r.send("{\"sql\":${std.json.Value.Str { value: q.sql.clone() }.encode()},\"values\":[${std.text.join(values, ",")}],\"most\":${most},\"cut\":${cut}}\n")?
+}
+
+/// Reads the answer to one `ask`. `on` can say that it needs no more rows. Returns whether there were more.
+fn Remote.answer(mut r: Remote, on: |[str], move Option<Vec<Field>>| -> bool) -> bool needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    let columns: Option<Vec<str>> = .None
+    let wanted = true
+    loop {
+        let line = r.line()?
+        if line.json is .List { items } {
+            if columns is .Some(names) {
+                if wanted && !on(names, .Some([field_of(items[i]) for i in 0..items.len()])) { wanted = false; r.send("stop\n")? }
+            } else {
+                let names = [items[i].as_str() ?? "" for i in 0..items.len()]
+                wanted = on(names, .None)
+                columns = .Some(names)
+            }
+            continue
+        }
+        r.changes = line.number("changes")
+        r.total = line.number("total")
+        r.is_open = line.is_true("open")
+        if wanted && line.error() is .Some(message) { fail sqlite.Error { code: if message == "interrupted" { INTERRUPTED } else { 0 }, message } }
+        return line.is_true("more")
+    }
+}
+
+/// What SQLite calls a statement that was stopped.
+const INTERRUPTED: i32 = 9
+
+priv fn field_of(v: std.json.Value) -> Field {
+    let .List { items } = v else { return Field { kind: .Null } }
+    if items.len() != 3 { return Field { kind: .Null } }
+    let text = items[1].as_str() ?? ""
+    let size = items[2].as_u64() ?? 0
+    match items[0].as_str() ?? "" {
+        "int" => Field { kind: .Int, text }
+        "real" => Field { kind: .Real, text }
+        "blob" => Field { kind: .Blob, bytes: std.enc.hex_decode_vec(text) ?? [], size }
+        _ => Field { kind: .Text, text, size }
+    }
+}

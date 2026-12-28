@@ -238,6 +238,19 @@ change that, and so can these options at the end of an address, after a `?` and 
 SSH, sockets and commands do not use TLS to the database unless **Encryption** is **Always**. So the way from the SSH server to
 the database is only encrypted if you choose that.
 
+## SQLite files on a server
+
+Choose **SQLite**, and under **Route** choose **On a server, with SSH**. Then type where the file is, such as
+`~/app/data.db`, because the app cannot list the files there.
+
+- **Work on the server** runs your statements there, on the real file. The server needs Python 3.6 or later, and its
+  own SQLite runs them, which can be older than the one of your Mac. Nothing is installed or left there.
+- **Read a copy** copies the file to this Mac each time you connect, and removes the copy when you leave. It cannot
+  be changed. If the server has `sqlite3`, the copy is a proper snapshot. Without it, a file that another program is
+  using is refused if SQLite keeps a log beside it. Otherwise do not copy while something writes to the file.
+
+Encrypted files are not supported yet.
+
 ## Code
 
 | Path | Contents |

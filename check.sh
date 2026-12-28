@@ -49,10 +49,11 @@ if docker info >/dev/null 2>&1; then
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
-        apk add -q openssh-server openssh-server-pam google-authenticator dante-server
+        apk add -q openssh-server openssh-server-pam google-authenticator dante-server python3 sqlite
         adduser -D me && echo me:secret | chpasswd 2>/dev/null
         mkdir -p ~me/.ssh && cp /testdata/ssh_key.pub ~me/.ssh/authorized_keys
         ssh-keygen -q -t ed25519 -N "" -f /host_key
+        sh /testdata/files.sh
         # At this port, it also wants a code. Emergency codes do not change with the time.
         { printf "JBSWY3DPEHPK3PXP\n\" TOTP_AUTH\n"; yes 12345678 | head -n 200; } > ~me/.google_authenticator
         chown me ~me/.google_authenticator && chmod 600 ~me/.google_authenticator

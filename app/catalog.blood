@@ -4,40 +4,45 @@ namespace bloodtable.session
 /// The most columns or foreign keys that are read.
 const CATALOG_ROWS: u64 = 200000
 
-fn sqlite_catalog(db: sqlite.Db) -> sqltext.Catalog needs { sqlite.Sys } {
-    let out = sqltext.Catalog {}
-    for table in sqlite_tables(db) ?? [] {
-        // This fails for a view of a missing table.
-        if (try sqlite_shape(db, table.name)) is .Ok(found) { out.tables.push(found.clone()) }
+fn sqlite_catalog(mut db: Lite) -> sqltext.Catalog needs { sqlite.Sys, std.sys.Net, std.sys.Poll } {
+    let names = [table.name.clone() for table in sqlite_tables(mut db) ?? []]
+    let shapes = sqlite_shapes(mut db, names) ?? []
+    sqltext.Catalog { tables: [shape.clone() for shape in shapes if !shape.columns.is_empty()] }
+}
+
+/// The columns and foreign keys of each table. There are no columns if it is a view of a missing table.
+priv fn sqlite_shapes(mut db: Lite, tables: [str]) -> Vec<sqltext.Shape> needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    let asks: Vec<Query> = []
+    for table in tables {
+        asks.push(Query { sql: "select name, type from pragma_table_xinfo($$1) where hidden <> 1", values: [.Some(table.clone())] })
+        asks.push(Query { sql: "select id, \"table\", \"from\", \"to\" from pragma_foreign_key_list($$1) order by id, seq", values: [.Some(table.clone())] })
     }
+    let found = db.read_all(asks)?
+    let out: Vec<sqltext.Shape> = []
+    for i in 0..tables.len() {
+        let shape = sqltext.Shape { name: tables[i].clone() }
+        if found[i * 2] is .Some(columns) { shape.columns = [sqltext.Column { name: row[0].text.clone(), kind: row[1].text.clone() } for row in columns.rows] }
+        let id = ""
+        for row in if found[i * 2 + 1] is .Some(links) { links.rows.clone() } else { [] } {
+            if shape.links.is_empty() || row[0].text != id { shape.links.push(sqltext.Link { columns: [], table: row[1].text.clone(), to: [] }) }
+            id = row[0].text.clone()
+            let last = shape.links.len() - 1
+            shape.links[last].columns.push(row[2].text.clone())
+            if row[3].text != "" { shape.links[last].to.push(row[3].text.clone()) }
+        }
+        out.push(shape)
+    }
+    // Without a name, a foreign key leads to the primary key.
+    let wanted: Vec<str> = []
+    for shape in out { for link in shape.links { if link.to.is_empty() && !wanted.contains(link.table) { wanted.push(link.table.clone()) } } }
+    let keys = sqlite_keys(mut db, wanted)?
+    for i in 0..out.len() { for j in 0..out[i].links.len() { for k in 0..wanted.len() { if out[i].links[j].to.is_empty() && wanted[k] == out[i].links[j].table { out[i].links[j].to = keys[k].clone() } } } }
     out
 }
 
-priv fn sqlite_shape(db: sqlite.Db, table: str) -> sqltext.Shape needs { sqlite.Sys } fails { sqlite.Error } {
-    let out = sqltext.Shape { name: table.clone() }
-    for row in sqlite_texts(db, "select name, type from pragma_table_xinfo(?) where hidden <> 1", table)? { out.columns.push(sqltext.Column { name: row[0].clone(), kind: row[1].clone() }) }
-    let id = ""
-    for row in sqlite_texts(db, "select id, \"table\", \"from\", \"to\" from pragma_foreign_key_list(?) order by id, seq", table)? {
-        if out.links.is_empty() || row[0] != id { out.links.push(sqltext.Link { columns: [], table: row[1].clone(), to: [] }) }
-        id = row[0].clone()
-        let last = out.links.len() - 1
-        out.links[last].columns.push(row[2].clone())
-        if row[3] != "" { out.links[last].to.push(row[3].clone()) }
-    }
-    for i in 0..out.links.len() { if out.links[i].to.is_empty() { out.links[i].to = sqlite_key(db, out.links[i].table)? } }
-    out
-}
-
-/// All values of a query as text. `table` is the `?` in it, if there is one.
-priv fn sqlite_texts(db: sqlite.Db, sql: str, table: str) -> Vec<Vec<str>> needs { sqlite.Sys } fails { sqlite.Error } {
-    let found = db.prepare(sql)?
-    defer found.finalize()
-    if table != "" { found.bind(1, .Text(table.clone()))? }
-    let out: Vec<Vec<str>> = []
-    while found.step()? {
-        out.push([match found.value(col) { .Text(text) => text.clone(), .Int(n) => "${n}", _ => "" } for col in 0..found.column_names().len().to_i32()])
-    }
-    out
+/// All values of a query as text. `table` is the `$1` in it, if there is one.
+priv fn sqlite_texts(mut db: Lite, sql: str, table: str) -> Vec<Vec<str>> needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+    [[field.text.clone() for field in row] for row in db.read(Query { sql: sql.clone(), values: if table == "" { [] } else { [.Some(table.clone())] } })?.rows]
 }
 
 const POSTGRES_COLUMNS_SQL: str = "select n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), case when t.typtype = 'e' then (select array_agg(e.enumlabel::text order by e.enumsortorder)::text from pg_enum e where e.enumtypid = t.oid) end from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f') and c.relispartition is not true and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname, a.attnum limit ${CATALOG_ROWS}"

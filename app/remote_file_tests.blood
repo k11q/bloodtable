@@ -1,0 +1,142 @@
+/// SQLite files on a real server. `check.sh` starts it; without it these are skipped.
+namespace bloodtable.route_tests
+
+priv fn file(s: Servers, path: str, copied: bool) -> bloodtable.session.Target {
+    .RemoteFile(bloodtable.session.RemoteFile { path: path.clone(), copied, route: .Ssh { server: with_key(s), password: "", to_host: "", to_port: 0 } })
+}
+
+/// The replies to `requests`, for a person who knows the server.
+priv fn asked(s: Servers, target: bloodtable.session.Target, writable: bool, manual: bool, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error, std.Malformed, std.sys.IoError, bloodtable.store.Error } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close_quiet()
+    let home = dir.join("home")?
+    accept(s, home)?
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("TMPDIR", dir.join("tmp")?)])?) } {
+        std.sys.Fs.make_dir_all(dir.join("tmp")?)?
+        let out = bloodtable.session_tests.ask(.Open { target: target.clone(), writable, manual }, move requests)?
+        // No copy stays behind.
+        assert std.sys.Fs.list(dir.join("tmp")?)?.is_empty()
+        out
+    }
+}
+
+/// Everything that a file is asked for, in one place, so that a file here and one on a server can be compared.
+priv fn questions(out: str) -> Vec<bloodtable.session.Request> {
+    let t = bloodtable.session.Table { name: "t", key: ["id"] }
+    [
+        .Browse { table: t, look: bloodtable.look.Look {}, offset: 0 }
+        .Run(["insert into t values (3, 'long', printf('%.*c', 5000, 'ü'))", "select *, 2.5e100, 9007199254740993 from t"])
+        .Run(["update t set a = 7 where id < 3"]), .Run(["nonsense"]), .Run(["select 1 where 0"])
+        .RunTogether(["insert into t(id) values (9)", "insert into t(id) values (1)"])
+        .Whole("select b from t where id = 3"), .Whole("select b from t where id = 1"), .Whole("select b from t where id = 99")
+        .Save([bloodtable.session.Change { sql: "update t set a = $$1 where id = $$2", values: [.Some("it's"), .Some("2")] }, bloodtable.session.Change { sql: "update t set a = $$1 where id = $$2", values: [.None, .Some("1")] }])
+        .Save([bloodtable.session.Change { sql: "delete from t", values: [] }])
+        .Run(["with recursive n(i) as (select 1 union all select i + 1 from n where i < 3000) select i, i * 0.5, 'x' || i from n"])
+        .RunFully(["with recursive n(i) as (select 1 union all select i + 1 from n where i < 3000) select i from n"])
+        .Export(bloodtable.session.Export { sql: "select * from t order by id", format: .Sql, table: "t", path: out.clone() })
+        .Import(bloodtable.session.Import { path: out.clone() }), .Run(["delete from t"]), .Import(bloodtable.session.Import { path: out.clone() })
+        .Alter { statements: ["create table u(id integer primary key, t integer references t)", "create view v as select * from missing"] }
+        .Structure(bloodtable.session.Table { name: "u" }), .Explain { sql: "select * from t where id = 1", measure: false }
+        .Tables, .Run(["select * from t"]), .Ping, .Databases
+    ]
+}
+
+test "a file on a server answers like one here" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = dir.join("a.db")?
+            bloodtable.session_tests.make(path, ["create table t(id integer primary key, a, b)", "insert into t values (1, 1.5, x'00ff27'), (2, null, 'ü')"])?
+            let here = bloodtable.session_tests.ask(bloodtable.session_tests.open(path, true), questions(dir.join("out.sql")?))?
+            let there = asked(s, file(s, "~/same.db", false), true, false, questions(dir.join("out.sql")?))?
+            assert here.len() == there.len() && here.len() > 20
+            for i in 0..here.len() { assert "${i} ${here[i]}" == "${i} ${there[i]}" }
+        }
+    }
+}
+
+test "changes on a server can wait, and a read-only connection makes none" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let path = "/home/me/it's $$HOME.db"
+            let first = asked(s, file(s, path, false), true, true, [.Run(["delete from t"]), .EndTransaction { commit: false }, .Run(["delete from t where id = 1"]), .EndTransaction { commit: true }])?
+            assert first[1] == .Done(2) && first[2] == .Ended { commit: false } && first[3] == .Done(1)
+            let second = asked(s, file(s, path, false), false, false, [.Run(["delete from t"]), .Run(["select id from t"])])?
+            assert second[1] is .Failed(message) && message.contains("readonly") && bloodtable.session_tests.cells(second[2]) == [.Text("2")]
+        }
+    }
+}
+
+test "a statement on a server is stopped, and the next one runs" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            accept(s, home)?
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } { assert stopped(file(s, "~/stopped.db", false))? }
+        }
+    }
+}
+
+priv fn stopped(target: bloodtable.session.Target) -> bool
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let stop = bloodtable.session_tests.stop()?
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    defer from.release()
+    scope {
+        let worker = fork { bloodtable.session.work(bloodtable.session.Talk { link: bloodtable.session.Link { work: 1, attempt: 1 }, requests: to, replies: from, stop }, .Open { target: target.clone(), writable: false }) }
+        // The tables and the catalog.
+        for _ in 0..2 { let _ = try from.recv() }
+        let _ = to.send(.Run(["with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n"]))
+        std.sys.Clock.sleep(std.time.millis(300))
+        stop.sqlite.stop()
+        let first = try from.recv()
+        stop.sqlite.reset()
+        let _ = to.send(.Run(["select 5"]))
+        let second = try from.recv()
+        to.close()
+        worker.join_ok()
+        first is .Ok(a) && a.reply == .Failed("Stopped.") && second is .Ok(b) && bloodtable.session_tests.cells(b.reply) == [.Text("5")]
+    }
+}
+
+test "a copy is read here, and nothing can change it" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let all = asked(s, file(s, "~/work.db", true), true, false, [.Run(["select a from t"]), .Run(["delete from t"])])?
+            assert all[0] is .Tables(tables) && tables.len() == 1 && bloodtable.session_tests.cells(all[1]) == [.Text("1.5"), .Null] && all[2] is .Failed(_)
+        }
+    }
+}
+
+test "what is wrong with a file on a server is told" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            for (path, copied, why) in [("~/junk.db", true, "not a database"), ("~/busy.db", false, "not a database"), ("~/busy.db", true, "Another program"), ("~/gone.db", true, "is not there"), ("~/gone.db", false, "No such file"), ("~/junk.db", false, "not a database")] {
+                let all = asked(s, file(s, path, copied), true, false, [])?
+                let message = match all[0] { .Failed(m) | .Lost(m) => m.clone(), _ => "" }
+                assert message.contains(why)
+            }
+        }
+    }
+}
+
+test "a path is one word, whatever is in it" {
+    assert bloodtable.session.shell_path("/a b/it's $$x") == "'/a b/it'\\''s $$x'"
+    assert bloodtable.session.shell_path("~/a b") == "\"$$HOME\"/'a b'" && bloodtable.session.shell_path("~") == "'~'"
+}
+
+test "a file opens where its connection says" {
+    let here = connections.at_file("/a.db")
+    assert bloodtable.target_of(here, connections.Secrets {}) == .Sqlite("/a.db")
+    let there = connections.Connection { copied: true, route: .Ssh(connections.Ssh { host: "s", user: "me" }), ..here }
+    let .RemoteFile(f) = bloodtable.target_of(there, connections.Secrets { ssh: "p" }) else { assert false; return }
+    assert f.path == "/a.db" && f.copied && f.route is .Ssh { server, password, .. } && server.host == "s" && password == "p"
+    // Never the file of the same name on this Mac.
+    assert bloodtable.target_of(connections.Connection { route: .Socks(connections.Socks { host: "p" }), ..there }, connections.Secrets {}) is .RemoteFile(_)
+}
