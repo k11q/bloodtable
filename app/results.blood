@@ -10,6 +10,8 @@ pub struct Result {
     pub grid: datagrid.Grid
     /// The next run keeps it.
     pub pinned: bool = false
+    /// Its statement changes nothing, so it can run again.
+    pub reads: bool = false
     /// How long it took, if that is known.
     pub time: str = ""
 }
@@ -19,19 +21,38 @@ pub enum ResultMsg {
     Show(u64)
     Next
     Prev
-    /// Keeps the shown result, or no longer.
-    Pin
+    /// Keeps a result, or no longer.
+    Pin(u64)
     Close(u64)
+    /// Leaves this one and those that are pinned.
+    CloseOthers(u64)
+    /// What can be done with this one.
+    Menu(u64)
+    CloseMenu
+    /// Reads the shown one again, without the limit on rows.
+    All
+    /// Hides all of them, or shows them again.
+    Toggle
 }
 
 fn Tab.on_results(mut t: Tab, msg: ResultMsg) {
+    if msg is .Toggle { t.no_results = !t.no_results && t.has_editor(); return }
+    t.result_menu = .None
     let count = t.results.len()
     if count == 0 { return }
     match msg {
         .Show(i) => if i < count { t.show_result(i) }
         .Next => t.show_result((t.result + 1) % count)
         .Prev => t.show_result((t.result + count - 1) % count)
-        .Pin => t.results[t.result].pinned = !t.results[t.result].pinned
+        .Toggle | .All | .CloseMenu => {}
+        .Pin(i) => if i < count { t.results[i].pinned = !t.results[i].pinned }
+        .Menu(i) => if i < count { t.result_menu = .Some(i) }
+        .CloseOthers(i) => if i < count {
+            t.show_result(i)
+            let place = [true for r in t.results[0..i] if r.pinned].len()
+            t.results = [t.results[k].clone() for k in 0..count if k == i || t.results[k].pinned]
+            t.result = place
+        }
         .Close(i) => if i < count {
             t.results[t.result].grid = t.grid.clone()
             let _ = (try t.results.remove(i)) is .Ok(_)
@@ -50,14 +71,25 @@ priv fn Tab.bring_up(mut t: Tab, i: u64) {
     t.rows = t.results[i].rows.clone()
     t.grid = t.results[i].grid.clone()
     t.failed = false
+    if t.problem.clone() is .Some(p) { t.problem = .Some(Problem { shown: false, ..p }) }
     t.status = "${rows_status(t.rows)}${t.results[i].time}"
 }
 
 /// Adds the result of the statement at place `at` of the running ones, and shows it.
-fn Tab.add_result(mut t: Tab, at: u64, move rows: bloodtable.session.Rows, time: str) {
+fn Tab.add_result(mut t: Tab, at: u64, reads: bool, move rows: bloodtable.session.Rows, time: str) {
+    if t.fetching is .Some(i) {
+        t.fetching = .None
+        t.began = true
+        if i < t.results.len() && t.results[i].sql == t.running[at] {
+            if t.result != i { t.results[t.result].grid = t.grid.clone() }
+            t.results[i] = Result { time: time.clone(), grid: grid_for(rows), rows: move rows, ..t.results[i].clone() }
+            t.bring_up(i)
+            return
+        }
+    }
     t.begin_results()
     let label = if at < t.names.len() && t.names[at] != "" { shortened(t.names[at], 40) } else { "Result ${at + 1}" }
-    t.results.push(Result { label, sql: if t.explains { "" } else { t.running[at].clone() }, time: time.clone(), grid: grid_for(rows), rows: move rows })
+    t.results.push(Result { label, sql: if t.explains { "" } else { t.running[at].clone() }, reads, time: time.clone(), grid: grid_for(rows), rows: move rows })
     if t.results.len() == 1 { t.bring_up(0) } else { t.show_result(t.results.len() - 1) }
 }
 
@@ -74,6 +106,39 @@ fn Tab.begin_results(mut t: Tab) {
     if t.results.is_empty() { t.show(bloodtable.session.Rows {}) } else { t.bring_up(t.results.len() - 1) }
 }
 
+/// Whether the shown result can be read again to see all of it.
+pub fn Tab.has_more(t: Tab) -> bool { t.query() is .Some(_) && t.rows.more && t.results[t.result].reads && t.rows.rows.len() <= bloodtable.session.QUERY_ROWS }
+
+fn Workspace.fetch_all(mut w: Workspace) {
+    if !w.tab.has_more() || !w.is_free() { return }
+    let sql = w.tab.results[w.tab.result].sql.clone()
+    w.tab.starts = []
+    w.tab.names = []
+    w.tab.fetching = .Some(w.tab.result)
+    w.send_safely(.RunFully([sql.clone()]), "Loading all rows…", [sql])
+}
+
+/// What is there instead of rows.
+@derive(Eq, Show)
+pub enum Blank {
+    /// Nothing ran yet.
+    Start
+    Loading
+    /// Statements without rows ran. What they did is in it.
+    Done(str)
+    NoRows
+    NoMatch
+    EmptyTable
+}
+
+pub fn Workspace.blank(w: Workspace) -> Option<Blank> {
+    let t = w.tab
+    if t.grid.layout.rows() > 0 { return .None }
+    if !t.rows.columns.is_empty() { return .Some(if t.page is .None { .NoRows } else if t.is_filtered() { .NoMatch } else { .EmptyTable }) }
+    if t.due is .Some(_) || w.busy && !w.reloading && w.asker == t.id && (!t.running.is_empty() || t.before is .Some(_)) { return .Some(.Loading) }
+    .Some(if t.done == "" { .Start } else { .Done(t.done.clone()) })
+}
+
 fn Tab.show(mut t: Tab, rows: bloodtable.session.Rows) {
     t.rows = rows.clone()
     t.grid = grid_for(rows)
@@ -83,5 +148,5 @@ fn Tab.show(mut t: Tab, rows: bloodtable.session.Rows) {
 pub fn Tab.query(t: Tab) -> Option<str> { if t.page is .None && t.result < t.results.len() && t.results[t.result].sql != "" { .Some(t.results[t.result].sql.clone()) } else { .None } }
 
 fn rows_status(rows: bloodtable.session.Rows) -> str {
-    if rows.rows.is_empty() { "No rows" } else if rows.more { "The first ${count(rows.rows.len(), "row")}, press ⌥⌘↩ for all" } else { count(rows.rows.len(), "row") }
+    if rows.rows.is_empty() { "No rows" } else if rows.more { "The first ${count(rows.rows.len(), "row")}, more exist" } else { count(rows.rows.len(), "row") }
 }

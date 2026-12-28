@@ -1,0 +1,130 @@
+/// What the server said when a query or a table did not work, and where in the SQL that is.
+namespace bloodtable
+
+pub struct Problem {
+    pub title: str
+    pub text: str
+    /// It takes the place of the rows. Otherwise they stay below it, and are from before.
+    pub full: bool
+    /// Not while an earlier result is shown instead.
+    pub shown: bool = true
+    /// The part of the editor that it is about, and what was there.
+    pub place: Option<(u64, u64)> = .None
+    pub sql: str = ""
+}
+
+@derive(Copy)
+pub enum ProblemMsg {
+    /// Shows it again after an earlier result.
+    Show
+    /// Selects what it is about in the editor.
+    Find
+    Copy
+}
+
+fn Workspace.on_problem(mut w: Workspace, msg: ProblemMsg) {
+    match msg {
+        .Show => if w.tab.problem.clone() is .Some(p) { w.warn(p.text); w.tab.problem = .Some(Problem { shown: true, ..p }) }
+        .Find => if w.tab.problem_place() is .Some((from, to)) {
+            w.tab.editor.show(from, to, w.tab.frame)
+            w.focus = .Some(.Editor)
+        }
+        .Copy => w.copied = .Some(if w.tab.shown_problem() is .Some(p) { p.text } else { w.tab.status.clone() })
+    }
+}
+
+/// The problem, unless an earlier result is shown instead.
+pub fn Tab.shown_problem(t: Tab) -> Option<Problem> {
+    let p = t.problem.clone()?
+    if p.shown || p.full && t.results.is_empty() { .Some(p) } else { .None }
+}
+
+/// Where the problem is in the editor, unless that was changed since.
+pub fn Tab.problem_place(t: Tab) -> Option<(u64, u64)> {
+    let p = t.problem.clone()?
+    let (from, to) = p.place?
+    if to <= t.editor.text().len() && t.editor.text()[from..to] == p.sql { .Some((from, to)) } else { .None }
+}
+
+/// Remembers why the last request failed, if it was about rows. Call it before the old rows are kept.
+fn Tab.fail(mut t: Tab, message: str) {
+    let ran = !t.running.is_empty()
+    if message == bloodtable.session.STOPPED || !ran && t.before is .None { return }
+    let p = Problem { title: if ran { "The query failed" } else { "The rows could not be loaded" }, text: message.clone(), full: t.rows.columns.is_empty() || ran && t.page is .None }
+    if ran && t.reached < t.starts.len() && t.reached < t.written.len() {
+        let (start, sql) = (t.starts[t.reached], t.written[t.reached].clone())
+        let end = start + sql.len()
+        if end <= t.editor.text().len() && t.editor.text()[start..end] == sql {
+            // With values filled in, other things are at these places.
+            let place: Option<(u64, u64)> = if t.running[t.reached] == sql { place_of(message, sql) } else { .None }
+            if place is .Some((from, to)) { p.place = .Some((start + from, start + to)); p.sql = sql[from..to].clone() }
+            else if t.starts.len() > 1 { p.place = .Some((start, end)); p.sql = sql }
+        }
+    }
+    t.problem = .Some(p)
+}
+
+/// The part of `sql` that a server's message is about, if it says that: by line and column, by what is near it, or
+/// only by line.
+pub fn place_of(message: str, sql: str) -> Option<(u64, u64)> {
+    let said = std.text.ascii_lower_str(message)
+    let line = number_after(said, "line ")
+    if line is .Some((n, rest)) {
+        // ClickHouse shortens it.
+        for word in [", column ", ", col "] { if rest.starts_with(word) && number_after(rest, word) is .Some((column, _)) { return word_at(sql, offset_of(sql, n, column)) } }
+    }
+    if near(message) is .Some(text) && (try sql.find(text)) is .Ok(at) && !sql[at + text.len()..sql.len()].contains(text) { return word_at(sql, at) }
+    let (n, _) = line?
+    let from = offset_of(sql, n, 1)
+    let to = from
+    while to < sql.len() && sql.byte(to) != '\n' { to += 1 }
+    if from < to { .Some((from, to)) } else { .None }
+}
+
+/// The first number that comes right after `word`, and the text behind it.
+priv fn number_after(text: str, word: str) -> Option<(u64, str)> {
+    let rest = text.clone()
+    while (try rest.find(word)) is .Ok(at) {
+        rest = rest[at + word.len()..rest.len()].clone()
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+        let number: Option<u64> = try std.num.parse_u64(rest[0..end].clone())
+        if number is .Some(n) { return .Some((n, rest[end..rest.len()].clone())) }
+    }
+    .None
+}
+
+/// What a message quotes after the word "near". MySQL quotes all that follows, which can have quotes itself.
+priv fn near(message: str) -> Option<str> {
+    for quote in ["\"", "'"] {
+        let start = "near ${quote}"
+        let at = message.find(start) ?? continue
+        let rest = message[at + start.len()..message.len()].clone()
+        let end = rest.find("' at line ") ?? rest.find(quote) ?? continue
+        if end > 0 { return .Some(rest[0..end].clone()) }
+    }
+    .None
+}
+
+/// Where a line and a column are, counted from 1.
+priv fn offset_of(sql: str, line: u64, column: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 1..line { while at < sql.len() && sql.byte(at) != '\n' { at += 1 }; at = std.num.min(at + 1, sql.len()) }
+    for _ in 1..column { if at < sql.len() { at = sql.next_grapheme(at) } }
+    at
+}
+
+/// The word at `at`, or the last one if nothing is there.
+priv fn word_at(sql: str, at: u64) -> Option<(u64, u64)> {
+    if sql == "" { return .None }
+    let from = at
+    if at >= sql.len() {
+        from = sql.prev_grapheme(sql.len())
+        while from > 0 && is_word_byte(sql.byte(from - 1)) { from -= 1 }
+    }
+    let to = sql.next_grapheme(from)
+    while to < sql.len() && is_word_byte(sql.byte(to)) { to += 1 }
+    .Some((from, to))
+}
+
+priv fn is_word_byte(b: u8) -> bool { b == '_' || b >= 128 || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }

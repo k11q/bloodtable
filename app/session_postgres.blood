@@ -219,14 +219,36 @@ priv fn postgres_run_file(mut conn: pg.Conn, mut file: bloodtable.files.In) need
     if file.together { let _ = conn.simple_query(if alone { "commit" } else { "release bloodtable_save" })? }
 }
 
+const CURSOR: str = "declare bloodtable_rows no scroll cursor for "
+
+/// `e` with the line and column in `sql`, if the server said where it is. `before` characters came first.
+priv fn placed(e: pg.Error, sql: str, before: u64) -> pg.Error {
+    let .Server(s) = e else { return e.clone() }
+    let at = s.position.to_u64()
+    if at <= before { return e.clone() }
+    .Server(pg.ServerError { message: "${s.message}\n${line_and_column(sql, at - before)}", ..s.clone() })
+}
+
+/// Such as "Line 2, column 5 of the statement", for a character that is counted from 1.
+fn line_and_column(sql: str, at: u64) -> str {
+    let (line, column, i): (u64, u64, u64) = (1, 1, 0)
+    for _ in 1..at {
+        if i >= sql.len() { break }
+        if sql.byte(i) == '\n' { line += 1; column = 1 } else { column += 1 }
+        i += 1
+        while i < sql.len() && sql.byte(i) >= 128 && sql.byte(i) < 192 { i += 1 }
+    }
+    "Line ${line}, column ${column} of the statement"
+}
+
 /// Reads long results through a cursor, because the client otherwise loads every row.
 priv fn postgres_run(mut conn: pg.Conn, sql: str, limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    if !only_reads(sql) { return last_result(conn.simple_query(sql)?, limit) }
+    if !only_reads(sql) { return last_result(try { conn.simple_query(sql)? } catch { e => fail placed(e, sql, 0) }, limit) }
     let alone = conn.tx_status() == .Idle
     if alone { let _ = conn.simple_query("begin")? }
     // Ends our own transaction after an error, so that the next statement can run.
     errdefer { if alone { let _ = roll_back(mut conn) } }
-    let _ = conn.simple_query("declare bloodtable_rows no scroll cursor for ${sql}")?
+    try { let _ = conn.simple_query("${CURSOR}${sql}")? } catch { e => fail placed(e, sql, CURSOR.len()) }
     let out = last_result(conn.simple_query("fetch ${limit + 1} from bloodtable_rows")?, limit)
     let _ = conn.simple_query(if alone { "commit" } else { "close bloodtable_rows" })?
     out

@@ -1,0 +1,107 @@
+/// Files with SQL that are written in a tab.
+namespace bloodtable
+
+/// More than this is for importing.
+const SQL_FILE_BYTES: u64 = 1_048_576
+const BOM: str = "\u{feff}"
+
+/// `disk` is what the file had when it was last read or written.
+@derive(Eq, Show, std.Json)
+pub struct SqlFile { pub path: str, pub disk: str }
+
+@derive(Copy, Eq, Show)
+pub enum SqlStep {
+    /// Asks first if someone else changed the file.
+    Save
+    Overwrite
+    /// Takes what the file has now.
+    Load
+    Cancel
+}
+
+pub fn is_sql_path(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".sql") }
+
+pub fn SqlFile.name(f: SqlFile) -> str { [p.clone() for p in f.path.split("/")][f.path.split("/").len() - 1].clone() }
+
+/// Its text as the editor has it.
+pub fn SqlFile.text(f: SqlFile) -> str {
+    let text = if f.disk.starts_with(BOM) { f.disk[BOM.len()..f.disk.len()].clone() } else { f.disk.clone() }
+    if text.contains("\r") { text.replace("\r\n", "\n") } else { text }
+}
+
+/// What the file should have for `text`, with the line breaks that it has now.
+pub fn SqlFile.encoded(f: SqlFile, text: str) -> str {
+    let lines = if f.disk.contains("\r\n") { text.replace("\r\n", "\n").replace("\n", "\r\n") } else { text.clone() }
+    if f.disk.starts_with(BOM) { "${BOM}${lines}" } else { lines }
+}
+
+/// Whether the file does not have what was written.
+pub fn Tab.is_ahead(t: Tab) -> bool { if t.file is .Some(f) { f.text() != t.editor.text() } else { false } }
+
+pub fn read_sql(path: str) -> SqlFile needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
+    if stat.len > SQL_FILE_BYTES { fail bloodtable.store.Error { message: "This file is too large to edit. Import it with ⇧⌘E instead." } }
+    let bytes = bloodtable.files.read(path)?
+    let disk = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail bloodtable.store.Error { message: "${path} is not UTF-8 text." } }
+    SqlFile { path: path.clone(), disk }
+}
+
+/// Opens a file in a tab of the shown connection, or goes to the tab that has it.
+pub fn App.open_sql(mut app: App, path: str) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    if !app.is_open() { app.warn("Connect to a database first. The file opens in a tab there."); return }
+    app.home.shown = false
+    let real = std.sys.Fs.resolve(path) ?? path
+    let there = app.works[app.current].each({ tab => tab.file is .Some(f) && f.path == real })
+    for i in 0..there.len() { if there[i] { app.on(.Work(.Tabs(.Go(i)))); return } }
+    let file = read_sql(real)?
+    app.works[app.current].open_query(Kept { name: file.name(), sql: file.text(), file: .Some(file.clone()) })
+    app.collect(app.current)
+}
+
+/// Does what the shown tab wants with its file.
+pub fn App.step_sql(mut app: App, step: SqlStep) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    if !app.is_open() { return }
+    let .Some(f) = app.works[app.current].tab.file.clone() else { return }
+    if step == .Load {
+        let now = read_sql(f.path)?
+        // As one change, so that Undo brings back what was there.
+        app.works[app.current].tab.editor.select(0, app.works[app.current].tab.editor.text().len())
+        app.works[app.current].change_text(.Insert(now.text()))
+        app.works[app.current].tab.file = .Some(now)
+        app.works[app.current].closing = .None
+        return
+    }
+    let mode: u32 = 0o644
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f.path))) is .Ok(stat) {
+        mode = stat.mode.to_u32() & 0o777
+        // One that cannot be read as text is not what it was either.
+        if step == .Save && !((try read_sql(f.path)) is .Ok(now) && now.disk == f.disk) { app.works[app.current].tab.clash = true; return }
+    }
+    let disk = f.encoded(app.works[app.current].tab.editor.text().to_owned())
+    try {
+        let out = std.sys.AtomicFile.create(f.path, mode)?
+        if (try out.write_all(std.bytes.of_str(disk))) is .Err(e) { (move out).abort(); fail e }
+        (move out).commit()?
+    } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not write ${f.path}. Is there enough room, and may you write there?" } }
+    app.works[app.current].tab.file = .Some(SqlFile { path: f.path.clone(), disk })
+    app.works[app.current].tab.failed = false
+    app.works[app.current].tab.status = "Saved ${f.name()}"
+    app.works[app.current].settle_closing()
+    app.collect(app.current)
+    app.close_done()
+}
+
+/// Asks what to do with a file that someone else changed.
+priv fn draw_clash(w: Workspace, mut v: ui.View<Msg>, theme: ui.Theme) {
+    if !w.tab.clash { return }
+    let .Some(f) = w.tab.file else { return }
+    dialog(mut v, "clash", "${f.name()} was changed outside this app", DIALOG_W, theme, Msg.Work(.Sql(.Cancel))) { mut v =>
+        note(mut v, "text", "Saving would remove those changes. Loading the file replaces what is in the editor, and ⌘Z brings that back.", theme)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("space", .Fill, .Hug)
+            button(mut v, "cancel", "Cancel ⎋", .Quiet, true, theme, Msg.Work(.Sql(.Cancel)))
+            button(mut v, "load", "Load the file", .Normal, true, theme, Msg.Work(.Sql(.Load)))
+            button(mut v, "overwrite", "Save anyway", .Danger, true, theme, Msg.Work(.Sql(.Overwrite)))
+        }
+    }
+}

@@ -54,6 +54,10 @@ pub struct Tab {
     pub title: str = ""
     /// It stays at the left when others are closed.
     pub pinned: bool = false
+    /// The file that its SQL is from.
+    pub file: Option<SqlFile> = .None
+    /// Someone else changed that file, so it is not clear what to do.
+    pub clash: bool = false
     /// A table to load once this is shown.
     pub due: Option<Kept> = .None
     /// `None` while the grid shows the result of a query.
@@ -69,15 +73,24 @@ pub struct Tab {
     /// What the last run gave, and which one is shown. Empty for a table.
     pub results: Vec<Result> = []
     pub result: u64 = 0
+    /// The one whose menu is open.
+    pub result_menu: Option<u64> = .None
+    /// The editor has all the room.
+    pub no_results: bool = false
     /// The statements that are running now, and names for them.
     pub running: Vec<str> = []
     pub names: Vec<str> = []
     /// The same statements without the values that were filled in.
     pub written: Vec<str> = []
+    /// Where those start in the editor, and which one is running.
+    pub starts: Vec<u64> = []
+    pub reached: u64 = 0
     /// They are only explained.
     pub explains: bool = false
     /// Values for the names in the SQL.
     pub values: Vec<Value> = []
+    /// The name whose kind is being chosen.
+    pub choosing_kind: Option<str> = .None
     /// One of them succeeded, so what was shown before is gone.
     pub began: bool = false
     /// What was done before the rows are loaded again, to say it with them.
@@ -101,7 +114,12 @@ pub struct Tab {
     /// The cell whose whole value is loading, and whether to change it then.
     pub wanted: Option<(datagrid.Cell, bool)> = .None
     pub status: str = ""
+    /// What the last statements without rows did.
+    pub done: str = ""
+    /// The result that is read again to have all of it.
+    pub fetching: Option<u64> = .None
     pub failed: bool = false
+    pub problem: Option<Problem> = .None
     /// The waiting request loads the page again after a save, and must not move the grid.
     pub saved: bool = false
 }
@@ -169,6 +187,8 @@ pub struct Workspace {
     /// What can be done with the rows is shown, to choose one.
     pub choosing_action: bool = false
     pub file_wish: Option<FileWish> = .None
+    /// What to do with the file of the shown tab.
+    pub sql_step: Option<SqlStep> = .None
     /// What should get the keyboard next.
     pub focus: Option<Focus> = .None
     /// A request is waiting for its reply. Until then, no other is sent.
@@ -248,6 +268,8 @@ pub enum WorkMsg {
     NextPage
     PrevPage
     Run
+    /// Runs the statement that starts at this place.
+    RunAt(u64)
     /// Runs every statement in the editor.
     RunAll
     /// Without the usual limit on rows.
@@ -262,6 +284,9 @@ pub enum WorkMsg {
     Follow
     Back
     Results(ResultMsg)
+    Problem(ProblemMsg)
+    /// About the file of the shown tab.
+    Sql(SqlStep)
     /// Stops what is running. A second time gives up on the server.
     Stop
     EditCell(codeedit.Event)
@@ -334,6 +359,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + w.settings.page_rows, ..p }, w.tab.look.clone()) }
         .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset.saturating_sub(w.settings.page_rows), ..p }, w.tab.look.clone()) }
         .Run => w.run(false, false)
+        .RunAt(at) => { w.tab.editor.select(at, at); w.run(false, false) }
         .RunAll => w.run(true, false)
         .RunFully => w.run(false, true)
         .Explain { measure } => w.explain(measure)
@@ -344,7 +370,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Side(m) => w.on_side(move m)
         .Follow => w.follow()
         .Back => w.back()
-        .Results(m) => w.tab.on_results(m)
+        .Results(m) => if m is .All { w.fetch_all() } else { w.tab.on_results(m) }
+        .Problem(m) => w.on_problem(m)
         .Stop => {
             let shown = w.visit_asker()
             w.stop()
@@ -364,7 +391,11 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
                 if w.tab.edits.is_deleted(row) == deleted { w.tab.edits.toggle_deleted(row) }
             }
         }
-        .Save => w.save()
+        .Save => if w.tab.file is .Some(_) && w.tab.is_saved() { w.sql_step = .Some(.Save) } else { w.save() }
+        .Sql(step) => {
+            w.tab.clash = false
+            if step != .Cancel { w.sql_step = .Some(step) }
+        }
         .Discard => w.discard()
     }
     w.settle_closing()
@@ -563,8 +594,13 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
     w.tab.running = match request { .Run(statements) | .RunFully(statements) | .RunTogether(statements) => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
     w.tab.explains = request is .Explain { .. }
     w.tab.began = false
+    w.tab.reached = 0
+    w.tab.done = ""
+    // Something else runs than what was wanted.
+    if w.tab.fetching is .Some(i) && !(i < w.tab.results.len() && request is .RunFully(all) && all == [w.tab.results[i].sql.clone()]) { w.tab.fetching = .None }
+    w.tab.problem = .None
     // The results take its place.
-    if !w.tab.running.is_empty() { w.tab.design = .None }
+    if !w.tab.running.is_empty() { w.tab.design = .None; w.tab.no_results = false }
     if request is .Alter { kind, .. } { w.altering = kind.clone() }
     if request is .Browse { table, look, offset, .. } {
         w.tab.before = .Some((w.tab.page, w.tab.look.clone()))
@@ -599,12 +635,13 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
 
 priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Alive { w.pinging = false; return }
-    if !w.reloading && !w.tab.running.is_empty() && !w.tab.explains && (reply is .Rows(_) || reply is .Done(_) || reply is .Failed(_) || reply is .Lost(_)) {
+    if !w.reloading && !w.tab.running.is_empty() && !w.tab.explains && w.tab.fetching is .None && (reply is .Rows(_) || reply is .Done(_) || reply is .Failed(_) || reply is .Lost(_)) {
         for sql in w.tab.written { if !w.tab.did.contains(sql) { w.tab.did.push(sql.clone()) } }
         w.ran.push(Ran { ms: w.took, sql: std.text.join(w.tab.written, ";\n"), failed: reply is .Failed(_) || reply is .Lost(_) })
     }
     if reply is .Lost(message) { w.lose(message); return }
-    if reply is .Part { at, rows } { w.tab.add_result(at, rows.clone(), ""); return }
+    if reply is .Reached(at) { w.tab.reached = at; return }
+    if reply is .Part { at, rows } { w.tab.add_result(at, w.reads(at), rows.clone(), ""); return }
     w.busy = false
     w.stopping = false
     if w.state == .Connecting {
@@ -626,7 +663,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         return
     }
     if reply is .Rows(rows) && !w.tab.running.is_empty() {
-        w.tab.add_result(w.tab.running.len() - 1, rows.clone(), time_text(w.took, w.tab.running.len()))
+        w.tab.add_result(w.tab.running.len() - 1, w.reads(w.tab.running.len() - 1), rows.clone(), time_text(w.took, w.tab.running.len()))
         if w.may_have_changed() { w.load_tables() }
         return
     }
@@ -648,8 +685,8 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.page is .Some(p) { w.tab.grid.numbers = .Some(p.offset + 1) }
             w.tab.saved = false
         }
-        .Done(changed) => w.finish("Done, ${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
-        .RanFile(statements) => w.finish("Done, ${count(statements, "statement")} run")
+        .Done(changed) => w.finish("${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
+        .RanFile(statements) => w.finish("${count(statements, "statement")} run")
         .Ended { commit } => {
             w.tab.status = if commit { "Committed" } else { "Rolled back" }
             if commit { return }
@@ -671,6 +708,8 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.page is .Some(page) { w.browse(page, w.tab.look.clone()) }
         }
         .Failed(message) => {
+            w.tab.fail(message)
+            w.tab.fetching = .None
             w.keep_rows()
             w.tab.wish = .None
             w.tab.note = ""
@@ -678,17 +717,21 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             // Those before the one that failed are done.
             if w.may_have_changed() { w.load_tables() }
         }
-        .Tested { .. } | .Alive | .Lost(_) | .Part { .. } | .Catalog(_) | .New(_) | .AsksCode { .. } => {}
+        .Tested { .. } | .Alive | .Lost(_) | .Part { .. } | .Reached(_) | .Catalog(_) | .New(_) | .AsksCode { .. } => {}
     }
 }
 
 /// Statements without a result are done, and may have changed the tables.
-priv fn Workspace.finish(mut w: Workspace, status: str) {
+priv fn Workspace.finish(mut w: Workspace, what: str) {
     w.tab.begin_results()
     w.tab.failed = false
-    w.tab.status = status.clone()
+    w.tab.done = what.clone()
+    w.tab.status = "Done, ${what}"
     w.load_tables()
 }
+
+/// Whether the running statement at this place changes nothing.
+priv fn Workspace.reads(w: Workspace, at: u64) -> bool { sqltext.effect(w.tab.running[at], w.dialect()) == .Reads }
 
 /// Loads the tables without disturbing the message.
 fn Workspace.load_tables(mut w: Workspace) {
