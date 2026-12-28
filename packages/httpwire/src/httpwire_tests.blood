@@ -1,0 +1,75 @@
+namespace httpwire
+
+/// What a client gets from a server that says `answer` and leaves: the status and the body, or the problem.
+priv fn fetched(answer: str, encrypted: bool = false) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { play(listener, answer) }
+        let out = try { read_all(Server { host: if encrypted { "localhost" } else { "127.0.0.1" }, port, timeout_ms: 600 }, encrypted)? } catch { e => "${e}" }
+        let _ = playing.join_ok()
+        out
+    }
+}
+
+priv fn read_all(server: Server, encrypted: bool) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let answer = send(server, .None, if encrypted { .Some(tls.TrustStore.new()) } else { .None }, Request { path: "/" })?
+    defer answer.close()
+    let got = std.bytes.Bytes.new()
+    while answer.read(mut got)? {}
+    "${answer.status} ${std.text.from_utf8_lossy(got.view_of())}"
+}
+
+priv fn play(listener: std.os.Fd, answer: str) needs { std.sys.Net } {
+    let _ = (try {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut got, 10000)?
+        // In two parts, so that nothing depends on what comes together.
+        let half = answer.len() / 2
+        std.sys.Net.send(fd, std.bytes.of_str(answer[0..half]))?
+        std.sys.Net.send(fd, std.bytes.of_str(answer[half..answer.len()]))?
+        // Without an answer, stays until the client gives up.
+        if answer == "" { let _ = std.sys.Net.recv_upto(fd, mut got, 1000)? }
+    }) is .Ok(_)
+}
+
+test "a request has its length, and cannot carry another one" {
+    let server = Server { host: "db", port: 8123 }
+    assert head(server, Request { path: "/?a=b", headers: [("X-Key", "k")], body: "héy" })? == "POST /?a=b HTTP/1.1\r\nHost: db:8123\r\nConnection: close\r\nContent-Length: 4\r\nX-Key: k\r\n\r\n"
+    assert head(Server { host: "::1", port: 1 }, Request { method: "GET", path: "/" })?.starts_with("GET / HTTP/1.1\r\nHost: [::1]:1\r\n")
+    for bad in [Request { path: "/ HTTP/1.1" }, Request { path: "" }, Request { path: "/\n" }, Request { path: "/", headers: [("A", "b\r\nC: d")] }, Request { path: "/", headers: [("A:", "b")] }] {
+        assert (try head(server, bad)) is .Err(.Config(_))
+    }
+    assert (try head(Server { host: "a\r\nb", port: 1 }, Request { path: "/" })) is .Err(.Config(_))
+}
+
+test "an answer is read however its end is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert fetched("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")? == "200 hi"
+        assert fetched("HTTP/1.1 401 No\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")? == "401 abcde"
+        assert fetched("HTTP/1.0 200 OK\r\n\r\nuntil the end")? == "200 until the end"
+        assert fetched("HTTP/1.1 204 No Content\r\n\r\n")? == "204 "
+    }
+}
+
+test "an answer that is cut short is never taken for a whole one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cut = "${Error.Io("The server ended the connection in the middle of its answer.")}"
+        assert fetched("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi")? == cut
+        assert fetched("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")? == cut
+        assert fetched("HTTP/1.1 200 OK\r\nContent-Le")? == cut
+        assert fetched("SSH-2.0-OpenSSH_9.6\r\n\r\n")? == "${Error.Protocol("The server does not speak HTTP.")}"
+        assert fetched("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")? == "${Error.Protocol("The server does not speak HTTP.")}"
+    }
+}
+
+test "without TLS on the other side, nothing is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // How long an answer takes is up to the server, but not how long it takes to connect.
+        assert fetched("", true)? == "${Error.Io("The server did not answer in time.")}"
+        assert fetched("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", true)?.starts_with("Error.Tls ")
+    }
+}

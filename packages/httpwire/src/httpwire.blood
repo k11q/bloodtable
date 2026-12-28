@@ -1,0 +1,119 @@
+/// One HTTP/1.1 request on one connection. The answer is read in pieces, so it can be of any size.
+namespace httpwire
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The request or the address is wrong, and nothing was sent.
+    Config(str)
+    Tls(str)
+    Io(str)
+    /// The server sent something that is not HTTP.
+    Protocol(str)
+}
+
+/// `timeout_ms` is for connecting. How long the answer takes is up to the server.
+pub struct Server { pub host: str, pub port: u16, pub timeout_ms: u64 = 15000 }
+
+pub struct Request { pub method: str = "POST", pub path: str, pub headers: Vec<(str, str)> = [], pub body: str = "" }
+
+/// `headers` are the lines as they came.
+pub linear struct Answer {
+    pub status: u16
+    pub headers: str
+    priv wire: Wire
+    priv framing: http.BodyFraming
+    priv chunks: http.ChunkedDecoder
+    /// What came and was not looked at yet.
+    priv raw: std.bytes.Bytes
+    /// How much of a body with a known size is missing.
+    priv left: u64
+    priv done: bool
+}
+
+priv const CUT: str = "The server ended the connection in the middle of its answer."
+priv const NOT_HTTP: str = "The server does not speak HTTP."
+priv const MAX_HEAD: u64 = 65536
+
+/// Sends `request`, and returns once the answer begins. Uses `socket` if there is one, which must lead to
+/// `server`. With `roots`, the server must prove with TLS that it is `server.host` before anything is sent.
+pub fn send(server: Server, move socket: Option<std.os.Fd>, move roots: Option<tls.TrustStore>, request: Request) -> Answer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let text: Result<str, Error> = try { .Ok(head(server, request)?) } catch { e => .Err(e) }
+    let top = match move text {
+        .Ok(t) => t
+        .Err(e) => {
+            match move socket { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+            fail e
+        }
+    }
+    let until = deadline(server.timeout_ms)
+    let w = match move socket { .Some(fd) => wire(move fd)?, .None => dial(server.host, server.port, until)? }
+    match move roots { .Some(trusted) => w = w.secure(server.host, move trusted, until)?, .None => {} }
+    errdefer w.close()
+    let message = std.bytes.Bytes.new()
+    message.push_str(top)
+    message.push_str(request.body)
+    w.send(message, NEVER)?
+    let raw = std.bytes.Bytes.new()
+    loop {
+        if !w.receive(mut raw, NEVER)? { fail Error.Io(CUT) }
+        if raw.len() >= 5 && !std.text.from_utf8_lossy(raw.view_range(0, 5)).starts_with("HTTP/") { fail Error.Protocol(NOT_HTTP) }
+        if std.bytes.find(raw.view_of(), 0, raw.len(), std.bytes.of_str("\r\n\r\n")) < raw.len() { break }
+        if raw.len() > MAX_HEAD { fail Error.Protocol(NOT_HTTP) }
+    }
+    let found = try { http.parse_reply_head(raw.view_of(), request.method == "HEAD")? } catch { _ => fail Error.Protocol(NOT_HTTP) }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(raw.view_range(found.body_start, raw.len()))
+    let left: u64 = match found.framing { .Sized { len } => len, _ => 0 }
+    Answer { status: found.status, headers: found.headers.clone(), wire: w, framing: found.framing, chunks: http.ChunkedDecoder.new(), raw: rest, left, done: found.framing is .Empty }
+}
+
+/// The lines before the body.
+priv fn head(server: Server, request: Request) -> str fails { Error } {
+    let host = if server.host.contains(":") { "[${server.host}]" } else { server.host.clone() }
+    if request.path == "" || !is_plain(request.path) || !is_plain(request.method) || !is_plain(host) { fail Error.Config("The address of the server has characters that are not allowed.") }
+    let out = "${request.method} ${request.path} HTTP/1.1\r\nHost: ${host}:${server.port}\r\nConnection: close\r\nContent-Length: ${request.body.len()}\r\n"
+    for (name, value) in request.headers {
+        // The value is not in the message, because it can be a password.
+        if name.contains(":") || !is_plain(name) || !is_plain(value.replace(" ", "")) { fail Error.Config("${name} has characters that are not allowed.") }
+        out.push("${name}: ${value}\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+/// Whether `text` has no spaces and no control characters, which could end a line.
+priv fn is_plain(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) == 127 { return false } }
+    true
+}
+
+/// Adds the next piece of the body to `into`, which can be nothing. Returns false once the body is whole.
+pub fn Answer.read(mut a: Answer, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if a.done { return false }
+    if a.raw.is_empty() && !a.wire.receive(mut a.raw, NEVER)? {
+        if !(a.framing is .UntilClose) { fail Error.Io(CUT) }
+        a.done = true
+        return false
+    }
+    match a.framing {
+        .Chunked => {
+            let _ = try { a.chunks.feed_bounded(a.raw.view_of(), mut into, std.u64.MAX)? } catch { _ => fail Error.Protocol(NOT_HTTP) }
+            a.done = a.chunks.is_done()
+        }
+        .Sized { .. } => {
+            let n = std.num.min(a.left, a.raw.len())
+            into.push_bytes(a.raw.view_range(0, n))
+            a.left -= n
+            a.done = a.left == 0
+        }
+        .UntilClose | .Empty => into.push_bytes(a.raw.view_of())
+    }
+    a.raw.clear()
+    true
+}
+
+pub fn Answer.close(move a: Answer) needs { std.sys.Net, std.sys.Poll } {
+    let Answer { wire, .. } = move a
+    wire.close()
+}
