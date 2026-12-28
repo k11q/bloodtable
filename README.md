@@ -88,6 +88,10 @@ into the app instead.
 | Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
 | Command-C | Copy the selected cells |
 | Shift-Command-E | Copy in another format, export or import |
+| Command-Comma | Settings |
+| Option-Command-/ | Show all keys |
+
+The menu bar has the same commands.
 
 ## Tabs, results and queries
 
@@ -102,6 +106,9 @@ connection asks about SQL only if it would not come back.
 
 A connection runs one thing at a time, but you can read and write in other tabs meanwhile. The tabs of
 a saved connection come back when you open it again, without their rows and unsaved changes.
+
+If closing the window or quitting would lose something, the app lists it first and asks: unsaved changes, open
+transactions, statements and imports that still run, and SQL that it does not keep.
 
 If you run several queries, each has its own result, named after the comment above it or its table. Pin
 a result to keep it when you run something else.
@@ -186,7 +193,7 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 
 ## Limits
 
-- Tables show 1,000 rows at a time, and queries their first 10,000. Without the limit it is a
+- Tables show up to 10,000 rows at a time, as you choose in the settings, and queries their first 10,000. Without the limit it is a
   million.
 - Values over 1,000 bytes are cut until you open them. Those over 1 MB and binary values cannot be edited.
 - Triggers can be seen but not changed, except by a query. The same goes for sequences, types and comments on
@@ -198,7 +205,6 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   changed the same cells since they were loaded.
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
-- Closing the window drops unsaved changes and open transactions without asking.
 - SSH: key files must be Ed25519 without a passphrase; add other keys to the agent.
   Of `~/.ssh/config`, `Match` and `ProxyCommand` are not followed.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
@@ -221,6 +227,8 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
+- When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS allows
+  this only for an app in a bundle, so not when you start `build/bloodtable` from a terminal.
 
 ## Secure connections
 
@@ -278,6 +286,9 @@ Encrypted files are not supported yet.
 | Path | Contents |
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
+| `app/settings.blood`, `app/draw_settings.blood` | What can be set for the whole app |
+| `app/notices.blood` | When to send a notification |
+| `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
@@ -295,10 +306,12 @@ Encrypted files are not supported yet.
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
+| `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the menu bar and the list of keys |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
+| `packages/macshell/` | The menu bar of macOS, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
