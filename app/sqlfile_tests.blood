@@ -1,0 +1,112 @@
+/// Files with SQL that are written in a tab.
+namespace bloodtable.sqlfile_tests
+
+/// Does what the app asks for, as `main` does.
+priv fn grant(mut app: bloodtable.App) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    for wish in std.mem.take(mut app.wishes) { if wish is .Sql(step) { app.step_sql(step)? } }
+}
+
+priv fn write(mut app: bloodtable.App, text: str) { app.works[0].tab.editor = codeedit.Editor.new(text) }
+
+priv fn save(mut app: bloodtable.App) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    app.on(.Work(.Save))
+    grant(mut app)?
+}
+
+test "a file opens in a tab and is saved where it was, with its line breaks and rights" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("Sales.SQL")?
+        let out = std.sys.AtomicFile.create(path, 0o600)?
+        let _ = (try out.write_all(std.bytes.of_str("\u{feff}select 1;\r\nselect 2;\r\n"))) is .Ok(_)
+        (move out).commit()?
+        assert bloodtable.is_sql_path(path) && !bloodtable.is_sql_path("/a/sql")
+        let app = bloodtable.app_tests.opened()
+        app.open_sql(path)?
+        assert app.works[0].tab.editor.text() == "select 1;\nselect 2;\n" && app.works[0].labels() == ["Sales.SQL"] && !app.works[0].tab.is_ahead()
+        write(mut app, "select 3;\n")
+        assert app.works[0].labels() == ["• Sales.SQL"]
+        save(mut app)?
+        assert std.sys.Fs.read_text(path)? == "\u{feff}select 3;\r\n" && std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+        assert app.works[0].labels() == ["Sales.SQL"] && app.works[0].tab.status == "Saved Sales.SQL"
+        // It is there already.
+        app.on(.Work(.Tabs(.New)))
+        app.open_sql(path)?
+        assert app.works[0].count() == 2 && app.works[0].place() == 0
+    }
+}
+
+test "a file that someone else changed is only overwritten after asking" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.sql")?
+        std.sys.Fs.write_atomic(path, "one")?
+        let app = bloodtable.app_tests.opened()
+        app.open_sql(path)?
+        write(mut app, "mine")
+        std.sys.Fs.write_atomic(path, "theirs")?
+        save(mut app)?
+        assert app.works[0].tab.clash && std.sys.Fs.read_text(path)? == "theirs"
+        let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+        let buttons = bloodtable.dialog_id("clash").child("buttons")
+        bloodtable.draw_tests.click(mut scene, mut app, buttons.child("cancel"))
+        grant(mut app)?
+        assert !app.works[0].tab.clash && app.works[0].tab.is_ahead() && std.sys.Fs.read_text(path)? == "theirs"
+        save(mut app)?
+        app.on(.Work(.Sql(.Load)))
+        grant(mut app)?
+        assert app.works[0].tab.editor.text() == "theirs" && !app.works[0].tab.is_ahead() && !app.works[0].tab.clash
+        app.on(.Work(.Edit(codeedit.Event { action: .Undo, frame: codeedit.Frame { w: 100.0, h: 100.0, cell_w: 8.0, line_h: 20.0 } })))
+        assert app.works[0].tab.editor.text() == "mine"
+        std.sys.Fs.write_atomic(path, "again")?
+        save(mut app)?
+        app.on(.Work(.Sql(.Overwrite)))
+        grant(mut app)?
+        assert std.sys.Fs.read_text(path)? == "mine"
+        // One that is gone is written again.
+        std.sys.Fs.remove(path)?
+        save(mut app)?
+        assert std.sys.Fs.read_text(path)? == "mine"
+    }
+}
+
+test "files that cannot be edited are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.sql")?
+        std.sys.Fs.write_atomic(path, [0xffu8, 0xfe, 0x41])?
+        assert (try bloodtable.read_sql(path)) is .Err(e) && e.message.contains("UTF-8")
+        std.sys.Fs.write_atomic(path, "x".repeat(bloodtable.SQL_FILE_BYTES + 1))?
+        assert (try bloodtable.read_sql(path)) is .Err(e) && e.message.contains("too large")
+        let app = bloodtable.App.new()
+        app.open_sql(path)?
+        assert app.failed && app.status.contains("Connect")
+    }
+}
+
+test "a file comes back with its tab, but never without its text" {
+    let file = bloodtable.SqlFile { path: "/x/a.sql", disk: "select 1" }
+    let w = bloodtable.workspace_tests.opened()
+    w.open_query(bloodtable.Kept { name: "a.sql", sql: "select 2", file: .Some(file.clone()) })
+    let kept = w.desk("k").tabs
+    assert kept.len() == 1 && kept[0].file == .Some(file.clone()) && kept[0].sql == "select 2"
+    let place = w.place()
+    w.on(.Tabs(.Close(place)))
+    assert w.tab.status.contains("a.sql")
+    w.on(.Tabs(.Reopen))
+    assert w.tab.file == .Some(file.clone()) && w.tab.is_ahead()
+    // The text of a secret file must not be kept, and saving must not empty the file.
+    let w = bloodtable.workspace_tests.opened()
+    w.open_query(bloodtable.Kept { name: "a.sql", sql: "select 2", file: .Some(bloodtable.SqlFile { path: "/x/a.sql", disk: "alter user a password 'b'" }) })
+    assert w.desk("k").tabs.is_empty()
+}
+
+test "a table does not take the tab of an empty file" {
+    let w = bloodtable.workspace_tests.opened()
+    w.open_query(bloodtable.Kept { name: "a.sql", file: .Some(bloodtable.SqlFile { path: "/x/a.sql", disk: "" }) })
+    w.on(.PickTable(0))
+    assert w.count() == 2 && w.tab.file is .None
+}

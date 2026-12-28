@@ -59,7 +59,7 @@ into the app instead.
 | Command-N | New connection |
 | Command-L | Show the saved connections |
 | Control-Tab | Go to the next open connection |
-| Command-O | Open a SQLite file |
+| Command-O | Open a SQLite file, or a `.sql` file in a tab |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
 | Option-Command-Return | Run without the limit of 10,000 rows |
@@ -70,7 +70,11 @@ into the app instead.
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
-| Command-S | Save changed rows, or a changed structure |
+| Command-] and [ | Move the selected lines right or left |
+| Option-Up and Down | Move the selected lines up or down |
+| Option-Command-R | Hide the results, or show them again |
+| Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
+| Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
 | Option-Command-I | Show the whole row beside the grid |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
@@ -92,7 +96,13 @@ A connection runs one thing at a time, but you can read and write in other tabs 
 a saved connection come back when you open it again, without their rows and unsaved changes.
 
 If you run several queries, each has its own result, named after the comment above it or its table. Pin
-a result to keep it when you run something else.
+a result to keep it when you run something else, or right-click on it for more. A long result shows its first
+rows, and a click on **more exist** at the bottom runs the query again for all of them.
+
+If a query fails, what the server said takes the place of the rows. **Show in the editor** selects the part it
+is about, if the server says that.
+
+A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
 
 **Find** looks through tables, saved queries and the history. A query that you pick opens in a tab and
 does not run by itself. The history keeps the last 10,000 runs. Your queries, history and tabs are in
@@ -108,7 +118,7 @@ A saved query can have a **keyword**. Type it and press Tab to put the query in.
 are fields, and Tab goes from one to the next.
 
 Write `:country` for a value that you want to fill in. When you run the query, a field for each name
-appears below the editor. Its button switches between text, a number and NULL. The history keeps the
+appears below the editor. Its menu has text, a number and NULL. The history keeps the
 names and not the values.
 
 **Explain** shows how the database would run a statement, without running it: each step, its share of the
