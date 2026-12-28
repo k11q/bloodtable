@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files and PostgreSQL databases, lists their tables, shows their rows, and runs SQL
+It opens SQLite files, and PostgreSQL, MySQL and MariaDB databases, lists their tables, shows their rows, and runs SQL
 from an editor. Connections are read-only until you press **Read-only** to allow changes. After
 that you can also edit, add and delete rows in the grid. Nothing is written until you save, and a
 save applies all of your changes or none of them.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
-PostgreSQL servers that matter.
+servers that matter.
 
 ## Run
 
@@ -20,6 +20,7 @@ blood build bloodtable.main -o build/bloodtable --release
 build/bloodtable                                           # or with a file or an address:
 build/bloodtable shop.db
 build/bloodtable postgres://user@localhost/shop
+build/bloodtable mysql://user@localhost/shop
 ```
 
 **Save connection** adds the open database to the sidebar. Passwords go in your Keychain, and the
@@ -43,7 +44,9 @@ into the app instead.
 - Only tables with a primary key can be edited in the grid. A save is refused if someone else has
   changed the same cells since they were loaded.
 - Closing the window drops unsaved changes without asking.
-- PostgreSQL: IPv4 only, no MD5 passwords, and only TLS 1.3.
+- PostgreSQL: IPv4 only, and no MD5 passwords.
+- MySQL and MariaDB: a query with its own large `limit` is still sent in full by the server.
+- Only TLS 1.3.
 
 ## Secure connections
 
@@ -68,8 +71,9 @@ the end of an address to change that, after a `?` and separated by `&`:
 | `packages/codeedit/` | The code editor widget |
 | `packages/sqltext/` | Splits SQL into tokens and statements |
 
-Two parts are separate packages that you can use in your own projects:
-[datagrid](https://github.com/k11q/datagrid) and [sqlite](https://github.com/k11q/sqlite).
+Three parts are separate packages that you can use in your own projects:
+[datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite) and
+[mysql](https://github.com/k11q/mysql).
 
 `./check.sh` runs the type checks, lint and tests that must pass before each commit. It tests
-PostgreSQL in Docker when Docker is running.
+with real servers in Docker when Docker is running.

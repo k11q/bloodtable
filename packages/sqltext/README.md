@@ -1,6 +1,6 @@
 # sqltext
 
-Splits SQL into tokens and statements, for SQLite and PostgreSQL, in pure
+Splits SQL into tokens and statements, for SQLite, PostgreSQL and MySQL, in pure
 [Blood](https://blood-lang.org). Use it to highlight SQL, or to run a script one statement at a
 time.
 

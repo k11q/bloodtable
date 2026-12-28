@@ -1,0 +1,206 @@
+/// Tests against real servers. `check.sh` starts them; without them these are skipped.
+namespace bloodtable.mysql_tests
+
+/// The replies to `requests` after opening each test server, without the first list of tables.
+priv fn ask(writable: bool, requests: Vec<bloodtable.session.Request>) -> Vec<Vec<bloodtable.session.Reply>>
+    needs { std.r#test.Asserts, std.sys.Env, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let out: Vec<Vec<bloodtable.session.Reply>> = []
+    for url in servers() {
+        let all: Vec<bloodtable.session.Request> = [.Open { target: .Mysql(url.clone()), writable }]
+        for request in requests { all.push(request.clone()) }
+        let replies = bloodtable.session_tests.ask(move all)?
+        if replies[0] is .Failed(message) { std.r#test.fail_msg(message) }
+        out.push([replies[i].clone() for i in 1..replies.len()])
+    }
+    out
+}
+
+/// The addresses of the test servers. Without any, the test is skipped.
+priv fn servers() -> Vec<str> needs { std.r#test.Asserts, std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["BLOODTABLE_TEST_MYSQL", "BLOODTABLE_TEST_MARIADB"] { if std.sys.Env.var(name) is .Some(url) { out.push(url) } }
+    if out.is_empty() { std.r#test.skip("no test servers") }
+    out
+}
+
+priv fn row(cells: [str]) -> Vec<bloodtable.session.Cell> { [.Text(c.clone()) for c in cells] }
+
+test "tables are listed with their primary key" {
+    provide { std.sys.Host, sqlite.Sys } {
+        for replies in ask(true, [
+            .Run(["drop database if exists listed", "create database listed", "use listed"])
+            .Run(["create table pair(a int, b int, `c,d` int, primary key (b, `c,d`))", "create table `odd``name`(x int)", "create view seen as select 1 as one"])
+            .Tables
+            .Browse { table: bloodtable.session.Table { name: "odd`name" }, offset: 0 }
+            .Run(["drop database listed"])
+        ])? {
+            assert replies[2] == .Tables([
+                bloodtable.session.Table { name: "odd`name" }
+                bloodtable.session.Table { name: "pair", key: ["b", "c,d"] }
+                bloodtable.session.Table { name: "seen", is_view: true }
+            ])
+            assert replies[3] == .Rows(bloodtable.session.Rows { columns: ["x"] })
+            // No database is chosen now, so tables show theirs.
+            assert replies[4] == .Done(3)
+        }
+    }
+}
+
+test "without a chosen database, all are listed" {
+    provide { std.sys.Host, sqlite.Sys } {
+        for url in servers() {
+            let everything: str = url.replace("/test?", "?")
+            let table = bloodtable.session.Table { schema: "every", name: "t", key: ["id"] }
+            let replies = bloodtable.session_tests.ask([
+                .Open { target: .Mysql(everything), writable: true }
+                .Run(["drop database if exists every", "create database every", "create table every.t(id int primary key)"])
+                .Tables
+                .Browse { table: table.clone(), offset: 0 }
+                .Run(["drop database every"])
+            ])?
+            let .Tables(tables) = replies[2].clone() else { assert false; return }
+            assert tables.contains(table)
+            assert [t.name.clone() for t in tables if t.schema == "mysql" || t.schema == "information_schema"].is_empty()
+            assert replies[3] == .Rows(bloodtable.session.Rows { columns: ["id"] })
+        }
+    }
+}
+
+test "browsing follows the primary key across pages, and queries are limited" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let table = bloodtable.session.Table { name: "paged", key: ["n"] }
+        for replies in ask(true, [
+            .Run(["drop table if exists paged, copied", "create table paged(n int primary key)", "insert into paged select x from (with recursive c(x) as (select 1500 union all select x - 1 from c where x > 501) select x from c) a", "insert into paged with recursive c(x) as (select 1 union all select x + 1 from c where x < 500) select x from c"])
+            .Browse { table: table.clone(), offset: 0 }
+            .Browse { table, offset: 1000 }
+            .Run(["select n from paged"])
+            .Run(["create table copied as select n from paged", "select count(*) from copied"])
+            .Run(["drop table paged, copied"])
+        ])? {
+            let .Rows(first) = replies[1].clone() else { assert false; return }
+            assert first.rows.len() == 1000 && first.more && first.rows[0] == row(["1"]) && first.rows[999] == row(["1000"])
+            let .Rows(second) = replies[2].clone() else { assert false; return }
+            assert second.rows.len() == 500 && !second.more && second.rows[0] == row(["1001"])
+            let .Rows(query) = replies[3].clone() else { assert false; return }
+            assert query.rows.len() == 1000 && query.more
+            // The limit is only for what is shown.
+            assert bloodtable.session_tests.cells(replies[4]) == row(["1500"])
+        }
+    }
+}
+
+test "values are shown as text, and bytes are described" {
+    provide { std.sys.Host, sqlite.Sys } {
+        for replies in ask(false, [.Run(["select null as a, 1.50 as b, 'é' as c, x'00ff' as d, repeat('x', 1001) as e, '' as f"])])? {
+            let .Rows(found) = replies[0].clone() else { assert false; return }
+            assert found.columns == ["a", "b", "c", "d", "e", "f"]
+            assert found.rows == [[.Null, .Text("1.50"), .Text("é"), .Partial("blob, 2 bytes"), .Partial("${"x".repeat(1000)}…"), .Text("")]]
+        }
+    }
+}
+
+test "a read-only connection refuses changes, and an error leaves it usable" {
+    provide { std.sys.Host, sqlite.Sys } {
+        for replies in ask(false, [
+            .Run(["create table refused(x int)"])
+            .Run(["insert into mysql.time_zone values ()"])
+            .Run(["drop database if exists refused"])
+            .Run(["select * from missing"])
+            .Run(["select 1"])
+            .Run(["select @@sql_select_limit"])
+        ])? {
+            // The server must not send all of a large table.
+            assert bloodtable.session_tests.cells(replies[5]) == row(["1001"])
+            for i in 0..4 { assert replies[i] is .Failed(_) }
+            assert bloodtable.session_tests.cells(replies[4]) == row(["1"])
+        }
+    }
+}
+
+test "edits made in the grid are saved, all or none" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let table = bloodtable.session.Table { name: "edited", key: ["id"] }
+        let columns: Vec<str> = ["id", "j", "at", "f", "d", "c", "e"]
+        let loaded = bloodtable.session.Rows { columns, rows: [
+            [.Text("9007199254740993"), .Text("[1, \"a\"]"), .Text("2026-01-02 03:04:05.678"), .Text("0.1"), .Text("1.50"), .Text("a"), .Text("x")]
+            [.Text("2"), .Null, .Null, .Null, .Null, .Null, .Null]
+        ] }
+        let e = bloodtable.edits.Edits { deleted: [1], added: 1 }
+        for (col, value) in [(1u64, "[2]"), (2, "2027-01-01 00:00:00.000"), (3, "0.2"), (4, "2.50"), (5, "A"), (6, "y")] { e.set(loaded, 0, col, .Some(value.clone())) }
+        e.set(loaded, 2, 0, .Some("3"))
+        let changes = e.changes(table, loaded, .Mysql)
+        let broken = changes.clone()
+        broken.push(bloodtable.session.Change { sql: "insert into edited(id) values (?)", values: [.Some("3")] })
+        for replies in ask(true, [
+            .Run(["drop table if exists edited", "create table edited(id bigint primary key, j json, at datetime(3), f float, d decimal(9, 2), c varchar(9), e enum('x', 'y'))", "insert into edited values (9007199254740993, '[1, \"a\"]', '2026-01-02 03:04:05.678', 0.1, 1.5, 'a', 'x')", "insert into edited(id) values (2)"])
+            .Save(broken)
+            .Browse { table: table.clone(), offset: 0 }
+            .Save(changes.clone())
+            .Browse { table, offset: 0 }
+            .Save(changes)
+            .Run(["begin", "insert into edited(id) values (4)"])
+            .Save([bloodtable.session.Change { sql: "update edited set d = 1" }])
+            .Run(["select count(*) from edited"])
+            .Run(["rollback", "drop table edited"])
+        ])? {
+            assert replies[1] is .Failed(_)
+            // Sorted by id, so in the other order.
+            assert replies[2] == .Rows(bloodtable.session.Rows { columns: loaded.columns.clone(), rows: [loaded.rows[1].clone(), loaded.rows[0].clone()] })
+            assert replies[3] == .Saved
+            assert replies[4] == .Rows(bloodtable.session.Rows { columns: loaded.columns.clone(), rows: [
+                [.Text("3"), .Null, .Null, .Null, .Null, .Null, .Null]
+                [.Text("9007199254740993"), .Text("[2]"), .Text("2027-01-01 00:00:00.000"), .Text("0.2"), .Text("2.50"), .Text("A"), .Text("y")]
+            ] })
+            assert replies[5] == .Failed(bloodtable.session.CONFLICT) && replies[7] == .Failed(bloodtable.session.CONFLICT)
+            assert bloodtable.session_tests.cells(replies[8]) == row(["3"])
+        }
+    }
+}
+
+test "a neighbour of a large key is never changed" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let table = bloodtable.session.Table { name: "neighbour", key: ["id"] }
+        let gone = bloodtable.session.Rows { columns: ["id"], rows: [row(["9007199254740993"])] }
+        let changes = bloodtable.edits.Edits { deleted: [0] }.changes(table, gone, .Mysql)
+        for replies in ask(true, [
+            .Run(["drop table if exists neighbour", "create table neighbour(id bigint primary key)", "insert into neighbour values (9007199254740992)"])
+            .Save(changes)
+            .Run(["select id from neighbour"])
+            .Run(["drop table neighbour"])
+        ])? {
+            assert replies[1] == .Failed(bloodtable.session.CONFLICT)
+            assert bloodtable.session_tests.cells(replies[2]) == row(["9007199254740992"])
+        }
+    }
+}
+
+test "a running statement can be stopped" {
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
+        for url in servers() { assert run_and_stop(url)? == .Failed("Stopped.") }
+    }
+}
+
+/// The reply to a long statement that is stopped while it runs.
+priv fn run_and_stop(url: str) -> bloodtable.session.Reply
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let stop = bloodtable.session.Stop { token: 9, ..bloodtable.session_tests.stop()? }
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Reply>()
+    defer from.release()
+    scope {
+        let worker = fork { bloodtable.session.work(to, from, stop) }
+        let _ = to.send(.Open { target: .Mysql(url.clone()), writable: false })
+        let _ = from.recv() ?? .Done(-1)
+        let _ = to.send(.Run(["select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c where sleep(0.001) = 0"]))
+        // The statement may not have reached the server yet.
+        let reply = from.try_recv()
+        while reply is .Err(_) {
+            let _ = (try bloodtable.session.stop_mysql(url, stop)) is .Ok(_)
+            reply = from.try_recv()
+        }
+        to.close()
+        worker.join_ok()
+        if reply is .Ok(found) { found.clone() } else { .Done(-1) }
+    }
+}

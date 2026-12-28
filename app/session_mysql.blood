@@ -1,0 +1,115 @@
+/// Answers requests from a MySQL or MariaDB server.
+namespace bloodtable.session
+
+/// The server's code for a statement that was stopped.
+const MYSQL_STOPPED: u16 = 1317
+
+priv fn mysql_session(url: str, writable: bool, stop: Stop, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>) -> Option<Request>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let conn = mysql_connect(url)?
+        defer conn.close()
+        // Lets `stop_mysql` find this connection.
+        let _ = conn.query("select get_lock('${app_name(stop)}', 0)", 1)?
+        // Queries without their own limit then send no more rows than are shown.
+        let _ = conn.query("set session sql_select_limit = ${PAGE_ROWS + 1}", 0)?
+        if !writable { let _ = conn.query("set session transaction read only", 0)? }
+        reply(replies, .Tables(mysql_tables(mut conn)?))
+        serve(requests, replies) { request => mysql_answer(mut conn, request) }
+    } catch {
+        e => {
+            reply(replies, .Failed(mysql_error(e)))
+            receive(requests)
+        }
+    }
+}
+
+priv fn mysql_connect(url: str) -> mysql.Conn
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mysql.Error } {
+    let server = bloodtable.server.server(url)
+    let config = mysql.Config.from_url(server.url)?
+    let .Some(file) = server.ca_file else { return mysql.connect(config)? }
+    let roots = try { bloodtable.server.roots(file)? } catch { e => fail mysql.Error.Config("${e}") }
+    mysql.connect_with_roots(config, move roots)?
+}
+
+/// Stops the statement that the worker with the same `stop` is running on this server.
+pub fn stop_mysql(url: str, stop: Stop)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mysql.Error } {
+    let conn = mysql_connect(url)?
+    defer conn.close()
+    let found = conn.query("select is_used_lock('${app_name(stop)}')", 1)?
+    if found.rows.len() == 1 && cell_text(found.rows[0][0]) is .Some(id) { let _ = conn.query("kill query ${id}", 0)? }
+}
+
+priv fn mysql_answer(mut conn: mysql.Conn, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match request {
+            .Tables | .Open { .. } => .Tables(mysql_tables(mut conn)?)
+            .Browse { table, offset } => mysql_run(mut conn, "${mysql_browse_sql(table)} limit ${PAGE_ROWS + 1} offset ${offset}")?
+            .Run(statements) => {
+                let last = Reply.Done(0)
+                for sql in statements { last = mysql_run(mut conn, sql)? }
+                last
+            }
+            .Save(changes) => mysql_save(mut conn, changes)?
+        }
+    } catch { e => .Failed(mysql_error(e)) }
+}
+
+/// Without an order, MySQL may repeat or skip rows between pages.
+priv fn mysql_browse_sql(table: Table) -> str {
+    let sql = "select * from ${if table.schema == "" { "" } else { "${backticked(table.schema)}." }}${backticked(table.name)}"
+    for i in 0..table.key.len() { sql.push("${if i == 0 { " order by " } else { ", " }}${backticked(table.key[i])}") }
+    sql
+}
+
+/// A name that is safe to put in MySQL's SQL.
+pub fn backticked(name: str) -> str { "`${name.replace("`", "``")}`" }
+
+priv fn mysql_error(e: mysql.Error) -> str {
+    match e {
+        .Server { code: MYSQL_STOPPED, .. } => STOPPED
+        .Server { message, .. } => message.clone()
+        .Closed => "The connection was lost. Open it again."
+        .Config(m) | .Auth(m) | .Tls(m) | .Io(m) | .Protocol(m) => m.clone()
+    }
+}
+
+/// One row for each table, or for each column of its primary key. Shows the schema only when no
+/// database was chosen, because then there can be several.
+const MYSQL_TABLES_SQL: str = "select if(database() is null, t.table_schema, ''), t.table_name, t.table_type = 'VIEW', k.column_name from information_schema.tables t left join information_schema.key_column_usage k on k.table_schema = t.table_schema and k.table_name = t.table_name and k.constraint_name = 'PRIMARY' where if(database() is null, t.table_schema not in ('information_schema', 'mysql', 'performance_schema', 'sys'), t.table_schema = database()) order by t.table_schema, t.table_name, k.ordinal_position limit 1000000"
+
+priv fn mysql_tables(mut conn: mysql.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let out: Vec<Table> = []
+    for row in conn.query(MYSQL_TABLES_SQL, std.u64.MAX)?.rows {
+        let table = Table { schema: cell_text(row[0]) ?? "", name: cell_text(row[1]) ?? "", is_view: cell_text(row[2]) == .Some("1") }
+        let last = out.len()
+        if last == 0 || out[last - 1].schema != table.schema || out[last - 1].name != table.name { out.push(table) }
+        if cell_text(row[3]) is .Some(column) { out[out.len() - 1].key.push(column) }
+    }
+    out
+}
+
+priv fn mysql_save(mut conn: mysql.Conn, changes: [Change]) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let alone = !conn.in_transaction()
+    let _ = conn.query(if alone { "begin" } else { "savepoint bloodtable_save" }, 0)?
+    errdefer { let _ = (try conn.query(if alone { "rollback" } else { "rollback to bloodtable_save" }, 0)) is .Ok(_) }
+    for change in changes {
+        if conn.exec(change.sql, change.values)? != 1 { fail mysql.Error.Config(CONFLICT) }
+    }
+    let _ = conn.query(if alone { "commit" } else { "release savepoint bloodtable_save" }, 0)?
+    .Saved
+}
+
+priv fn mysql_run(mut conn: mysql.Conn, sql: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let found = conn.query(sql, PAGE_ROWS)?
+    if found.columns.is_empty() { return .Done(found.changed.to_i64()) }
+    let rows: Vec<Vec<Cell>> = [[mysql_cell(found.columns[i], row[i]) for i in 0..row.len()] for row in found.rows]
+    .Rows(Rows { columns: [c.name.clone() for c in found.columns], rows, more: found.more })
+}
+
+priv fn mysql_cell(column: mysql.Column, value: Option<Vec<u8>>) -> Cell {
+    let .Some(bytes) = value else { return .Null }
+    if column.is_binary() { .Partial("blob, ${bytes.len()} bytes") } else { text_cell(std.text.from_utf8_lossy(bytes)) }
+}
