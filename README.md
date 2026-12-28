@@ -84,6 +84,9 @@ into the app instead.
 | Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
 | Command-C | Copy the selected cells |
 | Shift-Command-E | Copy in another format, export or import |
+| Option-Command-/ | Show all keys |
+
+The menu bar has the same commands.
 
 ## Tabs, results and queries
 
@@ -284,10 +287,12 @@ Encrypted files are not supported yet.
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
+| `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the menu bar and the list of keys |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
+| `packages/macshell/` | The menu bar of macOS, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |

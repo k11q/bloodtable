@@ -1,0 +1,137 @@
+// Puts the menus of `ui.Menu` (its wire format is in Blood's pkg/ui/menu.blood) into the menu bar that the toolkit made.
+#import <AppKit/AppKit.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static int g_pipe[2] = {-1, -1};
+
+// Keys are only shown. What they do depends on where the user is, so the window handles them.
+@interface BloodMenu : NSMenu
+@end
+@implementation BloodMenu
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    (void)event;
+    return NO;
+}
+@end
+
+@interface BloodMenuTarget : NSObject <NSMenuItemValidation>
+@end
+@implementation BloodMenuTarget
+- (void)choose:(NSMenuItem *)item {
+    uint32_t id = (uint32_t)item.tag;
+    // A full pipe means that nobody reads, so nothing is lost.
+    (void)!write(g_pipe[1], &id, sizeof id);
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    return [item.representedObject boolValue];
+}
+@end
+
+static BloodMenuTarget *g_target;
+static NSMutableArray<NSMenuItem *> *g_added;
+
+int32_t blood_macshell_fd(void) {
+    if (g_pipe[0] < 0 && pipe(g_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
+            fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC);
+        }
+    }
+    return g_pipe[0];
+}
+
+// Zero if nothing was chosen.
+uint32_t blood_macshell_take(void) {
+    uint32_t id = 0;
+    return read(g_pipe[0], &id, sizeof id) == (ssize_t)sizeof id ? id : 0;
+}
+
+static NSMenu *menu_named(NSString *title) {
+    NSMenu *bar = NSApp.mainMenu;
+    if ([title isEqualToString:@"App"]) return bar.itemArray.firstObject.submenu;
+    for (NSMenuItem *top in bar.itemArray) if (!top.hidden && [top.submenu.title isEqualToString:title]) return top.submenu;
+    return nil;
+}
+
+// Makes a menu of ours, in the usual order: File first, Help last, others before Window.
+static NSMenu *add_menu(NSString *title) {
+    NSMenu *bar = NSApp.mainMenu;
+    NSMenu *menu = [[BloodMenu alloc] initWithTitle:title];
+    NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    top.submenu = menu;
+    NSInteger at = bar.numberOfItems;
+    if ([title isEqualToString:@"File"]) at = 1;
+    else if ([title isEqualToString:@"Help"]) NSApp.helpMenu = menu;
+    else for (NSInteger i = 0; i < bar.numberOfItems; i++) if ([bar itemAtIndex:i].submenu == NSApp.windowsMenu) at = i;
+    [bar insertItem:top atIndex:at];
+    return menu;
+}
+
+static NSString *key_text(uint32_t code) {
+    if (code == 127) code = NSBackspaceCharacter;
+    return [[NSString alloc] initWithBytes:&code length:4 encoding:NSUTF32LittleEndianStringEncoding] ?: @"";
+}
+
+static NSEventModifierFlags key_flags(uint16_t mods) {
+    return (mods & 1 ? NSEventModifierFlagShift : 0) | (mods & 2 ? NSEventModifierFlagOption : 0)
+        | (mods & 4 ? NSEventModifierFlagControl : 0) | (mods & 8 ? NSEventModifierFlagCommand : 0);
+}
+
+static void keep(NSMenuItem *item) { [g_added addObject:item]; }
+
+// The toolkit's View menu runs its own keys, so it is hidden and only answers to them.
+static void replace_view(void) {
+    NSMenu *old = menu_named(@"View");
+    if (!old || [old isKindOfClass:BloodMenu.class]) return;
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray) if (top.submenu == old) top.hidden = YES;
+    NSMenu *menu = add_menu(@"View");
+    NSMenuItem *full = [menu addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    full.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+}
+
+// `wire` comes from `Menu.encode_bytes`, which is always well formed and little endian.
+void blood_macshell_set(const uint8_t *wire, uint64_t len) {
+    @autoreleasepool {
+        if (!NSApp.mainMenu) return;
+        if (!g_target) { g_target = [BloodMenuTarget new]; g_added = [NSMutableArray new]; replace_view(); }
+        for (NSMenuItem *item in g_added) [item.menu removeItem:item];
+        [g_added removeAllObjects];
+        NSMenu *menu = nil;
+        NSInteger at = 0;
+        uint64_t i = 1;
+        while (i < len) {
+            uint8_t tag = wire[i++];
+            if (tag == 1) {
+                uint8_t flags = wire[i];
+                uint32_t id; uint16_t n; uint32_t code = 0; uint16_t mods = 0;
+                memcpy(&id, wire + i + 1, 4);
+                memcpy(&n, wire + i + 5, 2);
+                NSString *label = [[NSString alloc] initWithBytes:wire + i + 7 length:n encoding:NSUTF8StringEncoding];
+                i += 7u + n;
+                if (flags & 4) { memcpy(&code, wire + i, 4); memcpy(&mods, wire + i + 4, 2); i += 6; }
+                NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label ?: @"" action:@selector(choose:) keyEquivalent:code ? key_text(code) : @""];
+                item.keyEquivalentModifierMask = key_flags(mods);
+                item.target = g_target;
+                item.tag = (NSInteger)id;
+                item.representedObject = @((flags & 1) != 0);
+                item.state = flags & 2 ? NSControlStateValueOn : NSControlStateValueOff;
+                if (menu) { [menu insertItem:item atIndex:at++]; keep(item); }
+            } else if (tag == 2) {
+                NSMenuItem *item = [NSMenuItem separatorItem];
+                if (menu) { [menu insertItem:item atIndex:at++]; keep(item); }
+            } else if (tag == 3) {
+                uint16_t n;
+                memcpy(&n, wire + i, 2);
+                NSString *title = [[NSString alloc] initWithBytes:wire + i + 2 length:n encoding:NSUTF8StringEncoding];
+                i += 2u + n;
+                menu = menu_named(title) ?: add_menu(title);
+                at = 0;
+            } else {
+                // Away from what the menu had already.
+                if (at > 0 && at < menu.numberOfItems) { NSMenuItem *line = [NSMenuItem separatorItem]; [menu insertItem:line atIndex:at]; keep(line); }
+                menu = nil;
+            }
+        }
+    }
+}
