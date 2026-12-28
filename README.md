@@ -22,6 +22,9 @@ build/bloodtable shop.db
 build/bloodtable postgres://user@localhost/shop
 ```
 
+**Save connection** adds the open database to the sidebar. Passwords go in your Keychain, and the
+other details in `~/Library/Application Support/bloodtable/connections.json`.
+
 An address given this way is visible to other programs on your Mac, so type one that has a password
 into the app instead.
 
@@ -49,6 +52,7 @@ into the app instead.
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/saved.blood` | Saved connections, and their passwords in the Keychain |
 | `app/draw.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |

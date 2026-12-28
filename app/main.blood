@@ -4,16 +4,18 @@ namespace bloodtable
 const POLL_MS: i64 = 10
 
 /// Carries messages between the window and the threads that do slow work.
-@derive(Copy) priv struct Links {
+priv struct Links {
     requests: view std.sync.Channel<bloodtable.session.Request>
     replies: view std.sync.Channel<bloodtable.session.Reply>
     /// Addresses of PostgreSQL servers to stop the running statement on.
     stops: view std.sync.Channel<str>
     stop: bloodtable.session.Stop
+    /// Where the saved connections are.
+    file: str
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sqlite.Sys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sqlite.Sys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, std.tasks.PoolTasks } {
         let stopper = try { sqlite.Stopper.new()? } catch { sqlite.Error { .. } => return 1 }
         let stop = bloodtable.session.Stop { sqlite: stopper, token: std.rand.below(std.rand.Bound(1 << 62)) ?? 0 }
         let requests = std.sync.Channel.unbounded<bloodtable.session.Request>()
@@ -24,11 +26,16 @@ pub fn main() -> u8 {
         defer stops.release()
         let app = App.new()
         let args = std.os.args()
-        if !args.is_empty() { app.open(target_for(args[0])) }
+        let file = bloodtable.saved.file_in(std.sys.Env.var("HOME") ?? "")
+        try { app.saved_list = bloodtable.saved.load(file)? } catch { e => app.warn(e.message) }
+        if !args.is_empty() {
+            // A saved path must work from any folder.
+            app.open(if target_for(args[0]) is .Sqlite(path) { .Sqlite(std.sys.Fs.resolve(path) ?? path) } else { target_for(args[0]) })
+        }
         scope {
             let worker = fork { bloodtable.session.work(requests, replies, stop) }
             let stop_worker = fork { bloodtable.session.work_stops(stops, stop) }
-            run_window(mut app, Links { requests, replies, stops, stop })
+            run_window(mut app, Links { requests, replies, stops, stop, file })
             requests.close()
             stops.close()
             worker.join_ok()
@@ -38,7 +45,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_window(mut app: App, links: Links) needs { ui.WindowHost, ui.desktop.Host, sqlite.Sys } {
+priv fn run_window(mut app: App, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Fs, sqlite.Sys } {
     post(mut app, links)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -63,8 +70,10 @@ priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
     if app.busy { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
 }
 
-priv fn handle(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, sqlite.Sys } {
+priv fn handle(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Fs, sqlite.Sys } {
     if msg is .ChooseFile { choose_file(mut app) }
+    if msg is .OpenSaved(i) { open_saved(mut app, i) }
+    if msg is .ToggleSaved { toggle_saved(mut app, links.file) }
     if msg is .Poll && links.replies.try_recv() is .Ok(reply) { app.receive(reply) }
     let was_stopping = app.stopping
     app.update(move msg, mut cmds)
@@ -89,5 +98,17 @@ priv fn choose_file(mut app: App) needs { ui.desktop.Host } {
         if ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a SQLite database") })? is .Some(paths) && !paths.is_empty() {
             app.open(.Sqlite(paths[0].clone()))
         }
-    } catch { e => app.receive(.Failed("Could not show the file dialog: ${e}")) }
+    } catch { e => app.warn("Could not show the file dialog: ${e}") }
+}
+
+priv fn open_saved(mut app: App, i: u64) needs { ui.desktop.CredentialHost } {
+    if app.busy || i >= app.saved_list.len() { return }
+    try { app.open(bloodtable.saved.target(app.saved_list[i])?) } catch { e => app.warn(e.message) }
+}
+
+priv fn toggle_saved(mut app: App, file: str) needs { ui.desktop.CredentialHost, std.sys.Fs } {
+    let .Some(target) = app.target.clone() else { return }
+    try {
+        app.saved_list = if app.is_saved() { bloodtable.saved.forget(file, bloodtable.saved.address(target))? } else { bloodtable.saved.save(file, target)? }
+    } catch { e => app.warn(e.message) }
 }
