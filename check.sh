@@ -47,10 +47,13 @@ if docker info >/dev/null 2>&1; then
     export BLOODTABLE_TEST_REDIS="redis://:test@$(docker port "$redis" 6379/tcp)" BLOODTABLE_TEST_VALKEY="redis://$(docker port "$valkey" 6379/tcp)"
     export BLOODTABLE_TEST_REDIS_TLS="rediss://:test@$(docker port "$redis" 6380/tcp)"
 
-    clickhouse=$(docker run -d --rm -e CLICKHOUSE_PASSWORD=test -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -p 127.0.0.1::8123 clickhouse/clickhouse-server:25.8-alpine)
+    clickhouse=$(docker run -d --rm -e CLICKHOUSE_PASSWORD=test -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -p 127.0.0.1::8123 -p 127.0.0.1::8443 \
+        -v "$PWD/app/testdata:/certs:ro" -v "$PWD/app/testdata/clickhouse_tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro" clickhouse/clickhouse-server:25.8-alpine)
     # Like PostgreSQL, it starts a temporary server first.
     wait_for "$clickhouse" curl -sf "http://$(docker port "$clickhouse" 8123/tcp)/ping"
     export BLOODTABLE_TEST_CLICKHOUSE="clickhouse://default:test@$(docker port "$clickhouse" 8123/tcp)"
+    clickhouse_tls=$(docker port "$clickhouse" 8443/tcp)
+    export BLOODTABLE_TEST_CLICKHOUSE_TLS="clickhouse://default:test@localhost:${clickhouse_tls##*:}"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
@@ -76,7 +79,7 @@ if docker info >/dev/null 2>&1; then
     proxy_port=$(docker port "$ssh" 1080/tcp)
     export BLOODTABLE_TEST_PROXY="${proxy_port##*:}"
     export BLOODTABLE_TEST_SSH_CODE="${code_port##*:}"
-    export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")"
+    export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")" BLOODTABLE_TEST_SSH_CLICKHOUSE="$(inside "$clickhouse")"
 
     # Docker cannot share a socket with a Mac, so `ssh` makes one.
     install -m 600 app/testdata/ssh_key "$keys/key"

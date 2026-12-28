@@ -179,6 +179,7 @@ fn house_message(text: str) -> str {
     let mark = "DB::Exception: "
     if out.contains(mark) { out = out[(out.find(mark) ?? 0) + mark.len()..out.len()].clone() }
     out = out[0..out.find(" (version ") ?? out.len()].clone()
+    out = out[0..out.find(": while executing ") ?? out.len()].clone()
     if out == "" { "The server refused this without a reason." } else { out }
 }
 
@@ -334,7 +335,7 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
             }
             .Ping => { let _ = house_run(mut h, "select 1", 1)?; .Alive }
             .Save(changes) => house_save(mut h, changes)?
-            .Import(_) => .Failed("Files cannot be imported into ClickHouse yet.")
+            .Import(i) => house_import(mut h, i)?
             .EndTransaction { commit } => .Ended { commit }
         }
     } catch { e => house_failure(e) }
@@ -406,6 +407,58 @@ priv fn house_save(mut h: House, changes: [Change]) -> Reply
         if problem is .Some(e) { return if e is .Said(message) && i > 0 { .Failed("${message}\nThe first ${bloodtable.count(i, "change")} did happen, and cannot be undone.") } else { house_failure(e) } }
     }
     .Saved
+}
+
+/// Reads the whole file once without adding anything, because what was added cannot be undone.
+priv fn house_import(mut h: House, i: Import) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
+    let file = try { bloodtable.files.In.new(i, data, .Clickhouse)? } catch { e => return .Failed(e.message) }
+    if i.into is .Some(into) {
+        let kinds: Vec<str> = ["" for _ in file.columns]
+        for row in house_texts(mut h, "describe table ${into.table}")? {
+            for c in 0..file.columns.len() { if file.columns[c] == row[0] { kinds[c] = row[1].clone() } }
+        }
+        let values = house_values(file.columns, kinds)
+        let shape = std.text.join(["${sqltext.quote(file.columns[c], .Clickhouse)} ${kinds[c]}" for c in 0..kinds.len()], ", ")
+        let trial = try { bloodtable.files.In.new(i, data, .Clickhouse)? } catch { e => return .Failed(e.message) }
+        trial.write_after("insert into function null(${sqltext.literal(shape, .Clickhouse)}) ${values}", .Clickhouse)
+        let tried = house_run_file(mut h, mut trial)
+        if tried is .Failed(message) { return trial.explain(.Failed("${message}\nNothing was added.")) }
+        if !(tried is .Done(_)) { return tried }
+        file.write_after("insert into ${into.table} (${std.text.join([sqltext.quote(c, .Clickhouse) for c in file.columns], ", ")}) ${values}", .Clickhouse)
+    }
+    let done = house_run_file(mut h, mut file)
+    if done is .Failed(message) && file.count > 0 { return file.explain(.Failed("${message}\nWhat came before this did happen, and cannot be undone.")) }
+    if done is .Done(_) { imported(i, file) } else { file.explain(done) }
+}
+
+priv fn house_run_file(mut h: House, mut file: bloodtable.files.In) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let sql = try { file.next()? } catch { e => return .Failed(e.message) }
+        let .Some(sql) = sql else { return .Done(0) }
+        if (try house_run(mut h, sql, 0)) is .Err(e) { return house_failure(e) }
+    }
+}
+
+/// Turns texts into values of these types, and fails for any that would become another one.
+priv fn house_values(columns: [str], kinds: [str]) -> str {
+    let values: Vec<str> = []
+    for i in 0..kinds.len {
+        let inner = house_inner(kinds[i])
+        let nullable = inner != kinds[i]
+        let text = if nullable { "assumeNotNull(c${i})" } else { "c${i}" }
+        let value = "accurateCast(${text}, ${sqltext.literal(inner, .Clickhouse)})"
+        let changes = if inner.starts_with("Date") { "not startsWith(toString(${value}), ${text})" }
+            else if inner.starts_with("Decimal") { "${value} != accurateCast(${text}, 'Decimal(76, 38)')" }
+            else { "" }
+        if inner.starts_with("Array(") || inner.starts_with("Map(") || inner.starts_with("Tuple(") { value = "cast(${text}, ${sqltext.literal(inner, .Clickhouse)})" }
+        if changes != "" { value = "if(throwIf(${changes}, ${sqltext.literal("ClickHouse would not keep a value of ${columns[i]} as it is in the file.", .Clickhouse)}) = 0, ${value}, ${value})" }
+        values.push(if nullable { "if(isNull(c${i}), null, ${value})" } else { value })
+    }
+    let input = std.text.join(["c${i} Nullable(String)" for i in 0..kinds.len], ", ")
+    "select ${std.text.join(values, ", ")} from input('${input}') format Values\n"
 }
 
 /// Why the condition does not find exactly one row.

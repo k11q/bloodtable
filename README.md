@@ -2,9 +2,9 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis and Valkey databases,
+It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey and ClickHouse databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
-written until you save, and a save applies all of your changes or none of them.
+written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
@@ -196,6 +196,11 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   commands, one on each line. Up to 50,000 keys of a table are read, and 100 entries of a value until **Load all**.
   If the server refuses one of the commands of a save while it runs them, the others stay.
   Not there yet: files, `subscribe`, `multi`, Sentinel and Cluster.
+- ClickHouse: use the port for HTTP, 8123, or 8443 if it is encrypted. Its keys can repeat, so a row is only changed if
+  exactly one has all of the loaded values. Values that ClickHouse would turn into others, such as 300 in a `UInt8`, are
+  refused, also in files. Nothing can be undone: if a save or a file fails in the middle, what came before stays, and the app says so.
+  A change that someone else makes in the moment between the check and the save is not noticed. Columns of the sorting
+  key, and lists, are changed with a query, and so are tables. Bytes that are not text cannot be exported; use `hex`.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.

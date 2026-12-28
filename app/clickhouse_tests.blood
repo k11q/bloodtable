@@ -67,7 +67,10 @@ test "tables are listed, browsed in order and filtered" {
             browse(table, only(bloodtable.look.Condition { column: "id", compare: .Matches, value: "^150.$$" }), 0)
             browse(table, bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "s", descending: true }] }, 0)
             .Structure(table.clone())
+            browse(table, only(bloodtable.look.Condition { column: "s", compare: .Contains, value: "a%C" }), 0)
+            browse(table, only(bloodtable.look.Condition { column: "s", compare: .StartsWith, value: "a_b" }), 0)
         ])?
+        for i in [11u64, 12] { assert replies[i] is .Rows(rows) && rows.rows.is_empty() }
         assert replies[0] == .Done(500)
         assert replies[2] == .Tables([bloodtable.session.Table { name: "kept", is_view: true, is_stored: true }, bloodtable.session.Table { name: "seen", is_view: true }, table.clone()])
         assert replies[3] is .Rows(rows) && rows.more && rows.rows.len() == 1000 && rows.rows[0] == [.Text("1"), .Null] && rows.rows[999][0] == .Text("1000") && rows.kinds == [.Number, .Text]
@@ -142,6 +145,8 @@ test "a read-only connection changes nothing, whoever refuses it" {
         let _ = ask(url(), true, [.Run(["create table if not exists locked (a Int8) engine = Memory", "drop user if exists reader", "create user reader identified by 'r' settings readonly = 1", "grant select on *.* to reader"])])?
         let replies = ask(url(), false, [.Run(["insert into locked values (1)"]), .Run(["drop table locked"]), .Run(["select count() from locked"])])?
         assert replies[0] is .Failed(_) && replies[1] is .Failed(_) && bloodtable.session_tests.cells(replies[2]) == row(["0"])
+        // The server refuses it too, in case this app does not notice.
+        for (writable, wanted) in [(false, "2"), (true, "0")] { assert bloodtable.session_tests.cells(ask(url(), writable, [.Run(["select getSetting('readonly')"])])?[0]) == row([wanted.clone()]) }
         // This user cannot even choose settings.
         for writable in [true, false] {
             let own = ask(url().replace("default:test@", "reader:r@"), writable, [.Run(["insert into locked values (1)"]), .Run(["select number from numbers(20000)"]), .Run(["select 1"])])?
@@ -226,4 +231,52 @@ test "a value that was cut is loaded from its own row" {
     w.calls = []
     w.load_whole(datagrid.Cell { row: 0, col: 1 }, true)
     assert w.calls.len() == 1 && w.calls[0] is .Ask { request: .Whole(sql), .. } && sql == "select `s` from `t` where (`id` = '1' or toString(`id`) = '1') limit 2"
+}
+
+test "an encrypted server is checked by its certificate" {
+    provide { bloodtable.session.Machine } {
+        let _ = url()
+        let secure = std.sys.Env.var("BLOODTABLE_TEST_CLICKHOUSE_TLS") ?? ""
+        assert bloodtable.session_tests.ask(.Test(target("${secure}?sslrootcert=app/testdata/ca.pem")), [])?[0] is .Tested { .. }
+        // This Mac does not know who made it, and the name can be wrong.
+        assert !(bloodtable.session_tests.ask(.Test(target("${secure}?sslmode=require")), [])?[0] is .Tested { .. })
+        assert !(bloodtable.session_tests.ask(.Test(target("${secure.replace("localhost", "127.0.0.1")}?sslrootcert=app/testdata/ca.pem")), [])?[0] is .Tested { .. })
+    }
+}
+
+test "two connections never give a statement the same name" {
+    provide { bloodtable.session.Machine } {
+        // Both have the same token, as when one takes the place of another.
+        let names = [bloodtable.session_tests.cells(ask(url(), true, [.Run(["select queryID()"])])?[0]) for _ in 0..2]
+        assert names[0].len() == 1 && names[0] != names[1]
+    }
+}
+
+test "a file is added whole, or not at all if one value would change" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let columns: Vec<str> = ["id", "n", "d", "c", "s", "a"]
+        let made: Vec<str> = ["drop table if exists filled", "create table filled (id UInt32, n Nullable(Int8), d Nullable(Date), c Decimal(9, 2), s String, a Array(String)) engine = MergeTree order by id"]
+        // More than one statement, and the bad row is in the last.
+        let many = std.text.join(["${i},1,2026-01-02,1.50,it's \\ ${i},['q']" for i in 0..1200], "\n")
+        let requests: Vec<bloodtable.session.Request> = [.Run(made)]
+        let ends: [str; 7] = ["5000,,,2,\"\",[]", "5000,300,,2,x,[]", "5000,x,,2,x,[]", "5000,1,2026-13-45,2,x,[]", "5000,1,,1.555,x,[]", ",1,,2,x,[]", "5000,1,,2,x,oops"]
+        for i in 0..7 {
+            let path = dir.join("${i}.csv")?
+            std.sys.Fs.write(path, std.bytes.of_str("id,n,d,c,s,a\n${many}\n${ends[6 - i]}\n"))?
+            requests.push(.Import(bloodtable.session.Import { path, into: .Some(bloodtable.session.Into { table: "filled", columns: columns.clone(), format: .Csv }) }))
+        }
+        requests.push(.Run(["select count(), countIf(s = concat('it''s \\\\ ', toString(id))), countIf(n is null and d is null and s = '') from filled"]))
+        let sql = dir.join("a.sql")?
+        std.sys.Fs.write(sql, std.bytes.of_str("truncate table filled; insert into filled (id) values (1);\nnonsense;"))?
+        requests.push(.Import(bloodtable.session.Import { path: sql }))
+        requests.push(.Run(["select count() from filled"]))
+        requests.push(.Run(["drop table filled"]))
+        let replies = ask(url(), true, requests)?
+        for i in 1..7 { assert replies[i] is .Failed(message) && message.starts_with("Rows 1001 to 1201: ") && message.ends_with("Nothing was added.") }
+        assert replies[4] is .Failed(message) && message.contains("a value of d as it is")
+        assert replies[7] == .Imported(1201) && replies[8] is .Rows(rows) && rows.rows == [row(["1201", "1200", "1"])]
+        assert replies[9] is .Failed(message) && message.starts_with("Statement 3: ") && message.contains("cannot be undone") && bloodtable.session_tests.cells(replies[10]) == row(["1"])
+    }
 }
