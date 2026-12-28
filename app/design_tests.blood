@@ -89,6 +89,43 @@ test "SQLite keeps what depends on a table that is built again" {
     }
 }
 
+test "a change that fails halfway is undone, or says what stays" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "halfway")? {
+            let t = p.copy.clone()
+            let replies = bloodtable.files_tests.ask(p, [.Run(["drop table if exists ${t}"]), .Alter { statements: ["create table ${t}(id int)", "drop table ${t}_none"] }, .Run(["select count(*) from ${t}"]), .Run(["drop table if exists ${t}"])])?
+            assert replies[1] is .Failed(why) && why.contains("The first 1 statement did run") == (p.dialect == .Mysql)
+            assert (replies[2] is .Failed(_)) == (p.dialect != .Mysql)
+        }
+    }
+}
+
+test "a change to a table never joins or leaves a transaction" {
+    provide { bloodtable.session.Machine } {
+        let alter = bloodtable.session.Request.Alter { statements: ["create table t(id int)"] }
+        let replies = bloodtable.session_tests.ask(.Open { target: .Sqlite(":memory:"), writable: true }, [.Run(["begin"]), alter.clone(), .EndTransaction { commit: true }, .Run(["select count(*) from sqlite_schema"])])?
+        assert replies[2] == .Failed("Commit or roll back first.") && bloodtable.session_tests.cells(replies[4]) == [.Text("0")]
+        // Not even when other changes wait for a commit.
+        let replies = bloodtable.session_tests.ask(.Open { target: .Sqlite(":memory:"), writable: true, manual: true }, [alter, .Run(["rollback"]), .Run(["select count(*) from sqlite_schema"])])?
+        assert replies[1] == .Altered && replies[2] is .Failed(_) && bloodtable.session_tests.cells(replies[3]) == [.Text("1")]
+    }
+}
+
+test "SQLite refuses a foreign key that some rows break" {
+    provide { bloodtable.session.Machine } {
+        let old = structure.parse("create table k(p int)", .Sqlite) ?? structure.Structure { name: "" }
+        let new = old.draft()
+        new.links.push(structure.Link { name: "", columns: "p", table: "p", to: "id" })
+        let replies = bloodtable.session_tests.ask(.Open { target: .Sqlite(":memory:"), writable: true }, [
+            .Run(["create table p(id integer primary key)", "create table k(p int)", "insert into k values (9)"]), .Alter { statements: structure.changes(old, new, .Sqlite) ?? [] }, .Run(["select group_concat(sql) from sqlite_schema"])
+        ])?
+        assert replies[2] is .Failed(why) && why.contains("rows that are not there")
+        assert bloodtable.session_tests.cells(replies[3]) == [.Text("CREATE TABLE p(id integer primary key),CREATE TABLE k(p int)")]
+    }
+}
+
 fn opened() -> bloodtable.Workspace {
     let w = bloodtable.follow_tests.opened()
     w.on(.Design(.Toggle))
