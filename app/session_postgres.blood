@@ -50,7 +50,7 @@ priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str) -> pg
 
 priv fn app_name(stop: Stop) -> str { "bloodtable ${stop.token}" }
 
-priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll } {
+priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     try {
         match request {
             .Tables => .Tables(postgres_tables(mut conn)?)
@@ -61,6 +61,8 @@ priv fn postgres_answer(mut conn: pg.Conn, request: Request) -> Reply needs { st
                 last
             }
             .Save(changes) => postgres_save(mut conn, changes)?
+            .Export(e) => postgres_export(mut conn, e)?
+            .Import(i) => postgres_import(mut conn, i)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.simple_query(DATABASES_SQL)?[0].rows])
             .Ping => { let _ = conn.simple_query("select 1")?; .Alive }
         }
@@ -120,6 +122,61 @@ priv fn postgres_save(mut conn: pg.Conn, changes: [Change]) -> Reply needs { std
     .Saved
 }
 
+/// The codes that PostgreSQL has for its own types.
+priv fn postgres_kind(oid: u32) -> Kind {
+    match oid { 20 | 21 | 23 | 26 | 700 | 701 | 1700 => .Number, 16 => .Bool, 17 => .Bytes, _ => .Text }
+}
+
+/// Reads through a cursor, so that there can be any number of rows.
+priv fn postgres_export(mut conn: pg.Conn, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let alone = conn.tx_status() == .Idle
+    if alone { let _ = conn.simple_query("begin")? }
+    errdefer { if alone { let _ = roll_back(mut conn) } }
+    let _ = conn.simple_query("declare bloodtable_rows no scroll cursor for ${e.sql}")?
+    let started = false
+    loop {
+        let found = conn.simple_query("fetch ${PAGE_ROWS} from bloodtable_rows")?
+        let result = found[0]
+        if !started { out.start(e, [f.name.clone() for f in result.fields], .Postgres) }
+        started = true
+        for row in result.rows {
+            out.row([if cell_text(row[i]) is .Some(text) { value_of(postgres_kind(result.fields[i].type_oid), text) } else { rowtext.Value.Null } for i in 0..row.len()])
+        }
+        if result.rows.is_empty() || out.is_broken() { break }
+    }
+    let _ = conn.simple_query(if alone { "commit" } else { "close bloodtable_rows" })?
+    out.finish()
+}
+
+priv fn postgres_import(mut conn: pg.Conn, i: Import) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
+    let file = try { bloodtable.files.In.new(i, data, .Postgres)? } catch { e => return .Failed(e.message) }
+    let reply = try {
+        postgres_run_file(mut conn, mut file)?
+        // Files of `pg_dump` change settings, such as where to look for tables.
+        if i.into is .None && conn.tx_status() == .Idle { let _ = conn.simple_query("reset all")? }
+        imported(i, file)
+    } catch { e => postgres_failure(e, true) }
+    file.explain(reply)
+}
+
+priv fn postgres_run_file(mut conn: pg.Conn, mut file: bloodtable.files.In) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let alone = conn.tx_status() == .Idle
+    if file.together { let _ = conn.simple_query(if alone { "begin" } else { "savepoint bloodtable_save" })? }
+    errdefer {
+        if alone { let _ = roll_back(mut conn) }
+        else if file.together { let _ = (try conn.simple_query("rollback to bloodtable_save; release bloodtable_save")) is .Ok(_) }
+    }
+    loop {
+        let sql = try { file.next()? } catch { e => fail pg.Error.Unsupported(e.message) }
+        let .Some(sql) = sql else { break }
+        let _ = conn.simple_query(sql)?
+    }
+    if file.together { let _ = conn.simple_query(if alone { "commit" } else { "release bloodtable_save" })? }
+}
+
 /// Reads long results through a cursor, because the client otherwise loads every row.
 priv fn postgres_run(mut conn: pg.Conn, sql: str) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     if !only_reads(sql) { return last_result(conn.simple_query(sql)?) }
@@ -161,7 +218,7 @@ priv fn last_result(results: [pg.QueryResult]) -> Reply {
     if result.fields.is_empty() && result.rows.is_empty() { return .Done(result.rows_affected) }
     let count = std.num.min(result.rows.len(), PAGE_ROWS)
     let rows: Vec<Vec<Cell>> = [[postgres_cell(cell) for cell in row] for row in result.rows[0..count]]
-    .Rows(Rows { columns: [f.name.clone() for f in result.fields], rows, more: result.rows.len() > PAGE_ROWS })
+    .Rows(Rows { columns: [f.name.clone() for f in result.fields], kinds: [postgres_kind(f.type_oid) for f in result.fields], rows, more: result.rows.len() > PAGE_ROWS })
 }
 
 priv fn cell_text(cell: Option<Vec<u8>>) -> Option<str> {

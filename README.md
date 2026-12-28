@@ -54,6 +54,9 @@ into the app instead.
 | Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
 | Command-S | Save changed rows |
 | Shift-Command-F | Show or hide the filter |
+| Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
+| Command-C | Copy the selected cells |
+| Shift-Command-E | Copy in another format, export or import |
 
 ## Sort and filter
 
@@ -64,10 +67,25 @@ Hold Option to sort by several columns.
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode.
 
+## Copy, export and import
+
+**Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
+updates or a list for `in`. A single selected cell stands for its whole row.
+
+It also exports every row of the table, with its filter and order, or of the last query, which runs
+again for that. The new file replaces an old one only once it is complete.
+
+**Import** adds the rows of a CSV, TSV or JSON file to the open table. The first row of CSV must have the
+names of the columns. It also runs files of SQL. If anything goes wrong, nothing is kept, except where
+the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, which they cannot undo.
+
 ## Limits
 
 - Tables show 1,000 rows at a time, and queries show their first 1,000 rows.
 - Values over 1,000 bytes are cut. Those and binary values cannot be edited in the grid.
+- Binary values survive an export and import only as SQL. CSV has them as `0x…`, and JSON as Base64.
+- An imported file is read into memory as a whole. Files with commands for `psql` are refused: use
+  `pg_dump --inserts`.
 - Only tables with a primary key can be edited in the grid. A save is refused if someone else has
   changed the same cells since they were loaded.
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where

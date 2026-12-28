@@ -1,0 +1,208 @@
+/// Exports and imports with real databases: always SQLite, and the servers that `check.sh` starts.
+namespace bloodtable.files_tests
+
+/// A database, and what is different in it. `copy` is a table that no other test uses, because they run at the same time.
+priv struct Place { copy: str, target: bloodtable.session.Target, dialect: sqltext.Dialect, bytes: str, quoted: str }
+
+priv fn places(file: str, copy: str) -> Vec<Place> needs { std.sys.Env, sqlite.Sys } fails { sqlite.Error } {
+    sqlite.Db.open(file, .Create)?.close()
+    let out = [Place { copy: copy.clone(), target: .Sqlite(file.clone()), dialect: .Sqlite, bytes: "blob", quoted: "\"copy me\"" }]
+    if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .Some(url) { out.push(Place { copy: copy.clone(), target: .Postgres(bloodtable.session.Address { url }), dialect: .Postgres, bytes: "bytea", quoted: "\"copy me\"" }) }
+    for name in ["BLOODTABLE_TEST_MYSQL", "BLOODTABLE_TEST_MARIADB"] {
+        if std.sys.Env.var(name) is .Some(url) { out.push(Place { copy: copy.clone(), target: .Mysql(bloodtable.session.Address { url }), dialect: .Mysql, bytes: "blob", quoted: "`copy me`" }) }
+    }
+    out
+}
+
+/// The replies to `requests`, without the first list of tables.
+priv fn ask(p: Place, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let replies = bloodtable.session_tests.ask(.Open { target: p.target.clone(), writable: true }, move requests)?
+    if replies[0] is .Failed(message) { std.r#test.fail_msg(message) }
+    [replies[i].clone() for i in 1..replies.len()]
+}
+
+/// Creates a table for `ROWS`, after removing an old one.
+priv fn create(p: Place, name: str) -> bloodtable.session.Request {
+    .Run(["drop table if exists ${name}", "create table ${name}(id bigint primary key, note text, price decimal(30, 2), raw ${p.bytes})"])
+}
+
+/// More rows than are fetched at once, and some with values that are easy to get wrong.
+priv fn fill(p: Place) -> bloodtable.session.Request {
+    let note = sqltext.literal("it's \"a\", b\n\\c;\té", p.dialect)
+    let rows: Vec<str> = ["(${i}, 'n${i}', ${i}.50, null)" for i in 5..2505]
+    let bytes = if p.dialect == .Postgres { "decode('00ff', 'hex')" } else { "x'00ff'" }
+    .Run(["insert into ${p.quoted} values (1, ${note}, 12345678901234567.25, ${bytes}), (2, '', -1, null), (3, null, null, null), (4, 'NULL', 0, null)", "insert into ${p.quoted} values ${std.text.join(rows, ", ")}"])
+}
+
+/// How many rows differ between the two tables.
+priv fn compare(p: Place) -> bloodtable.session.Request {
+    let same = if p.dialect == .Mysql { "<=>" } else { "is not distinct from" }
+    .Run(["select count(*) from ${p.quoted} a join ${p.copy} b on a.id = b.id and a.note ${same} b.note and a.price ${same} b.price and a.raw ${same} b.raw"])
+}
+
+priv fn export(p: Place, format: rowtext.Format, table: str, path: str) -> bloodtable.session.Request {
+    .Export(bloodtable.session.Export { sql: "select * from ${p.quoted} order by id", format, table: table.clone(), path: path.clone() })
+}
+
+priv fn query(sql: str, format: rowtext.Format, path: str) -> bloodtable.session.Request { .Export(bloodtable.session.Export { sql: sql.clone(), format, table: "", path: path.clone() }) }
+
+priv fn import(path: str, into: Option<bloodtable.session.Into>) -> bloodtable.session.Request { .Import(bloodtable.session.Import { path: path.clone(), into: into.clone() }) }
+
+priv fn into(p: Place, format: rowtext.Format) -> Option<bloodtable.session.Into> { .Some(bloodtable.session.Into { table: p.copy.clone(), columns: ["id", "note", "price", "raw"], format }) }
+
+test "rows go out to a file and come back the same" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in places(dir.join("a.db")?, "back_same")? {
+            let made = ask(p, [create(p, p.quoted), fill(p)])?
+            assert made[1] == .Done(2500)
+            // As SQL, bytes come back too.
+            let sql = dir.join("a.sql")?
+            let replies = ask(p, [create(p, p.copy), export(p, .Sql, p.copy, sql), import(sql, .None), compare(p)])?
+            assert replies[1] == .Exported(2504) && replies[2] == .RanFile(6)
+            assert bloodtable.session_tests.cells(replies[3]) == [.Text("2504")]
+            for format in [rowtext.Format.Csv, .Tsv, .Json, .JsonLines] {
+                let path = dir.join("a.${format.ending()}")?
+                let replies = ask(p, [create(p, p.copy), .Run(["update ${p.quoted} set raw = null where id = 1"]), export(p, format, "", path), import(path, into(p, format)), compare(p)])?
+                assert replies[2] == .Exported(2504)
+                assert replies[3] == .Imported(2504)
+                assert bloodtable.session_tests.cells(replies[4]) == [.Text("2504")]
+            }
+            let _ = ask(p, [.Run(["drop table ${p.copy}", "drop table ${p.quoted}"])])?
+        }
+    }
+}
+
+test "an export reads the same as the table" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.json")?
+        for p in places(dir.join("a.db")?, "reads_same")? {
+            let yes = if p.dialect == .Postgres { "true" } else { "1" }
+            let replies = ask(p, [
+                query("select 1 as a, 2.50 as b, 'x' as c, null as d, ${yes} as e", .JsonLines, path)
+                query("select 1 as a where 1 = 0", .Json, dir.join("none.json")?)
+            ])?
+            assert replies == [.Exported(1), .Exported(0)]
+            assert std.sys.Fs.read_text(path)? == "{\"a\": 1, \"b\": ${if p.dialect == .Sqlite { "2.5" } else { "2.50" }}, \"c\": \"x\", \"d\": null, \"e\": ${yes}}\n"
+            assert std.sys.Fs.read_text(dir.join("none.json")?)? == "[]\n"
+        }
+    }
+}
+
+test "an export that fails leaves the old file, and the connection works on" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        std.sys.Fs.write_atomic(path, "old")?
+        for p in places(dir.join("a.db")?, "out_fails")? {
+            let replies = ask(p, [
+                query("select * from missing_table", .Csv, path)
+                query("select 1", .Csv, dir.join("no/such/folder.csv")?)
+                .Run(["select 7"])
+            ])?
+            assert replies[0] is .Failed(_) && replies[1] is .Failed(message) && message.starts_with("Could not write")
+            assert bloodtable.session_tests.cells(replies[2]) == [.Text("7")] && std.sys.Fs.read_text(path)? == "old"
+            // Nothing half-written stays behind.
+            assert ![e.name.contains("tmp") for e in std.sys.Fs.list(std.path.parent(path) ?? "")?].contains(true)
+        }
+    }
+}
+
+test "a file that could not be written as a whole is not put in place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        std.sys.Fs.write_atomic(path, "old")?
+        let out = bloodtable.files.Out.create(path)?
+        out.problem = .Some("The disk is full.")
+        out.row([.Number("1")])
+        let broken = out.is_broken()
+        assert out.finish() == .Failed("The disk is full.") && broken && std.sys.Fs.read_text(path)? == "old"
+    }
+}
+
+test "an import that fails adds nothing, and says where the problem is" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let files = [dir.join("twice.csv")?, dir.join("short.csv")?, dir.join("other.csv")?, dir.join("missing.csv")?]
+        let odd = dir.join("odd.sql")?
+        std.sys.Fs.write_atomic(files[0], "ID,note\n${std.text.join(["${i},x\n" for i in 1..701], "")}700,again\n")?
+        std.sys.Fs.write_atomic(files[1], "id,note\n1,x\n2\n")?
+        std.sys.Fs.write_atomic(files[2], "id,name\n1,x\n")?
+        std.sys.Fs.write_atomic(odd, "insert into in_fails(id) values (1);\ninsert into in_fails(id) values (1);")?
+        for p in places(dir.join("a.db")?, "in_fails")? {
+            let requests: Vec<bloodtable.session.Request> = [create(p, p.copy)]
+            for path in files { requests.push(import(path, into(p, .Csv))) }
+            requests.push(import(odd, .None))
+            requests.push(.Run(["select count(*) from ${p.copy}"]))
+            requests.push(.Run(["drop table ${p.copy}"]))
+            let replies = ask(p, requests)?
+            assert replies[1] is .Failed(message) && message.starts_with("Rows 501 to 701: ")
+            assert replies[2] == .Failed("Line 3 has 1 values, and there are 2 columns.")
+            assert replies[3] is .Failed(message) && message.contains("\"name\"")
+            assert replies[4] is .Failed(message) && message.starts_with("Could not read")
+            assert replies[5] is .Failed(message) && message.starts_with("Statement 2: ")
+            assert bloodtable.session_tests.cells(replies[6]) == [.Text("0")]
+        }
+    }
+}
+
+test "a failed import leaves the user's own transaction alone" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (path, good) = (dir.join("twice.csv")?, dir.join("good.csv")?)
+        // The rows of the first statement must go too.
+        std.sys.Fs.write_atomic(path, "id\n${std.text.join(["${i}\n" for i in 1000..1600], "")}1000\n")?
+        std.sys.Fs.write_atomic(good, "id\n6\n")?
+        for p in places(dir.join("a.db")?, "own_work")? {
+            let replies = ask(p, [
+                create(p, p.copy)
+                .Run(["begin", "insert into ${p.copy}(id) values (1)"])
+                import(path, into(p, .Csv))
+                import(good, into(p, .Csv))
+                .Run(["select count(*) from ${p.copy}"])
+                .Run(["rollback"])
+                .Run(["select count(*) from ${p.copy}"])
+                .Run(["drop table ${p.copy}"])
+            ])?
+            assert replies[2] is .Failed(_) && replies[3] == .Imported(1)
+            assert bloodtable.session_tests.cells(replies[4]) == [.Text("2")] && bloodtable.session_tests.cells(replies[6]) == [.Text("0")]
+        }
+    }
+}
+
+test "a file with its own transaction is run as it is" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (good, bad) = (dir.join("good.sql")?, dir.join("bad.sql")?)
+        std.sys.Fs.write_atomic(good, "-- a dump\nbegin;\ninsert into own_begin(id) values (1);\ncommit;\n")?
+        std.sys.Fs.write_atomic(bad, "begin;\ninsert into own_begin(id) values (2);\ninsert into missing_table values (1);\ncommit;\n")?
+        for p in places(dir.join("a.db")?, "own_begin")? {
+            let replies = ask(p, [create(p, p.copy), import(good, .None), import(bad, .None), .Run(["begin", "rollback"]), .Run(["select id from ${p.copy}"]), .Run(["drop table ${p.copy}"])])?
+            assert replies[1] == .RanFile(3) && replies[2] is .Failed(message) && message.starts_with("Statement 3: ")
+            assert replies[3] is .Done(_) && bloodtable.session_tests.cells(replies[4]) == [.Text("1")]
+        }
+    }
+}
+
+priv fn statements(text: str, dialect: sqltext.Dialect) -> str {
+    let i = try { bloodtable.files.In.new(bloodtable.session.Import { path: "" }, std.bytes.of_str(text), dialect)? } catch { e => return e.message }
+    let out: Vec<str> = []
+    loop { if (try { i.next()? } catch { e => .Some(e.message) }) is .Some(sql) { out.push(sql) } else { break } }
+    std.text.join(out, "|")
+}
+
+test "files of pg_dump run only if they are plain SQL" {
+    assert statements("-- a\n\\restrict abc\n\n-- b\nset x = 1;\nselect 1;\n\\unrestrict abc\n", .Postgres) == "set x = 1|select 1"
+    assert statements("copy t (a) from stdin;\n1\n\\.\n", .Postgres).contains("--inserts") && statements("\\connect shop\nselect 1", .Postgres).contains("--inserts")
+    assert statements(" -- nothing\n", .Sqlite) == "The file has no statements."
+}

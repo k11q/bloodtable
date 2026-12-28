@@ -1,7 +1,7 @@
 /// Answers requests from a SQLite file.
 namespace bloodtable.session
 
-fn sqlite_errand(path: str, errand: Errand) -> Option<Reply> needs { sqlite.Sys } {
+fn sqlite_errand(path: str, errand: Errand) -> Option<Reply> needs { sqlite.Sys, std.sys.Fs } {
     try {
         match errand {
             .Serve { talk, writable } => {
@@ -18,7 +18,7 @@ fn sqlite_errand(path: str, errand: Errand) -> Option<Reply> needs { sqlite.Sys 
     } catch { e => .Some(.Failed(sqlite_error(e))) }
 }
 
-priv fn sqlite_answer(db: sqlite.Db, request: Request) -> Reply needs { sqlite.Sys } {
+priv fn sqlite_answer(db: sqlite.Db, request: Request) -> Reply needs { sqlite.Sys, std.sys.Fs } {
     try {
         match request {
             .Tables => .Tables(sqlite_tables(db)?)
@@ -29,6 +29,8 @@ priv fn sqlite_answer(db: sqlite.Db, request: Request) -> Reply needs { sqlite.S
                 last
             }
             .Save(changes) => sqlite_save(db, changes)?
+            .Export(e) => sqlite_export(db, e)?
+            .Import(i) => sqlite_import(db, i)
             .Databases => .Databases([])
             .Ping => .Alive
         }
@@ -87,6 +89,12 @@ priv fn sqlite_save(db: sqlite.Db, changes: [Change]) -> Reply needs { sqlite.Sy
     }
 }
 
+/// Whether no transaction is open. Only then can another one begin.
+priv fn is_alone(db: sqlite.Db) -> bool needs { sqlite.Sys } {
+    if (try db.run("begin")) is .Err(_) { return false }
+    (try db.run("rollback")) is .Ok(_)
+}
+
 priv fn undo_save(db: sqlite.Db) needs { sqlite.Sys } fails { sqlite.Error } {
     db.run("rollback to bloodtable_save")?
     db.run("release bloodtable_save")?
@@ -109,11 +117,58 @@ priv fn sqlite_run(db: sqlite.Db, sql: str) -> Reply needs { sqlite.Sys } fails 
     let stmt = db.prepare(sql)?
     defer stmt.finalize()
     let out = Rows { columns: stmt.column_names() }
+    // Each value has its own kind, so a column has one only if all of its values agree.
+    let (numbers, others): (Vec<bool>, Vec<bool>) = ([false for _ in out.columns], [false for _ in out.columns])
     while stmt.step()? {
         if out.rows.len() == PAGE_ROWS { out.more = true; break }
+        for col in 0..out.columns.len() {
+            match stmt.kind(col.to_i32()) { .Int | .Real => numbers[col] = true, .Null => {}, _ => others[col] = true }
+        }
         out.rows.push([sqlite_cell(stmt, col) for col in 0..out.columns.len().to_i32()])
     }
+    out.kinds = [if numbers[col] && !others[col] { Kind.Number } else { Kind.Text } for col in 0..out.columns.len()]
     if out.columns.is_empty() { .Done(total_changes(db)? - before) } else { .Rows(out) }
+}
+
+priv fn sqlite_export(db: sqlite.Db, e: Export) -> Reply needs { sqlite.Sys, std.sys.Fs } fails { sqlite.Error } {
+    let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let stmt = db.prepare(e.sql)?
+    defer stmt.finalize()
+    let columns = stmt.column_names()
+    out.start(e, columns, .Sqlite)
+    while !out.is_broken() && stmt.step()? { out.row([sqlite_value(stmt, col) for col in 0..columns.len().to_i32()]) }
+    out.finish()
+}
+
+priv fn sqlite_value(stmt: sqlite.Stmt, col: i32) -> rowtext.Value needs { sqlite.Sys } {
+    match stmt.value(col) {
+        .Null => .Null
+        .Text(text) => .Text(text)
+        .Blob(bytes) => .Bytes(bytes)
+        // As SQLite writes it.
+        .Int(_) | .Real(_) => .Number(stmt.preview(col, MAX_VALUE_BYTES))
+    }
+}
+
+priv fn sqlite_import(db: sqlite.Db, i: Import) -> Reply needs { sqlite.Sys, std.sys.Fs } {
+    let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
+    let file = try { bloodtable.files.In.new(i, data, .Sqlite)? } catch { e => return .Failed(e.message) }
+    let reply = try { sqlite_run_file(db, mut file)?; imported(i, file) } catch { e => .Failed(sqlite_error(e)) }
+    file.explain(reply)
+}
+
+priv fn sqlite_run_file(db: sqlite.Db, mut file: bloodtable.files.In) needs { sqlite.Sys } fails { sqlite.Error } {
+    let alone = is_alone(db)
+    if file.together { db.run("savepoint bloodtable_save")? }
+    // A file that began a transaction itself leaves it open when it fails.
+    errdefer { let _ = (try { if file.together { undo_save(db)? } else if alone { db.run("rollback")? } }) is .Ok(_) }
+    loop {
+        let sql = try { file.next()? } catch { e => fail sqlite.Error { code: 0, message: e.message } }
+        let .Some(sql) = sql else { break }
+        db.run(sql)?
+    }
+    if file.together { db.run("release bloodtable_save")? }
 }
 
 priv fn sqlite_cell(stmt: sqlite.Stmt, col: i32) -> Cell needs { sqlite.Sys } {

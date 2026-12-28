@@ -1,0 +1,150 @@
+/// Reads rows from text, one by one.
+namespace rowtext
+
+/// Why the text cannot be read, in words for the user.
+@derive(Eq, Show) pub struct Bad { pub message: str }
+
+pub struct Reader {
+    /// The names of the columns, in the order that `next` gives their values.
+    pub columns: Vec<str>
+    priv data: [u8]
+    /// JSON, and not CSV or TSV.
+    priv is_json: bool
+    /// The place in CSV.
+    priv line: csv.Cursor = csv.Cursor.new(0, 1)
+    priv options: csv.Options = csv.Options {}
+    /// The place in JSON.
+    priv item: std.json.Cursor
+    /// The JSON rows are in one array, and not one after another.
+    priv listed: bool = false
+}
+
+/// The format that a file with this name has, if its rows can be read.
+pub fn readable(name: str) -> Option<Format> {
+    let start = name.rfind(".") ?? 0
+    let ending = std.text.ascii_lower_str(name[start..name.len()].clone())
+    match ending { ".csv" | ".txt" => .Some(.Csv), ".tsv" | ".tab" => .Some(.Tsv), ".json" => .Some(.Json), ".jsonl" | ".ndjson" => .Some(.JsonLines), _ => .None }
+}
+
+/// Has no rows.
+pub fn Reader.none(data: [u8]) -> Reader { Reader { columns: [], data, is_json: true, item: std.json.Cursor.new(data[data.len..data.len]) } }
+
+/// Starts to read what is in `file`. The first row of CSV and TSV has the names of the columns.
+pub fn Reader.new(format: Format, file: [u8]) -> Reader fails { Bad } {
+    let bom: [u8; 3] = [0xef, 0xbb, 0xbf]
+    let data = if file.len >= 3 && file[0..3] == bom[0..3] { file[3..file.len] } else { file }
+    let r = Reader { columns: [], data, is_json: format == .Json || format == .JsonLines, item: std.json.Cursor.new(data) }
+    match format {
+        .Csv | .Tsv => {
+            r.options.delimiter = if format == .Tsv { '\t' } else { delimiter(data) }
+            for v in r.separated()? ?? [] { r.columns.push(plain(v)) }
+        }
+        .Json | .JsonLines => {
+            if r.item.at_end() { fail Bad { message: "The file is empty." } }
+            r.listed = try { r.item.kind()? is .Array } catch { e => fail not_json(e) }
+            r.columns = names(r.item, r.listed)?
+        }
+        .Sql | .Markdown => fail Bad { message: "Rows can be read from CSV, TSV and JSON." }
+    }
+    if r.columns.is_empty() { fail Bad { message: "The file has no rows." } }
+    r
+}
+
+/// Every row can have other names, so all of them are looked at first.
+priv fn names(first: std.json.Cursor, listed: bool) -> Vec<str> fails { Bad } {
+    let item = first
+    let out: Vec<str> = []
+    let known = std.Set.new<str>()
+    while object(mut item, listed)? is .Some(found) {
+        let row = found
+        while member(mut row)? is .Some(f) {
+            let name = key(f)?
+            if known.insert(name.clone()) { out.push(name) }
+        }
+    }
+    out
+}
+
+/// The next row, or `None` after the last.
+pub fn Reader.next(mut r: Reader) -> Option<Vec<Value>> fails { Bad } {
+    if r.is_json {
+        let .Some(found) = object(mut r.item, r.listed)? else { return .None }
+        let row = found
+        let out: Vec<Value> = [.Null for _ in r.columns]
+        while member(mut row)? is .Some(f) {
+            let name = key(f)?
+            for i in 0..r.columns.len() { if r.columns[i] == name { out[i] = json_value(f.value)? } }
+        }
+        return .Some(out)
+    }
+    let .Some(row) = r.separated()? else { return .None }
+    if row.len() != r.columns.len() { fail Bad { message: "Line ${r.line.line - 1} has ${row.len()} values, and there are ${r.columns.len()} columns." } }
+    .Some(row)
+}
+
+/// The values of the next line that is not empty.
+priv fn Reader.separated(mut r: Reader) -> Option<Vec<Value>> fails { Bad } {
+    let spans: Vec<csv.FieldSpan> = []
+    loop {
+        let found = try { r.line.next_row(r.data, r.options, mut spans)? } catch {
+            csv.Error.UnclosedQuote { line, .. } => fail Bad { message: "A quote in line ${line} is never closed." }
+            _ => fail Bad { message: "Line ${r.line.line} cannot be read." }
+        }
+        if found is .None { return .None }
+        if !spans.is_empty() { break }
+    }
+    let out: Vec<Value> = []
+    for span in spans {
+        // Without quotes, nothing means NULL.
+        if span.quoting == .Plain && span.start == span.end { out.push(.Null); continue }
+        if span.quoting != .Escaped { out.push(.Text(std.text.from_utf8_lossy(span.slice(r.data)))); continue }
+        let text = std.bytes.Bytes.new()
+        csv.unescape_into(r.data, r.options, span.start, span.end, mut text)
+        out.push(.Text(std.text.from_utf8_lossy(text.view_of())))
+    }
+    .Some(out)
+}
+
+/// What separates the names in the first line. Some countries write CSV with semicolons.
+priv fn delimiter(data: [u8]) -> u8 {
+    let marks: [u8; 4] = [',', ';', '\t', '|']
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    let quoted = false
+    for b in data {
+        if b == '"' { quoted = !quoted }
+        if quoted { continue }
+        if b == '\n' { break }
+        for i in 0..4 { if b == marks[i] { counts[i] += 1 } }
+    }
+    let best: u64 = 0
+    for i in 1..4 { if counts[i] > counts[best] { best = i } }
+    marks[best]
+}
+
+priv fn object(mut item: std.json.Cursor, listed: bool) -> Option<std.json.Cursor> fails { Bad } {
+    let (found, fits) = try {
+        let found = if listed { item.next_elem()? } else { item.next_doc()? }
+        (found, if found is .Some(row) { row.kind()? is .Object } else { true })
+    } catch { e => fail not_json(e) }
+    if !fits { fail Bad { message: "Each row must be an object, such as {\"id\": 1}." } }
+    found
+}
+
+priv fn member(mut row: std.json.Cursor) -> Option<std.json.Field> fails { Bad } { try { row.next_field()? } catch { e => fail not_json(e) } }
+
+priv fn key(f: std.json.Field) -> str fails { Bad } { try { f.key_str()? } catch { e => fail not_json(e) } }
+
+/// A list or an object inside a row stays JSON.
+priv fn json_value(c: std.json.Cursor) -> Value fails { Bad } {
+    try {
+        match c.kind()? {
+            .Null => .Null
+            .Bool => .Bool(c.as_bool()?)
+            .Str => .Text(c.as_str()?)
+            .Number => .Number(std.text.from_utf8_lossy(c.raw()?))
+            .Array | .Object => .Text(std.text.from_utf8_lossy(c.raw()?))
+        }
+    } catch { e => fail not_json(e) }
+}
+
+priv fn not_json(e: std.json.Bad) -> Bad { Bad { message: "This is not JSON: ${e}" } }

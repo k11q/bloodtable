@@ -3,6 +3,7 @@ namespace bloodtable.session
 
 /// The server's code for a statement that was stopped.
 const MYSQL_STOPPED: u16 = 1317
+const SELECT_LIMIT_SQL: str = "set session sql_select_limit = ${PAGE_ROWS + 1}"
 
 fn mysql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
@@ -14,7 +15,7 @@ fn mysql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
                 // Lets `Halt` find this connection.
                 let _ = conn.query("select get_lock('${app_name(talk.stop)}', 0)", 1)?
                 // Queries without their own limit then send no more rows than are shown.
-                let _ = conn.query("set session sql_select_limit = ${PAGE_ROWS + 1}", 0)?
+                let _ = conn.query(SELECT_LIMIT_SQL, 0)?
                 if !writable { let _ = conn.query("set session transaction read only", 0)? }
                 reply(talk, .Tables(mysql_tables(mut conn)?))
                 serve(talk) { request => mysql_answer(mut conn, request) }
@@ -48,7 +49,7 @@ priv fn mysql_connect(url: str, door: bloodtable.route.Door) -> mysql.Conn
     }
 }
 
-priv fn mysql_answer(mut conn: mysql.Conn, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn mysql_answer(mut conn: mysql.Conn, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         match request {
             .Tables => .Tables(mysql_tables(mut conn)?)
@@ -59,14 +60,13 @@ priv fn mysql_answer(mut conn: mysql.Conn, request: Request) -> Reply needs { st
                 last
             }
             .Save(changes) => mysql_save(mut conn, changes)?
+            .Export(e) => mysql_export(mut conn, e)?
+            .Import(i) => mysql_import(mut conn, i)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.query("show databases", std.u64.MAX)?.rows])
             .Ping => { let _ = conn.query("select 1", 1)?; .Alive }
         }
     } catch { e => mysql_failure(e, true) }
 }
-
-/// A name that is safe to put in MySQL's SQL.
-pub fn backticked(name: str) -> str { "`${name.replace("`", "``")}`" }
 
 /// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
 priv fn mysql_failure(e: mysql.Error, connected: bool) -> Reply {
@@ -115,11 +115,59 @@ priv fn mysql_save(mut conn: mysql.Conn, changes: [Change]) -> Reply needs { std
     .Saved
 }
 
+priv fn mysql_kind(c: mysql.Column) -> Kind { if c.is_number() { .Number } else { .Text } }
+
+priv fn mysql_export(mut conn: mysql.Conn, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let _ = conn.query("set session sql_select_limit = default", 0)?
+    let reply = try { mysql_write(mut conn, e)? } catch { problem => mysql_failure(problem, true) }
+    if reply is .Lost(_) { return reply }
+    let _ = conn.query(SELECT_LIMIT_SQL, 0)?
+    reply
+}
+
+priv fn mysql_write(mut conn: mysql.Conn, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let columns = conn.start(e.sql)?
+    out.start(e, [c.name.clone() for c in columns], .Mysql)
+    // The server sends all rows, also after the file is broken.
+    while conn.next()? is .Some(row) { out.row([mysql_value(columns[i], row[i]) for i in 0..row.len()]) }
+    out.finish()
+}
+
+priv fn mysql_value(column: mysql.Column, value: Option<Vec<u8>>) -> rowtext.Value {
+    let .Some(bytes) = value else { return .Null }
+    if column.is_binary() { .Bytes(bytes.clone()) } else { value_of(mysql_kind(column), std.text.from_utf8_lossy(bytes)) }
+}
+
+priv fn mysql_import(mut conn: mysql.Conn, i: Import) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
+    let file = try { bloodtable.files.In.new(i, data, .Mysql)? } catch { e => return .Failed(e.message) }
+    let reply = try { mysql_run_file(mut conn, mut file)?; imported(i, file) } catch { e => mysql_failure(e, true) }
+    file.explain(reply)
+}
+
+priv fn mysql_run_file(mut conn: mysql.Conn, mut file: bloodtable.files.In) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let alone = !conn.in_transaction()
+    if file.together { let _ = conn.query(if alone { "begin" } else { "savepoint bloodtable_save" }, 0)? }
+    errdefer {
+        if alone { let _ = (try conn.query("rollback", 0)) is .Ok(_) }
+        else if file.together { let _ = (try conn.query("rollback to bloodtable_save", 0)) is .Ok(_) }
+    }
+    loop {
+        let sql = try { file.next()? } catch { e => fail mysql.Error.Config(e.message) }
+        let .Some(sql) = sql else { break }
+        let _ = conn.query(sql, 0)?
+    }
+    // Statements that change tables end the transaction, and its savepoints with it.
+    if file.together && conn.in_transaction() { let _ = conn.query(if alone { "commit" } else { "release savepoint bloodtable_save" }, 0)? }
+}
+
 priv fn mysql_run(mut conn: mysql.Conn, sql: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
     let found = conn.query(sql, PAGE_ROWS)?
     if found.columns.is_empty() { return .Done(found.changed.to_i64()) }
     let rows: Vec<Vec<Cell>> = [[mysql_cell(found.columns[i], row[i]) for i in 0..row.len()] for row in found.rows]
-    .Rows(Rows { columns: [c.name.clone() for c in found.columns], rows, more: found.more })
+    .Rows(Rows { columns: [c.name.clone() for c in found.columns], kinds: [mysql_kind(c) for c in found.columns], rows, more: found.more })
 }
 
 priv fn mysql_cell(column: mysql.Column, value: Option<Vec<u8>>) -> Cell {

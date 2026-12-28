@@ -1,0 +1,161 @@
+/// Writes rows to a file, and reads statements from one.
+namespace bloodtable.files
+
+/// Written once this much is waiting.
+const CHUNK: u64 = 65536
+
+/// A file that is being written. The one it replaces stays until all of it is there.
+pub linear struct Out {
+    priv file: std.sys.AtomicFile
+    priv writer: rowtext.Writer
+    priv path: str
+    priv rows: u64
+    /// Why it cannot be written.
+    problem: Option<str>
+}
+
+pub fn Out.create(path: str) -> Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let file = try { std.sys.AtomicFile.create(path, 0o644u32)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: not_written(path) } }
+    Out { file: move file, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { header: false }), path: path.clone(), rows: 0, problem: .None }
+}
+
+/// The names of the columns are only known once the query runs.
+pub fn Out.start(mut o: Out, e: bloodtable.session.Export, columns: [str], dialect: sqltext.Dialect) {
+    o.writer = rowtext.Writer.new(e.format, columns, rowtext.Options { table: e.table.clone(), dialect })
+}
+
+/// Adds a row, or does nothing after a problem.
+pub fn Out.row(mut o: Out, values: [rowtext.Value]) needs { std.sys.Fs } {
+    if o.problem is .Some(_) { return }
+    o.writer.row(values)
+    o.rows += 1
+    if o.writer.waiting() >= CHUNK { o.flush() }
+}
+
+/// Whether more rows are of no use.
+pub fn Out.is_broken(o: Out) -> bool { o.problem is .Some(_) }
+
+/// Puts the file in its place, and says how that went.
+pub fn Out.finish(move o: Out) -> bloodtable.session.Reply needs { std.sys.Fs } {
+    o.writer.finish()
+    o.flush()
+    let Out { file, writer: _, path, rows, problem } = move o
+    if problem is .Some(message) { (move file).abort(); return .Failed(message) }
+    try { (move file).commit()? } catch { std.sys.IoError { .. } => return .Failed(not_written(path)) }
+    .Exported(rows)
+}
+
+pub fn Out.abort(move o: Out) needs { std.sys.Fs } {
+    let Out { file, .. } = move o
+    (move file).abort()
+}
+
+priv fn Out.flush(mut o: Out) needs { std.sys.Fs } {
+    let text = o.writer.take()
+    try { o.file.write_all(text.view_of())? } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
+}
+
+priv fn not_written(path: str) -> str { "Could not write ${path}. Is there enough room, and may you write there?" }
+
+/// The statements that a file stands for.
+pub struct In {
+    /// Whether they must all run, or none. Not if the file does that itself.
+    pub together: bool = true
+    /// How many statements were given, or rows if the file has those.
+    pub count: u64 = 0
+    priv statements: Vec<str> = []
+    priv has_rows: bool = false
+    priv reader: rowtext.Reader
+    priv inserts: rowtext.Inserts
+    /// What the last statement was, such as "Rows 1 to 500".
+    priv running: str = ""
+    priv first_row: u64 = 1
+}
+
+/// shortcut: the whole file is in memory, read it in parts when files of many gigabytes matter.
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
+}
+
+/// Prepares the statements for `data`, which is what `i.path` has in it.
+pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect) -> In fails { bloodtable.store.Error } {
+    let .Some(into) = i.into else {
+        let statements = statements(std.text.from_utf8_lossy(data), dialect)?
+        let together = ![controls_transaction(sql, dialect) for sql in statements].contains(true)
+        return In { together, statements, reader: rowtext.Reader.none(data), inserts: rowtext.Inserts.new([], rowtext.Options {}) }
+    }
+    let reader = try { rowtext.Reader.new(into.format, data)? } catch { e => fail bloodtable.store.Error { message: e.message } }
+    let columns: Vec<str> = []
+    for name in reader.columns { columns.push(column_like(name, into.columns)?) }
+    In { has_rows: true, reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
+}
+
+/// The next statement to run, or `None` after the last.
+pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
+    i.running = ""
+    if !i.has_rows {
+        if i.count == i.statements.len() { return .None }
+        i.count += 1
+        i.running = "Statement ${i.count}"
+        return .Some(i.statements[i.count - 1].clone())
+    }
+    let full: Option<str> = .None
+    // The row that did not fit any more belongs to the next statement.
+    let last = i.count
+    loop {
+        let row = try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } }
+        last = i.count
+        let .Some(values) = row else { full = i.inserts.finish(); break }
+        i.count += 1
+        full = i.inserts.add(values)
+        if full is .Some(_) { break }
+    }
+    if full is .Some(_) { i.running = "Rows ${i.first_row} to ${last}" }
+    i.first_row = last + 1
+    full
+}
+
+/// `reply`, with the place in the file if a statement failed.
+pub fn In.explain(i: In, move reply: bloodtable.session.Reply) -> bloodtable.session.Reply {
+    match move reply {
+        .Failed(message) => .Failed(if i.running == "" || message == bloodtable.session.STOPPED { message } else { "${i.running}: ${message}" })
+        other => other
+    }
+}
+
+/// The table's name for a column of the file, where only upper and lower case may differ.
+priv fn column_like(name: str, columns: [str]) -> str fails { bloodtable.store.Error } {
+    for c in columns { if c == name { return c.clone() } }
+    for c in columns { if std.text.lower(c) == std.text.lower(name) { return c.clone() } }
+    fail bloodtable.store.Error { message: "The file has a column \"${name}\", and the table does not. The first row must have the names of the columns." }
+}
+
+priv fn statements(text: str, dialect: sqltext.Dialect) -> Vec<str> fails { bloodtable.store.Error } {
+    let out: Vec<str> = []
+    for s in sqltext.statements(text, dialect) {
+        let sql = text[s.start..s.end].clone()
+        if dialect == .Postgres {
+            // `pg_dump` protects its files with these, which only `psql` knows.
+            if sql.starts_with("\\restrict ") || sql.starts_with("\\unrestrict ") {
+                let rest = sql[(sql.find("\n") ?? sql.len())..sql.len()].clone()
+                for r in sqltext.statements(rest, dialect) { out.push(rest[r.start..r.end].clone()) }
+                continue
+            }
+            let words = std.text.lower(sql)
+            if sql.starts_with("\\") || words.starts_with("copy ") && words.contains("from stdin") {
+                fail bloodtable.store.Error { message: "This file has commands that only psql knows. Make it again with pg_dump --inserts." }
+            }
+        }
+        out.push(sql)
+    }
+    if out.is_empty() { fail bloodtable.store.Error { message: "The file has no statements." } }
+    out
+}
+
+priv fn controls_transaction(sql: str, dialect: sqltext.Dialect) -> bool {
+    for t in sqltext.tokens(sql, dialect) {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        return match std.text.lower(sql[t.start..t.end]) { "begin" | "start" | "commit" | "rollback" | "end" => true, _ => false }
+    }
+    false
+}

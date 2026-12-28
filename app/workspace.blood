@@ -68,6 +68,15 @@ pub struct Workspace {
     pub filter: Option<Filter> = .None
     pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
     pub grid: datagrid.Grid
+    /// The query that gave the rows, if they are not a table's.
+    pub queried: Option<str> = .None
+    /// The query that is running now.
+    pub querying: Option<str> = .None
+    /// What was done before the rows are loaded again, to say it with them.
+    pub note: str = ""
+    /// What can be done with the rows is shown, to choose one.
+    pub choosing_action: bool = false
+    pub file_wish: Option<FileWish> = .None
     pub editor: codeedit.Editor
     pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
     pub cell: Option<CellEditor> = .None
@@ -119,6 +128,9 @@ pub enum WorkMsg {
     Filter(FilterMsg)
     Grid { action: datagrid.Action, view: datagrid.Size }
     Edit(codeedit.Event)
+    ShowActions
+    HideActions
+    Act(Action)
     Reconnect
     ShowDatabases
     HideDatabases
@@ -164,9 +176,13 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             w.grid.apply(action, view)
             if action is .Open(cell) { w.open_cell(cell) }
             if action is .Head { col, add } { w.sort(col, add) }
+            if action is .Copy { w.copy_cells() }
         }
         .Filter(m) => w.on_filter(move m)
         .Edit(event) => w.edit(event)
+        .ShowActions => w.choosing_action = true
+        .HideActions => w.choosing_action = false
+        .Act(action) => w.act(action)
         .Reconnect => if w.state is .Lost(_) || w.state == .Closed { w.tries = 0; w.dial_again() }
         .ShowDatabases => if w.is_server() && w.state == .Ready && !w.busy { w.send(.Databases, "Loading…") }
         .HideDatabases => w.databases = .None
@@ -194,8 +210,13 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .CancelCell => w.close_cell()
         .AddRow(view) => w.add_row(view)
         .DeleteRow => {
-            let row = w.grid.cursor.row
-            if row < w.grid.layout.rows() && w.can_change(row) { w.edits.toggle_deleted(row) }
+            // All selected rows go the way of the cursor's.
+            let (rows, _) = w.grid.selection()
+            let deleted = w.edits.is_deleted(w.grid.cursor.row)
+            for row in rows.first..rows.end {
+                if !w.can_change(row) { return }
+                if w.edits.is_deleted(row) == deleted { w.edits.toggle_deleted(row) }
+            }
         }
         .Save => w.save()
         .Discard => w.discard()
@@ -404,7 +425,7 @@ priv fn Workspace.run(mut w: Workspace) {
 }
 
 /// Sends `request`, which runs `statements`, or asks first if that is needed.
-priv fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
+fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
     let changes = false
     let destroys = false
     for sql in statements {
@@ -422,7 +443,7 @@ pub fn Workspace.dialect(w: Workspace) -> sqltext.Dialect {
 }
 
 /// Whether a new request can be sent. It says why not when there are unsaved changes.
-priv fn Workspace.is_free(mut w: Workspace) -> bool {
+fn Workspace.is_free(mut w: Workspace) -> bool {
     if w.busy || !w.is_connected() { return false }
     if w.is_saved() { return true }
     w.warn("Save or discard your changes first.")
@@ -558,9 +579,10 @@ priv fn Workspace.discard(mut w: Workspace) {
     w.status = "Changes discarded"
 }
 
-priv fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
+fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
     // The rows are about to be replaced by a result.
-    if request is .Run(_) { w.page = .None; w.filter = .None }
+    if request is .Run(_) || request is .Import(i) && i.into is .None { w.page = .None; w.filter = .None; w.queried = .None }
+    w.querying = if request is .Run(statements) { .Some(statements[statements.len() - 1].clone()) } else { .None }
     if request is .Browse { table, look, offset } {
         w.before = .Some((w.page, w.look.clone()))
         // The bar is about the columns of the old table.
@@ -603,22 +625,24 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
         .Rows(rows) => {
             let same = w.before is .Some((.Some(old), _)) && w.page is .Some(new) && old.table == new.table && rows.columns == w.rows.columns
             w.before = .None
+            if w.page is .None { w.queried = std.mem.replace(mut w.querying, .None) }
             let first = if w.page is .Some(p) { p.offset } else { 0 }
             w.status = if rows.rows.is_empty() { if w.page is .Some(_) && w.is_filtered() { "No rows match the filter" } else { "No rows" } }
                 else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
                 else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
+            w.status = "${std.mem.replace(mut w.note, "")}${w.status}"
             if w.saved && rows.columns == w.rows.columns {
                 w.rows = rows
                 w.fit_rows()
             } else if same { w.show_again(rows) } else { w.show(rows) }
             w.saved = false
         }
-        .Done(changed) => {
-            w.show(bloodtable.session.Rows {})
-            w.status = "Done, ${count(changed.to_u64(), "row")} changed"
-            w.calls.push(.Ask { link: w.link, request: .Tables })
-            w.busy = true
-            w.reloading = true
+        .Done(changed) => w.ran("Done, ${count(changed.to_u64(), "row")} changed")
+        .RanFile(statements) => w.ran("Done, ${count(statements, "statement")} run")
+        .Exported(rows) => w.status = "${count(rows, "row")} exported"
+        .Imported(rows) => if w.page is .Some(page) {
+            w.browse(page, w.look.clone())
+            w.note = "${count(rows, "row")} added. "
         }
         .Saved => {
             w.edits = bloodtable.edits.Edits {}
@@ -627,10 +651,20 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
         }
         .Failed(message) => {
             w.keep_rows()
+            w.note = ""
             w.warn(message)
         }
         .Tested { .. } | .Alive | .Lost(_) | .NewSshServer { .. } => {}
     }
+}
+
+/// Statements without a result are done, and may have changed the tables.
+priv fn Workspace.ran(mut w: Workspace, status: str) {
+    w.show(bloodtable.session.Rows {})
+    w.status = status.clone()
+    w.calls.push(.Ask { link: w.link, request: .Tables })
+    w.busy = true
+    w.reloading = true
 }
 
 priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]) {
@@ -664,7 +698,7 @@ priv fn Workspace.show_again(mut w: Workspace, rows: bloodtable.session.Rows) {
     w.grid.scroll.x = x
 }
 
-priv fn count(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
+fn count(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
 
 /// How a table is named in the sidebar.
 pub fn table_label(table: bloodtable.session.Table) -> str {

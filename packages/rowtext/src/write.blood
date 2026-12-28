@@ -1,0 +1,225 @@
+/// Turns rows into text, one by one, so that there can be any number of them.
+namespace rowtext
+
+@derive(Copy, Eq, Show) pub enum Format { Csv, Tsv, Json, JsonLines, Sql, Markdown }
+
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Text(str)
+    /// As the database writes it, so that no digit is lost.
+    Number(str)
+    Bool(bool)
+    Bytes(Vec<u8>)
+}
+
+pub struct Options {
+    /// Column names in the first row of CSV and TSV.
+    pub header: bool = true
+    /// The table that SQL adds the rows to, quoted if needed.
+    pub table: str = "rows"
+    pub dialect: sqltext.Dialect = .Sqlite
+}
+
+/// Rows in one `insert`. SQLite and MySQL refuse very long ones.
+const ROWS_PER_INSERT: u64 = 500
+const MAX_INSERT: u64 = 1048576
+
+pub struct Writer {
+    priv format: Format
+    priv header: bool
+    priv columns: Vec<str>
+    priv rows: u64 = 0
+    priv inserts: Inserts
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn formats() -> Vec<Format> { [.Csv, .Tsv, .Json, .JsonLines, .Sql, .Markdown] }
+
+pub fn Format.label(f: Format) -> str {
+    match f { .Csv => "CSV", .Tsv => "Tab-separated", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown" }
+}
+
+/// The usual ending of a file's name.
+pub fn Format.ending(f: Format) -> str {
+    match f { .Csv => "csv", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md" }
+}
+
+/// Starts with what comes before the first row.
+pub fn Writer.new(format: Format, columns: [str], options: Options) -> Writer {
+    let w = Writer { format, header: options.header, columns: columns.to_vec(), inserts: Inserts.new(columns, options) }
+    match format {
+        .Csv | .Tsv => if w.header { w.separated([Value.Text(c.clone()) for c in columns]) }
+        .Json => w.out.push_str("[")
+        .Markdown => {
+            w.out.push_str("|")
+            for c in columns { w.out.push_str(" ${markdown(c)} |") }
+            w.out.push_str("\n|")
+            for _ in columns { w.out.push_str(" --- |") }
+            w.out.push_str("\n")
+        }
+        .JsonLines | .Sql => {}
+    }
+    w
+}
+
+/// Adds a row, with a value for each column.
+pub fn Writer.row(mut w: Writer, values: [Value]) {
+    match w.format {
+        .Csv | .Tsv => w.separated(values)
+        .Json => {
+            w.out.push_str(if w.rows == 0 { "\n  " } else { ",\n  " })
+            w.object(values)
+        }
+        .JsonLines => { w.object(values); w.out.push_str("\n") }
+        .Sql => if w.inserts.add(values) is .Some(sql) { w.out.push_str("${sql};\n") }
+        .Markdown => {
+            w.out.push_str("|")
+            for v in values { w.out.push_str(" ${if v == .Null { "NULL" } else { markdown(plain(v)) }} |") }
+            w.out.push_str("\n")
+        }
+    }
+    w.rows += 1
+}
+
+/// Adds what comes after the last row.
+pub fn Writer.finish(mut w: Writer) {
+    if w.format == .Json { w.out.push_str(if w.rows == 0 { "]\n" } else { "\n]\n" }) }
+    if w.inserts.finish() is .Some(sql) { w.out.push_str("${sql};\n") }
+}
+
+/// How many bytes `take` would give.
+pub fn Writer.waiting(w: Writer) -> u64 { w.out.len() }
+
+/// The text since the last time.
+pub fn Writer.take(mut w: Writer) -> std.bytes.Bytes { std.mem.replace(mut w.out, std.bytes.Bytes.new()) }
+
+/// All rows at once.
+pub fn write(format: Format, columns: [str], rows: [Vec<Value>], options: Options) -> str {
+    let w = Writer.new(format, columns, options)
+    for row in rows { w.row(row) }
+    w.finish()
+    std.text.from_utf8_lossy(w.take().view_of())
+}
+
+/// The values as a list for `in`, each one once. NULL is left out, because `in` never finds it.
+pub fn in_list(values: [Value], dialect: sqltext.Dialect) -> str {
+    let out: Vec<str> = []
+    for v in values {
+        let text = value_sql(v, dialect)
+        if v != .Null && !out.contains(text) { out.push(text) }
+    }
+    "(${std.text.join(out, ", ")})"
+}
+
+/// The text of a value where there are no kinds.
+pub fn plain(v: Value) -> str {
+    match v {
+        .Null => ""
+        .Text(text) | .Number(text) => text.clone()
+        .Bool(yes) => if yes { "true" } else { "false" }
+        .Bytes(bytes) => "0x${std.enc.hex_str(bytes)}"
+    }
+}
+
+priv fn Writer.separated(mut w: Writer, values: [Value]) {
+    let options = csv.Options { delimiter: if w.format == .Tsv { '\t' } else { ',' } }
+    for i in 0..values.len {
+        if i > 0 { w.out.push_byte(options.delimiter) }
+        let text = plain(values[i])
+        // Quotes tell an empty text from NULL. Alone in its row, it would be an empty line without them.
+        if text == "" && (values[i] != .Null || values.len == 1) { w.out.push_str("\"\"") } else { csv.write_field(mut w.out, std.bytes.of_str(text), options) }
+    }
+    w.out.push_str("\n")
+}
+
+priv fn Writer.object(mut w: Writer, values: [Value]) {
+    w.out.push_str("{")
+    for i in 0..values.len {
+        if i > 0 { w.out.push_str(", ") }
+        std.json.push_str(mut w.out, w.columns[i])
+        w.out.push_str(": ")
+        match values[i] {
+            .Null => w.out.push_str("null")
+            .Bool(_) => w.out.push_str(plain(values[i]))
+            .Number(text) if is_json_number(text) => w.out.push_str(text)
+            .Text(text) | .Number(text) => std.json.push_str(mut w.out, text)
+            .Bytes(bytes) => std.json.push_str(mut w.out, std.enc.base64_str(bytes, .Standard))
+        }
+    }
+    w.out.push_str("}")
+}
+
+/// Whether JSON allows `text` as a number. It does not allow `NaN`, `.5` or `007`.
+fn is_json_number(text: str) -> bool {
+    let at: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let whole = digits(text, at)
+    if whole == at || (whole > at + 1 && text.byte(at) == '0') { return false }
+    at = whole
+    if at < text.len() && text.byte(at) == '.' {
+        let end = digits(text, at + 1)
+        if end == at + 1 { return false }
+        at = end
+    }
+    if at < text.len() && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        at += 1
+        if at < text.len() && (text.byte(at) == '+' || text.byte(at) == '-') { at += 1 }
+        let end = digits(text, at)
+        if end == at { return false }
+        at = end
+    }
+    at == text.len()
+}
+
+/// Where the digits that start at `at` end.
+priv fn digits(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    end
+}
+
+/// Collects rows into `insert` statements that are not too long for a server.
+pub struct Inserts {
+    priv head: str
+    priv dialect: sqltext.Dialect
+    /// The statement so far, and how many rows it has.
+    priv sql: str = ""
+    priv rows: u64 = 0
+}
+
+pub fn Inserts.new(columns: [str], options: Options) -> Inserts {
+    let names = std.text.join([sqltext.quote(c, options.dialect) for c in columns], ", ")
+    Inserts { head: "insert into ${options.table} (${names}) values\n", dialect: options.dialect }
+}
+
+/// Adds a row. Gives the statement before it, if that is full.
+pub fn Inserts.add(mut s: Inserts, values: [Value]) -> Option<str> {
+    let row = "  (${std.text.join([value_sql(v, s.dialect) for v in values], ", ")})"
+    let full: Option<str> = if s.rows == ROWS_PER_INSERT || s.sql.len() + row.len() > MAX_INSERT { s.finish() } else { .None }
+    s.sql.push(if s.rows == 0 { s.head.clone() } else { ",\n" })
+    s.sql.push(row)
+    s.rows += 1
+    full
+}
+
+/// The last statement, unless it has no rows.
+pub fn Inserts.finish(mut s: Inserts) -> Option<str> {
+    if s.rows == 0 { return .None }
+    s.rows = 0
+    .Some(std.mem.replace(mut s.sql, ""))
+}
+
+/// `v` as SQL text.
+pub fn value_sql(v: Value, dialect: sqltext.Dialect) -> str {
+    match v {
+        .Null => "null"
+        // MySQL and SQLite would take infinity for a column's name.
+        .Number(text) if is_json_number(text) => text.clone()
+        .Text(text) | .Number(text) => sqltext.literal(text, dialect)
+        .Bool(_) => plain(v)
+        .Bytes(bytes) => if dialect == .Postgres { "decode('${std.enc.hex_str(bytes)}', 'hex')" } else { "x'${std.enc.hex_str(bytes)}'" }
+    }
+}
+
+/// Fits into one cell of a table.
+priv fn markdown(text: str) -> str { text.replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>") }
