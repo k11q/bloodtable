@@ -16,7 +16,8 @@ const PING_TICKS: u64 = 3
 @derive(Copy, Eq, Show) pub struct Page { pub table: u64, pub offset: u64 }
 
 /// The cell being changed, and its text.
-pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor }
+/// With `rows`, all of them get the text.
+pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor, pub rows: Option<datagrid.Span> = .None }
 
 /// A request that waits for the user's consent.
 pub struct Confirm {
@@ -80,6 +81,8 @@ pub struct Tab {
     pub fields: Vec<queries.Field> = []
     pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
     pub cell: Option<CellEditor> = .None
+    /// The cell whose whole value is loading, and whether to change it then.
+    pub wanted: Option<(datagrid.Cell, bool)> = .None
     pub status: str = ""
     pub failed: bool = false
     /// The waiting request loads the page again after a save, and must not move the grid.
@@ -125,6 +128,10 @@ pub struct Workspace {
     /// The number of tabs made so far, and the one whose request waits for a reply.
     pub made: u64 = 0
     pub asker: u64 = 0
+    /// The tabs from which foreign keys were followed.
+    pub trail: Vec<u64> = []
+    /// What to look for in the panel with a whole row, while that is shown.
+    pub inspector: Option<str> = .None
     /// The last ones that were closed, the newest at the end.
     pub closed: Vec<Kept> = []
     /// What can be done with the rows is shown, to choose one.
@@ -213,6 +220,10 @@ pub enum WorkMsg {
     RunFully
     Explain { measure: bool }
     Value(ValueMsg)
+    Inspect(InspectMsg)
+    /// Goes to the row that a foreign key means, and back.
+    Follow
+    Back
     Results(ResultMsg)
     /// Stops what is running. A second time gives up on the server.
     Stop
@@ -285,6 +296,9 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .RunFully => w.run(false, true)
         .Explain { measure } => w.explain(measure)
         .Value(m) => w.tab.on_value(move m)
+        .Inspect(m) => w.on_inspect(move m)
+        .Follow => w.follow()
+        .Back => w.back()
         .Results(m) => w.tab.on_results(m)
         .Stop => {
             let shown = w.visit_asker()
@@ -598,14 +612,14 @@ priv fn Workspace.can_change(mut w: Workspace, row: u64) -> bool {
     true
 }
 
-priv fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell) {
+fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell) {
     // Moving to another cell keeps what was typed, as in a spreadsheet.
     w.apply_cell()
     if !w.can_change(cell.row) { return }
     let text = match w.cell_at(cell) {
         .Null => ""
         .Text(text) => text
-        .Partial(_) => { w.warn("This value is too long or not text, so it cannot be edited here."); return }
+        .Partial(_) => { w.load_whole(cell, true); return }
     }
     w.tab.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(text) })
     w.focus = .Some(.Cell)
@@ -622,9 +636,13 @@ priv fn Workspace.apply_cell(mut w: Workspace) {
 }
 
 priv fn Workspace.set_cell(mut w: Workspace, cell: datagrid.Cell, value: Option<str>) {
-    // Opening a NULL and leaving it empty is not a change.
-    let untouched = w.cell_at(cell) == .Null && value == .Some("")
-    if !untouched { w.tab.edits.set(w.tab.rows, cell.row, cell.col, value) }
+    let rows = if w.tab.cell.clone() is .Some(CellEditor { rows: .Some(rows), .. }) { rows } else { datagrid.Span { first: cell.row, end: cell.row + 1 } }
+    let table = if w.tab.page is .Some(p) { w.tables[p.table].clone() } else { return }
+    for row in rows.first..rows.end {
+        // Opening a NULL and leaving it empty is not a change.
+        let untouched = w.cell_at(datagrid.Cell { row, ..cell }) == .Null && value == .Some("")
+        if !untouched && !w.tab.edits.is_deleted(row) && bloodtable.edits.locked(table, w.tab.rows, row) is .None { w.tab.edits.set(w.tab.rows, row, cell.col, value) }
+    }
     w.close_cell()
 }
 
@@ -753,6 +771,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.due is .Some(_) { w.tab.note = "Rolled back. " }
             w.load_tables()
         }
+        .Whole(value) => w.take_whole(value)
         .Exported(rows) => w.tab.status = "${count(rows, "row")} exported"
         .Imported(rows) => if w.tab.page is .Some(page) {
             w.browse(page, w.tab.look.clone())
