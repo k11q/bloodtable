@@ -38,6 +38,12 @@ connects, waits up to 30 seconds for a command, and runs one only after you have
 SSH server only once. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
+**Import…** takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
+Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
+folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
+keep before anything is saved. Passwords come along from DBeaver, Navicat and projects. The app asks for the others,
+because it does not read the Keychain items of other apps. SSH keys that TablePlus copied have to be chosen again.
+
 Up to 16 connections can be open, each in its own tab. If a server goes away, the app keeps your rows,
 SQL and unsaved changes, and tries to connect again for about 8 minutes. It never repeats a statement
 that was running. If a statement does not react to **Stop**, press it again to connect anew.
@@ -242,10 +248,12 @@ the database is only encrypted if you choose that.
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
+| `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
+| `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |

@@ -1,0 +1,113 @@
+/// Finds the connections of other apps on this Mac, and of projects.
+namespace bloodtable.foreign
+
+@derive(Copy, Eq, Show) pub enum Source { Project, TablePlus, SequelAce, DBeaver, DataGrip, Beekeeper, Navicat, Workbench }
+
+pub fn sources() -> Vec<Source> { [.Project, .TablePlus, .SequelAce, .DBeaver, .DataGrip, .Beekeeper, .Navicat, .Workbench] }
+
+pub fn Source.label(s: Source) -> str {
+    match s {
+        .Project => "Project folder, such as its .env…", .TablePlus => "TablePlus", .SequelAce => "Sequel Ace", .DBeaver => "DBeaver", .DataGrip => "DataGrip and other JetBrains apps"
+        .Beekeeper => "Beekeeper Studio", .Navicat => "Navicat, from an exported file…", .Workbench => "MySQL Workbench"
+    }
+}
+
+/// How deep to look into a project, and which files are too big to be settings.
+const MAX_DEPTH: u64 = 4
+const MAX_BYTES: u64 = 1000000
+
+/// The connections of `source`. `path` is what the user chose, for the ones that need it.
+pub fn read(source: Source, home: str, path: str) -> Vec<imports.Found> needs { std.sys.Fs, std.sys.Process, sqlite.Sys } fails { bloodtable.store.Error } {
+    let support = "${home}/Library/Application Support"
+    let found = match source {
+        .Project => { let out: Vec<imports.Found> = []; look_into(path, "", 0, mut out); out }
+        .TablePlus => imports.tableplus(plist("${support}/com.tinyapp.TablePlus/Data/Connections.plist"), plist("${support}/com.tinyapp.TablePlus/Data/ConnectionGroups.plist"))
+        .SequelAce => imports.sequel_ace(plist("${home}/Library/Containers/com.sequel-ace.sequel-ace/Data/Library/Application Support/Sequel Ace/Data/Favorites.plist"))
+        .Navicat => imports.navicat(text(path))
+        .Workbench => imports.workbench(text("${support}/MySQL/Workbench/connections.xml"))
+        .DBeaver => {
+            let out: Vec<imports.Found> = []
+            for project in names("${home}/Library/DBeaverData/workspace6") {
+                let folder = "${home}/Library/DBeaverData/workspace6/${project}/.dbeaver"
+                let secret: Option<Vec<u8>> = try std.sys.Fs.read("${folder}/credentials-config.json")
+                for f in imports.dbeaver(text("${folder}/data-sources.json"), secret ?? []) { out.push(f.clone()) }
+            }
+            out
+        }
+        .DataGrip => datagrip("${support}/JetBrains", home)
+        .Beekeeper => beekeeper("${support}/beekeeper-studio/app.db")?
+    }
+    if found.is_empty() { fail bloodtable.store.Error { message: if source == .Project { "There are no database settings in ${path}." } else { "No connections of ${source.label().replace("…", "")} were found." } } }
+    found
+}
+
+/// The text of a file, or nothing.
+priv fn text(path: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    found ?? ""
+}
+
+priv fn names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let out = [e.name.clone() for e in all ?? []]
+    out.sort()
+    out
+}
+
+/// A property list as XML. Most are in a format only for computers.
+priv fn plist(path: str) -> str needs { std.sys.Process } {
+    let run = std.sys.command("/usr/bin/plutil")
+    for word in ["-convert", "xml1", "-o", "-", path.clone()] { run.args.push(word.clone()) }
+    let done: Option<std.sys.Output> = try std.sys.Process.run(run)
+    if done is .Some(output) { output.stdout.clone() } else { "" }
+}
+
+/// Every JetBrains app has a folder for each version, and lists the projects it opened.
+priv fn datagrip(folder: str, home: str) -> Vec<imports.Found> needs { std.sys.Fs } {
+    let out: Vec<imports.Found> = []
+    let places: Vec<(str, str)> = []
+    for app in names(folder) {
+        let options = "${folder}/${app}/options"
+        let servers = text("${options}/sshConfigs.xml")
+        places.push((options.clone(), servers.clone()))
+        places.push(("${folder}/${app}/projects/default/.idea", servers.clone()))
+        if imports.parse_xml(text("${options}/recentProjects.xml")) is .Some(recent) { for e in recent.all("entry") { places.push(("${e.attribute("key").replace("$$USER_HOME$$", home)}/.idea", servers.clone())) } }
+    }
+    let seen: Vec<str> = []
+    for (place, servers) in places {
+        if seen.contains(place) { continue }
+        seen.push(place.clone())
+        let own = text("${place}/sshConfigs.xml")
+        for f in imports.datagrip(text("${place}/dataSources.xml"), text("${place}/dataSources.local.xml"), if own == "" { servers.clone() } else { own }, home) { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn beekeeper(path: str) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sys } fails { bloodtable.store.Error } {
+    let out: Vec<imports.Found> = []
+    if !(std.sys.Fs.exists(path) ?? false) { return out }
+    try {
+        let db = sqlite.Db.open(path, .ReadOnly)?
+        defer db.close()
+        let rows = db.prepare(imports.BEEKEEPER)?
+        defer rows.finalize()
+        let count = rows.column_names().len()
+        while rows.step()? { out.push(imports.beekeeper([rows.preview(i.to_i32(), MAX_BYTES) for i in 0..count])) }
+    } catch { e => fail bloodtable.store.Error { message: "Beekeeper Studio's connections cannot be read: ${e.message}" } }
+    out
+}
+
+/// Looks for settings in a project, but not in what it only downloaded.
+priv fn look_into(root: str, inside: str, depth: u64, mut out: Vec<imports.Found>) needs { std.sys.Fs } {
+    for name in names("${root}${inside}") {
+        let path = "${inside}/${name}"
+        let .Ok(stat) = try std.sys.Fs.stat("${root}${path}") else { continue }
+        if stat.kind == .Dir {
+            let skipped: Vec<str> = ["node_modules", "vendor", "target", "build", "dist", "Pods", "venv"]
+            if depth < MAX_DEPTH && !name.starts_with(".") && !skipped.contains(name) { look_into(root, path, depth + 1, mut out) }
+        } else if imports.is_project_file(name) && stat.len <= MAX_BYTES {
+            let found = imports.project_file(path[1..path.len()].clone(), text("${root}${path}"))
+            for f in found { out.push(f.clone()) }
+        }
+    }
+}

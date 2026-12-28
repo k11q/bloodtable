@@ -1,0 +1,220 @@
+/// Reads the files of other database apps.
+namespace imports
+
+/// TablePlus: `Connections.plist` and `ConnectionGroups.plist`, both as XML.
+pub fn tableplus(file: str, groups: str) -> Vec<Found> {
+    let names: Vec<(str, str)> = []
+    if parse_xml(groups) is .Some(root) { for g in entries(root) { names.push((text(g, "ID"), text(g, "Name"))) } }
+    let out: Vec<Found> = []
+    let .Some(root) = parse_xml(file) else { return out }
+    for e in entries(root) {
+        let raw = Raw {
+            name: text(e, "ConnectionName"), engine: text(e, "Driver"), host: text(e, "DatabaseHost"), port: text(e, "DatabasePort"), database: text(e, "DatabaseName"), user: text(e, "DatabaseUser")
+            path: text(e, "DatabasePath"), socket: if text(e, "isUseSocket") == "true" { text(e, "DatabaseSocket") } else { "" }, environment: text(e, "Enviroment")
+        }
+        if text(e, "isOverSSH") == "true" {
+            let by_key = text(e, "isUsePrivateKey") == "true"
+            // It keeps a copy of the key and only its name, so the key has to be chosen again.
+            raw.ssh = .Some(RawSsh { host: text(e, "ServerAddress"), port: text(e, "ServerPort"), user: text(e, "ServerUser"), by_password: !by_key })
+        }
+        for (id, name) in names { if id == text(e, "GroupID") && id != "" { raw.group = name.clone() } }
+        out.push(raw.found())
+    }
+    out
+}
+
+/// Sequel Ace and Sequel Pro: `Favorites.plist` as XML.
+pub fn sequel_ace(file: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if parse_xml(file) is .Some(root) { for top in root.children { if value(top, "Favorites Root") is .Some(folder) { favourites(folder, "", mut out) } } }
+    out
+}
+
+priv fn favourites(folder: Element, group: str, mut out: Vec<Found>) {
+    let .Some(children) = value(folder, "Children") else { return }
+    for e in children.children {
+        if value(e, "Children") is .Some(_) {
+            let name = text(e, "Name")
+            favourites(e, if group == "" { name } else { "${group}/${name}" }, mut out)
+            continue
+        }
+        let kind = text(e, "type")
+        let raw = Raw {
+            name: text(e, "name"), engine: "mysql", host: text(e, "host"), port: text(e, "port"), database: text(e, "database"), user: text(e, "user"), group: group.clone()
+            socket: if kind == "1" { text(e, "socket") } else { "" }, needs_tls: is_on(text(e, "useSSL"))
+        }
+        if kind == "2" { raw.ssh = .Some(RawSsh { host: text(e, "sshHost"), port: text(e, "sshPort"), user: text(e, "sshUser"), key: if is_on(text(e, "sshKeyLocationEnabled")) { text(e, "sshKeyLocation") } else { "" }, by_password: true }) }
+        out.push(raw.found())
+    }
+}
+
+/// MySQL Workbench: `connections.xml`.
+pub fn workbench(file: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(root) = parse_xml(file) else { return out }
+    for e in root.all("value") {
+        if e.attribute("struct-name") != "db.mgmt.Connection" { continue }
+        let raw = Raw { name: keyed(e, "name"), engine: "mysql", host: parameter(e, "hostName"), port: parameter(e, "port"), database: parameter(e, "schema"), user: parameter(e, "userName") }
+        let driver = keyed(e, "driver")
+        if driver.ends_with("native_socket") { raw.socket = parameter(e, "socket") }
+        if driver.ends_with("native_sshtun") {
+            // The port is part of the host here.
+            let parts = parameter(e, "sshHost").split(":")
+            raw.ssh = .Some(RawSsh { host: parts[0].clone(), port: if parts.len() > 1 { parts[1].clone() } else { "" }, user: parameter(e, "sshUserName"), key: parameter(e, "sshKeyFile"), by_password: true })
+        }
+        out.push(raw.found())
+    }
+    out
+}
+
+priv fn keyed(e: Element, key: str) -> str {
+    for c in e.children { if c.attribute("key") == key { return std.text.trim(c.text).clone() } }
+    ""
+}
+
+priv fn parameter(e: Element, key: str) -> str {
+    for c in e.children { if c.attribute("key") == "parameterValues" { return keyed(c, key) } }
+    ""
+}
+
+/// Navicat: a file from **Export Connections**.
+pub fn navicat(file: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(root) = parse_xml(file) else { return out }
+    for e in root.all("Connection") {
+        let raw = Raw {
+            name: e.attribute("ConnectionName"), engine: e.attribute("ConnType"), host: e.attribute("Host"), port: e.attribute("Port"), database: e.attribute("Database"), user: e.attribute("UserName")
+            password: navicat_password(e.attribute("Password")), path: e.attribute("DatabaseFileName"), needs_tls: e.attribute("SSL") == "true"
+        }
+        if e.attribute("SSH") == "true" {
+            let by_password = e.attribute("SSH_AuthenMethod") == "PASSWORD"
+            raw.ssh = .Some(RawSsh { host: e.attribute("SSH_Host"), port: e.attribute("SSH_Port"), user: e.attribute("SSH_UserName"), key: if by_password { "" } else { e.attribute("SSH_PrivateKey") }, by_password, password: navicat_password(e.attribute("SSH_Password")) })
+        }
+        out.push(raw.found())
+    }
+    out
+}
+
+/// Navicat 12 and later use the same key everywhere. Older ones are not read.
+priv fn navicat_password(text: str) -> str {
+    let .Some(data) = hex(text) else { return "" }
+    match decrypt(std.bytes.of_str("libcckeylibcckey"), std.bytes.of_str("libcciv libcciv "), data) { .Some(clear) => std.text.from_utf8_lossy(clear), .None => "" }
+}
+
+/// DBeaver: `data-sources.json`, and `credentials-config.json` as it is, which has the users and passwords.
+pub fn dbeaver(file: str, credentials: [u8]) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(root) = json(file) else { return out }
+    let secrets = json(dbeaver_text(credentials)) ?? std.json.Value.Null
+    let .Some(all) = root.get_view("connections") else { return out }
+    for id in keys(all) {
+        let .Some(e) = all.get_view(id) else { continue }
+        let own = inside(secrets, [id.clone()])
+        let raw = Raw { engine: at(e, ["provider"]) }
+        // A driver such as `mariaDB` says more than its provider.
+        if raw.engine == "mysql" && std.text.lower(at(e, ["driver"])).contains("mariadb") { raw.engine = "mariadb" }
+        if raw.engine == "generic" { raw.engine = at(e, ["driver"]) }
+        raw.read_jdbc(at(e, ["configuration", "url"]))
+        for (key, value) in [("host", at(e, ["configuration", "host"])), ("port", at(e, ["configuration", "port"])), ("database", at(e, ["configuration", "database"]))] {
+            if value != "" { match key { "host" => raw.host = value.clone(), "port" => raw.port = value.clone(), _ => raw.database = value.clone() } }
+        }
+        if raw.engine.contains("sqlite") && raw.path == "" { raw.path = raw.database.clone() }
+        raw.name = at(e, ["name"])
+        raw.group = at(e, ["folder"])
+        raw.environment = at(e, ["configuration", "type"])
+        raw.user = either(at(own, ["#connection", "user"]), at(e, ["configuration", "user"]))
+        raw.password = at(own, ["#connection", "password"])
+        let tunnel = inside(e, ["configuration", "handlers", "ssh_tunnel"])
+        if at(tunnel, ["enabled"]) == "true" {
+            let kind = at(tunnel, ["properties", "authType"])
+            raw.ssh = .Some(RawSsh {
+                host: at(tunnel, ["properties", "host"]), port: at(tunnel, ["properties", "port"]), user: at(own, ["network/ssh_tunnel", "user"])
+                key: if kind == "PUBLIC_KEY" { at(tunnel, ["properties", "keyPath"]) } else { "" }, by_password: kind == "PASSWORD", password: at(own, ["network/ssh_tunnel", "password"])
+            })
+        }
+        out.push(raw.found())
+    }
+    out
+}
+
+/// The key is part of the source of DBeaver.
+priv fn dbeaver_text(data: [u8]) -> str {
+    if data.len() < 32 { return "" }
+    let clear = decrypt(hex("babb4a9f774ab853c96c2d653dfe544a") ?? [], data[0..16].to_vec(), data[16..data.len()])
+    if clear is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+}
+
+/// DataGrip and other JetBrains apps: `dataSources.xml`, `dataSources.local.xml` beside it, and `sshConfigs.xml`.
+pub fn datagrip(file: str, local: str, ssh_configs: str, home: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let .Some(root) = parse_xml(file) else { return out }
+    let mine = if parse_xml(local) is .Some(l) { l.all("data-source") } else { [] }
+    let servers = if parse_xml(ssh_configs) is .Some(s) { s.all("sshConfig") } else { [] }
+    for e in root.all("data-source") {
+        let raw = Raw { name: e.attribute("name"), group: e.attribute("group-name"), user: e.child_text("user-name"), engine: e.child_text("driver-ref") }
+        raw.read_jdbc(e.child_text("jdbc-url"))
+        if raw.path != "" { raw.path = raw.path.replace("$$USER_HOME$$", home) }
+        for own in mine {
+            if own.attribute("uuid") != e.attribute("uuid") { continue }
+            raw.user = either(own.child_text("user-name"), raw.user)
+            for ssh in own.children {
+                if ssh.name != "ssh-properties" || ssh.child_text("enabled") != "true" { continue }
+                for s in servers {
+                    if s.attribute("id") != ssh.child_text("ssh-config-id") { continue }
+                    let kind = s.attribute("authType")
+                    raw.ssh = .Some(RawSsh { host: s.attribute("host"), port: s.attribute("port"), user: s.attribute("username"), key: if kind == "KEY_PAIR" { s.attribute("keyPath").replace("$$USER_HOME$$", home) } else { "" }, by_password: kind == "PASSWORD" || kind == "" })
+                }
+            }
+        }
+        out.push(raw.found())
+    }
+    out
+}
+
+/// What to ask Beekeeper Studio's `app.db`. Its passwords stay behind.
+pub const BEEKEEPER: str = "select name, connectionType, host, port, username, defaultDatabase, sshEnabled, sshHost, sshPort, sshUsername, sshMode, sshKeyfile, ssl from saved_connection where workspaceId = -1 order by id"
+
+/// Reads a row of `BEEKEEPER`.
+pub fn beekeeper(row: [str]) -> Found {
+    let raw = Raw { name: row[0].clone(), engine: row[1].clone(), host: row[2].clone(), port: row[3].clone(), user: row[4].clone(), database: row[5].clone(), needs_tls: is_on(row[12]) }
+    if is_on(row[6]) { raw.ssh = .Some(RawSsh { host: row[7].clone(), port: row[8].clone(), user: row[9].clone(), key: if row[10] == "keyfile" { row[11].clone() } else { "" }, by_password: row[10] == "userpass" }) }
+    raw.found()
+}
+
+priv fn either(first: str, second: str) -> str { if first != "" { first.clone() } else { second.clone() } }
+
+priv fn is_on(text: str) -> bool { text == "1" || text == "true" }
+
+/// The dictionaries in the array that a property list is.
+priv fn entries(root: Element) -> Vec<Element> {
+    for top in root.children { if top.name == "array" { return top.children.clone() } }
+    []
+}
+
+/// What a dictionary of a property list has under `key`.
+priv fn value(dict: Element, key: str) -> Option<Element> {
+    for i in 0..dict.children.len() { if dict.children[i].name == "key" && dict.children[i].text == key && i + 1 < dict.children.len() { return .Some(dict.children[i + 1].clone()) } }
+    .None
+}
+
+/// The same as text. A yes or no is `true` or `false`.
+priv fn text(dict: Element, key: str) -> str {
+    let .Some(e) = value(dict, key) else { return "" }
+    if e.name == "true" || e.name == "false" { e.name.clone() } else { e.text.clone() }
+}
+
+fn json(text: str) -> Option<std.json.Value> { try std.json.Value.parse(text) }
+
+fn keys(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } { [keys[i].clone() for i in 0..keys.len()] } else { [] } }
+
+/// What is at the end of `path`, or null.
+priv fn inside(v: std.json.Value, path: [str]) -> std.json.Value {
+    if path.len() == 0 { return v.clone() }
+    if v.get_view(path[0]) is .Some(next) { inside(next, path[1..path.len()]) } else { .Null }
+}
+
+/// What is at the end of `path`, as text. Nothing if it is not there.
+fn at(v: std.json.Value, path: [str]) -> str {
+    let end = inside(v, path)
+    if end.as_str() is .Some(s) { s } else if end.is_null() || end.is_object() || end.is_array() { "" } else { end.encode() }
+}
