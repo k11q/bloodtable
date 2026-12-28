@@ -180,7 +180,7 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 
 ## Limits
 
-- Tables show 1,000 rows at a time, and queries their first 10,000. Without the limit it is a
+- Tables show up to 10,000 rows at a time, as you choose in the settings, and queries their first 10,000. Without the limit it is a
   million.
 - Values over 1,000 bytes are cut until you open them. Those over 1 MB and binary values cannot be edited.
 - Triggers can be seen but not changed, except by a query. The same goes for sequences, types and comments on
@@ -214,6 +214,8 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
+- When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS allows
+  this only for an app in a bundle, so not when you start `build/bloodtable` from a terminal.
 
 ## Secure connections
 
@@ -272,6 +274,7 @@ Encrypted files are not supported yet.
 |---|---|
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/settings.blood`, `app/draw_settings.blood` | What can be set for the whole app |
+| `app/notices.blood` | When to send a notification |
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
