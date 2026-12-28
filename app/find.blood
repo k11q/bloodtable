@@ -1,34 +1,42 @@
 /// Finds tables, saved queries and earlier ones by a part of their name, and saves queries.
 namespace bloodtable
 
-/// The most that are listed.
-const FOUND: u64 = 200
-/// Longer queries are cut in the list.
-const ITEM_BYTES: u64 = 90
+/// Longer names are cut in the list.
+const ITEM_BYTES: u64 = 64
+/// A row with the gap below it. Titles are as high, so that places are easy to count.
+const FIND_ROW_H: f32 = 36.0
+const FIND_STEP: f32 = FIND_ROW_H + 1.0
 
 @derive(Copy, Eq, Show) pub enum Scope { Everything, Tables, Queries, History }
 
-/// `at` is the chosen one of the found.
-pub struct Find { pub scope: Scope, pub text: str = "", pub at: u64 = 0 }
-
-@derive(Eq, Show)
-pub enum What {
-    /// Its place in the tables of the shown connection.
-    Table(u64)
-    Saved(queries.Saved)
-    Past(queries.Past)
+/// `found` is kept while nothing changes, so that scrolling does not search again. See `App.refind`.
+pub struct Find {
+    pub scope: Scope
+    pub text: str = ""
+    pub found: Vec<What> = []
+    pub rows: Vec<FindRow> = []
+    /// The chosen one of the found.
+    pub at: u64 = 0
+    pub scroll: f32 = 0.0
 }
 
-pub struct Item { pub name: str, pub detail: str, pub what: What }
+/// A place in the tables of the shown connection, in the saved queries, or in the history.
+@derive(Copy, Eq, Show) pub enum What { Table(u64), Saved(u64), Past(u64) }
 
+/// What is on one line: the title of a group, or one of the found.
+@derive(Eq, Show) pub enum FindRow { Title(str), Item(u64) }
+
+pub struct Item { pub name: str, pub detail: str, pub symbol: str }
+
+/// `room` is how high the list is on screen.
 @derive(Eq, Show)
 pub enum FindMsg {
     Open(Scope)
     Close
     In(Scope)
     Type(str)
-    Up
-    Down
+    Move { down: bool, room: f32 }
+    Scroll { dy: f32, room: f32 }
     /// Opens the chosen one, or the one at a place.
     Pick
     PickAt(u64)
@@ -43,28 +51,27 @@ pub struct Saving { pub id: str, pub name: str, pub keyword: str = "", pub every
 
 pub enum SaveMsg { Open, Close, Name(str), Keyword(str), Everywhere(bool), Keep }
 
-pub fn Scope.label(s: Scope) -> str { match s { .Everything => "Everything", .Tables => "Tables", .Queries => "Saved queries", .History => "History" } }
+pub fn Scope.label(s: Scope) -> str { match s { .Everything => "Everything", .Tables => "Tables", .Queries => "Queries", .History => "History" } }
 
 pub fn scopes() -> Vec<Scope> { [.Everything, .Tables, .Queries, .History] }
 
 fn App.on_find(mut app: App, move msg: FindMsg) {
     if !app.is_open() || app.home.shown { return }
-    if msg is .Open(scope) { app.find = .Some(Find { scope }); app.focus = .Some(.Find); return }
-    let .Some(f) = app.find.clone() else { return }
-    let items = app.found_items()
+    if msg is .Open(scope) { app.find = .Some(Find { scope }); app.focus = .Some(.Find); app.refind(); return }
+    let .Some(f) = std.mem.replace(mut app.find, .None) else { return }
     match move msg {
         .Open(_) => {}
-        .Close => { app.find = .None; app.focus = .Some(.Editor); return }
-        .In(scope) => { f.scope = scope; f.at = 0; app.focus = .Some(.Find) }
-        .Type(text) => { f.text = text; f.at = 0 }
-        .Up => f.at = f.at.saturating_sub(1)
-        .Down => f.at = std.num.min(f.at + 1, items.len().saturating_sub(1))
-        .Pick => { app.open_item(items, f.at); return }
-        .PickAt(i) => { app.open_item(items, i); return }
-        .Remove(i) => if i < items.len() {
-            match items[i].what {
-                .Saved(q) => app.wishes.push(.RemoveQuery(q.id.clone()))
-                .Past(p) => app.wishes.push(.Forget(p.clone()))
+        .Close => { app.focus = .Some(.Editor); return }
+        .In(scope) => { app.find = .Some(Find { scope, text: f.text.clone() }); app.focus = .Some(.Find); app.refind(); return }
+        .Type(text) => { app.find = .Some(Find { scope: f.scope, text }); app.refind(); return }
+        .Move { down, room } => f.move_to(if down { f.at + 1 } else { f.at.saturating_sub(1) }, room)
+        .Scroll { dy, room } => { f.scroll = f.top(room) + dy; f.scroll = f.top(room) }
+        .Pick => if f.at < f.found.len() { app.open_found(f.found[f.at]); return }
+        .PickAt(i) => if i < f.found.len() { app.open_found(f.found[i]); return }
+        .Remove(i) => if i < f.found.len() {
+            match f.found[i] {
+                .Saved(q) => app.wishes.push(.RemoveQuery(app.papers.queries[q].id.clone()))
+                .Past(p) => app.wishes.push(.Forget(app.papers.history[p].clone()))
                 .Table(_) => {}
             }
         }
@@ -73,48 +80,97 @@ fn App.on_find(mut app: App, move msg: FindMsg) {
     app.find = .Some(f)
 }
 
-priv fn App.open_item(mut app: App, items: [Item], i: u64) {
-    if i >= items.len { return }
-    app.find = .None
-    match items[i].what {
+/// How far the list is scrolled. It may have become shorter since.
+pub fn Find.top(f: Find, room: f32) -> f32 { std.f32.max(std.f32.min(f.scroll, f.rows.len().to_f32() * FIND_STEP - room), 0.0) }
+
+/// Chooses another one, and scrolls if it is out of sight.
+priv fn Find.move_to(mut f: Find, i: u64, room: f32) {
+    if i >= f.found.len() { return }
+    f.at = i
+    let row: u64 = 0
+    while f.rows[row] != .Item(i) { row += 1 }
+    // With the title of its group, if that is just above.
+    let first = if row > 0 && f.rows[row - 1] is .Title(_) { row - 1 } else { row }
+    f.scroll = std.f32.max(std.f32.min(f.top(room), first.to_f32() * FIND_STEP), (row + 1).to_f32() * FIND_STEP - room)
+}
+
+priv fn App.open_found(mut app: App, what: What) {
+    match what {
         .Table(table) => app.on(.Work(.PickTable(table)))
-        .Saved(q) => app.works[app.current].open_query(Kept { sql: q.sql.clone(), name: q.name.clone(), query: q.id.clone() })
-        .Past(p) => app.works[app.current].open_query(Kept { sql: p.sql.clone() })
+        .Saved(i) => { let q = app.papers.queries[i].clone(); app.works[app.current].open_query(Kept { sql: q.sql.clone(), name: q.name.clone(), query: q.id.clone() }) }
+        .Past(i) => app.works[app.current].open_query(Kept { sql: app.papers.history[i].sql.clone() })
     }
     app.collect(app.current)
 }
 
-/// What the text finds in the scope: the best first, or without a text the newest history first.
-pub fn App.found_items(app: App) -> Vec<Item> {
-    let .Some(f) = app.find else { return [] }
-    if !app.is_open() { return [] }
+/// Looks again, because the text or one of the lists changed. The places in `found` are only right until then.
+pub fn App.refind(mut app: App) {
+    let .Some(f) = std.mem.replace(mut app.find, .None) else { return }
+    if !app.is_open() { return }
+    let (all, texts) = app.findable(f)
+    let groups: Vec<(str, Vec<What>)> = []
+    for i in queries.best(texts, f.text) {
+        let title = all[i].title()
+        let at: u64 = 0
+        while at < groups.len() && groups[at].0 != title { at += 1 }
+        // The group of the best one comes first.
+        if at == groups.len() { groups.push((title, [])) }
+        groups[at].1.push(all[i])
+    }
+    f.found = []
+    f.rows = []
+    for (title, whats) in groups {
+        f.rows.push(.Title(title.clone()))
+        for what in whats { f.rows.push(.Item(f.found.len())); f.found.push(what) }
+    }
+    f.at = std.num.min(f.at, f.found.len().saturating_sub(1))
+    app.find = .Some(f)
+}
+
+priv fn What.title(w: What) -> str { match w { .Table(_) => "Tables", .Saved(_) => "Saved queries", .Past(_) => "History" } }
+
+/// All that is in the scope, the newest history first, and the text to search for each.
+priv fn App.findable(app: App, f: Find) -> (Vec<What>, Vec<str>) {
     let w = app.works[app.current]
-    let all: Vec<Item> = []
+    let all: Vec<What> = []
     let texts: Vec<str> = []
     if f.scope == .Everything || f.scope == .Tables {
+        // With its schema, also where that is not shown.
+        let dotted = f.text.contains(".")
         for i in 0..w.tables.len() {
-            all.push(Item { name: table_label(w.tables[i]), detail: if w.tables[i].is_view { "view" } else { "table" }, what: .Table(i) })
-            // With its schema, also where that is not shown.
-            texts.push(if f.text.contains(".") && w.tables[i].schema != "" { "${w.tables[i].schema}.${w.tables[i].name}" } else { w.tables[i].name.clone() })
+            all.push(.Table(i))
+            texts.push(if dotted && w.tables[i].schema != "" { "${w.tables[i].schema}.${w.tables[i].name}" } else { w.tables[i].name.clone() })
         }
     }
     if f.scope == .Everything || f.scope == .Queries {
-        for q in app.papers.queries {
+        for i in 0..app.papers.queries.len() {
+            let q = app.papers.queries[i]
             if q.connection != "" && q.connection != w.connection.id { continue }
-            all.push(Item { name: q.name.clone(), detail: "saved query", what: .Saved(q.clone()) })
+            all.push(.Saved(i))
             texts.push(q.name.clone())
         }
     }
     if f.scope == .Everything || f.scope == .History {
-        for i in 0..app.papers.history.len() {
-            let p = app.papers.history[app.papers.history.len() - 1 - i]
-            if p.connection != w.connection.id { continue }
-            all.push(Item { name: shortened(one_line(p.sql), ITEM_BYTES), detail: "${if p.failed { "failed, " } else if p.ms > 0 { "${p.ms} ms, " } else { "" }}${queries.ago(p.at, app.now)}", what: .Past(p.clone()) })
-            texts.push(p.sql.clone())
+        for k in 0..app.papers.history.len() {
+            let i = app.papers.history.len() - 1 - k
+            if app.papers.history[i].connection != w.connection.id { continue }
+            all.push(.Past(i))
+            texts.push(app.papers.history[i].sql.clone())
         }
     }
-    let best = queries.best(texts, f.text)
-    [all[best[i]].clone() for i in 0..std.num.min(best.len(), FOUND)]
+    (all, texts)
+}
+
+/// How one of the found looks in the list.
+pub fn App.item(app: App, what: What) -> Item {
+    match what {
+        .Table(i) => { let t = app.works[app.current].tables[i]; Item { name: table_label(t), detail: if t.is_view { "View" } else { "Table" }, symbol: if t.is_view { "eye" } else { "tablecells" } } }
+        .Saved(i) => Item { name: app.papers.queries[i].name.clone(), detail: "Saved query", symbol: "bookmark" }
+        .Past(i) => {
+            let p = app.papers.history[i]
+            Item { name: shortened(one_line(p.sql), ITEM_BYTES), detail: "${if p.failed { "Failed" } else { queries.ago(p.at, app.now) }}${if p.failed { " · ${queries.ago(p.at, app.now)}" } else { time_text(p.ms, 1) }}", symbol: "clock" }
+        }
+    }
 }
 
 priv fn one_line(text: str) -> str { std.text.join([w.clone() for w in text.replace("\n", " ").replace("\t", " ").split(" ") if w != ""], " ") }
