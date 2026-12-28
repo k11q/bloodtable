@@ -72,10 +72,13 @@ pub enum Route {
 pub enum Job {
     /// Connects, replies with the list of tables, and then answers requests.
     /// With `manual`, changes wait for a commit.
-    Open { target: Target, writable: bool, manual: bool = false }
+    Open { target: Target, writable: bool, manual: bool = false, start: Start = Start {} }
     /// Connects, says what answered, and leaves again.
     Test(Target)
 }
+
+/// What a connection begins with. `limit` is how many seconds each statement may take, or 0.
+@derive(Eq, Show) pub struct Start { pub sql: Vec<str> = [], pub limit: u64 = 0 }
 
 @derive(Eq, Show)
 pub enum Request {
@@ -235,9 +238,9 @@ pub layer Machine = {
 }
 
 /// What to do once connected. A value and not a function, because it goes to another task.
-@derive(Copy) enum Errand {
+enum Errand {
     /// Sends the tables, and then answers requests.
-    Serve { talk: Talk, writable: bool, manual: bool }
+    Serve { talk: Talk, writable: bool, manual: bool, start: Start }
     /// Says which server it is.
     Version
     /// Stops the statement of the worker that has this.
@@ -249,7 +252,9 @@ pub fn work(talk: Talk, job: Job)
     needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let start = std.sys.Clock.now()
     let last = match job {
-        .Open { target, writable, manual } => bloodtable.route.run(target, .Serve { talk, writable, manual })
+        // Even before connecting, because not every server can refuse changes.
+        .Open { target, writable: false, start, .. } if start.may_change(dialect_of(target)) => Option.Some(Reply.Failed(START_CHANGES))
+        .Open { target, writable, manual, start } => bloodtable.route.run(target, .Serve { talk, writable, manual, start: start.clone() })
         .Test(target) => bloodtable.route.run(target, .Version)
     }
     match move last {
@@ -258,6 +263,18 @@ pub fn work(talk: Talk, job: Job)
         .Some(r) => reply(talk, r)
     }
 }
+
+const START_CHANGES: str = "The SQL to run after connecting can change something, but this connection is read-only. Nothing was run."
+
+/// Also for what could begin a transaction that allows changes.
+priv fn Start.may_change(s: Start, dialect: sqltext.Dialect) -> bool { [sqltext.effect(sql, dialect) == .Reads && !sqltext.controls_transaction(sql, dialect) for sql in s.sql].contains(false) }
+
+priv fn dialect_of(target: Target) -> sqltext.Dialect {
+    match target { .Sqlite(_) | .RemoteFile(_) => .Sqlite, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql }
+}
+
+/// The answer when the SQL of a `Start` did not work. Going on could mean the wrong role or schema.
+priv fn start_failure(r: Reply) -> Option<Reply> { .Some(if r is .Failed(message) { .Failed("The SQL to run after connecting failed: ${message}") } else { r.clone() }) }
 
 /// A server on which to stop the statement of the worker that has `stop`.
 pub struct Halt { pub target: Target, pub stop: Stop }
@@ -304,6 +321,7 @@ fn may_change(request: Request, dialect: sqltext.Dialect) -> bool {
 }
 
 const STOPPED: str = "Stopped."
+const TOO_LONG: str = "Stopped, because it took longer than the time limit of this connection."
 const TWINS: str = "There are several rows with exactly these values, so this one cannot be changed by itself."
 const CONFLICT: str = "A row was changed or deleted since it was loaded, so nothing was saved."
 
