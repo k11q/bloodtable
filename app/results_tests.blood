@@ -1,0 +1,153 @@
+/// Several results of one run.
+namespace bloodtable.results_tests
+
+priv fn opened() -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened()
+    w.safety = .Off
+    w
+}
+
+priv fn rows(text: str) -> bloodtable.session.Rows { bloodtable.session.Rows { columns: ["n"], kinds: [.Text], rows: [[.Text(text.clone())]] } }
+
+/// Runs everything in `sql`.
+priv fn run(mut w: bloodtable.Workspace, sql: str) {
+    w.tab.editor = codeedit.Editor.new(sql)
+    w.on(.RunAll)
+}
+
+/// Runs two queries, which give `a` and `b`.
+priv fn two() -> bloodtable.Workspace {
+    let w = opened()
+    run(mut w, "select * from a; select * from b")
+    w.receive(.Part { at: 0, rows: rows("a") })
+    w.receive(.Rows(rows("b")))
+    w.calls = []
+    w
+}
+
+priv fn names(w: bloodtable.Workspace) -> Vec<str> { [r.label.clone() for r in w.tab.results] }
+
+priv fn shown(w: bloodtable.Workspace) -> str { if w.tab.rows.rows.is_empty() { "" } else if w.tab.rows.rows[0][0] is .Text(text) { text.clone() } else { "" } }
+
+test "every query of a run has its own result" {
+    let w = opened()
+    run(mut w, "select * from a;\n-- Sales in 2026\nselect * from b;\nselect 1")
+    assert bloodtable.workspace_tests.asked(w) == [.Run(["select * from a", "select * from b", "select 1"])]
+    w.receive(.Part { at: 0, rows: rows("a") })
+    assert w.busy && shown(w) == "a"
+    w.receive(.Part { at: 1, rows: rows("b") })
+    w.receive(.Rows(rows("c")))
+    assert !w.busy && names(w) == ["a", "Sales in 2026", "Result 3"] && shown(w) == "c" && w.tab.result == 2
+    for (msg, place, text) in [(bloodtable.ResultMsg.Next, 0u64, "a"), (.Prev, 2, "c"), (.Show(1), 1, "b"), (.Show(9), 1, "b")] {
+        w.on(.Results(msg))
+        assert w.tab.result == place && shown(w) == text && w.tab.status == "1 row"
+    }
+}
+
+test "a result keeps its place in the grid" {
+    let w = two()
+    w.tab.grid.layout.resize_col(0, 300.0)
+    w.on(.Results(.Prev))
+    assert w.tab.grid.layout.col_w(0) != 300.0
+    w.on(.Results(.Next))
+    assert w.tab.grid.layout.col_w(0) == 300.0
+}
+
+test "a new run replaces the results that are not pinned" {
+    let w = two()
+    w.on(.Results(.Show(0)))
+    w.on(.Results(.Pin))
+    run(mut w, "select 3")
+    assert names(w) == ["a", "b"]
+    w.receive(.Rows(rows("c")))
+    assert names(w) == ["a", "Result 1"] && shown(w) == "c"
+    w.on(.Results(.Show(0)))
+    w.on(.Results(.Pin))
+    run(mut w, "select 4")
+    w.receive(.Rows(rows("d")))
+    assert names(w) == ["Result 1"]
+}
+
+test "a failed run keeps what was there, or what it already gave" {
+    let w = two()
+    run(mut w, "select x")
+    w.receive(.Failed("no x"))
+    assert names(w) == ["a", "b"] && shown(w) == "b" && w.tab.failed
+    run(mut w, "select 1; select x")
+    w.receive(.Part { at: 0, rows: rows("1") })
+    w.receive(.Failed("no x"))
+    assert names(w) == ["Result 1"] && shown(w) == "1" && w.tab.failed && w.tab.status == "no x"
+}
+
+test "a table stays open and can be edited after a query failed in its tab" {
+    let w = opened()
+    w.on(.PickTable(0))
+    w.receive(.Rows(rows("a")))
+    run(mut w, "select x")
+    w.receive(.Failed("no x"))
+    assert w.tab.page is .Some(_)
+    run(mut w, "select 1")
+    w.receive(.Rows(rows("1")))
+    assert w.tab.page is .None && w.tab.filter is .None && w.tab.look == bloodtable.look.Look {}
+}
+
+test "statements without rows leave the results before them" {
+    let w = opened()
+    run(mut w, "select * from a; delete from a where n = 1")
+    w.receive(.Part { at: 0, rows: rows("a") })
+    w.receive(.Done(3))
+    assert names(w) == ["a"] && shown(w) == "a" && w.tab.status == "Done, 3 rows changed" && w.reloading
+    w.receive(.Tables([]))
+    run(mut w, "delete from a where n = 1")
+    w.receive(.Done(0))
+    assert names(w).is_empty() && w.tab.rows.columns.is_empty()
+}
+
+test "tables are loaded again when a run may have changed them" {
+    for (sql, reply, loads) in [
+        ("create table x(n); select 1", bloodtable.session.Reply.Rows(rows("1")), true), ("select 1", .Rows(rows("1")), false)
+        ("create table x(n); select x", .Failed("no"), true), ("select x", .Failed("no"), false)
+    ] {
+        let w = opened()
+        run(mut w, sql)
+        w.calls = []
+        w.receive(reply.clone())
+        assert w.reloading == loads && (bloodtable.workspace_tests.asked(w) == [.Tables]) == loads
+    }
+}
+
+test "results are closed one by one" {
+    let w = two()
+    w.on(.Results(.Close(0)))
+    assert names(w) == ["b"] && shown(w) == "b" && w.tab.result == 0
+    w.on(.Results(.Close(0)))
+    assert names(w).is_empty() && w.tab.rows.columns.is_empty() && w.tab.grid.layout.rows() == 0
+    w.on(.Results(.Pin))
+    w.on(.Results(.Next))
+    w.on(.Results(.Close(0)))
+}
+
+test "the shown result is the one that is exported" {
+    let w = two()
+    w.on(.Results(.Show(0)))
+    w.export(.Csv, "/x/a.csv")
+    assert bloodtable.workspace_tests.asked(w)[0] is .Export(e) && e.sql == "select * from a"
+}
+
+test "results have a strip when there are several" {
+    let app = bloodtable.app_tests.showing(two())
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let strip = bloodtable.root().child("body").child("main").child("results")
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("result 0").child("show"))
+    assert app.works[0].tab.result == 0
+    let next: u32 = ']'
+    for (ch, check) in [(next, 1u64), ('[', 0)] {
+        bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, opt: true } })
+        assert app.works[0].tab.result == check
+    }
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("pin"))
+    assert app.works[0].tab.results[0].pinned
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("result 1").child("close"))
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter, mods: ui.Mods { cmd: true, shift: true } })
+    assert app.works[0].busy && names(app.works[0]) == ["a"]
+}

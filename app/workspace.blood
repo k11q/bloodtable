@@ -50,10 +50,14 @@ pub struct Tab {
     pub filter: Option<Filter> = .None
     pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
     pub grid: datagrid.Grid
-    /// The query that gave the rows, if they are not a table's.
-    pub queried: Option<str> = .None
-    /// The query that is running now.
-    pub querying: Option<str> = .None
+    /// What the last run gave, and which one is shown. Empty for a table.
+    pub results: Vec<Result> = []
+    pub result: u64 = 0
+    /// The statements that are running now, and names for them.
+    pub running: Vec<str> = []
+    pub names: Vec<str> = []
+    /// One of them succeeded, so what was shown before is gone.
+    pub began: bool = false
     /// What was done before the rows are loaded again, to say it with them.
     pub note: str = ""
     pub editor: codeedit.Editor
@@ -93,6 +97,7 @@ pub struct Workspace {
     /// The tab that is shown, and those beside it.
     pub tab: Tab
     pub left: Vec<Tab> = []
+    /// The nearest is the last one.
     pub right: Vec<Tab> = []
     /// The number of tabs made so far, and the one whose request waits for a reply.
     pub made: u64 = 0
@@ -163,6 +168,9 @@ pub enum WorkMsg {
     NextPage
     PrevPage
     Run
+    /// Runs every statement in the editor.
+    RunAll
+    Results(ResultMsg)
     /// Stops what is running. A second time gives up on the server.
     Stop
     EditCell(codeedit.Event)
@@ -182,7 +190,7 @@ pub fn Workspace.open(id: u64, c: connections.Connection, secrets: connections.S
     w
 }
 
-priv fn grid_for(rows: bloodtable.session.Rows) -> datagrid.Grid {
+fn grid_for(rows: bloodtable.session.Rows) -> datagrid.Grid {
     let widths: Vec<f64> = [COL_W for _ in rows.columns]
     datagrid.Grid.new(datagrid.Layout.new(widths, rows.rows.len(), ROW_H))
 }
@@ -216,7 +224,9 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Tabs(m) => w.on_tabs(move m)
         .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }, w.tab.look.clone()) }
         .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }, w.tab.look.clone()) }
-        .Run => w.run()
+        .Run => w.run(false)
+        .RunAll => w.run(true)
+        .Results(m) => w.tab.on_results(m)
         .Stop => {
             let shown = w.visit_asker()
             w.stop()
@@ -428,11 +438,11 @@ priv fn Workspace.apply_filter(mut w: Workspace, wanted: bloodtable.look.Look) {
     w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.tab.look.sort.clone(), ..wanted.clone() })
 }
 
-/// Runs the selected statements, or else the one at the cursor.
-priv fn Workspace.run(mut w: Workspace) {
+/// Runs everything, or the selected statements, or else the one at the cursor.
+priv fn Workspace.run(mut w: Workspace, everything: bool) {
     if !w.is_free() { return }
     let dialect = w.dialect()
-    let sql = w.tab.editor.selected()
+    let sql = if everything { w.tab.editor.text().to_owned() } else { w.tab.editor.selected() }
     let spans = sqltext.statements(sql, dialect)
     if sql == "" {
         sql = w.tab.editor.text().to_owned()
@@ -440,6 +450,7 @@ priv fn Workspace.run(mut w: Workspace) {
     }
     if spans.is_empty() { return }
     let statements = [sql[s.start..s.end].clone() for s in spans]
+    w.tab.names = sqltext.titles(sql, spans, dialect)
     w.send_safely(.Run(statements.clone()), "Running…", statements)
 }
 
@@ -605,9 +616,8 @@ priv fn Workspace.discard(mut w: Workspace) {
 }
 
 fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
-    // The rows are about to be replaced by a result.
-    if request is .Run(_) || request is .Import(i) && i.into is .None { w.tab.page = .None; w.tab.filter = .None; w.tab.queried = .None }
-    w.tab.querying = if request is .Run(statements) { .Some(statements[statements.len() - 1].clone()) } else { .None }
+    w.tab.running = if request is .Run(statements) { statements.clone() } else { [] }
+    w.tab.began = false
     if request is .Browse { table, look, offset } {
         w.tab.before = .Some((w.tab.page, w.tab.look.clone()))
         // The bar is about the columns of the old table.
@@ -635,6 +645,7 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
 priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Alive { w.pinging = false; return }
     if reply is .Lost(message) { w.lose(message); return }
+    if reply is .Part { at, rows } { w.tab.add_result(at, rows.clone()); return }
     w.busy = false
     w.stopping = false
     if w.state == .Connecting {
@@ -652,13 +663,17 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         if reply is .Tables(tables) { w.set_tables(tables) }
         return
     }
+    if reply is .Rows(rows) && !w.tab.running.is_empty() {
+        w.tab.add_result(w.tab.running.len() - 1, rows.clone())
+        if w.may_have_changed() { w.load_tables() }
+        return
+    }
     match move reply {
         .Tables(tables) => w.set_tables(tables)
         .Databases(names) => { w.databases = .Some(names); w.tab.status = "" }
         .Rows(rows) => {
             let same = w.tab.before is .Some((.Some(old), _)) && w.tab.page is .Some(new) && old.table == new.table && rows.columns == w.tab.rows.columns
             w.tab.before = .None
-            if w.tab.page is .None { w.tab.queried = std.mem.replace(mut w.tab.querying, .None) }
             let first = if w.tab.page is .Some(p) { p.offset } else { 0 }
             w.tab.status = if rows.rows.is_empty() { if w.tab.page is .Some(_) && w.tab.is_filtered() { "No rows match the filter" } else { "No rows" } }
                 else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
@@ -667,7 +682,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.saved && rows.columns == w.tab.rows.columns {
                 w.tab.rows = rows
                 w.fit_rows()
-            } else if same { w.show_again(rows) } else { w.show(rows) }
+            } else if same { w.show_again(rows) } else { w.tab.show(rows) }
             w.tab.saved = false
         }
         .Done(changed) => w.ran("Done, ${count(changed.to_u64(), "row")} changed")
@@ -686,19 +701,30 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             w.keep_rows()
             w.tab.note = ""
             w.warn(message)
+            // Those before the one that failed are done.
+            if w.may_have_changed() { w.load_tables() }
         }
-        .Tested { .. } | .Alive | .Lost(_) | .NewSshServer { .. } => {}
+        .Tested { .. } | .Alive | .Lost(_) | .Part { .. } | .NewSshServer { .. } => {}
     }
 }
 
 /// Statements without a result are done, and may have changed the tables.
 priv fn Workspace.ran(mut w: Workspace, status: str) {
-    w.show(bloodtable.session.Rows {})
+    w.tab.begin_results()
+    w.tab.failed = false
     w.tab.status = status.clone()
+    w.load_tables()
+}
+
+/// Loads the tables without disturbing the message.
+priv fn Workspace.load_tables(mut w: Workspace) {
     w.calls.push(.Ask { link: w.link, request: .Tables })
     w.busy = true
     w.reloading = true
 }
+
+/// Whether the statements that ran can have made or removed tables.
+priv fn Workspace.may_have_changed(w: Workspace) -> bool { [sqltext.effect(sql, w.dialect()) == .Reads for sql in w.tab.running].contains(false) }
 
 priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]) {
     w.set_tables(tables)
@@ -708,11 +734,6 @@ priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]
         else { "Connected again. Any open transaction was undone." }
     w.tries = 0
     w.interrupted = false
-}
-
-priv fn Workspace.show(mut w: Workspace, rows: bloodtable.session.Rows) {
-    w.tab.rows = rows.clone()
-    w.tab.grid = grid_for(rows)
 }
 
 /// Shows other rows of the same table, from the top. The columns stay where they are, so that sorting
