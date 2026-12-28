@@ -106,7 +106,7 @@ test "saving the grid asks too" {
 test "picking a table loads its first page" {
     let w = opened()
     w.on(.PickTable(1))
-    assert asked(w) == [.Browse { table: table("users"), offset: 0 }]
+    assert asked(w) == [.Browse { table: table("users"), look: bloodtable.look.Look {}, offset: 0 }]
     w.receive(numbers(1, 3, false))
     assert w.status == "3 rows"
     assert w.grid.layout.rows() == 3 && w.grid.layout.cols() == 1
@@ -127,14 +127,14 @@ test "pages go forward while there are more rows, and back to the start" {
     assert !w.busy
     w.calls = []
     w.on(.NextPage)
-    assert asked(w) == [.Browse { table: table("orders"), offset: 1000 }]
+    assert asked(w) == [.Browse { table: table("orders"), look: bloodtable.look.Look {}, offset: 1000 }]
     w.receive(numbers(1001, 5, false))
     assert w.status == "Rows 1001 to 1005"
     w.on(.NextPage)
     assert !w.busy
     w.calls = []
     w.on(.PrevPage)
-    assert asked(w) == [.Browse { table: table("orders"), offset: 0 }]
+    assert asked(w) == [.Browse { table: table("orders"), look: bloodtable.look.Look {}, offset: 0 }]
 }
 
 test "nothing is sent while waiting for a reply" {
@@ -431,7 +431,7 @@ test "after a save the page loads again, in the same place" {
     w.on(.Save)
     w.calls = []
     w.receive(.Saved)
-    assert w.edits.is_empty() && asked(w) == [.Browse { table: w.tables[0].clone(), offset: 0 }]
+    assert w.edits.is_empty() && asked(w) == [.Browse { table: w.tables[0].clone(), look: bloodtable.look.Look {}, offset: 0 }]
     w.receive(.Rows(people()))
     assert w.grid.cursor == at(1, 1) && w.grid.layout.col_w(1) == 300.0
     w.on(.PickTable(1))
@@ -476,13 +476,23 @@ test "a failed save keeps the changes" {
     assert w.calls.len() == 1
 }
 
-test "rows left from another table cannot be edited after an error" {
+test "when a table cannot be loaded, the rows still belong to the one before" {
     let w = editing()
+    let page = w.page
     w.on(.PickTable(1))
     w.receive(.Failed("disk I/O error"))
-    w.on(.DeleteRow)
-    open_cell(mut w, at(0, 1))
-    assert w.edits.is_empty() && w.cell is .None
+    assert page is .Some(_) && w.page == page
+}
+
+test "a connection lost while loading does not mix up two tables" {
+    for hang in [false, true] {
+        let w = browsing()
+        let page = w.page
+        w.on(.PickTable(0))
+        if hang { w.on(.Stop); w.on(.Stop) } else { w.receive(.Lost("reset")) }
+        w.receive(.Tables([table("other"), bloodtable.session.Table { name: "users", key: ["id"] }]))
+        assert w.state == .Ready && w.page == page && w.rows == people()
+    }
 }
 
 test "the clipboard goes to the editor that is open" {
@@ -644,4 +654,163 @@ test "an SSH server that became unknown is not accepted in the background" {
     w.calls = []
     w.receive(.NewSshServer { name: "bastion", fingerprint: "SHA256:abc", line: "x" })
     assert w.state == .Closed && w.status.contains("bastion is not known") && ![true for c in w.calls if c is .Start { .. }].contains(true)
+}
+
+/// A table with rows on screen and no unsaved changes.
+priv fn browsing() -> bloodtable.Workspace {
+    let w = on_server()
+    w.on(.Discard)
+    w
+}
+
+priv fn press_head(mut w: bloodtable.Workspace, col: u64, add: bool) { w.on(.Grid { action: .Head { col, add }, view: datagrid.Size { w: 400.0, h: 200.0 } }) }
+
+/// The last page that was asked for.
+priv fn looked(w: bloodtable.Workspace) -> Option<(bloodtable.look.Look, u64)> {
+    let requests = asked(w)
+    if !requests.is_empty() && requests[requests.len() - 1] is .Browse { look, offset, .. } { .Some((look.clone(), offset)) } else { .None }
+}
+
+/// Opens the filter bar with one condition on the first column.
+priv fn filtering(value: str) -> bloodtable.Workspace {
+    let w = browsing()
+    w.grid.cursor = at(0, 0)
+    w.on(.Filter(.Toggle))
+    w.on(.Filter(.SetValue { at: 0, text: value.clone() }))
+    w
+}
+
+test "a click on a header sorts the whole table from its first page" {
+    let w = browsing()
+    w.page = .Some(bloodtable.Page { table: 1, offset: 1000 })
+    w.grid.layout.resize_col(1, 300.0)
+    w.grid.scroll.x = 50.0
+    press_head(mut w, 1, false)
+    let sorted = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: people().columns[1].clone() }] }
+    assert looked(w) == .Some((sorted.clone(), 0)) && w.busy
+    w.receive(.Rows(people()))
+    assert w.look == sorted && w.grid.layout.col_w(1) == 300.0 && w.grid.scroll.x == 50.0
+    // The next page has the same order.
+    w.rows.more = true
+    w.on(.NextPage)
+    assert looked(w) == .Some((sorted, 1000))
+}
+
+test "unsaved changes and query results are not sorted" {
+    let w = on_server()
+    press_head(mut w, 0, false)
+    assert w.calls.is_empty() && w.look.sort.is_empty() && w.failed
+    let w = opened()
+    w.receive(numbers(1, 3, false))
+    press_head(mut w, 0, false)
+    assert w.calls.is_empty() && w.status.contains("order by")
+}
+
+test "a filter is used when it is applied, and kept with the table" {
+    let w = filtering("7")
+    assert w.calls.is_empty() && !w.is_filtered()
+    w.on(.Filter(.Apply))
+    assert looked(w) is .Some((look, 0)) && look.conditions == [bloodtable.look.Condition { column: people().columns[0].clone(), value: "7" }]
+    w.receive(.Rows(bloodtable.session.Rows { columns: people().columns.clone() }))
+    assert w.is_filtered() && w.status == "No rows match the filter"
+    // Hiding the bar changes nothing, and sorting keeps the filter.
+    w.on(.Filter(.Toggle))
+    press_head(mut w, 0, false)
+    assert w.filter is .None && looked(w) is .Some((look, _)) && look.conditions.len() == 1 && look.sort.len() == 1
+    w.receive(.Rows(people()))
+    w.on(.PickTable(1))
+    assert w.is_filtered()
+    w.receive(.Rows(people()))
+    w.on(.PickTable(0))
+    assert !w.is_filtered() && w.look == bloodtable.look.Look {}
+}
+
+test "clearing a filter shows every row again" {
+    let w = filtering("7")
+    w.on(.Filter(.Apply))
+    w.receive(.Rows(people()))
+    w.on(.Filter(.Clear))
+    assert w.filter is .None && looked(w) == .Some((bloodtable.look.Look {}, 0))
+    w.receive(.Rows(people()))
+    w.calls = []
+    w.on(.Filter(.Toggle))
+    w.on(.Filter(.Clear))
+    assert w.calls.is_empty()
+}
+
+test "a filter that fails can be corrected, and the rows stay as they were" {
+    let w = filtering("x")
+    let page = w.page
+    w.on(.Filter(.Apply))
+    w.receive(.Failed("invalid input syntax for type integer"))
+    assert w.page == page && !w.is_filtered() && w.filter is .Some(f) && f.look.conditions[0].value == "x"
+    assert w.rows == people() && w.failed
+    w.on(.PickTable(0))
+    w.receive(.Failed("permission denied"))
+    assert w.page == page
+}
+
+test "a page that cannot be loaded after a save is not edited" {
+    let w = on_server()
+    w.on(.Save)
+    w.receive(.Saved)
+    w.receive(.Failed("disk full"))
+    assert w.page is .None
+}
+
+test "a written filter follows the rules for SQL" {
+    let w = browsing()
+    w.safety = .AskAll
+    w.on(.Filter(.Toggle))
+    w.on(.Filter(.ToggleSql))
+    w.on(.Filter(.SetSql("1 = 1; drop table users")))
+    w.on(.Filter(.Apply))
+    assert w.calls.is_empty() && w.confirm is .None && w.failed
+    w.on(.Filter(.SetSql("id > 1")))
+    w.on(.Filter(.Apply))
+    assert w.calls.is_empty() && w.confirm is .Some(c) && c.statements[0].contains("where (id > 1)")
+    w.on(.CancelConfirm)
+    assert !w.is_filtered() && w.page is .Some(_)
+    w.on(.Filter(.Apply))
+    w.on(.Confirm)
+    assert w.is_filtered() && looked(w) is .Some(_)
+    w.receive(.Rows(people()))
+    // It was allowed already.
+    press_head(mut w, 0, false)
+    assert w.confirm is .None && w.busy
+}
+
+test "conditions are added, chosen, turned off and removed" {
+    let w = filtering("7")
+    w.grid.cursor = at(0, 1)
+    w.on(.Filter(.Add))
+    w.on(.Filter(.Choose(.Compare(1))))
+    w.on(.Filter(.Pick(10)))
+    w.on(.Filter(.SetSecond { at: 1, text: "9" }))
+    w.on(.Filter(.Choose(.Column(0))))
+    w.on(.Filter(.Pick(1)))
+    w.on(.Filter(.ToggleOn(0)))
+    w.on(.Filter(.SetAny(true)))
+    let name = people().columns[1].clone()
+    let .Some(f) = w.filter.clone() else { assert false; return }
+    assert f.choosing is .None && f.look.any
+    assert f.look.conditions == [bloodtable.look.Condition { column: name.clone(), value: "7", on: false }, bloodtable.look.Condition { column: name, compare: .Between, second: "9" }]
+    w.on(.Filter(.Remove(0)))
+    assert w.filter is .Some(f) && f.look.conditions.len() == 1 && f.look.conditions[0].compare == .Between
+}
+
+test "a filter keeps the order, and its bar goes with the table" {
+    let w = browsing()
+    press_head(mut w, 1, false)
+    w.receive(.Rows(people()))
+    // The bar was opened before the order changed.
+    w.on(.Filter(.Toggle))
+    press_head(mut w, 1, true)
+    w.receive(.Rows(people()))
+    w.on(.Filter(.Apply))
+    assert looked(w) is .Some((look, _)) && look.sort.len() == 1 && look.sort[0].descending
+    w.receive(.Rows(people()))
+    assert w.filter is .Some(_)
+    w.on(.PickTable(0))
+    assert w.filter is .None
 }

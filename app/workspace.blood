@@ -60,6 +60,12 @@ pub struct Workspace {
     pub tables: Vec<bloodtable.session.Table> = []
     /// `None` while the grid shows the result of a query.
     pub page: Option<Page> = .None
+    /// Which rows of that table are shown.
+    pub look: bloodtable.look.Look = bloodtable.look.Look {}
+    /// `page` and `look` of the rows on screen, while others are loading.
+    pub before: Option<(Option<Page>, bloodtable.look.Look)> = .None
+    /// The filter as it is being written, while its bar is shown.
+    pub filter: Option<Filter> = .None
     pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
     pub grid: datagrid.Grid
     pub editor: codeedit.Editor
@@ -84,7 +90,33 @@ pub struct Workspace {
     pub pasting: Option<codeedit.Frame> = .None
 }
 
+/// `sort` of `look` is not used.
+pub struct Filter { pub look: bloodtable.look.Look, pub choosing: Option<Choosing> = .None }
+
+/// What is being chosen, for which condition.
+@derive(Copy, Eq, Show) pub enum Choosing { Column(u64), Compare(u64) }
+
+pub enum FilterMsg {
+    /// Shows or hides the bar. What it shows goes on.
+    Toggle
+    Add
+    Remove(u64)
+    ToggleOn(u64)
+    Choose(Choosing)
+    CloseChoice
+    Pick(u64)
+    SetValue { at: u64, text: str }
+    SetSecond { at: u64, text: str }
+    SetAny(bool)
+    /// Goes between the conditions and a written one.
+    ToggleSql
+    SetSql(str)
+    Apply
+    Clear
+}
+
 pub enum WorkMsg {
+    Filter(FilterMsg)
     Grid { action: datagrid.Action, view: datagrid.Size }
     Edit(codeedit.Event)
     Reconnect
@@ -131,7 +163,9 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Grid { action, view } => {
             w.grid.apply(action, view)
             if action is .Open(cell) { w.open_cell(cell) }
+            if action is .Head { col, add } { w.sort(col, add) }
         }
+        .Filter(m) => w.on_filter(move m)
         .Edit(event) => w.edit(event)
         .Reconnect => if w.state is .Lost(_) || w.state == .Closed { w.tries = 0; w.dial_again() }
         .ShowDatabases => if w.is_server() && w.state == .Ready && !w.busy { w.send(.Databases, "Loading…") }
@@ -145,9 +179,13 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             if confirmed is .Some(c) && w.is_connected() { w.send(c.request, c.status) }
         }
         .CancelConfirm => w.confirm = .None
-        .PickTable(table) => w.browse(Page { table, offset: 0 })
-        .NextPage => if w.page is .Some(p) && w.rows.more { w.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }) }
-        .PrevPage => if w.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }) }
+        .PickTable(table) => {
+            // The same table again keeps its filter, to see what is new.
+            let look = if w.page is .Some(p) && p.table == table { w.look.clone() } else { bloodtable.look.Look {} }
+            w.browse(Page { table, offset: 0 }, look)
+        }
+        .NextPage => if w.page is .Some(p) && w.rows.more { w.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }, w.look.clone()) }
+        .PrevPage => if w.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }, w.look.clone()) }
         .Run => w.run()
         .Stop => w.stop()
         .EditCell(event) => w.edit_cell(event)
@@ -211,6 +249,7 @@ priv fn Workspace.stop(mut w: Workspace) {
         w.calls.push(.Stop { link: w.link, target: w.target() })
     } else if w.is_server() {
         w.interrupted = true
+        w.keep_rows()
         w.tries = 0
         w.dial_again()
     }
@@ -250,13 +289,22 @@ pub fn Workspace.tick(mut w: Workspace) {
     }
 }
 
+/// The rows that were asked for will not come, so those on screen are still from the page before.
+/// Edits would otherwise go to the wrong table.
+priv fn Workspace.keep_rows(mut w: Workspace) {
+    // After a save, the server has other rows than these.
+    if w.before is .Some((page, look)) { w.page = if w.saved { .None } else { page }; w.look = look.clone() }
+    w.before = .None
+    w.saved = false
+}
+
 /// The server cannot be reached.
 priv fn Workspace.lose(mut w: Workspace, message: str) {
+    w.keep_rows()
     w.interrupted = w.interrupted || w.busy && w.state == .Ready
     w.pinging = false
     w.stopping = false
     w.reloading = false
-    w.saved = false
     if w.state == .Ready { w.tries = 0; w.dial_again() }
     // It never worked, so waiting will not help.
     else if w.tries == 0 { w.close(message) }
@@ -269,11 +317,76 @@ priv fn Workspace.lose(mut w: Workspace, message: str) {
     }
 }
 
-priv fn Workspace.browse(mut w: Workspace, page: Page) {
+priv fn Workspace.browse(mut w: Workspace, page: Page, look: bloodtable.look.Look) {
     if page.table >= w.tables.len() || !w.is_free() { return }
-    w.page = .Some(page)
-    w.send(.Browse { table: w.tables[page.table].clone(), offset: page.offset }, "Loading…")
+    let table = w.tables[page.table].clone()
+    // SQL that someone wrote can do more than read, so it follows the rules for that.
+    let written: Option<str> = if look.sql is .Some(_) && look.sql != w.look.sql { .Some(bloodtable.look.page_sql(table, look, w.dialect(), bloodtable.session.PAGE_ROWS, page.offset)) } else { .None }
+    let request = bloodtable.session.Request.Browse { table, look: look.clone(), offset: page.offset }
+    if written is .Some(sql) { w.send_safely(request, "Loading…", [sql.clone()]) } else { w.send(request, "Loading…") }
 }
+
+priv fn Workspace.sort(mut w: Workspace, col: u64, add: bool) {
+    let .Some(page) = w.page else { w.warn("Only tables can be sorted here. Add an order by to your query."); return }
+    let look = w.look.clone()
+    look.toggle_sort(w.rows.columns[col], add)
+    w.browse(Page { offset: 0, ..page }, look)
+}
+
+priv fn Workspace.on_filter(mut w: Workspace, move msg: FilterMsg) {
+    let .Some(f) = w.filter.clone() else {
+        if msg is .Toggle && w.page is .Some(_) && !w.rows.columns.is_empty() {
+            let look = w.look.clone()
+            if look.conditions.is_empty() { look.conditions.push(w.new_condition()) }
+            w.filter = .Some(Filter { look })
+            w.focus = .Some(.Filter)
+        }
+        return
+    }
+    match move msg {
+        .Toggle => { w.filter = .None; w.focus = .Some(.Grid); return }
+        .Add => f.look.conditions.push(w.new_condition())
+        .Remove(at) => f.look.conditions = [f.look.conditions[i].clone() for i in 0..f.look.conditions.len() if i != at]
+        .ToggleOn(at) => f.look.conditions[at].on = !f.look.conditions[at].on
+        .Choose(what) => f.choosing = .Some(what)
+        .CloseChoice => f.choosing = .None
+        .Pick(i) => {
+            match f.choosing {
+                .Some(.Column(at)) => f.look.conditions[at].column = w.rows.columns[i].clone()
+                .Some(.Compare(at)) => f.look.conditions[at].compare = bloodtable.look.compares(w.dialect())[i]
+                .None => {}
+            }
+            f.choosing = .None
+        }
+        .SetValue { at, text } => f.look.conditions[at].value = text
+        .SetSecond { at, text } => f.look.conditions[at].second = text
+        .SetAny(any) => f.look.any = any
+        .ToggleSql => f.look.sql = if f.look.sql is .Some(_) { .None } else { .Some("") }
+        .SetSql(text) => f.look.sql = .Some(text)
+        .Apply => { w.apply_filter(f.look); return }
+        .Clear => {
+            w.filter = .None
+            w.focus = .Some(.Grid)
+            if w.is_filtered() && w.page is .Some(page) { w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.look.sort.clone() }) }
+            return
+        }
+    }
+    w.filter = .Some(f)
+}
+
+/// On the column of the cursor, because that is what the user looks at.
+priv fn Workspace.new_condition(w: Workspace) -> bloodtable.look.Condition {
+    bloodtable.look.Condition { column: w.rows.columns[std.num.min(w.grid.cursor.col, w.rows.columns.len() - 1)].clone() }
+}
+
+priv fn Workspace.apply_filter(mut w: Workspace, wanted: bloodtable.look.Look) {
+    let .Some(page) = w.page else { return }
+    if wanted.sql is .Some(sql) && bloodtable.look.sql_problem(sql, w.dialect()) is .Some(problem) { w.warn(problem); return }
+    w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.look.sort.clone(), ..wanted.clone() })
+}
+
+/// Whether some rows of the table may be left out.
+pub fn Workspace.is_filtered(w: Workspace) -> bool { w.look.sql is .Some(_) || [c.on for c in w.look.conditions].contains(true) }
 
 /// Runs the selected statements, or else the one at the cursor.
 priv fn Workspace.run(mut w: Workspace) {
@@ -447,7 +560,15 @@ priv fn Workspace.discard(mut w: Workspace) {
 
 priv fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
     // The rows are about to be replaced by a result.
-    if request is .Run(_) { w.page = .None }
+    if request is .Run(_) { w.page = .None; w.filter = .None }
+    if request is .Browse { table, look, offset } {
+        w.before = .Some((w.page, w.look.clone()))
+        // The bar is about the columns of the old table.
+        let same = w.page is .Some(p) && w.tables[p.table] == table
+        if !same { w.filter = .None }
+        for i in 0..w.tables.len() { if w.tables[i] == table { w.page = .Some(Page { table: i, offset }) } }
+        w.look = look.clone()
+    }
     w.calls.push(.Ask { link: w.link, request: move request })
     w.busy = true
     w.failed = false
@@ -480,14 +601,16 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
         .Tables(tables) => w.tables = tables
         .Databases(names) => { w.databases = .Some(names); w.status = "" }
         .Rows(rows) => {
+            let same = w.before is .Some((.Some(old), _)) && w.page is .Some(new) && old.table == new.table && rows.columns == w.rows.columns
+            w.before = .None
             let first = if w.page is .Some(p) { p.offset } else { 0 }
-            w.status = if rows.rows.is_empty() { "No rows" }
+            w.status = if rows.rows.is_empty() { if w.page is .Some(_) && w.is_filtered() { "No rows match the filter" } else { "No rows" } }
                 else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
                 else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
             if w.saved && rows.columns == w.rows.columns {
                 w.rows = rows
                 w.fit_rows()
-            } else { w.show(rows) }
+            } else if same { w.show_again(rows) } else { w.show(rows) }
             w.saved = false
         }
         .Done(changed) => {
@@ -500,13 +623,10 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
         .Saved => {
             w.edits = bloodtable.edits.Edits {}
             w.saved = true
-            if w.page is .Some(page) { w.browse(page) }
+            if w.page is .Some(page) { w.browse(page, w.look.clone()) }
         }
         .Failed(message) => {
-            w.saved = false
-            // The rows are not from the page that failed to load, so they must not be edited as if
-            // they were. With unsaved changes, it was the save that failed.
-            if w.edits.is_empty() { w.page = .None }
+            w.keep_rows()
             w.warn(message)
         }
         .Tested { .. } | .Alive | .Lost(_) | .NewSshServer { .. } => {}
@@ -531,6 +651,17 @@ priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]
 priv fn Workspace.show(mut w: Workspace, rows: bloodtable.session.Rows) {
     w.rows = rows.clone()
     w.grid = grid_for(rows)
+}
+
+/// Shows other rows of the same table, from the top. The columns stay where they are, so that sorting
+/// by one does not move it away.
+priv fn Workspace.show_again(mut w: Workspace, rows: bloodtable.session.Rows) {
+    let widths = [w.grid.layout.col_w(col) for col in 0..w.grid.layout.cols()]
+    let (col, x) = (w.grid.cursor.col, w.grid.scroll.x)
+    w.rows = rows.clone()
+    w.grid = datagrid.Grid.new(datagrid.Layout.new(widths, rows.rows.len(), ROW_H))
+    w.grid.cursor.col = col
+    w.grid.scroll.x = x
 }
 
 priv fn count(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }

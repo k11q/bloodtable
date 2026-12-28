@@ -53,6 +53,16 @@ into the app instead.
 | Command-Period | Stop the running statement |
 | Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
 | Command-S | Save changed rows |
+| Shift-Command-F | Show or hide the filter |
+
+## Sort and filter
+
+Click on the name of a column to sort by it, again to turn the order around, and a third time to stop.
+Hold Option to sort by several columns.
+
+**Filter** shows only some rows of the whole table, not just of the page you see. Combine conditions, or
+press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
+Safe Mode.
 
 ## Limits
 
@@ -60,6 +70,8 @@ into the app instead.
 - Values over 1,000 bytes are cut. Those and binary values cannot be edited in the grid.
 - Only tables with a primary key can be edited in the grid. A save is refused if someone else has
   changed the same cells since they were loaded.
+- Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
+  MySQL, MariaDB or SQLite decide otherwise.
 - Closing the window drops unsaved changes without asking.
 - SSH: no jump hosts, no verification codes, and `~/.ssh/config` is not read. Key files must be Ed25519
   without a passphrase; add other keys to the agent.
@@ -98,6 +110,7 @@ the database is only encrypted if you choose that.
 | `app/app.blood` | What the window shows and how it reacts, without any input or output |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/route.blood` | Goes to a server directly, by SSH or by a socket |
+| `app/look.blood` | Which rows of a table to show, and the SQL for that |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/lines.blood` | Gives each connection its own worker |

@@ -1,0 +1,98 @@
+namespace bloodtable.look_tests
+
+priv fn sql(look: bloodtable.look.Look, dialect: sqltext.Dialect) -> str {
+    bloodtable.look.page_sql(bloodtable.session.Table { schema: if dialect == .Postgres { "s" } else { "" }, name: "t", key: ["id"] }, look, dialect, 11, 20)
+}
+
+priv fn one(column: str, compare: bloodtable.look.Compare, value: str) -> bloodtable.look.Look {
+    bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), compare, value: value.clone() }] }
+}
+
+test "a page always has the same order" {
+    assert sql(bloodtable.look.Look {}, .Postgres) == "select * from \"s\".\"t\" order by \"id\" limit 11 offset 20"
+    let by_name = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "a\"b", descending: true }] }
+    assert sql(by_name, .Sqlite) == "select * from \"t\" order by \"a\"\"b\" desc, \"id\" limit 11 offset 20"
+    let by_key = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "id", descending: true }] }
+    assert sql(by_key, .Mysql) == "select * from `t` order by `id` desc limit 11 offset 20"
+}
+
+test "a header sorts, turns around and stops" {
+    let look = bloodtable.look.Look {}
+    look.toggle_sort("a", false)
+    look.toggle_sort("b", true)
+    assert look.sort == [bloodtable.look.Sort { column: "a" }, bloodtable.look.Sort { column: "b" }]
+    look.toggle_sort("a", true)
+    assert look.sort == [bloodtable.look.Sort { column: "a", descending: true }, bloodtable.look.Sort { column: "b" }]
+    look.toggle_sort("a", true)
+    assert look.sort == [bloodtable.look.Sort { column: "b" }]
+    look.toggle_sort("a", false)
+    assert look.sort == [bloodtable.look.Sort { column: "a" }]
+    look.toggle_sort("a", false)
+    look.toggle_sort("a", false)
+    assert look.sort.is_empty()
+}
+
+test "a written filter cannot leave its place" {
+    for good in ["id > 10", "a = ';' or (b = ')')", "(a) and (b)"] { assert bloodtable.look.sql_problem(good, .Postgres) is .None }
+    for bad in ["", "  ", "1 = 1; drop table t", "1 = 1) or (1 = 1", "(a", "a -- b", "a /* b */"] { assert bloodtable.look.sql_problem(bad, .Postgres) is .Some(_) }
+}
+
+test "conditions that are off do nothing" {
+    let look = one("a", .IsNull, "")
+    look.conditions[0].on = false
+    assert sql(look, .Sqlite) == sql(bloodtable.look.Look {}, .Sqlite)
+}
+
+const VALUES: str = "(1, 'Ann', 9), (2, 'anna%', 10), (3, null, 100), (4, '', null), (5, 'O''Neil', 10), (6, 'back\\slash', 7), (7, 'a_b!', 10)"
+
+/// The `id`s that each look finds in the same table on one server.
+priv fn found(target: bloodtable.session.Target, dialect: sqltext.Dialect, looks: [bloodtable.look.Look]) -> Vec<str>
+    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let schema = if dialect == .Postgres { "public" } else { "" }
+    let table = bloodtable.session.Table { schema, name: "looked", key: ["id"] }
+    let values = if dialect == .Mysql { VALUES.replace("\\", "\\\\") } else { VALUES }
+    let requests: Vec<bloodtable.session.Request> = [.Run(["drop table if exists looked", "create table looked(id int primary key, name varchar(20), n int)", "insert into looked values ${values}"])]
+    for look in looks { requests.push(.Browse { table: table.clone(), look: look.clone(), offset: 0 }) }
+    requests.push(.Run(["drop table looked"]))
+    let replies = bloodtable.session_tests.ask(.Open { target: target.clone(), writable: true }, move requests)?
+    [match replies[i] {
+        .Rows(r) => std.text.join([if row[0] is .Text(id) { id.clone() } else { "?" } for row in r.rows], "")
+        other => "${other}"
+    } for i in 2..replies.len() - 1]
+}
+
+test "every comparison finds the right rows on every server" {
+    provide { bloodtable.session.Machine } {
+        let cases: Vec<(bloodtable.look.Look, str)> = [
+            (one("name", .Equals, "O'Neil"), "5"), (one("n", .Equals, "10"), "257"), (one("n", .NotEquals, "10"), "136")
+            (one("name", .Equals, "back\\slash"), "6"), (one("name", .Contains, "NN"), "12"), (one("name", .Contains, "%"), "2")
+            (one("name", .Contains, "_"), "7"), (one("name", .EndsWith, "!"), "7"), (one("name", .Contains, "\\"), "6")
+            (one("name", .StartsWith, "an"), "12"), (one("name", .NotContains, "n"), "467"), (one("n", .Contains, "0"), "2357")
+            // As numbers, where 9 is less than 10.
+            (one("n", .Greater, "9"), "2357"), (one("n", .Less, "10"), "16"), (one("n", .AtLeast, "10"), "2357"), (one("n", .AtMost, "9"), "16")
+            (one("n", .InList, "7, 9"), "16"), (one("n", .NotInList, "10,100"), "16")
+            (one("name", .IsNull, ""), "3"), (one("name", .NotNull, ""), "124567"), (one("name", .IsEmpty, ""), "34"), (one("name", .NotEmpty, ""), "12567")
+            (one("n", .IsEmpty, ""), "4")
+            (bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "n", compare: .Between, value: "9", second: "10" }] }, "1257")
+            (bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "n", descending: true }], ..one("n", .AtMost, "10") }, "25716")
+            (bloodtable.look.Look { any: true, conditions: [bloodtable.look.Condition { column: "n", value: "7" }, bloodtable.look.Condition { column: "n", value: "9" }] }, "16")
+            (bloodtable.look.Look { sql: .Some("n = 10 and id > 2 or id = 1") }, "157")
+        ]
+        let looks = [look.clone() for (look, _) in cases]
+        let expected = [ids.clone() for (_, ids) in cases]
+        assert found(.Sqlite(":memory:"), .Sqlite, looks)? == expected
+        looks.push(one("name", .Matches, "^[Aa]nn"))
+        expected.push("12")
+        for (name, dialect) in [("BLOODTABLE_TEST_POSTGRES", sqltext.Dialect.Postgres), ("BLOODTABLE_TEST_MYSQL", .Mysql), ("BLOODTABLE_TEST_MARIADB", .Mysql)] {
+            let .Some(url) = std.sys.Env.var(name) else { continue }
+            let address = bloodtable.session.Address { url }
+            assert found(if dialect == .Postgres { .Postgres(address) } else { .Mysql(address) }, dialect, looks)? == expected
+        }
+    }
+}
+
+test "a backslash means itself, whatever the settings of the server are" {
+    assert bloodtable.look.literal("a'\\b", .Postgres) == "E'a''\\\\b'"
+    assert bloodtable.look.literal("a'\\b", .Mysql) == "_utf8mb4 0x61275c62"
+    assert bloodtable.look.literal("a'\\b", .Sqlite) == "'a''\\b'"
+}
