@@ -1,0 +1,105 @@
+namespace sqltext.complete_tests
+
+priv fn column(name: str, kind: str) -> sqltext.Column { sqltext.Column { name: name.clone(), kind: kind.clone() } }
+
+priv fn catalog() -> sqltext.Catalog {
+    sqltext.Catalog { tables: [
+        sqltext.Shape { schema: "public", name: "customer", columns: [column("id", "int"), column("country", "text"), column("Full Name", "text")] }
+        sqltext.Shape {
+            schema: "public", name: "invoice"
+            columns: [column("id", "int"), column("customer_id", "int"), sqltext.Column { name: "status", kind: "state", values: ["paid", "it's late"] }]
+            links: [sqltext.Link { columns: ["customer_id"], schema: "public", table: "customer", to: ["id"] }]
+        }
+        sqltext.Shape { schema: "payroll", name: "timesheet", columns: [column("hours", "int")] }
+        sqltext.Shape { schema: "public", name: "Order", columns: [column("total", "int")] }
+    ] }
+}
+
+/// Completes at the `|` in `text`.
+priv fn at(text: str) -> sqltext.Found {
+    let caret = text.find("|") ?? 0
+    sqltext.complete(text.replace("|", ""), caret, .Postgres, catalog())
+}
+
+priv fn labels(text: str) -> Vec<str> { [i.label.clone() for i in at(text).items] }
+
+/// The text after taking the first item.
+priv fn taken(text: str) -> str {
+    let caret = text.find("|") ?? 0
+    let found = at(text)
+    if found.items.is_empty() { "nothing" } else { "${text[0..found.start]}${found.items[0].insert}${text[caret + 1..text.len()]}" }
+}
+
+test "tables come where a table must be" {
+    for text in ["select * from |", "select * from customer c, |", "select * from customer join |", "update |", "insert into |", "drop table |", "select * from customer where id in (select id from |)"] {
+        assert labels(text) == ["customer", "invoice", "payroll.timesheet", "Order"]
+        assert at(text).eager
+    }
+    assert labels("select * from cu|") == ["customer"] && taken("select * from or|") == "select * from \"Order\""
+    assert taken("select * from time|") == "select * from payroll.timesheet" && labels("select * from payroll.|") == ["timesheet"]
+    assert taken("select * from payroll.ti| t") == "select * from payroll.timesheet t"
+}
+
+test "columns are those of the tables in the query" {
+    assert labels("select | from customer") == ["id", "country", "Full Name"]
+    assert labels("select c.| from customer c") == ["id", "country", "Full Name"] && labels("select customer.co| from customer") == ["country"]
+    assert taken("select c.fu| from customer as c") == "select c.\"Full Name\" from customer as c"
+    assert labels("select x.| from customer c").is_empty() && labels("select |").is_empty()
+    assert labels("select * from customer where cou|")[0] == "country" && labels("update customer set | where id = 1") == ["id", "country", "Full Name"]
+    // Another statement has nothing to do with it.
+    assert labels("select * from invoice; select | from customer; select * from payroll.timesheet") == ["id", "country", "Full Name"]
+}
+
+test "a name that two tables have says which one" {
+    assert taken("select i| from customer c join invoice i on true") == "select c.id from customer c join invoice i on true"
+    assert taken("select cou| from customer c join invoice i on true") == "select country from customer c join invoice i on true"
+}
+
+test "a query inside another one sees the tables around it" {
+    assert labels("select * from customer c where exists (select | from invoice)").contains("country")
+    assert labels("select * from customer c where exists (select c.| from invoice)") == ["id", "country", "Full Name"]
+    // But not from within `from` or `with`, and not the other half of a union.
+    assert labels("select * from customer c join (select | from payroll.timesheet) t on true") == ["hours"]
+    assert labels("with t as (select | from payroll.timesheet) select * from customer, t") == ["hours"]
+    assert labels("select id from customer union select | from payroll.timesheet") == ["hours"]
+    assert labels("select | from payroll.timesheet union select id from customer") == ["hours"]
+}
+
+test "subqueries and with have the columns they select" {
+    let sub = "select t.| from (select id, c.country as land, count(*) n, lower(country) from customer c) t"
+    assert labels(sub) == ["id", "land", "n"]
+    assert labels("with x as (select * from customer), y(a, b) as (select 1, 2) select x.| from x, y") == ["id", "country", "Full Name"]
+    assert labels("with x as (select 1), y(a, b) as (select 1, 2) select y.| from x, y") == ["a", "b"]
+    assert labels("with recent as (select 1) select * from re|") == ["recent"]
+    // It must end, although this refers to itself.
+    assert labels("with recursive r as (select * from r) select r.| from r").is_empty()
+}
+
+test "a join is completed from the foreign keys" {
+    assert taken("select * from invoice i join customer c on |") == "select * from invoice i join customer c on i.customer_id = c.id"
+    assert taken("select * from customer join invoice on |") == "select * from customer join invoice on customer.id = invoice.customer_id"
+    assert at("select * from invoice i join customer c on |").eager
+    assert labels("select * from customer c join payroll.timesheet t on |")[0] == "id"
+}
+
+test "columns of an insert, and allowed values" {
+    assert labels("insert into customer (|") == ["id", "country", "Full Name"] && labels("insert into customer (id, co|)") == ["country"]
+    for text in ["select * from invoice where status = |", "select * from invoice i where i.status <> |", "select * from invoice where status in (|", "select * from invoice where status in ('paid', |", "update invoice set status = |"] {
+        assert labels(text)[0] == "paid" && at(text).items[1].insert == "'it''s late'"
+    }
+    assert taken("select * from invoice where status = 'pa|") == "select * from invoice where status = 'paid'"
+}
+
+test "keywords follow the case of what is typed" {
+    assert labels("sel|") == ["select"] && labels("SEL|") == ["SELECT"] && labels("select * from customer WHE|") == ["WHERE", "WHEN"]
+    assert labels("select * from customer c le|") == ["left join"]
+}
+
+test "nothing comes where it would disturb" {
+    for text in ["select '|", "select 'cust|omer'", "-- sel|", "/* sel| */", "select 12|", "select * from customer as |", "select|", "", "select 'a'|"] { assert labels(text).is_empty() }
+}
+
+test "every place in broken SQL gives an answer" {
+    let sql = "with a as ((select ')' from (, ;. .. )) insert into \"x (select . from a.b.c. join on = in ( é"
+    assert ![sqltext.complete(sql, i, .Mysql, catalog()).start <= i for i in 0..sql.len() + 1 if sql.is_char_boundary(i)].contains(false)
+}

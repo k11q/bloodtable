@@ -1,0 +1,410 @@
+/// Suggests what can come next in a piece of SQL.
+namespace sqltext
+
+const MAX_ITEMS: u64 = 100
+
+/// `label` is what to show, and `insert` what takes the place of the typed word.
+@derive(Eq, Show) pub struct Item { pub label: str, pub detail: str = "", pub insert: str }
+
+/// `start` is where the typed word starts. `eager` means that this is useful before a letter is typed.
+@derive(Eq, Show) pub struct Found { pub start: u64, pub eager: bool = false, pub items: Vec<Item> = [] }
+
+/// A token that is not a space or comment. `group` is the pair of brackets it is in.
+priv struct Piece { text: str, kind: Kind, start: u64, group: u64 }
+
+/// Something in brackets, or a part of a `union`. `open` is the place of the bracket, if any.
+@derive(Copy) priv struct Group { parent: Option<u64>, open: Option<u64> }
+
+/// A table in a `from`, or a query in brackets there. `at` is its place in the words.
+priv struct Source { group: u64, at: u64, schema: str, name: str, alias: str, query: Option<u64> }
+
+/// A query in a `with`.
+priv struct Named { name: str, columns: Vec<str>, query: u64 }
+
+priv struct Reader { words: Vec<Piece>, groups: Vec<Group>, sources: Vec<Source>, named: Vec<Named>, catalog: Catalog, dialect: Dialect }
+
+/// What can be at byte `at` of `sql`.
+pub fn complete(sql: str, at: u64, dialect: Dialect, catalog: Catalog) -> Found {
+    let r = Reader { words: [], groups: [Group { parent: .None, open: .None }], sources: [], named: [], catalog: catalog.clone(), dialect }
+    let start = at
+    // The group of the caret, and how many words are before it.
+    let (group, before): (u64, u64) = (0, 0)
+    let now: u64 = 0
+    let quoted = false
+    let all = tokens(sql, dialect)
+    for t in all {
+        let text = sql[t.start..t.end].clone()
+        if t.start < at && at <= t.end {
+            let done = at == t.end
+            match t.kind {
+                .Comment => if !done || !text.ends_with("*/") { return Found { start: at } }
+                .Number | .Param => return Found { start: at }
+                .Text => {
+                    if done && text.len() > 1 && text.ends_with("'") { return Found { start: at } }
+                    quoted = true
+                    start = t.start
+                }
+                .Name | .Keyword => start = t.start
+                _ => {}
+            }
+        }
+        if t.kind == .Space || t.kind == .Comment { continue }
+        if text == ";" {
+            if t.start >= at { break }
+            r.words = []
+            r.groups = [Group { parent: .None, open: .None }]
+            now = 0
+            group = 0
+            before = 0
+            continue
+        }
+        if text == ")" && r.groups[now].parent is .Some(parent) { now = parent }
+        if t.kind == .Keyword && is_set(text) { r.groups.push(Group { ..r.groups[now] }); now = r.groups.len() - 1 }
+        r.words.push(Piece { text: text.clone(), kind: t.kind, start: t.start, group: now })
+        if text == "(" { r.groups.push(Group { parent: .Some(now), open: .Some(r.words.len() - 1) }); now = r.groups.len() - 1 }
+        if t.end <= start { group = now; before = r.words.len() }
+    }
+    r.read_named()
+    for g in 0..r.groups.len() { r.read_sources(g) }
+    let typed = if start < at { sql[start..at].clone() } else { "" }
+    if quoted { return Found { start, items: fitting(r.values(group, before), typed[1..typed.len()]) } }
+    let (eager, items) = r.suggest(group, before, typed)
+    let best = fitting(items, bare(typed))
+    // What is already there as a whole needs no help.
+    if !best.is_empty() && best[0].insert == typed { best = [] }
+    Found { start, eager, items: best }
+}
+
+priv fn is_set(word: str) -> bool { is_one(word, ["union", "intersect", "except"]) }
+
+priv fn is_one(word: str, words: [str]) -> bool {
+    for w in words { if std.text.eq_ignore_ascii_case(word, w) { return true } }
+    false
+}
+
+/// A name without its quotes.
+priv fn bare(name: str) -> str {
+    if name == "" { return "" }
+    let quote = name.byte(0)
+    if quote != '"' && quote != '`' && quote != '[' { return name.clone() }
+    let end = if quote == '[' { "]" } else { name[0..1].clone() }
+    let inner = name[1..name.len()]
+    if inner.ends_with(end) { inner[0..inner.len() - 1].clone().replace("${end}${end}", end) } else { inner.clone() }
+}
+
+priv fn Reader.is_at(r: Reader, i: u64, text: str) -> bool { i < r.words.len() && std.text.eq_ignore_ascii_case(r.words[i].text, text) }
+
+priv fn Reader.is_name(r: Reader, i: u64) -> bool { i < r.words.len() && r.words[i].kind == .Name }
+
+/// The group that the bracket at word `open` starts.
+priv fn Reader.inside(r: Reader, open: u64) -> Option<u64> {
+    for g in 0..r.groups.len() { if r.groups[g].open == .Some(open) { return .Some(g) } }
+    .None
+}
+
+/// The word after the bracket that closes the one at `open`.
+priv fn Reader.after(r: Reader, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..r.words.len() {
+        if r.words[i].text == "(" { depth += 1 }
+        if r.words[i].text == ")" { depth -= 1; if depth == 0 { return i + 1 } }
+    }
+    r.words.len()
+}
+
+/// Finds `name as (…)` and `name (columns) as (…)` where there is a `with`.
+priv fn Reader.read_named(mut r: Reader) {
+    let with = false
+    for i in 0..r.words.len() {
+        if r.is_at(i, "with") { with = true }
+        if !with || !r.is_name(i) { continue }
+        let next = i + 1
+        let columns: Vec<str> = []
+        if r.is_at(next, "(") {
+            let end = r.after(next)
+            for j in next + 1..end { if r.is_name(j) { columns.push(bare(r.words[j].text)) } }
+            next = end
+        }
+        if !r.is_at(next, "as") { continue }
+        next += 1
+        while r.is_at(next, "not") || r.is_at(next, "materialized") { next += 1 }
+        if r.is_at(next, "(") && r.inside(next) is .Some(query) { r.named.push(Named { name: bare(r.words[i].text), columns, query }) }
+    }
+}
+
+/// Finds the tables of the `from`, `join`, `into` and `update` that are directly in group `g`.
+priv fn Reader.read_sources(mut r: Reader, g: u64) {
+    let (listing, wanted, naming) = (false, false, false)
+    let i: u64 = 0
+    while i < r.words.len() {
+        let here = i
+        i += 1
+        if r.words[here].group != g { continue }
+        let text = r.words[here].text.clone()
+        let keyword = r.words[here].kind == .Keyword
+        if keyword && is_one(text, ["from", "join", "into", "update"]) { listing = true; wanted = true; naming = false; continue }
+        if keyword && is_one(text, ["only", "lateral"]) { continue }
+        if text == "," && listing { wanted = true; naming = false; continue }
+        if wanted && text == "(" {
+            if r.inside(here) is .Some(query) { r.sources.push(Source { group: g, at: here, schema: "", name: "", alias: "", query: .Some(query) }); naming = true }
+            wanted = false
+            continue
+        }
+        if text == ")" { continue }
+        if wanted && r.is_name(here) {
+            let (schema, name) = ("", bare(text))
+            while r.is_at(i, ".") && r.is_name(i + 1) { schema = name; name = bare(r.words[i + 1].text); i += 2 }
+            r.sources.push(Source { group: g, at: here, schema, name, alias: "", query: .None })
+            naming = true
+            wanted = false
+            continue
+        }
+        if naming && is_one(text, ["as"]) { continue }
+        if naming && r.is_name(here) { r.sources[r.sources.len() - 1].alias = bare(text) }
+        naming = false
+        if keyword && !is_one(text, ["left", "right", "inner", "outer", "cross", "natural", "full", "on", "using", "and", "or"]) { listing = false; wanted = false }
+    }
+}
+
+priv fn Source.label(s: Source) -> str { if s.alias != "" { s.alias.clone() } else { s.name.clone() } }
+
+/// The tables that can be named in group `g`: its own, and those of the queries around it.
+priv fn Reader.visible(r: Reader, g: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: Option<u64> = .Some(g)
+    while at is .Some(group) {
+        for i in 0..r.sources.len() { if r.sources[i].group == group { out.push(i) } }
+        at = if r.groups[group].open is .Some(open) && r.is_apart(open) { .None } else { r.groups[group].parent }
+    }
+    out
+}
+
+/// Whether the brackets at word `open` have a query that cannot see the tables beside it.
+priv fn Reader.is_apart(r: Reader, open: u64) -> bool {
+    for s in r.sources { if s.query is .Some(_) && s.at == open { return true } }
+    for n in r.named { if r.groups[n.query].open == .Some(open) { return true } }
+    false
+}
+
+/// `depth` ends queries that refer to themselves.
+priv fn Reader.columns(r: Reader, s: Source, depth: u64) -> Vec<Column> {
+    if s.query is .Some(query) { return r.selected(query, depth) }
+    if s.schema == "" {
+        for n in r.named {
+            if !std.text.eq_ignore_ascii_case(n.name, s.name) { continue }
+            return if n.columns.is_empty() { r.selected(n.query, depth) } else { [Column { name: c.clone() } for c in n.columns] }
+        }
+    }
+    if r.catalog.find(s.schema, s.name) is .Some(shape) { shape.columns } else { [] }
+}
+
+/// The columns that the query in group `g` gives, as far as they have names.
+priv fn Reader.selected(r: Reader, g: u64, depth: u64) -> Vec<Column> {
+    let out: Vec<Column> = []
+    if depth == 0 { return out }
+    let own = [s.clone() for s in r.sources if s.group == g]
+    let listing = false
+    // The words of one column.
+    let part: Vec<u64> = []
+    for i in 0..r.words.len() + 1 {
+        let ends = i == r.words.len()
+        if !ends && r.words[i].group != g { continue }
+        if !ends && !listing { listing = r.is_at(i, "select"); continue }
+        if !ends && r.is_at(i, "distinct") { continue }
+        let last = ends || r.is_at(i, "from")
+        if !last && r.words[i].text != "," { part.push(i); continue }
+        if !part.is_empty() {
+            let word = part[part.len() - 1]
+            if r.words[word].text == "*" {
+                let of = if part.len() == 3 { bare(r.words[part[0]].text) } else { "" }
+                for s in own { if of == "" && part.len() == 1 || of != "" && std.text.eq_ignore_ascii_case(s.label(), of) { for c in r.columns(s, depth - 1) { out.push(c.clone()) } } }
+            } else if r.is_name(word) {
+                let name = bare(r.words[word].text)
+                let kind = ""
+                for s in own { if s.query is .None && r.catalog.find(s.schema, s.name) is .Some(shape) { for c in shape.columns { if c.name == name { kind = c.kind.clone() } } } }
+                out.push(Column { name, kind })
+            }
+        }
+        part = []
+        if last { break }
+    }
+    out
+}
+
+const DEPTH: u64 = 8
+
+/// Whether to suggest before a letter is typed, and what.
+priv fn Reader.suggest(r: Reader, group: u64, before: u64, typed: str) -> (bool, Vec<Item>) {
+    if before > 0 && r.words[before - 1].text == "." { return (true, r.after_dot(group, before)) }
+    if before > 0 && r.is_at(before - 1, "as") { return (false, []) }
+    let last = if before > 0 { std.text.lower(r.words[before - 1].text) } else { "" }
+    let clause = r.clause(group, before)
+    let listing = clause == "from" || clause == "join"
+    if is_one(last, ["from", "join", "into", "update", "table", "only"]) || last == "," && listing { return (true, r.tables()) }
+    let keywords = if typed == "" { [] } else { keywords(typed) }
+    if r.groups[group].open is .Some(open) && r.inserts_into(open) is .Some(s) { return (true, r.column_items([s])) }
+    // Here comes an alias or the next clause.
+    if listing || clause == "into" || clause == "table" || clause == "" { return (false, keywords) }
+    let out = r.values(group, before)
+    let eager = !out.is_empty()
+    let sources = [r.sources[i].clone() for i in r.visible(group)]
+    if last == "on" { for item in r.joins(group, before) { out.push(item.clone()); eager = true } }
+    if last == "" || r.words[before - 1].kind != .Name && last != ")" { for item in r.column_items(sources) { out.push(item.clone()) } }
+    if typed != "" {
+        for s in sources { if s.label() != "" { out.push(Item { label: s.label(), detail: "table", insert: name_as(s.label(), r.dialect) }) } }
+        for f in functions() { out.push(Item { label: "${f}()", detail: "function", insert: "${in_case(f, typed)}(" }) }
+    }
+    for item in keywords { out.push(item.clone()) }
+    (eager, out)
+}
+
+/// The last word before the caret that says what comes after it.
+priv fn Reader.clause(r: Reader, group: u64, before: u64) -> str {
+    let i = before
+    while i > 0 {
+        i -= 1
+        let w = r.words[i]
+        if w.group == group && w.kind == .Keyword && is_one(w.text, ["select", "from", "join", "into", "update", "table", "where", "on", "having", "set", "by", "returning", "values", "limit", "using"]) { return std.text.lower(w.text) }
+    }
+    // Brackets that are not a query belong to the clause around them.
+    if r.groups[group].open is .Some(open) && r.groups[group].parent is .Some(parent) { r.clause(parent, open) } else { "" }
+}
+
+/// The table of `insert into table (`, if that bracket is at `open`.
+priv fn Reader.inserts_into(r: Reader, open: u64) -> Option<Source> {
+    for s in r.sources {
+        if s.query is .Some(_) || s.at == 0 || !r.is_at(s.at - 1, "into") { continue }
+        if s.at + (if s.schema == "" { 1 } else { 3 }) == open { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn Reader.after_dot(r: Reader, group: u64, before: u64) -> Vec<Item> {
+    if before < 2 || !r.is_name(before - 2) { return [] }
+    let name = bare(r.words[before - 2].text)
+    let schema = if before >= 4 && r.words[before - 3].text == "." { bare(r.words[before - 4].text) } else { "" }
+    if schema == "" {
+        for i in r.visible(group) {
+            let s = r.sources[i]
+            if !std.text.eq_ignore_ascii_case(s.label(), name) { continue }
+            // A schema that is typed right now looks like a table.
+            let columns = r.columns(s, DEPTH)
+            if !columns.is_empty() { return [column_item(c, "", r.dialect) for c in columns] }
+        }
+        return [Item { label: t.name.clone(), detail: "table", insert: name_as(t.name, r.dialect) } for t in r.catalog.tables if std.text.eq_ignore_ascii_case(t.schema, name)]
+    }
+    if r.catalog.find(schema, name) is .Some(shape) { [column_item(c, "", r.dialect) for c in shape.columns] } else { [] }
+}
+
+priv fn Reader.tables(r: Reader) -> Vec<Item> {
+    let out = [Item { label: n.name.clone(), detail: "with", insert: name_as(n.name, r.dialect) } for n in r.named]
+    for t in r.catalog.tables {
+        let near = t.schema == "" || r.dialect == .Postgres && t.schema == "public"
+        let name = name_as(t.name, r.dialect)
+        out.push(Item { label: if near { t.name.clone() } else { "${t.schema}.${t.name}" }, detail: "table", insert: if near { name } else { "${name_as(t.schema, r.dialect)}.${name}" } })
+    }
+    out
+}
+
+/// The columns of `sources`. One that several of them have gets the name of its table.
+priv fn Reader.column_items(r: Reader, sources: [Source]) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let columns = [r.columns(s, DEPTH) for s in sources]
+    for i in 0..sources.len {
+        for c in columns[i] {
+            let twice = false
+            for j in 0..sources.len { if j != i { for other in columns[j] { if other.name == c.name { twice = true } } } }
+            out.push(column_item(c, if twice { sources[i].label() } else { "" }, r.dialect))
+        }
+    }
+    out
+}
+
+priv fn column_item(c: Column, table: str, dialect: Dialect) -> Item {
+    let before = if table == "" { "" } else { "${name_as(table, dialect)}." }
+    Item { label: c.name.clone(), detail: if table == "" { c.kind.clone() } else { "${c.kind} of ${table}" }, insert: "${before}${name_as(c.name, dialect)}" }
+}
+
+/// The allowed values of the column that is compared at the caret.
+priv fn Reader.values(r: Reader, group: u64, before: u64) -> Vec<Item> {
+    // The word after the column.
+    let i = before
+    if r.groups[group].open is .Some(open) && open > 0 && r.is_at(open - 1, "in") { i = open - 1 }
+    else if before > 0 && (r.words[before - 1].text == "=" || r.words[before - 1].text == ">") {
+        i = before - 1
+        if i > 0 && (r.words[i - 1].text == "!" || r.words[i - 1].text == "<") { i -= 1 } else if r.words[i].text == ">" { return [] }
+    } else { return [] }
+    if i > 0 && r.is_at(i - 1, "not") { i -= 1 }
+    if i == 0 || !r.is_name(i - 1) { return [] }
+    let name = bare(r.words[i - 1].text)
+    let of = if i >= 3 && r.words[i - 2].text == "." { bare(r.words[i - 3].text) } else { "" }
+    for s in r.visible(r.words[i - 1].group) {
+        if of != "" && !std.text.eq_ignore_ascii_case(r.sources[s].label(), of) { continue }
+        for c in r.columns(r.sources[s], DEPTH) {
+            if std.text.eq_ignore_ascii_case(c.name, name) && !c.values.is_empty() { return [Item { label: v.clone(), detail: name.clone(), insert: literal(v, r.dialect) } for v in c.values] }
+        }
+    }
+    []
+}
+
+/// Whole conditions for the join before the caret, from the foreign keys.
+priv fn Reader.joins(r: Reader, group: u64, before: u64) -> Vec<Item> {
+    let near = [s.clone() for s in r.sources if s.group == group && s.at < before && s.query is .None]
+    let out: Vec<Item> = []
+    if near.len() < 2 { return out }
+    let new = near[near.len() - 1]
+    let .Some(shape) = r.catalog.find(new.schema, new.name) else { return out }
+    for i in 0..near.len() - 1 {
+        let old = near[near.len() - 2 - i]
+        let .Some(other) = r.catalog.find(old.schema, old.name) else { continue }
+        for link in other.links { if link.is_to(shape) { out.push(r.join(old, link.columns, new, link.to)) } }
+        for link in shape.links { if link.is_to(other) { out.push(r.join(old, link.to, new, link.columns)) } }
+    }
+    out
+}
+
+priv fn Link.is_to(l: Link, t: Shape) -> bool { l.table == t.name && l.schema == t.schema }
+
+priv fn Reader.join(r: Reader, a: Source, left: [str], b: Source, right: [str]) -> Item {
+    let pairs = ["${name_as(a.label(), r.dialect)}.${name_as(left[i], r.dialect)} = ${name_as(b.label(), r.dialect)}.${name_as(right[i], r.dialect)}" for i in 0..std.num.min(left.len, right.len)]
+    let text = std.text.join(pairs, " and ")
+    Item { label: text.clone(), detail: "foreign key", insert: text }
+}
+
+/// Those that fit what is typed. The start of a name counts more than the start of a word in it.
+priv fn fitting(items: [Item], typed: str) -> Vec<Item> {
+    let ranks: [Vec<Item>; 3] = [[], [], []]
+    let word = std.text.lower(typed)
+    let seen: Set<str> = Set.new()
+    for item in items {
+        let label = std.text.lower(item.label)
+        let name = label[(label.find(".") ?? 0)..label.len()]
+        let rank: u64 = if label.starts_with(word) || name.starts_with(".${word}") { 0 }
+            else if label.contains("_${word}") || label.contains(" ${word}") { 1 }
+            else if word.len() > 1 && label.contains(word) { 2 }
+            else { continue }
+        if seen.contains(item.insert) { continue }
+        let _ = seen.insert(item.insert.clone())
+        ranks[rank].push(item.clone())
+    }
+    let out: Vec<Item> = []
+    for rank in ranks { for item in rank { if out.len() < MAX_ITEMS { out.push(item.clone()) } } }
+    out
+}
+
+/// `word` in capitals if what is typed is.
+priv fn in_case(word: str, typed: str) -> str { if typed == std.text.upper(typed) { std.text.upper(word) } else { word.clone() } }
+
+priv fn keywords(typed: str) -> Vec<Item> {
+    let all = [
+        "select", "from", "where", "group by", "order by", "having", "limit", "offset", "join", "left join", "right join", "inner join", "cross join", "full join"
+        "on", "using", "and", "or", "not", "null", "is null", "is not null", "in", "like", "between", "exists", "distinct", "as", "asc", "desc", "case", "when", "then"
+        "else", "end", "union", "union all", "intersect", "except", "with", "insert into", "values", "update", "set", "delete from", "returning", "create table"
+        "create index", "create view", "alter table", "drop table", "truncate", "primary key", "foreign key", "references", "default", "unique", "true", "false"
+        "begin", "commit", "rollback", "explain"
+    ]
+    // Only from its start, because `on` is in half of them.
+    [Item { label: in_case(k, typed), detail: "", insert: in_case(k, typed) } for k in all if k.starts_with(std.text.lower(typed))]
+}
+
+priv fn functions() -> Vec<str> { ["count", "sum", "avg", "min", "max", "coalesce", "nullif", "lower", "upper", "length", "trim", "replace", "substring", "round", "abs", "now", "row_number", "rank"] }

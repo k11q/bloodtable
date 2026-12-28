@@ -1,0 +1,102 @@
+/// Reads what the databases have, to help with writing SQL. If that fails, only the help is missing.
+namespace bloodtable.session
+
+/// The most columns or foreign keys that are read.
+const CATALOG_ROWS: u64 = 200000
+
+fn sqlite_catalog(db: sqlite.Db) -> sqltext.Catalog needs { sqlite.Sys } {
+    let out = sqltext.Catalog {}
+    for table in sqlite_tables(db) ?? [] {
+        // This fails for a view of a missing table.
+        if (try sqlite_shape(db, table.name)) is .Ok(found) { out.tables.push(found.clone()) }
+    }
+    out
+}
+
+priv fn sqlite_shape(db: sqlite.Db, table: str) -> sqltext.Shape needs { sqlite.Sys } fails { sqlite.Error } {
+    let out = sqltext.Shape { name: table.clone() }
+    for row in sqlite_texts(db, "select name, type from pragma_table_xinfo(?) where hidden <> 1", table)? { out.columns.push(sqltext.Column { name: row[0].clone(), kind: row[1].clone() }) }
+    let id = ""
+    for row in sqlite_texts(db, "select id, \"table\", \"from\", \"to\" from pragma_foreign_key_list(?) order by id, seq", table)? {
+        if out.links.is_empty() || row[0] != id { out.links.push(sqltext.Link { columns: [], table: row[1].clone(), to: [] }) }
+        id = row[0].clone()
+        let last = out.links.len() - 1
+        out.links[last].columns.push(row[2].clone())
+        if row[3] != "" { out.links[last].to.push(row[3].clone()) }
+    }
+    for i in 0..out.links.len() { if out.links[i].to.is_empty() { out.links[i].to = sqlite_key(db, out.links[i].table)? } }
+    out
+}
+
+/// All values of a query about `table` as text.
+priv fn sqlite_texts(db: sqlite.Db, sql: str, table: str) -> Vec<Vec<str>> needs { sqlite.Sys } fails { sqlite.Error } {
+    let found = db.prepare(sql)?
+    defer found.finalize()
+    found.bind(1, .Text(table.clone()))?
+    let out: Vec<Vec<str>> = []
+    while found.step()? {
+        out.push([match found.value(col) { .Text(text) => text.clone(), .Int(n) => "${n}", _ => "" } for col in 0..found.column_names().len().to_i32()])
+    }
+    out
+}
+
+const POSTGRES_COLUMNS_SQL: str = "select n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), case when t.typtype = 'e' then (select array_agg(e.enumlabel::text order by e.enumsortorder)::text from pg_enum e where e.enumtypid = t.oid) end from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname, a.attnum limit ${CATALOG_ROWS}"
+const POSTGRES_LINKS_SQL: str = "select n.nspname, c.relname, o.conname, a.attname, fn.nspname, f.relname, b.attname from pg_constraint o join pg_class c on c.oid = o.conrelid join pg_namespace n on n.oid = c.relnamespace join pg_class f on f.oid = o.confrelid join pg_namespace fn on fn.oid = f.relnamespace cross join unnest(o.conkey, o.confkey) with ordinality k(x, y, at) join pg_attribute a on a.attrelid = c.oid and a.attnum = k.x join pg_attribute b on b.attrelid = f.oid and b.attnum = k.y where o.contype = 'f' and not c.relispartition and not f.relispartition and n.nspname !~ '^pg_' order by 1, 2, 3, k.at limit ${CATALOG_ROWS}"
+
+fn postgres_catalog(mut conn: pg.Conn) -> sqltext.Catalog needs { std.sys.Net, std.sys.Poll } {
+    let out = sqltext.Catalog {}
+    if (try conn.simple_query(POSTGRES_COLUMNS_SQL)) is .Ok(found) {
+        for result in found { for row in result.rows {
+            let values = [if v is .Some(text) { text.clone() } else { "" } for v in pg.decode_text_array(cell_text(row[4]) ?? "{}") ?? []]
+            add_column(mut out, cell_text(row[0]), cell_text(row[1]), sqltext.Column { name: cell_text(row[2]) ?? "", kind: cell_text(row[3]) ?? "", values })
+        } }
+    }
+    if (try conn.simple_query(POSTGRES_LINKS_SQL)) is .Ok(found) { for result in found { add_links(mut out, [[cell_text(cell) ?? "" for cell in row] for row in result.rows]) } }
+    out
+}
+
+const MYSQL_COLUMNS_SQL: str = "select if(database() is null, table_schema, ''), table_name, column_name, column_type from information_schema.columns where if(database() is null, table_schema not in ('information_schema', 'mysql', 'performance_schema', 'sys'), table_schema = database()) order by table_schema, table_name, ordinal_position limit ${CATALOG_ROWS}"
+const MYSQL_LINKS_SQL: str = "select if(database() is null, table_schema, ''), table_name, constraint_name, column_name, if(referenced_table_schema = database(), '', referenced_table_schema), referenced_table_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null and (database() is null or table_schema = database()) order by table_schema, table_name, constraint_name, ordinal_position limit ${CATALOG_ROWS}"
+
+fn mysql_catalog(mut conn: mysql.Conn) -> sqltext.Catalog needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sqltext.Catalog {}
+    if (try conn.query(MYSQL_COLUMNS_SQL, std.u64.MAX)) is .Ok(found) {
+        for row in found.rows {
+            let kind = cell_text(row[3]) ?? ""
+            add_column(mut out, cell_text(row[0]), cell_text(row[1]), sqltext.Column { name: cell_text(row[2]) ?? "", kind, values: mysql_values(kind) })
+        }
+    }
+    if (try conn.query(MYSQL_LINKS_SQL, std.u64.MAX)) is .Ok(found) { add_links(mut out, [[cell_text(cell) ?? "" for cell in row] for row in found.rows]) }
+    out
+}
+
+/// The values in a type such as `enum('a','b')`.
+priv fn mysql_values(kind: str) -> Vec<str> {
+    if !kind.starts_with("enum(") { return [] }
+    // Only quotes are doubled here. A backslash is one, whatever the settings are.
+    [kind[t.start + 1..t.end - 1].clone().replace("''", "'") for t in sqltext.tokens(kind, .Sqlite) if t.kind == .Text]
+}
+
+/// Adds a column to the last table, or to a new one if that has another name. So all columns of a table must follow each other.
+priv fn add_column(mut c: sqltext.Catalog, move schema: Option<str>, move table: Option<str>, column: sqltext.Column) {
+    let new = sqltext.Shape { schema: (move schema) ?? "", name: (move table) ?? "" }
+    let count = c.tables.len()
+    if count == 0 || c.tables[count - 1].name != new.name || c.tables[count - 1].schema != new.schema { c.tables.push(new) }
+    c.tables[c.tables.len() - 1].columns.push(column.clone())
+}
+
+/// Each row is a pair of columns: schema, table, name of the key, column, and schema, table and column of the other end.
+priv fn add_links(mut c: sqltext.Catalog, rows: [Vec<str>]) {
+    // Sorted by table, but in another order than the columns.
+    let places: Map<str, u64> = Map.new()
+    for i in 0..c.tables.len() { let _ = places.insert("${c.tables[i].schema}\n${c.tables[i].name}", i) }
+    for i in 0..rows.len {
+        let row = rows[i]
+        let .Ok(at) = try places.get("${row[0]}\n${row[1]}") else { continue }
+        let same = i > 0 && rows[i - 1][0] == row[0] && rows[i - 1][1] == row[1] && rows[i - 1][2] == row[2]
+        if !same { c.tables[at].links.push(sqltext.Link { columns: [], schema: row[4].clone(), table: row[5].clone(), to: [] }) }
+        let last = c.tables[at].links.len() - 1
+        c.tables[at].links[last].columns.push(row[3].clone())
+        c.tables[at].links[last].to.push(row[6].clone())
+    }
+}
