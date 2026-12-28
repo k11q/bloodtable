@@ -1,0 +1,121 @@
+/// Editing cells and rows, and saving that.
+namespace bloodtable
+
+fn Workspace.edit_cell(mut w: Workspace, event: codeedit.Event) {
+    if w.tab.cell.clone() is .Some(c) {
+        w.use_clipboard(event, c.editor.selected())
+        c.editor.apply(event.action, event.frame)
+        w.tab.cell = .Some(c)
+    }
+}
+
+fn Workspace.use_clipboard(mut w: Workspace, event: codeedit.Event, selected: str) {
+    if event.action == .Paste { w.pasting = .Some(event.frame) }
+    // Like other Mac apps, copying nothing keeps the clipboard as it is.
+    if (event.action == .Copy || event.action == .Cut) && selected != "" { w.copied = .Some(selected.clone()) }
+}
+
+/// Inserts the clipboard's text into the editor that asked for it.
+pub fn Workspace.paste(mut w: Workspace, text: str, frame: codeedit.Frame) {
+    let event = codeedit.Event { action: .Insert(text.clone()), frame }
+    if w.tab.cell is .Some(_) { w.edit_cell(event) } else { w.edit(event) }
+}
+
+/// Whether a row on this page can be changed. If not, it says why.
+fn Workspace.can_change(mut w: Workspace, row: u64) -> bool {
+    if w.busy || w.tab.cell is .Some(_) || w.tab.design is .Some(_) { return false }
+    let .Some(page) = w.tab.page else {
+        w.warn("Only tables can be edited, not query results.")
+        return false
+    }
+    if w.safety == .ReadOnly {
+        w.warn("Press Read-only to allow changes.")
+        return false
+    }
+    if bloodtable.edits.locked(w.tables[page.table], w.tab.rows, row, w.dialect()) is .Some(reason) {
+        w.warn(reason)
+        return false
+    }
+    w.tab.failed = false
+    true
+}
+
+fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell) {
+    // Moving to another cell keeps what was typed, as in a spreadsheet.
+    w.apply_cell()
+    if !w.can_change(cell.row) { return }
+    if w.dialect() == .Redis && bloodtable.keys.locked(w.tab.rows, cell) is .Some(reason) { w.warn(reason); return }
+    let text = match w.cell_at(cell) {
+        .Null => ""
+        .Text(text) => text
+        .Partial(_) => { w.load_whole(cell, true); return }
+    }
+    w.tab.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(text) })
+    w.focus = .Some(.Cell)
+}
+
+/// What a cell shows, with any unsaved change.
+pub fn Workspace.cell_at(w: Workspace, cell: datagrid.Cell) -> bloodtable.session.Cell {
+    if w.tab.edits.get(cell.row, cell.col) is .Some(edit) { return if edit.value is .Some(text) { .Text(text) } else { .Null } }
+    if cell.row < w.tab.rows.rows.len() { w.tab.rows.rows[cell.row][cell.col].clone() } else { .Null }
+}
+
+fn Workspace.apply_cell(mut w: Workspace) {
+    if w.tab.design is .Some(_) { w.keep_part(); return }
+    if w.tab.cell.clone() is .Some(c) { w.set_cell(c.cell, .Some(c.editor.text().to_owned())) }
+}
+
+fn Workspace.set_cell(mut w: Workspace, cell: datagrid.Cell, value: Option<str>) {
+    let rows = if w.tab.cell.clone() is .Some(CellEditor { rows: .Some(rows), .. }) { rows } else { datagrid.Span { first: cell.row, end: cell.row + 1 } }
+    let table = if w.tab.page is .Some(p) { w.tables[p.table].clone() } else { return }
+    for row in rows.first..rows.end {
+        // Opening a NULL and leaving it empty is not a change.
+        let untouched = w.cell_at(datagrid.Cell { row, ..cell }) == .Null && value == .Some("")
+        if !untouched && !w.tab.edits.is_deleted(row) && bloodtable.edits.locked(table, w.tab.rows, row, w.dialect()) is .None && (w.dialect() != .Redis || bloodtable.keys.locked(w.tab.rows, datagrid.Cell { row, ..cell }) is .None) { w.tab.edits.set(w.tab.rows, row, cell.col, value) }
+    }
+    w.close_cell()
+}
+
+fn Workspace.close_cell(mut w: Workspace) {
+    w.tab.cell = .None
+    w.focus = .Some(.Grid)
+}
+
+fn Workspace.add_row(mut w: Workspace, view: datagrid.Size) {
+    // Rows past the loaded ones need no key yet.
+    if !w.can_change(w.tab.rows.rows.len()) { return }
+    w.tab.edits.added += 1
+    w.fit_rows()
+    w.tab.grid.apply(.Select(datagrid.Cell { row: w.tab.grid.layout.rows() - 1, col: 0 }), view)
+}
+
+/// Gives the grid a row for each loaded and added one. Keeps the column widths and, where it still
+/// can, the place.
+fn Workspace.fit_rows(mut w: Workspace) {
+    let widths = [w.tab.grid.layout.col_w(col) for col in 0..w.tab.grid.layout.cols()]
+    let rows = w.tab.rows.rows.len() + w.tab.edits.added
+    w.tab.grid.layout = datagrid.Layout.new(widths, rows, ROW_H)
+    w.tab.grid.cursor = datagrid.Cell { row: std.num.min(w.tab.grid.cursor.row, std.num.max(rows, 1) - 1), ..w.tab.grid.cursor }
+    w.tab.grid.scroll = datagrid.Point { y: std.f64.min(w.tab.grid.scroll.y, w.tab.grid.layout.row_y(w.tab.grid.cursor.row)), ..w.tab.grid.scroll }
+}
+
+fn Workspace.save(mut w: Workspace) {
+    w.apply_cell()
+    if w.tab.design.clone() is .Some(d) { w.save_design(d); return }
+    if w.tab.edits.is_empty() || !w.can_ask() { return }
+    let .Some(page) = w.tab.page else { return }
+    if w.dialect() == .Redis && bloodtable.keys.refusal(w.tab.edits, w.tab.rows) is .Some(reason) { w.warn(reason); return }
+    let changes = w.tab.edits.changes(w.tables[page.table], w.tab.rows, w.dialect())
+    let statements = [c.sql.clone() for c in changes]
+    w.send_safely(.Save(changes), "Saving…", statements)
+}
+
+fn Workspace.discard(mut w: Workspace) {
+    if w.busy { return }
+    w.tab.cell = .None
+    if w.tab.design.clone() is .Some(d) { w.discard_design(d) }
+    w.tab.edits = bloodtable.edits.Edits {}
+    w.fit_rows()
+    w.tab.failed = false
+    w.tab.status = "Changes discarded"
+}
