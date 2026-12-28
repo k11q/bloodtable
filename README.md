@@ -50,13 +50,35 @@ into the app instead.
 | Control-Tab | Go to the next open connection |
 | Command-O | Open a SQLite file |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
+| Shift-Command-Return | Run everything in the editor |
 | Command-Period | Stop the running statement |
 | Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
 | Command-S | Save changed rows |
+| Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
+| Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
+| Option-Command-[ and ] | Show the result before or after |
+| Option-Command-P, Option-Command-W | Pin or close the shown result |
+| Shift-Command-O | Find a table, a saved query or an earlier one |
+| Command-Y | Show the history |
+| Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
 | Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
 | Command-C | Copy the selected cells |
 | Shift-Command-E | Copy in another format, export or import |
+
+## Tabs, results and queries
+
+Each connection has its own tabs. A table opens beside your work if something would be lost otherwise.
+A connection runs one thing at a time, but you can read and write in other tabs meanwhile. The tabs of
+a saved connection come back when you open it again, without their rows and unsaved changes.
+
+If you run several queries, each has its own result, named after the comment above it or its table. Pin
+a result to keep it when you run something else.
+
+**Find** looks through tables, saved queries and the history. A query that you pick opens in a tab and
+does not run by itself. The history keeps the last 10,000 runs. Your queries, history and tabs are in
+files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
+neither into the history nor into the file of tabs, but it does go into a query that you save.
 
 ## Sort and filter
 
