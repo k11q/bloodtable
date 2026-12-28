@@ -1,0 +1,168 @@
+/// The tabs of one connection: which there are, which is shown, and which one waits for the server.
+namespace bloodtable
+
+/// How many closed tabs can come back.
+const CLOSED_TABS: u64 = 20
+
+pub enum TabMsg {
+    New
+    /// Closes the tab at this place.
+    Close(u64)
+    /// Opens the tab again that was closed last.
+    Reopen
+    Go(u64)
+    Last
+    Next
+    Prev
+}
+
+/// What is left of a tab once its rows are gone.
+@derive(Eq, Show)
+pub struct Kept { pub sql: str = "", pub table: Option<bloodtable.session.Table> = .None, pub look: bloodtable.look.Look = bloodtable.look.Look {} }
+
+fn Workspace.on_tabs(mut w: Workspace, move msg: TabMsg) {
+    let count = w.count()
+    match move msg {
+        .New => { w.add_tab(); w.focus = .Some(.Editor) }
+        .Close(i) => { w.close_tab(i); return }
+        .Reopen => if (try w.closed.pop()) is .Ok(kept) { w.restore(kept) }
+        .Go(i) => w.go(i)
+        .Last => w.go(count - 1)
+        .Next => w.go((w.place() + 1) % count)
+        .Prev => w.go((w.place() + count - 1) % count)
+    }
+    // It was about the tab that was shown.
+    w.confirm = .None
+    w.load_due()
+}
+
+pub fn Workspace.count(w: Workspace) -> u64 { w.left.len() + 1 + w.right.len() }
+
+/// Where the shown tab is.
+pub fn Workspace.place(w: Workspace) -> u64 { w.left.len() }
+
+/// Shows the tab at place `i`, if there is one.
+fn Workspace.go(mut w: Workspace, i: u64) {
+    if i >= w.count() { return }
+    while w.left.len() > i { if (try w.left.pop()) is .Ok(tab) { let old = std.mem.replace(mut w.tab, tab); w.push_right(old) } }
+    while w.left.len() < i { if (try w.right.remove(0)) is .Ok(tab) { w.left.push(std.mem.replace(mut w.tab, tab)) } }
+}
+
+priv fn Workspace.push_right(mut w: Workspace, move tab: Tab) { if (try w.right.insert(0, move tab)) is .Err(_) {} }
+
+/// Shows a new tab at the end.
+fn Workspace.add_tab(mut w: Workspace) {
+    w.go(w.count() - 1)
+    w.made += 1
+    w.left.push(std.mem.replace(mut w.tab, Tab.new(w.made)))
+}
+
+/// Shows the tab that waits for the server, and returns the place that was shown.
+fn Workspace.visit_asker(mut w: Workspace) -> u64 {
+    let shown = w.place()
+    let ids = w.each({ tab => tab.id })
+    for i in 0..ids.len() { if ids[i] == w.asker { w.go(i) } }
+    shown
+}
+
+/// `f` of every tab, in order.
+fn Workspace.each<R>(w: Workspace, f: |Tab| -> R) -> Vec<R> {
+    let out = [f(tab) for tab in w.left]
+    out.push(f(w.tab))
+    for tab in w.right { out.push(f(tab)) }
+    out
+}
+
+priv fn Workspace.close_tab(mut w: Workspace, i: u64) {
+    if i >= w.count() { return }
+    let shown = w.place()
+    w.go(i)
+    if w.busy && w.asker == w.tab.id { w.warn("Something is still running in this tab. Stop it first."); return }
+    if !w.tab.is_saved() { w.warn("Save or discard your changes first."); return }
+    w.confirm = .None
+    if !w.tab.is_blank() {
+        w.closed.push(w.tab.kept(w.tables))
+        if w.closed.len() > CLOSED_TABS { let _ = (try w.closed.remove(0)) is .Ok(_) }
+    }
+    if (try w.right.remove(0)) is .Ok(tab) { w.tab = tab }
+    else if (try w.left.pop()) is .Ok(tab) { w.tab = tab }
+    else { w.made += 1; w.tab = Tab.new(w.made) }
+    w.go(if shown > i { shown - 1 } else { std.num.min(shown, w.count() - 1) })
+    w.load_due()
+}
+
+/// Puts a tab back. It uses the shown one if that is empty.
+fn Workspace.restore(mut w: Workspace, kept: Kept) {
+    if !w.tab.is_blank() { w.add_tab() }
+    w.tab.editor = codeedit.Editor.new(kept.sql)
+    if kept.table is .Some(_) { w.tab.due = .Some(kept.clone()) }
+}
+
+/// Loads the table of a tab that came back, once it is shown and the server is free.
+fn Workspace.load_due(mut w: Workspace) {
+    if w.busy || w.state != .Ready { return }
+    let .Some(Kept { table: .Some(table), look, .. }) = std.mem.replace(mut w.tab.due, .None) else { return }
+    for i in 0..w.tables.len() { if w.tables[i].schema == table.schema && w.tables[i].name == table.name { w.browse(Page { table: i, offset: 0 }, look); return } }
+    w.warn("The table ${table_label(table)} is not there any more.")
+}
+
+/// Opens a table where nothing is lost: in the tab that has it, or in the shown one, or in a new one.
+fn Workspace.pick(mut w: Workspace, table: u64) {
+    if table >= w.tables.len() { return }
+    if w.tab.page is .Some(p) && p.table == table {
+        // It keeps its filter, to see what is new.
+        w.browse(Page { table, offset: 0 }, w.tab.look.clone())
+        return
+    }
+    let open = w.each({ tab => tab.page is .Some(p) && p.table == table })
+    for i in 0..open.len() { if open[i] { w.on_tabs(.Go(i)); return } }
+    if !w.can_ask() { return }
+    if !w.tab.is_plain() { w.add_tab() }
+    w.browse(Page { table, offset: 0 }, bloodtable.look.Look {})
+}
+
+/// Takes over a new list of tables, where those that tabs show can have other places.
+fn Workspace.set_tables(mut w: Workspace, tables: [bloodtable.session.Table]) {
+    let old = std.mem.replace(mut w.tables, tables.to_vec())
+    for i in 0..w.left.len() { w.left[i].page = moved(w.left[i].page, old, tables) }
+    w.tab.page = moved(w.tab.page, old, tables)
+    for i in 0..w.right.len() { w.right[i].page = moved(w.right[i].page, old, tables) }
+}
+
+/// The same page in the new list, or `None` if its table is gone or has another key.
+priv fn moved(page: Option<Page>, old: [bloodtable.session.Table], new: [bloodtable.session.Table]) -> Option<Page> {
+    let p = page?
+    for i in 0..new.len { if new[i] == old[p.table] { return .Some(Page { table: i, ..p }) } }
+    .None
+}
+
+pub fn Tab.is_saved(t: Tab) -> bool { t.cell is .None && t.edits.is_empty() }
+
+/// Whether there is nothing in it at all.
+pub fn Tab.is_blank(t: Tab) -> bool { t.page is .None && t.is_plain() && t.rows.columns.is_empty() && t.due is .None }
+
+/// Whether another table can take its place without losing anything that someone made.
+priv fn Tab.is_plain(t: Tab) -> bool {
+    t.editor.text().len() == 0 && t.is_saved() && t.queried is .None && t.look == bloodtable.look.Look {} && t.due is .None
+}
+
+/// Whether some rows of the table may be left out.
+pub fn Tab.is_filtered(t: Tab) -> bool { t.look.sql is .Some(_) || [c.on for c in t.look.conditions].contains(true) }
+
+/// `tables` are those that `page` points into.
+priv fn Tab.kept(t: Tab, tables: [bloodtable.session.Table]) -> Kept {
+    if t.due is .Some(kept) { return kept.clone() }
+    let sql = t.editor.text().to_owned()
+    if t.page is .Some(p) { Kept { sql, table: .Some(tables[p.table].clone()), look: t.look.clone() } } else { Kept { sql } }
+}
+
+/// Whether the connection has no tab with something in it.
+pub fn Workspace.is_blank(w: Workspace) -> bool { w.count() == 1 && w.tab.is_blank() }
+
+/// The names of the tabs. A mark shows unsaved changes.
+pub fn Workspace.labels(w: Workspace) -> Vec<str> {
+    w.each({ tab =>
+        let name = if tab.page is .Some(p) { table_label(w.tables[p.table]) } else if tab.due is .Some(Kept { table: .Some(table), .. }) { table_label(table) } else { "Query" }
+        "${if tab.is_saved() { "" } else { "• " }}${name}"
+    })
+}

@@ -37,6 +37,9 @@ pub enum State {
 
 /// What one tab shows, and what is being written in it.
 pub struct Tab {
+    pub id: u64
+    /// A table to load once this is shown.
+    pub due: Option<Kept> = .None
     /// `None` while the grid shows the result of a query.
     pub page: Option<Page> = .None
     /// Which rows of that table are shown.
@@ -62,7 +65,7 @@ pub struct Tab {
     pub saved: bool = false
 }
 
-pub fn Tab.new() -> Tab { Tab { grid: grid_for(bloodtable.session.Rows {}), editor: codeedit.Editor.new("") } }
+pub fn Tab.new(id: u64) -> Tab { Tab { id, grid: grid_for(bloodtable.session.Rows {}), editor: codeedit.Editor.new("") } }
 
 pub struct Workspace {
     /// Its number, and that of its current worker.
@@ -87,7 +90,15 @@ pub struct Workspace {
     pub databases: Option<Vec<str>> = .None
     pub confirm: Option<Confirm> = .None
     pub tables: Vec<bloodtable.session.Table> = []
+    /// The tab that is shown, and those beside it.
     pub tab: Tab
+    pub left: Vec<Tab> = []
+    pub right: Vec<Tab> = []
+    /// The number of tabs made so far, and the one whose request waits for a reply.
+    pub made: u64 = 0
+    pub asker: u64 = 0
+    /// The last ones that were closed, the newest at the end.
+    pub closed: Vec<Kept> = []
     /// What can be done with the rows is shown, to choose one.
     pub choosing_action: bool = false
     pub file_wish: Option<FileWish> = .None
@@ -133,6 +144,7 @@ pub enum FilterMsg {
 
 pub enum WorkMsg {
     Filter(FilterMsg)
+    Tabs(TabMsg)
     Grid { action: datagrid.Action, view: datagrid.Size }
     Edit(codeedit.Event)
     ShowActions
@@ -165,7 +177,7 @@ pub enum WorkMsg {
 
 /// Starts connecting to `c`. `id` must be new.
 pub fn Workspace.open(id: u64, c: connections.Connection, secrets: connections.Secrets) -> Workspace {
-    let w = Workspace { link: bloodtable.session.Link { work: id, attempt: 0 }, connection: c.clone(), secrets: secrets.clone(), safety: c.safety, tab: Tab.new() }
+    let w = Workspace { link: bloodtable.session.Link { work: id, attempt: 0 }, connection: c.clone(), secrets: secrets.clone(), safety: c.safety, tab: Tab.new(0) }
     w.dial()
     w
 }
@@ -200,15 +212,16 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             if confirmed is .Some(c) && w.is_connected() { w.send(c.request, c.status) }
         }
         .CancelConfirm => w.confirm = .None
-        .PickTable(table) => {
-            // The same table again keeps its filter, to see what is new.
-            let look = if w.tab.page is .Some(p) && p.table == table { w.tab.look.clone() } else { bloodtable.look.Look {} }
-            w.browse(Page { table, offset: 0 }, look)
-        }
+        .PickTable(table) => w.pick(table)
+        .Tabs(m) => w.on_tabs(move m)
         .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + bloodtable.session.PAGE_ROWS, ..p }, w.tab.look.clone()) }
         .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset - bloodtable.session.PAGE_ROWS, ..p }, w.tab.look.clone()) }
         .Run => w.run()
-        .Stop => w.stop()
+        .Stop => {
+            let shown = w.visit_asker()
+            w.stop()
+            w.go(shown)
+        }
         .EditCell(event) => w.edit_cell(event)
         .ApplyCell => w.apply_cell()
         .SetNull => if w.tab.cell.clone() is .Some(c) { w.set_cell(c.cell, .None) }
@@ -240,6 +253,7 @@ priv fn Workspace.dial(mut w: Workspace) {
     w.idle = 0
     w.calls.push(.Start { link: w.link, job: .Open { target: w.target(), writable: w.safety != .ReadOnly } })
     w.busy = true
+    w.asker = w.tab.id
     w.stopping = false
     w.tab.failed = false
     w.tab.status = "Connecting to ${w.connection.title()}…"
@@ -255,15 +269,13 @@ priv fn Workspace.dial_again(mut w: Workspace) {
 /// Until the connection is opened again. Its form changes it for good.
 priv fn Workspace.set_safety(mut w: Workspace, safety: connections.Safety) {
     w.choosing_safety = false
+    if !w.is_saved() { w.warn("Save or discard your changes first."); return }
     if !w.is_free() { return }
     // Only the server can be sure that nothing changes.
     let reopen = (safety == .ReadOnly) != (w.safety == .ReadOnly)
     w.safety = safety
     if !reopen { return }
     w.calls.push(.End(w.link))
-    w.tables = []
-    w.show(bloodtable.session.Rows {})
-    w.tab.page = .None
     w.dial()
 }
 
@@ -292,6 +304,7 @@ priv fn Workspace.close(mut w: Workspace, message: str) {
 /// Lets go of the server for good. A save that is running is finished first.
 pub fn Workspace.leave(mut w: Workspace) {
     if w.state is .Lost(_) || w.state == .Closed { return }
+    let _ = w.visit_asker()
     if w.busy && w.state == .Ready && w.tab.edits.is_empty() { w.calls.push(.Stop { link: w.link, target: w.target() }) }
     w.calls.push(if w.state == .Connecting || w.busy && w.tab.edits.is_empty() { .Cut(w.link) } else { .End(w.link) })
 }
@@ -301,7 +314,11 @@ pub fn Workspace.tick(mut w: Workspace) {
     match w.state {
         .Lost(wait) => if wait > 1 { w.state = .Lost(wait - 1) } else { w.dial_again() }
         .Ready if w.is_server() => {
-            if w.pinging { w.lose("The server does not answer.") }
+            if w.pinging {
+                let shown = w.visit_asker()
+                w.lose("The server does not answer.")
+                w.go(shown)
+            }
             else if !w.busy {
                 w.idle += 1
                 if w.idle >= PING_TICKS {
@@ -343,8 +360,8 @@ priv fn Workspace.lose(mut w: Workspace, message: str) {
     }
 }
 
-priv fn Workspace.browse(mut w: Workspace, page: Page, look: bloodtable.look.Look) {
-    if page.table >= w.tables.len() || !w.is_free() { return }
+fn Workspace.browse(mut w: Workspace, page: Page, look: bloodtable.look.Look) {
+    if !w.is_free() { return }
     let table = w.tables[page.table].clone()
     // SQL that someone wrote can do more than read, so it follows the rules for that.
     let written: Option<str> = if look.sql is .Some(_) && look.sql != w.tab.look.sql { .Some(bloodtable.look.page_sql(table, look, w.dialect(), bloodtable.session.PAGE_ROWS, page.offset)) } else { .None }
@@ -393,7 +410,7 @@ priv fn Workspace.on_filter(mut w: Workspace, move msg: FilterMsg) {
         .Clear => {
             w.tab.filter = .None
             w.focus = .Some(.Grid)
-            if w.is_filtered() && w.tab.page is .Some(page) { w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.tab.look.sort.clone() }) }
+            if w.tab.is_filtered() && w.tab.page is .Some(page) { w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.tab.look.sort.clone() }) }
             return
         }
     }
@@ -410,9 +427,6 @@ priv fn Workspace.apply_filter(mut w: Workspace, wanted: bloodtable.look.Look) {
     if wanted.sql is .Some(sql) && bloodtable.look.sql_problem(sql, w.dialect()) is .Some(problem) { w.warn(problem); return }
     w.browse(Page { offset: 0, ..page }, bloodtable.look.Look { sort: w.tab.look.sort.clone(), ..wanted.clone() })
 }
-
-/// Whether some rows of the table may be left out.
-pub fn Workspace.is_filtered(w: Workspace) -> bool { w.tab.look.sql is .Some(_) || [c.on for c in w.tab.look.conditions].contains(true) }
 
 /// Runs the selected statements, or else the one at the cursor.
 priv fn Workspace.run(mut w: Workspace) {
@@ -449,14 +463,20 @@ pub fn Workspace.dialect(w: Workspace) -> sqltext.Dialect {
 
 /// Whether a new request can be sent. It says why not when there are unsaved changes.
 fn Workspace.is_free(mut w: Workspace) -> bool {
-    if w.busy || !w.is_connected() { return false }
-    if w.is_saved() { return true }
+    if !w.can_ask() { return false }
+    if w.tab.is_saved() { return true }
     w.warn("Save or discard your changes first.")
     false
 }
 
-/// Whether there are no unsaved changes.
-pub fn Workspace.is_saved(w: Workspace) -> bool { w.tab.cell is .None && w.tab.edits.is_empty() }
+/// Whether the server is there and not busy. If it is busy with another tab, this one says so.
+fn Workspace.can_ask(mut w: Workspace) -> bool {
+    if w.busy && w.asker != w.tab.id { w.warn("The server is still busy with another tab.") }
+    !w.busy && w.is_connected()
+}
+
+/// Whether no tab has unsaved changes.
+pub fn Workspace.is_saved(w: Workspace) -> bool { !w.each({ tab => tab.is_saved() }).contains(false) }
 
 priv fn Workspace.is_connected(mut w: Workspace) -> bool {
     if w.state is .Lost(_) || w.state == .Closed { w.warn("There is no connection. Press Reconnect."); return false }
@@ -568,7 +588,7 @@ priv fn Workspace.fit_rows(mut w: Workspace) {
 
 priv fn Workspace.save(mut w: Workspace) {
     w.apply_cell()
-    if w.busy || w.tab.edits.is_empty() || !w.is_connected() { return }
+    if w.tab.edits.is_empty() || !w.can_ask() { return }
     let .Some(page) = w.tab.page else { return }
     let changes = w.tab.edits.changes(w.tables[page.table], w.tab.rows, w.dialect())
     let statements = [c.sql.clone() for c in changes]
@@ -598,13 +618,21 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
     }
     w.calls.push(.Ask { link: w.link, request: move request })
     w.busy = true
+    w.asker = w.tab.id
     w.tab.failed = false
     w.tab.status = status.clone()
     w.idle = 0
 }
 
-/// Shows the answer to the last request.
+/// Shows the answer to the last request, in the tab that sent it.
 pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    let shown = w.visit_asker()
+    w.take(move reply)
+    w.go(shown)
+    w.load_due()
+}
+
+priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Alive { w.pinging = false; return }
     if reply is .Lost(message) { w.lose(message); return }
     w.busy = false
@@ -621,18 +649,18 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
     }
     if w.reloading {
         w.reloading = false
-        if reply is .Tables(tables) { w.tables = tables.clone() }
+        if reply is .Tables(tables) { w.set_tables(tables) }
         return
     }
     match move reply {
-        .Tables(tables) => w.tables = tables
+        .Tables(tables) => w.set_tables(tables)
         .Databases(names) => { w.databases = .Some(names); w.tab.status = "" }
         .Rows(rows) => {
             let same = w.tab.before is .Some((.Some(old), _)) && w.tab.page is .Some(new) && old.table == new.table && rows.columns == w.tab.rows.columns
             w.tab.before = .None
             if w.tab.page is .None { w.tab.queried = std.mem.replace(mut w.tab.querying, .None) }
             let first = if w.tab.page is .Some(p) { p.offset } else { 0 }
-            w.tab.status = if rows.rows.is_empty() { if w.tab.page is .Some(_) && w.is_filtered() { "No rows match the filter" } else { "No rows" } }
+            w.tab.status = if rows.rows.is_empty() { if w.tab.page is .Some(_) && w.tab.is_filtered() { "No rows match the filter" } else { "No rows" } }
                 else if first == 0 && !rows.more { count(rows.rows.len(), "row") }
                 else { "Rows ${first + 1} to ${first + rows.rows.len()}${if rows.more { ", with more after" } else { "" }}" }
             w.tab.status = "${std.mem.replace(mut w.tab.note, "")}${w.tab.status}"
@@ -673,12 +701,7 @@ priv fn Workspace.ran(mut w: Workspace, status: str) {
 }
 
 priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]) {
-    let shown: Option<bloodtable.session.Table> = if w.tab.page is .Some(p) { .Some(w.tables[p.table].clone()) } else { .None }
-    w.tables = tables.to_vec()
-    // The table may have another place now, or be gone.
-    let found: Option<u64> = .None
-    for i in 0..w.tables.len() { if shown is .Some(table) && w.tables[i] == table { found = .Some(i) } }
-    w.tab.page = if w.tab.page is .Some(p) && found is .Some(table) { .Some(Page { table, ..p }) } else { .None }
+    w.set_tables(tables)
     w.state = .Ready
     w.tab.status = if w.tries == 0 { count(w.tables.len(), "table") }
         else if w.interrupted { "Connected again. What was running may or may not have finished, and any open transaction was undone." }

@@ -1,0 +1,238 @@
+/// Several tabs in one connection.
+namespace bloodtable.tabs_tests
+
+priv fn ask(w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> { bloodtable.workspace_tests.asked(w) }
+
+/// A server with the tables `a`, `b` and `c`.
+priv fn opened() -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine: .Postgres, place: .Host { host: "db", port: 5432 }, user: "me", safety: .Off, ..connections.at_file("") })
+    w.receive(.Tables(tables(["a", "b", "c"])))
+    w
+}
+
+priv fn tables(names: [str]) -> Vec<bloodtable.session.Table> { [bloodtable.session.Table { name: n.clone(), key: ["n"] } for n in names] }
+
+priv fn one_row(text: str) -> bloodtable.session.Reply { .Rows(bloodtable.session.Rows { columns: ["n"], kinds: [.Text], rows: [[.Text(text.clone())]] }) }
+
+/// Opens a table, and answers with one row that says `text`.
+priv fn pick(mut w: bloodtable.Workspace, table: u64, text: str) {
+    w.on(.PickTable(table))
+    w.receive(one_row(text))
+    w.calls = []
+}
+
+/// Runs `sql` in the shown tab.
+priv fn run(mut w: bloodtable.Workspace, sql: str) {
+    w.tab.editor = codeedit.Editor.new(sql)
+    w.on(.Run)
+}
+
+priv fn change(mut w: bloodtable.Workspace) { w.tab.edits.set(w.tab.rows, 0, 0, .Some("changed")) }
+
+test "a table takes the place of another only if nothing is lost" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    pick(mut w, 1, "b")
+    assert w.labels() == ["b"]
+    change(mut w)
+    pick(mut w, 0, "a")
+    assert w.labels() == ["• b", "a"] && w.place() == 1
+    w.tab.look.sort = [bloodtable.look.Sort { column: "n" }]
+    pick(mut w, 2, "c")
+    run(mut w, "select 1")
+    w.receive(one_row("1"))
+    pick(mut w, 0, "a")
+    assert w.labels() == ["• b", "a", "Query"] && w.place() == 1
+}
+
+test "a table that is open is shown and not loaded again" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    w.on(.Tabs(.New))
+    assert w.labels() == ["a", "Query"] && w.place() == 1 && w.tab.rows.rows.is_empty()
+    w.on(.PickTable(0))
+    assert w.place() == 0 && w.calls.is_empty() && w.tab.rows.rows == [[.Text("a")]]
+    // Picking what is shown loads it again.
+    w.on(.PickTable(0))
+    assert ask(w).len() == 1
+}
+
+test "an answer goes to the tab that asked" {
+    let w = opened()
+    run(mut w, "select 1")
+    w.on(.Tabs(.New))
+    w.receive(one_row("1"))
+    assert w.place() == 1 && w.tab.rows.rows.is_empty() && w.tab.status == "" && !w.busy
+    w.on(.Tabs(.Go(0)))
+    assert w.tab.rows.rows == [[.Text("1")]] && w.tab.status == "1 row"
+}
+
+test "a problem is shown in the tab that has it" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    w.on(.NextPage)
+    w.on(.Grid { action: .Head { col: 0, add: false }, view: datagrid.Size { w: 400.0, h: 200.0 } })
+    w.on(.Tabs(.New))
+    w.receive(.Failed("no"))
+    assert !w.tab.failed && w.tab.page is .None
+    w.on(.Tabs(.Prev))
+    assert w.tab.failed && w.tab.status == "no" && w.tab.look.sort.is_empty() && w.tab.page == .Some(bloodtable.Page { table: 0, offset: 0 })
+}
+
+test "only one tab runs at a time, and the others say so" {
+    let w = opened()
+    run(mut w, "select 1")
+    w.on(.Tabs(.New))
+    w.calls = []
+    run(mut w, "select 2")
+    assert w.calls.is_empty() && w.tab.failed && w.tab.status.contains("another tab")
+    w.on(.PickTable(0))
+    assert w.calls.is_empty() && w.labels().len() == 2
+    // Stopping works from anywhere.
+    w.on(.Stop)
+    assert w.stopping
+    w.receive(.Failed("Stopped."))
+    assert !w.busy && w.tab.status != "Stopped."
+}
+
+test "losing the server while a tab waits does not touch the others" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    w.on(.Tabs(.New))
+    pick(mut w, 1, "b")
+    w.on(.PickTable(1))
+    w.on(.Tabs(.Go(0)))
+    w.receive(.Lost("reset"))
+    // The tables have other places when it is back.
+    w.receive(.Tables(tables(["new", "a", "b"])))
+    assert w.place() == 0 && w.tab.page == .Some(bloodtable.Page { table: 1, offset: 0 }) && w.labels() == ["a", "b"]
+    w.on(.Tabs(.Next))
+    assert w.tab.page == .Some(bloodtable.Page { table: 2, offset: 0 }) && w.tab.rows.rows == [[.Text("b")]]
+}
+
+test "a new list of tables corrects every tab" {
+    let w = opened()
+    pick(mut w, 1, "b")
+    w.on(.Tabs(.New))
+    pick(mut w, 2, "c")
+    w.on(.Tabs(.New))
+    run(mut w, "drop table b; create table aa(n)")
+    w.receive(.Done(0))
+    w.receive(.Tables(tables(["a", "aa", "c"])))
+    assert w.labels() == ["Query", "c", "Query"]
+    w.on(.Tabs(.Go(1)))
+    assert w.tab.page == .Some(bloodtable.Page { table: 2, offset: 0 })
+}
+
+test "tabs are walked through in a circle" {
+    let w = opened()
+    for _ in 0..2 { w.on(.Tabs(.New)) }
+    for (msg, place) in [(bloodtable.TabMsg.Next, 0u64), (.Prev, 2), (.Prev, 1), (.Go(0), 0), (.Go(7), 0), (.Last, 2)] {
+        w.on(.Tabs(msg))
+        assert w.place() == place && w.labels().len() == 3
+    }
+}
+
+test "a closed tab comes back with its SQL, its table and its filter" {
+    let w = opened()
+    pick(mut w, 1, "b")
+    w.tab.look.any = true
+    w.tab.look.sort = [bloodtable.look.Sort { column: "n" }]
+    let look = w.tab.look.clone()
+    w.on(.Tabs(.New))
+    w.tab.editor = codeedit.Editor.new("select 1")
+    w.on(.Tabs(.Close(0)))
+    w.on(.Tabs(.Close(0)))
+    assert w.labels() == ["Query"] && w.is_blank()
+    w.on(.Tabs(.Reopen))
+    // The empty tab is used, and nothing runs by itself.
+    assert w.labels() == ["Query"] && w.tab.editor.text() == "select 1" && w.calls.is_empty()
+    w.on(.Tabs(.Reopen))
+    assert w.labels() == ["Query", "b"] && ask(w) == [.Browse { table: tables(["b"])[0].clone(), look, offset: 0 }]
+    w.receive(one_row("b"))
+    w.on(.Tabs(.Reopen))
+    assert w.labels().len() == 2
+}
+
+test "closing leaves the neighbour, and refuses to lose rows" {
+    let w = opened()
+    for sql in ["one", "two", "three"] { w.on(.Tabs(.New)); w.tab.editor = codeedit.Editor.new(sql) }
+    w.on(.Tabs(.Close(2)))
+    assert w.tab.editor.text() == "three" && w.place() == 2
+    // Closing another one keeps the shown one.
+    w.on(.Tabs(.Close(0)))
+    assert w.tab.editor.text() == "three" && w.place() == 1
+    w.on(.Tabs(.Close(1)))
+    assert w.tab.editor.text() == "one"
+    pick(mut w, 0, "a")
+    change(mut w)
+    w.on(.Tabs(.Go(0)))
+    w.on(.Tabs(.Close(1)))
+    assert w.labels() == ["Query", "• a"] && w.place() == 1 && w.tab.failed && !w.is_saved()
+    w.on(.Discard)
+    w.on(.PickTable(0))
+    w.on(.Tabs(.Close(1)))
+    assert w.labels().len() == 2 && w.tab.status.contains("Stop")
+}
+
+test "a tab that waits to be loaded is loaded when it is shown and the server is free" {
+    let w = opened()
+    pick(mut w, 0, "a")
+    w.tab.look.sort = [bloodtable.look.Sort { column: "n" }]
+    w.on(.Tabs(.New))
+    w.on(.Tabs(.Close(0)))
+    run(mut w, "select 1")
+    w.calls = []
+    w.on(.Tabs(.Reopen))
+    assert w.calls.is_empty() && w.labels() == ["Query", "a"]
+    w.receive(one_row("1"))
+    assert ask(w).len() == 1 && ask(w)[0] is .Browse { .. }
+    w.receive(one_row("a"))
+    assert w.tab.rows.rows == [[.Text("a")]]
+}
+
+test "a filter written in SQL is asked about again" {
+    let w = opened()
+    w.safety = .AskAll
+    pick(mut w, 0, "a")
+    w.tab.look.sql = .Some("n > 1")
+    w.on(.Tabs(.Close(0)))
+    w.on(.Tabs(.Reopen))
+    assert w.calls.is_empty() && w.confirm is .Some(_)
+    // The question is about this tab.
+    w.on(.Tabs(.New))
+    assert w.confirm is .None
+}
+
+test "Command-W closes tabs, and at last the connection" {
+    let app = bloodtable.app_tests.showing(opened())
+    app.works[0].on(.Tabs(.New))
+    app.works[0].tab.editor = codeedit.Editor.new("x")
+    app.on(.CloseTab)
+    assert app.works[0].labels().len() == 1
+    app.works[0].tab.editor = codeedit.Editor.new("x")
+    app.on(.CloseTab)
+    assert app.works.len() == 1 && app.works[0].is_blank()
+    app.on(.CloseTab)
+    assert app.works.is_empty() && app.home.shown
+}
+
+test "the strip of tabs switches, closes and adds" {
+    let app = bloodtable.app_tests.showing(opened())
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let strip = bloodtable.root().child("body").child("main").child("strip")
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } })
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("add"))
+    assert app.works[0].labels().len() == 3 && app.works[0].place() == 2
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("tab 1").child("show"))
+    assert app.works[0].place() == 1
+    bloodtable.draw_tests.click(mut scene, mut app, strip.child("tab 2").child("close"))
+    assert app.works[0].labels().len() == 2
+    let one: u32 = '1'
+    for (ch, mods, place) in [(one, ui.Mods { cmd: true }, 0u64), ('9', ui.Mods { cmd: true }, 1), ('[', ui.Mods { cmd: true, shift: true }, 0), (']', ui.Mods { cmd: true, shift: true }, 1)] {
+        bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch }, mods })
+        assert app.works[0].place() == place
+    }
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } })
+    assert app.works[0].labels().len() == 1
+}
