@@ -92,14 +92,17 @@ priv fn mssql_scoped(sql: str, values: [Option<str>]) -> str {
     if values.len > 0 { tds.with_values(text, values) } else { "exec sp_executesql ${tds.quoted(text)}" }
 }
 
-/// Runs `sql` without waiting for others who are changing tables, and maybe with what they have not committed.
-priv fn mssql_dirty(sql: str) -> str { mssql_scoped("set transaction isolation level read uncommitted; ${sql}", []) }
-
 /// Runs something short that has no result.
 priv fn mssql_step(mut conn: tds.Conn, sql: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } { let _ = conn.query(sql, 0)? }
 
 priv fn mssql_texts(mut conn: tds.Conn, sql: str) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     [[if v is .Text(text) { text.clone() } else { "" } for v in row] for row in conn.query(sql, std.u64.MAX)?.rows]
+}
+
+/// Reads what the server knows about tables, without waiting for others who are changing some, and maybe with what they
+/// have not committed.
+priv fn mssql_look(mut conn: tds.Conn, sql: str) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+    mssql_texts(mut conn, mssql_scoped("set transaction isolation level read uncommitted; ${sql}", []))?
 }
 
 /// Runs `sql` and gives `on` everything that comes, until that says no or the user stops it. Returns whether all came.
@@ -203,7 +206,7 @@ priv fn mssql_check_letters(mut conn: tds.Conn, check: RowCheck) needs { std.sys
     let given: Vec<(str, Option<str>)> = [(name.clone(), value.clone()) for (name, value) in check.sets if value is .Some(text) && [b >= 128 for b in std.bytes.of_str(text)].contains(true)]
     if given.is_empty() { return }
     let table = bloodtable.look.table_name(check.table, .Mssql)
-    let old = [row[0].clone() for row in mssql_texts(mut conn, "select name from sys.columns where object_id = object_id(${tds.quoted(table)}) and system_type_id in (35, 167, 175)")?]
+    let old = [row[0].clone() for row in mssql_look(mut conn, "select name from sys.columns where object_id = object_id(${tds.quoted(table)}) and system_type_id in (35, 167, 175)")?]
     for (name, value) in given {
         if !old.contains(name) { continue }
         let column = sqltext.quote(name, .Mssql)
@@ -273,7 +276,7 @@ priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, mut file: bloodta
 
 /// The table, if the file brings the numbers that the server would count itself.
 priv fn mssql_numbers(mut conn: tds.Conn, into: Into, file: bloodtable.files.In) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
-    let found = mssql_texts(mut conn, "select name from sys.identity_columns where object_id = object_id(${tds.quoted(into.table)})")?
+    let found = mssql_look(mut conn, "select name from sys.identity_columns where object_id = object_id(${tds.quoted(into.table)})")?
     if !found.is_empty() && file.columns.contains(found[0][0]) { into.table.clone() } else { "" }
 }
 
@@ -297,7 +300,7 @@ const MSSQL_TABLES_SQL: str = "select s.name, o.name, iif(o.type = 'V', 1, 0), c
 
 priv fn mssql_tables(mut conn: tds.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     let out: Vec<Table> = []
-    for row in mssql_texts(mut conn, mssql_dirty(MSSQL_TABLES_SQL))? {
+    for row in mssql_look(mut conn, MSSQL_TABLES_SQL)? {
         let last = out.len()
         if last == 0 || out[last - 1].schema != row[0] || out[last - 1].name != row[1] { out.push(Table { schema: row[0].clone(), name: row[1].clone(), is_view: row[2] == "1" }) }
         if row[3] != "" { out[out.len() - 1].key.push(row[3].clone()) }
@@ -312,8 +315,8 @@ const MSSQL_LINKS_SQL: str = "select top ${CATALOG_ROWS} schema_name(o.schema_id
 
 priv fn mssql_catalog(mut conn: tds.Conn) -> sqltext.Catalog needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = sqltext.Catalog {}
-    for row in mssql_texts(mut conn, mssql_dirty(MSSQL_COLUMNS_SQL)) ?? [] { add_column(mut out, .Some(row[0].clone()), .Some(row[1].clone()), sqltext.Column { name: row[2].clone(), kind: row[3].clone() }) }
-    add_links(mut out, mssql_texts(mut conn, mssql_dirty(MSSQL_LINKS_SQL)) ?? [])
+    for row in mssql_look(mut conn, MSSQL_COLUMNS_SQL) ?? [] { add_column(mut out, .Some(row[0].clone()), .Some(row[1].clone()), sqltext.Column { name: row[2].clone(), kind: row[3].clone() }) }
+    add_links(mut out, mssql_look(mut conn, MSSQL_LINKS_SQL) ?? [])
     out
 }
 
@@ -325,14 +328,14 @@ const MSSQL_FOREIGN_SQL: str = "select f.name, a.name, schema_name(r.schema_id),
 priv fn mssql_structure(mut conn: tds.Conn, table: Table) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     let rel = tds.quoted(bloodtable.look.table_name(table, .Mssql))
     let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
-    for row in mssql_texts(mut conn, MSSQL_PARTS_SQL.replace("REL", rel))? {
+    for row in mssql_look(mut conn, MSSQL_PARTS_SQL.replace("REL", rel))? {
         let more = if row[4] != "" { "as ${row[4]}${if row[5] == "1" { " persisted" } else { "" }}" } else if row[6] != "" { "identity(${row[6]},${row[7]})" } else { "" }
         // A calculated column gets its type from the formula.
         out.columns.push(structure.Column { name: row[0].clone(), kind: if row[4] == "" { row[1].clone() } else { "" }, nullable: row[4] != "" || row[2] == "1", default: row[3].clone(), more })
     }
     if out.columns.is_empty() { return .Failed(NO_TABLE) }
-    if table.is_view { return .Structure { found: out, sql: mssql_texts(mut conn, "select object_definition(object_id(${rel}))")?[0][0].clone() } }
-    for row in mssql_texts(mut conn, MSSQL_INDEXES_SQL.replace("REL", rel))? {
+    if table.is_view { return .Structure { found: out, sql: mssql_look(mut conn, "select object_definition(object_id(${rel}))")?[0][0].clone() } }
+    for row in mssql_look(mut conn, MSSQL_INDEXES_SQL.replace("REL", rel))? {
         let name = sqltext.name_as(row[6], .Mssql)
         if row[1] == "1" {
             out.key_name = row[0].clone()
@@ -347,18 +350,18 @@ priv fn mssql_structure(mut conn: tds.Conn, table: Table) -> Reply needs { std.s
         if out.indexes[at].columns != "" { out.indexes[at].columns.push(", ") }
         out.indexes[at].columns.push("${name}${if row[7] == "1" { " desc" } else { "" }}")
     }
-    for row in mssql_texts(mut conn, MSSQL_FOREIGN_SQL.replace("REL", rel))? {
+    for row in mssql_look(mut conn, MSSQL_FOREIGN_SQL.replace("REL", rel))? {
         let last = out.links.len()
         let (from, to) = (sqltext.name_as(row[1], .Mssql), sqltext.name_as(row[4], .Mssql))
         if last > 0 && out.links[last - 1].name == row[0] { out.links[last - 1].columns.push(", ${from}"); out.links[last - 1].to.push(", ${to}"); continue }
         out.links.push(structure.Link { name: row[0].clone(), columns: from, table: "${sqltext.name_as(row[2], .Mssql)}.${sqltext.name_as(row[3], .Mssql)}", to, on_delete: if row[5] == "no action" { "" } else { row[5].clone() }, on_update: if row[6] == "no action" { "" } else { row[6].clone() } })
     }
-    for row in mssql_texts(mut conn, "select name, definition from sys.check_constraints where parent_object_id = object_id(${rel}) order by name")? {
+    for row in mssql_look(mut conn, "select name, definition from sys.check_constraints where parent_object_id = object_id(${rel}) order by name")? {
         // The server puts brackets around it, and so does the SQL that makes it.
         out.checks.push(structure.Check { name: row[0].clone(), sql: if row[1].starts_with("(") && row[1].ends_with(")") { row[1][1..row[1].len() - 1].clone() } else { row[1].clone() } })
     }
     let sql = all_sql(structure.create(out, .Mssql))
-    for row in mssql_texts(mut conn, "select name, object_definition(object_id) from sys.triggers where parent_id = object_id(${rel}) order by name")? {
+    for row in mssql_look(mut conn, "select name, object_definition(object_id) from sys.triggers where parent_id = object_id(${rel}) order by name")? {
         out.triggers.push(structure.Trigger { name: row[0].clone(), sql: row[1].clone() })
         // It must be alone in its batch.
         sql.push("\nGO\n${std.text.trim(row[1])}\nGO")
