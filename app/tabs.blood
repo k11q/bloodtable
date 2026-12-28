@@ -4,7 +4,6 @@ namespace bloodtable
 /// How many closed tabs can come back.
 const CLOSED_TABS: u64 = 20
 
-@derive(Copy)
 pub enum TabMsg {
     New
     /// Closes the tab at this place.
@@ -21,22 +20,41 @@ pub enum TabMsg {
     /// Keeps the tab at this place, or the one with this table, when another table is clicked.
     Keep(u64)
     KeepTable(u64)
+    /// Goes to the tab that was used before this one.
+    Recent
+    /// Opens the menu of the tab at this place.
+    Menu(u64)
+    CloseMenu
+    Pick(TabAction)
+    /// Lets the user type a name for a query.
+    Rename(u64)
+    Name(str)
+    KeepName
+    DropName
 }
 
-/// What is left of a tab once its rows are gone. `query` is the `id` of the saved query it has. `loose` SQL is nowhere else.
+/// What the menu of a tab offers.
+@derive(Copy, Eq, Show) pub enum TabAction { Keep, Rename, Duplicate, CopyName, Pin, Unpin, Close, CloseOthers, CloseRight, CloseAll }
+
+/// The name that is being typed for the tab with this `id`.
+pub struct Naming { pub id: u64, pub text: str }
+
+/// What is left of a tab once its rows are gone. `query` is the `id` of the saved query it has, and `title` the name
+/// that the user gave to the tab. `loose` SQL is nowhere else.
 @derive(Eq, Show, std.Json)
-pub struct Kept { pub name: str = "", pub query: str = "", pub sql: str = "", pub table: Option<bloodtable.session.Table> = .None, pub look: bloodtable.look.Look = bloodtable.look.Look {}, pub preview: bool = false, pub loose: bool = false }
+pub struct Kept { pub name: str = "", pub query: str = "", pub sql: str = "", pub table: Option<bloodtable.session.Table> = .None, pub look: bloodtable.look.Look = bloodtable.look.Look {}, pub preview: bool = false, pub loose: bool = false, pub title: str = "", pub pinned: bool = false }
 
 fn Workspace.on_tabs(mut w: Workspace, move msg: TabMsg) {
     let count = w.count()
     let ids = w.each({ tab => tab.id })
+    let pinned = w.each({ tab => tab.pinned })
     match move msg {
         .New => { w.add_tab(); w.focus = .Some(.Editor) }
         .Close(i) => { w.start_closing([ids[k] for k in 0..count if k == i], false); return }
-        .CloseOthers(i) => { w.go(i); w.start_closing([ids[k] for k in 0..count if k != i], false); return }
-        .CloseRight(i) => { w.start_closing([ids[k] for k in 0..count if k > i], false); return }
-        .CloseAll => { w.start_closing(ids, false); return }
-        .Reopen => if (try w.closed.pop()) is .Ok(kept) { w.restore(kept) }
+        .CloseOthers(i) => { w.go(i); w.start_closing([ids[k] for k in 0..count if k != i && !pinned[k]], false); return }
+        .CloseRight(i) => { w.start_closing([ids[k] for k in 0..count if k > i && !pinned[k]], false); return }
+        .CloseAll => { w.start_closing([ids[k] for k in 0..count if !pinned[k]], false); return }
+        .Reopen => if (try w.closed.pop()) is .Ok(kept) { w.restore(Kept { pinned: false, ..kept }) }
         .Go(i) => w.go(i)
         .Last => w.go(count - 1)
         .Next => w.go((w.place() + 1) % count)
@@ -46,6 +64,22 @@ fn Workspace.on_tabs(mut w: Workspace, move msg: TabMsg) {
             let there = w.each({ tab => tab.page is .Some(p) && p.table == table })
             for i in 0..count { if there[i] { w.on_tab(i) { mut tab => tab.preview = false } } }
         }
+        .Recent => for i in 0..w.used.len() {
+            let id = w.used[w.used.len() - 1 - i]
+            if id != w.tab.id && ids.contains(id) { w.show_id(id); break }
+        }
+        .Menu(i) => if i < count { w.tab_menu = .Some(ids[i]) }
+        .CloseMenu => w.tab_menu = .None
+        .Pick(action) => { w.pick_tab_action(action); return }
+        .Rename(i) => if i < count && w.each({ tab => tab.is_query() })[i] {
+            w.go(i)
+            w.naming = .Some(Naming { id: ids[i], text: w.names()[i].clone() })
+            w.focus = .Some(.TabName)
+        }
+        .Name(text) => if w.naming is .Some(n) { w.naming = .Some(Naming { id: n.id, text }) }
+        // `on` took it over already.
+        .KeepName => w.focus = .Some(.Editor)
+        .DropName => { w.naming = .None; w.focus = .Some(.Editor) }
     }
     // It was about the tab that was shown.
     w.confirm = .None
@@ -73,9 +107,101 @@ priv fn Workspace.on_tab(mut w: Workspace, i: u64, f: |mut Tab|) {
     w.go(shown)
 }
 
-/// What every message can change about the tabs: a preview in which something was done stays.
+/// What every message can change about the tabs: a preview in which something was done stays, and the shown tab is
+/// the last one that was used.
 fn Workspace.notice(mut w: Workspace) {
     if !w.tab.is_plain() { w.tab.preview = false }
+    if !w.used.is_empty() && w.used[w.used.len() - 1] == w.tab.id { return }
+    let ids = w.each({ tab => tab.id })
+    w.used = [id for id in w.used if id != w.tab.id && ids.contains(id)]
+    w.used.push(w.tab.id)
+}
+
+/// What can be done with the tab whose menu is open.
+pub fn Workspace.tab_actions(w: Workspace) -> Vec<TabAction> {
+    let .Some(i) = w.menu_place() else { return [] }
+    let pinned = w.each({ tab => tab.pinned })
+    let closes = [!p for p in pinned]
+    let query = w.each({ tab => tab.is_query() })[i]
+    let out: Vec<TabAction> = []
+    if w.each({ tab => tab.preview })[i] { out.push(.Keep) }
+    if query { out.push(.Rename) }
+    // A table that is not there yet cannot be shown twice.
+    if query || w.each({ tab => tab.page is .Some(_) || tab.due is .Some(_) })[i] { out.push(.Duplicate) }
+    out.push(.CopyName)
+    out.push(if pinned[i] { .Unpin } else { .Pin })
+    out.push(.Close)
+    if [closes[k] for k in 0..closes.len() if k != i].contains(true) { out.push(.CloseOthers) }
+    if [closes[k] for k in i + 1..closes.len()].contains(true) { out.push(.CloseRight) }
+    if closes.contains(true) { out.push(.CloseAll) }
+    out
+}
+
+pub fn TabAction.label(a: TabAction) -> str {
+    match a {
+        .Keep => "Keep open", .Rename => "Rename…", .Duplicate => "Duplicate", .CopyName => "Copy name", .Pin => "Pin", .Unpin => "Unpin"
+        .Close => "Close", .CloseOthers => "Close others", .CloseRight => "Close to the right", .CloseAll => "Close all"
+    }
+}
+
+/// Where the tab is whose menu is open.
+pub fn Workspace.menu_place(w: Workspace) -> Option<u64> {
+    let id = w.tab_menu?
+    let ids = w.each({ tab => tab.id })
+    for i in 0..ids.len() { if ids[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn Workspace.pick_tab_action(mut w: Workspace, action: TabAction) {
+    let place = w.menu_place()
+    w.tab_menu = .None
+    let .Some(i) = place else { return }
+    match action {
+        .Keep => w.on_tabs(.Keep(i))
+        .Rename => w.on_tabs(.Rename(i))
+        .Duplicate => w.duplicate(i)
+        .CopyName => w.copied = .Some(w.names()[i].clone())
+        .Pin => w.pin(i, true)
+        .Unpin => w.pin(i, false)
+        .Close => w.on_tabs(.Close(i))
+        .CloseOthers => w.on_tabs(.CloseOthers(i))
+        .CloseRight => w.on_tabs(.CloseRight(i))
+        .CloseAll => w.on_tabs(.CloseAll)
+    }
+}
+
+/// How many tabs are pinned. They are the first ones.
+pub fn Workspace.pins(w: Workspace) -> u64 { [p for p in w.each({ tab => tab.pinned }) if p].len() }
+
+/// Pins the tab at place `i` behind the others that are, or puts it before all that are not.
+priv fn Workspace.pin(mut w: Workspace, i: u64, on: bool) {
+    let shown = w.tab.id
+    w.go(i)
+    w.tab.pinned = false
+    let to = w.pins()
+    w.tab.pinned = on
+    if on { w.tab.preview = false }
+    while w.left.len() > to { if (try w.left.pop()) is .Ok(tab) { w.right.push(tab) } }
+    while w.left.len() < to { if (try w.right.pop()) is .Ok(tab) { w.left.push(tab) } }
+    w.show_id(shown)
+}
+
+/// Opens the same beside the tab at place `i`, without what is unsaved in its rows.
+priv fn Workspace.duplicate(mut w: Workspace, i: u64) {
+    let kept = w.each({ tab => tab.kept(w.tables, w.dialect()) })[i].clone()
+    w.go(std.num.max(i + 1, w.pins()) - 1)
+    w.made += 1
+    w.left.push(std.mem.replace(mut w.tab, Tab.new(w.made)))
+    w.fill_tab(Kept { query: "", pinned: false, preview: false, ..kept })
+    w.load_due()
+}
+
+/// Takes over the name that is being typed. Without one, the tab has its old name again.
+fn Workspace.keep_title(mut w: Workspace) {
+    let .Some(n) = std.mem.replace(mut w.naming, .None) else { return }
+    let ids = w.each({ tab => tab.id })
+    let names = w.names()
+    for i in 0..ids.len() { if ids[i] == n.id && names[i] != n.text { w.on_tab(i) { mut tab => tab.title = std.text.trim(n.text).clone() } } }
 }
 
 /// Shows a new tab at the end.
@@ -123,10 +249,16 @@ fn Workspace.close_tab(mut w: Workspace, i: u64) {
 /// Puts a tab back. It uses the shown one if that is empty.
 fn Workspace.restore(mut w: Workspace, kept: Kept) {
     if !w.tab.is_blank() { w.add_tab() }
+    w.fill_tab(kept)
+}
+
+priv fn Workspace.fill_tab(mut w: Workspace, kept: Kept) {
     w.tab.editor = codeedit.Editor.new(kept.sql)
     w.tab.name = kept.name.clone()
     w.tab.query = kept.query.clone()
     w.tab.preview = kept.preview
+    w.tab.pinned = kept.pinned
+    w.tab.title = kept.title.clone()
     w.tab.known = if kept.loose { "" } else { kept.sql.clone() }
     if kept.table is .Some(_) { w.tab.due = .Some(kept.clone()) }
 }
@@ -136,13 +268,14 @@ pub fn Workspace.open_query(mut w: Workspace, kept: Kept) {
     w.confirm = .None
     w.restore(kept)
     w.focus = .Some(.Editor)
+    w.notice()
 }
 
 /// All tabs that have something in them, for the file. SQL that may have a password in it stays out.
 pub fn Workspace.desk(w: Workspace, key: str) -> bloodtable.papers.Desk {
     let kept = w.each({ tab => tab.kept(w.tables, w.dialect()) })
     for i in 0..kept.len() { if queries.is_secret(kept[i].sql) { kept[i].sql = "" } }
-    let blank = [k.sql == "" && k.table is .None for k in kept]
+    let blank = [k.sql == "" && k.table is .None && k.title == "" && !k.pinned for k in kept]
     let shown = [i for i in 0..w.place() if !blank[i]].len()
     bloodtable.papers.Desk { key: key.clone(), tabs: [kept[i].clone() for i in 0..kept.len() if !blank[i]], shown }
 }
@@ -152,6 +285,7 @@ pub fn Workspace.set_out(mut w: Workspace, desk: bloodtable.papers.Desk) {
     for kept in desk.tabs { w.restore(kept) }
     w.go(std.num.min(desk.shown, w.count() - 1))
     w.load_due()
+    w.notice()
 }
 
 /// Loads the table of a tab that came back, once it is shown and the server is free.
@@ -203,7 +337,10 @@ pub fn Tab.has_editor(t: Tab) -> bool { t.page is .None && t.design is .None || 
 pub fn Tab.is_saved(t: Tab) -> bool { t.cell is .None && t.edits.is_empty() && (if t.design is .Some(d) { d.is_saved() } else { true }) }
 
 /// Whether there is nothing in it at all.
-pub fn Tab.is_blank(t: Tab) -> bool { t.page is .None && t.is_plain() && t.rows.columns.is_empty() && t.due is .None }
+pub fn Tab.is_blank(t: Tab) -> bool { t.page is .None && t.is_plain() && t.rows.columns.is_empty() && t.due is .None && t.title == "" && !t.pinned }
+
+/// Whether it is for a query, and not for a table or its structure.
+pub fn Tab.is_query(t: Tab) -> bool { t.page is .None && t.due is .None && t.design is .None }
 
 /// Whether nothing was done in it: no SQL, no changes, no sorting and no filter. Turning pages and looking at the structure do not count.
 priv fn Tab.is_plain(t: Tab) -> bool {
@@ -215,7 +352,7 @@ pub fn Tab.is_filtered(t: Tab) -> bool { t.look.sql is .Some(_) || [c.on for c i
 
 /// `tables` are those that `page` points into.
 priv fn Tab.kept(t: Tab, tables: [bloodtable.session.Table], dialect: sqltext.Dialect) -> Kept {
-    let out = Kept { name: t.name.clone(), query: t.query.clone(), sql: t.editor.text().to_owned(), preview: t.preview, loose: t.is_loose(dialect) }
+    let out = Kept { name: t.name.clone(), query: t.query.clone(), sql: t.editor.text().to_owned(), preview: t.preview, loose: t.is_loose(dialect), title: t.title.clone(), pinned: t.pinned }
     if t.due is .Some(kept) { out.table = kept.table.clone(); out.look = kept.look.clone() }
     else if t.page is .Some(p) { out.table = .Some(tables[p.table].clone()); out.look = t.look.clone() }
     out
@@ -232,7 +369,7 @@ pub fn Workspace.labels(w: Workspace) -> Vec<str> {
 
 pub fn Workspace.names(w: Workspace) -> Vec<str> {
     w.each({ tab =>
-        if tab.page is .Some(p) { table_label(w.tables[p.table]) } else if tab.due is .Some(Kept { table: .Some(table), .. }) { table_label(table) } else if tab.design is .Some(d) { d.new.name.clone() } else if tab.name != "" { tab.name.clone() } else { "Query" }
+        if tab.page is .Some(p) { table_label(w.tables[p.table]) } else if tab.due is .Some(Kept { table: .Some(table), .. }) { table_label(table) } else if tab.design is .Some(d) { d.new.name.clone() } else if tab.title != "" { tab.title.clone() } else if tab.name != "" { tab.name.clone() } else { "Query" }
     })
 }
 
