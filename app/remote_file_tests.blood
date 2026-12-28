@@ -39,7 +39,8 @@ priv fn questions(out: str) -> Vec<bloodtable.session.Request> {
         .Save([bloodtable.session.Change { sql: "update t set a = $$1 where id = $$2", values: [.Some("it's"), .Some("2")] }, bloodtable.session.Change { sql: "update t set a = $$1 where id = $$2", values: [.None, .Some("1")] }])
         .Save([bloodtable.session.Change { sql: "delete from t", values: [] }])
         .Run(["with recursive n(i) as (select 1 union all select i + 1 from n where i < 3000) select i, i * 0.5, 'x' || i from n"])
-        .RunFully(["with recursive n(i) as (select 1 union all select i + 1 from n where i < 3000) select i from n"])
+        .Run(["with recursive n(i) as (select 1 union all select i + 1 from n where i < 12000) select i from n"])
+        .RunFully(["with recursive n(i) as (select 1 union all select i + 1 from n where i < 12000) select i from n"])
         .Export(bloodtable.session.Export { sql: "select * from t order by id", format: .Sql, table: "t", path: out.clone() })
         .Import(bloodtable.session.Import { path: out.clone() }), .Run(["delete from t"]), .Import(bloodtable.session.Import { path: out.clone() })
         .Alter { statements: ["create table u(id integer primary key, t integer references t)", "create view v as select * from missing"] }
@@ -146,4 +147,52 @@ test "a file opens where its connection says" {
     assert f.path == "/a.db" && f.copied && f.route is .Ssh { server, password, .. } && server.host == "s" && password == "p"
     // Never the file of the same name on this Mac.
     assert bloodtable.target_of(connections.Connection { route: .Socks(connections.Socks { host: "p" }), ..there }, connections.Secrets {}) is .RemoteFile(_)
+}
+
+/// What the program for `f` says to something that connects to its port and does not know the secret.
+priv fn overheard(s: Servers, f: bloodtable.session.RemoteFile) -> str
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sshtunnel.Error } {
+    let config = bloodtable.route.ssh_hops(with_key(s), "", "", 0)?[0].clone()
+    config.command = .Some(f.command(true))
+    sshtunnel.with(config) { port => listened(port) ?? "failed" }?.value
+}
+
+priv fn listened(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("wrong\n"))?
+    std.sys.Net.shutdown_write(fd)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 1000)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "other programs on this Mac get nothing from the port" {
+    provide { bloodtable.session.Machine } {
+        for s in servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            accept(s, home)?
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+                for copied in [false, true] { assert overheard(s, bloodtable.session.RemoteFile { path: "~/work.db", copied, route: .Direct, token: "right" })? == "" }
+            }
+        }
+    }
+}
+
+test "a server that is gone is not a failed statement, and stopping needs no way there" {
+    assert bloodtable.session.sqlite_failure(sqlite.Error { code: -1, message: "x" }) == .Lost("x") && bloodtable.session.sqlite_failure(sqlite.Error { code: 1, message: "x" }) == .Failed("x")
+    provide { bloodtable.session.Machine } {
+        let nowhere = bloodtable.session.Target.RemoteFile(bloodtable.session.RemoteFile { path: "/a", copied: false, route: .Ssh { server: connections.Ssh { host: "127.0.0.1", port: 1, user: "me" }, password: "", to_host: "", to_port: 0 } })
+        assert bloodtable.route.run(nowhere, .Halt(bloodtable.session_tests.stop()?)) is .None
+    }
+}
+
+test "the home folder in a path is that of the computer with the file" {
+    provide { bloodtable.session.Machine } {
+        let there = connections.Connection { route: .Ssh(connections.Ssh { host: "s", user: "me" }), ..connections.at_file("~/a.db") }
+        assert bloodtable.with_full_path(there) == there
+        assert bloodtable.with_full_path(connections.at_file("~/a.db")).place is .File(path) && path.starts_with("/")
+    }
 }
