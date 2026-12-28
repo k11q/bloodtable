@@ -59,7 +59,9 @@ into the app instead.
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
-| Command-S | Save changed rows |
+| Command-S | Save changed rows, or a changed structure |
+| Option-Command-I | Show the whole row beside the grid |
+| Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
@@ -110,6 +112,30 @@ Hold Option to sort by several columns.
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode.
 
+## Follow rows
+
+If a cell has a foreign key, **→** below the editor opens the row that it means, in its own tab. The panel
+with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
+at once.
+
+## Change tables
+
+**Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
+it. Change them like rows: double-click a cell, press **Add** or **Remove**, and save. Under **More** are the
+parts of a column that have no place of their own, such as `auto_increment` or `collate`.
+
+**⋯** beside a table renames it, removes its rows, drops it, or opens a view to edit. **+ New** makes a table
+or a view.
+
+You see the SQL of each change first. Afterwards:
+
+- SQLite and PostgreSQL do all of it or nothing. MySQL and MariaDB cannot undo a statement that changes a
+  table, so if a later one fails, the app says how many did run.
+- SQLite cannot change most things in place. The app then makes a new table, copies the rows and puts it in
+  place of the old one, with its indexes and triggers. Large tables take a while. New names for columns must
+  be saved before such a change.
+- Changes to a table never wait for a commit, and are refused while a transaction is open.
+
 ## Transactions
 
 After a `begin`, a bar shows that a transaction is open, with **Commit** and **Roll back**. Saving rows and
@@ -138,7 +164,9 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
 
 - Tables show 1,000 rows at a time, and queries their first 10,000. Without the limit it is a
   million.
-- Values over 1,000 bytes are cut. Those and binary values cannot be edited in the grid.
+- Values over 1,000 bytes are cut until you open them. Those over 1 MB and binary values cannot be edited.
+- Triggers can be seen but not changed, except by a query. The same goes for sequences, types and comments on
+  tables. PostgreSQL cannot change what is under **More**.
 - Binary values survive an export and import only as SQL. CSV has them as `0x…`, and JSON as Base64.
 - An imported file is read into memory as a whole. Files with commands for `psql` are refused: use
   `pg_dump --inserts`.
@@ -189,6 +217,7 @@ the database is only encrypted if you choose that.
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
+| `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
@@ -200,6 +229,7 @@ the database is only encrypted if you choose that.
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
+| `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
 
