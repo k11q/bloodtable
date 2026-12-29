@@ -1,0 +1,68 @@
+/// What a table is like as a whole: how large it is, what its key is, and what it is tied to.
+namespace bloodtable
+
+/// Asks for one row, whose columns are named as they are shown. Those that end with "bytes" are sizes. `None` if the server says nothing more.
+pub fn facts_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> Option<str> {
+    let (schema, name) = (sqltext.literal(table.schema, dialect), sqltext.literal(table.name, dialect))
+    let oid = "${sqltext.literal(bloodtable.look.table_name(table, dialect), dialect)}::regclass"
+    match dialect {
+        .Postgres => .Some("select pg_total_relation_size(c.oid) as \"Size bytes\", pg_indexes_size(c.oid) as \"Indexes bytes\", case when c.reltuples >= 0 then c.reltuples::bigint end as \"Rows, about\", obj_description(c.oid, 'pg_class') as \"Comment\" from pg_class c where c.oid = ${oid}")
+        .Mysql => .Some("select data_length + index_length as `Size bytes`, index_length as `Indexes bytes`, table_rows as `Rows, about`, engine as `Engine`, table_collation as `Collation`, create_time as `Made`, table_comment as `Comment` from information_schema.tables where table_schema = ${if table.schema == "" { "database()" } else { schema }} and table_name = ${name}")
+        .Mssql => .Some("select sum(p.reserved_page_count) * 8192 as [Size bytes], sum(case when p.index_id > 1 then p.reserved_page_count else 0 end) * 8192 as [Indexes bytes], sum(case when p.index_id < 2 then p.row_count else 0 end) as [Rows, about] from sys.dm_db_partition_stats p where p.object_id = object_id(${sqltext.literal(bloodtable.look.table_name(table, dialect), dialect)})")
+        .Clickhouse => .Some("select total_bytes as `Size bytes`, total_rows as `Rows, about`, engine as `Engine`, sorting_key as `Sorted by`, comment as `Comment` from system.tables where database = ${if table.schema == "" { "currentDatabase()" } else { schema }} and name = ${name}")
+        .DuckDb => if table.is_view { .None } else { .Some("select estimated_size as \"Rows, about\", comment as \"Comment\" from duckdb_tables() where database_name = current_database() and schema_name = ${if table.schema == "" { "current_schema()" } else { schema }} and table_name = ${name}") }
+        _ => .None
+    }
+}
+
+/// `1536` as `1.5 KB`.
+pub fn size_text(bytes: u64) -> str {
+    let (n, unit) = (bytes, 0u64)
+    let rest: u64 = 0
+    while n >= 1024 && unit < 4 { rest = n % 1024; n /= 1024; unit += 1 }
+    let tenth = rest * 10 / 1024
+    if unit == 0 { return count(bytes, "byte") }
+    "${n}${if tenth > 0 && n < 100 { ".${tenth}" } else { "" }} ${["", "KB", "MB", "GB", "TB"][unit]}"
+}
+
+/// The names and values that the panel shows for a table, without empty ones.
+pub fn Workspace.facts(w: Workspace) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(p) = w.tab.page else { return out }
+    let table = w.tables[p.table]
+    out.push((if table.is_stored { "Stored view" } else if table.is_view { "View" } else { "Table" }, table.name.clone()))
+    if table.schema != "" { out.push(("Schema", table.schema.clone())) }
+    if w.tab.facts is .Some((of, rows)) && of == table && !rows.rows.is_empty() {
+        for i in 0..rows.columns.len() {
+            if rows.rows[0][i] is .Text(text) && text != "" {
+                let name = rows.columns[i]
+                let number: Option<u64> = try std.num.parse_u64(text)
+                out.push(if number is .Some(n) && name.ends_with(" bytes") { (name[0..name.len() - 6].clone(), size_text(n)) } else if number is .Some(n) { (name.clone(), grouped(n)) } else { (name.clone(), text.clone()) })
+            }
+        }
+    }
+    if w.tab.total is .Some(.Exact(n)) { out.push((if w.tab.look.conditions.is_empty() { "Rows" } else { "Rows in the filter" }, grouped(n))) }
+    out.push(("Key", if table.key.is_empty() { "None" } else { std.text.join(table.key, ", ") }))
+    if w.shape() is .Some(shape) {
+        out.push(("Columns", "${shape.columns.len()}"))
+        for link in shape.links { out.push(("Leads to", "${link.table}, by ${std.text.join(link.columns, ", ")}")) }
+    }
+    for other in w.catalog.tables {
+        for link in other.links { if link.table == table.name && (link.schema == "" || link.schema == table.schema) { out.push(("Led to by", "${other.name}, by ${std.text.join(link.columns, ", ")}")) } }
+    }
+    out
+}
+
+/// Whether the server can still say something about the table.
+pub fn Workspace.lacks_facts(w: Workspace) -> bool {
+    let .Some(p) = w.tab.page else { return false }
+    !(w.tab.facts is .Some((of, _)) && of == w.tables[p.table]) && facts_sql(w.tables[p.table], w.dialect()) is .Some(_)
+}
+
+fn Workspace.ask_facts(mut w: Workspace) {
+    let .Some(p) = w.tab.page else { return }
+    let .Some(sql) = facts_sql(w.tables[p.table], w.dialect()) else { return }
+    if !w.can_ask() { return }
+    w.tab.waits_facts = true
+    w.send(.Values { column: "", sql }, "Looking at the table…")
+}
