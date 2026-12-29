@@ -53,6 +53,27 @@ int32_t blood_macshell_dark(void) {
     return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
 }
 
+// The families with a line break between them. Those that no longer fit are left out.
+uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        NSMutableSet<NSString *> *found = [NSMutableSet new];
+        for (NSString *name in [NSFontManager.sharedFontManager availableFontNamesWithTraits:NSFixedPitchFontMask]) {
+            NSFont *font = [NSFont fontWithName:name size:13];
+            // Some have only pictures or other signs. A dot marks the system's own ones, which cannot be asked for.
+            if (font.familyName && ![font.familyName hasPrefix:@"."] && [font.coveredCharacterSet characterIsMember:'a'] && !(font.fontDescriptor.symbolicTraits & NSFontDescriptorTraitItalic)) [found addObject:font.familyName];
+        }
+        uint64_t len = 0;
+        for (NSString *family in [found.allObjects sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)]) {
+            NSData *text = [family dataUsingEncoding:NSUTF8StringEncoding];
+            if (len + text.length + 1 > cap) break;
+            if (len > 0) out[len++] = '\n';
+            memcpy(out + len, text.bytes, text.length);
+            len += text.length;
+        }
+        return len;
+    }
+}
+
 // Zero if nothing was chosen.
 uint32_t blood_macshell_take(void) {
     uint32_t id = 0;
