@@ -1,0 +1,292 @@
+/// Answers requests from Elasticsearch, over HTTP. Each request has its own connection and its own mark, by which the server
+/// finds it again to stop it.
+namespace bloodtable.session
+
+/// The most of an answer that is read.
+const ELASTIC_MOST: u64 = 32000000
+/// How long to wait for a request that was stopped, and how often to try that.
+const ELASTIC_PATIENCE_NS: u64 = 20_000_000_000
+const ELASTIC_AGAIN_NS: u64 = 300_000_000
+const ELASTIC_GONE: str = "A document was changed or deleted since it was loaded."
+
+@derive(Eq, Show) enum ElasticError {
+    /// The server said no, for a reason that it calls `kind`. The next request can still work.
+    Said { message: str, kind: str = "" }
+    Lost(str)
+}
+
+struct Elastic {
+    server: httpwire.Server
+    door: bloodtable.route.Door
+    encrypted: bool
+    ca_file: Option<str>
+    /// What proves who the user is, or nothing.
+    login: str
+    /// The start of the marks of all its requests. No two workers have the same.
+    own: str
+    stop: Option<sqlite.Stopper> = .None
+    /// In seconds, or 0.
+    limit: u64 = 0
+    writable: bool = false
+    count: u64 = 0
+}
+
+/// An answer. `value` is there if it is JSON.
+struct ElasticHeard { status: u16, text: str, value: Option<std.json.Value> }
+
+fn elastic_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let e = elastic_config(url, door)?
+        match errand {
+            .Serve { talk, writable, start, .. } => {
+                let _ = elastic_greet(mut e)?
+                e.stop = .Some(talk.stop.sqlite)
+                e.limit = start.limit
+                e.writable = writable
+                for text in start.sql { let r = elastic_run(mut e, talk, 0, text, 1); if r is .Failed(_) { return start_failure(r) }; if r is .Lost(_) { return .Some(r) } }
+                if start.quiet { reply(talk, .Alive) } else {
+                    let tables = elastic_tables(mut e)?
+                    reply(talk, .Tables(tables.clone()))
+                    reply(talk, .Catalog(mongo_catalog(tables)))
+                }
+                if writable && !start.quiet { reply(talk, .Apart) }
+                // It has no sessions that only read, so this app looks at the request.
+                serve(talk) { request => (if !writable && may_change(request, .Elastic) { Reply.Failed(READ_ONLY) } else { elastic_answer(mut e, talk, request) }, Transaction.None) }
+            }
+            .Version => .Some(.Tested { server: std.text.trim("Elasticsearch ${elastic_greet(mut e)?}"), ms: 0 })
+            // The worker itself stops.
+            .Halt(_) => .None
+        }
+    } catch { e => .Some(elastic_failure(e)) }
+}
+
+priv fn elastic_failure(e: ElasticError) -> Reply { match e { .Said { message, .. } => .Failed(message.clone()), .Lost(message) => .Lost(message.clone()) } }
+
+priv fn elastic_said(message: str) -> ElasticError { .Said { message: message.clone() } }
+
+/// How to reach the server. Refuses to send a password where others can read it.
+fn elastic_config(url: str, door: bloodtable.route.Door) -> Elastic needs { std.sys.Random } fails { ElasticError } {
+    let own = try { std.Uuid.v4()?.text() } catch { _ => fail elastic_said("Could not make a random number.") }
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail elastic_said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail elastic_said("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    let login = elastic_login(c.user, found.password)
+    if !encrypted && login != "" && !bloodtable.server.is_private(url, door) { fail elastic_said("Others on the network could read the password, so nothing was sent. Turn on the encryption, or connect through SSH.") }
+    let place = if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+    Elastic { server: place, door: door.clone(), encrypted, ca_file: server.ca_file.clone(), login, own: "bloodtable-${own}-" }
+}
+
+/// Without a user, the password is an API key: as Kibana shows it, or its two parts with a colon.
+fn elastic_login(user: str, password: str) -> str {
+    if user != "" { return "Basic ${std.enc.base64_str(std.bytes.of_str("${user}:${password}"), .Standard)}" }
+    let key = std.text.trim(password)
+    if key == "" { "" } else if key.contains(":") { "ApiKey ${std.enc.base64_str(std.bytes.of_str(key), .Standard)}" } else { "ApiKey ${key}" }
+}
+
+/// Finds out what the server is. Returns its version, or nothing if this user may not know it.
+priv fn elastic_greet(mut e: Elastic) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let heard = try { elastic_send(mut e, elastic.Request { method: "GET", path: "/" })? } catch {
+        ElasticError.Said { kind: "security_exception", message } => { if message.contains("is unauthorized for") { return "" }; fail elastic_said(message) }
+        ElasticError.Lost(message) if !e.encrypted && message.contains("ended the connection") => fail elastic_said("${message}\nIt may only take encrypted connections. Choose Always for the encryption.")
+        problem => fail problem
+    }
+    let about = (heard.value ?? .Null)
+    let version = about.get("version") ?? .Null
+    if elastic_text(version, "distribution") == "opensearch" { fail elastic_said("This is OpenSearch, which this app does not know yet.") }
+    let number = elastic_text(version, "number")
+    if number == "" || !about.encode().contains("You Know, for Search") { fail elastic_said("This server is not Elasticsearch.") }
+    if elastic_is_old(number) { fail elastic_said("This is Elasticsearch ${number}, and this app needs 7.12 or newer.") }
+    number
+}
+
+/// Before 7.12, it had nothing that keeps the pages of a table apart.
+fn elastic_is_old(version: str) -> bool {
+    let parts: Vec<u64> = [std.text.parse_u64(p) ?? 0 for p in version.split(".")]
+    if parts.len() < 2 { return true }
+    parts[0] < 7 || parts[0] == 7 && parts[1] < 12
+}
+
+/// The text in a field of an object, or nothing.
+priv fn elastic_text(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+/// Sends one request, and reads all of the answer. Fails if that is an error. It is never sent twice.
+priv fn elastic_send(mut e: Elastic, r: elastic.Request) -> ElasticHeard
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    if e.stop is .Some(stop) && stop.is_stopped() { fail elastic_said(STOPPED) }
+    e.count += 1
+    let mark = "${e.own}${e.count}"
+    let started = std.sys.Clock.now()
+    let (why, since, tried): (str, u64, u64) = ("", 0, 0)
+    let result = try elastic_wire(e, r, mark) { =>
+        let now = std.sys.Clock.now()
+        if why == "" {
+            if e.stop is .Some(stop) && stop.is_stopped() { why = STOPPED; since = now } else if e.limit > 0 && now - started > e.limit * 1_000_000_000 { why = TOO_LONG; since = now }
+        }
+        if why != "" && now - tried > ELASTIC_AGAIN_NS { elastic_cancel(e, mark); tried = std.sys.Clock.now() }
+        why == "" || now - since < ELASTIC_PATIENCE_NS
+    }
+    let heard = try { (move result)? } catch { ElasticError.Said { kind: "stopped", .. } => fail elastic_said(NOT_STOPPED), problem => fail problem }
+    if heard.value is .Some(v) && v.get_view("error") is .Some(problem) && heard.status >= 400 {
+        if why != "" { fail elastic_said(why) }
+        let (message, kind) = elastic_reason(problem)
+        fail ElasticError.Said { message, kind }
+    }
+    if heard.status >= 300 && heard.status < 400 { fail elastic_said("The server answered that this is at another address, which this app does not follow.") }
+    if heard.status >= 400 && heard.value is .None && r.method != "HEAD" { fail elastic_said("The server answered with status ${heard.status}. ${bloodtable.shortened(std.text.trim(heard.text), 300)}") }
+    heard
+}
+
+/// The same, without looking at what the answer says.
+priv fn elastic_wire(e: Elastic, r: elastic.Request, mark: str, going: || -> bool) -> ElasticHeard
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let headers: Vec<(str, str)> = [("X-Opaque-Id", mark.clone())]
+    if e.login != "" { headers.push(("Authorization", e.login.clone())) }
+    if r.body != "" { headers.push(("Content-Type", if r.lines { "application/x-ndjson" } else { "application/json" })) }
+    let request = httpwire.Request { method: r.method.clone(), path: r.path.clone(), headers, body: r.body.clone() }
+    let roots: Option<tls.TrustStore> = if !e.encrypted { .None }
+        else if e.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { p => fail elastic_said("${p}") }) }
+        else { .Some(try { tls.TrustStore.system()? } catch { p => fail elastic_said("${p}") }) }
+    let socket = try { bloodtable.route.open(e.door)? } catch { p => fail ElasticError.Lost("${p}") }
+    let answer = try { httpwire.send_while(e.server, move socket, move roots, request) { => going() }? } catch { p => fail elastic_wrong(p) }
+    let raw = std.bytes.Bytes.new()
+    let read: Result<(), ElasticError> = try {
+        while (try { answer.read_while(mut raw) { => going() }? } catch { p => fail elastic_wrong(p) }) {
+            if raw.len() > ELASTIC_MOST { fail ElasticError.Said { message: "The answer is larger than 32 MB. Ask for fewer documents with size, or for fewer fields with _source.", kind: "too_large" } }
+        }
+        .Ok(())
+    } catch { p => .Err(p) }
+    let status = answer.status
+    answer.close()
+    read?
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let value: Option<std.json.Value> = if text.starts_with("{") || text.starts_with("[") { try std.json.Value.parse(text) } else { .None }
+    ElasticHeard { status, text, value }
+}
+
+priv fn elastic_wrong(e: httpwire.Error) -> ElasticError { match e { .Stopped => .Said { message: STOPPED, kind: "stopped" }, .Io(m) | .Protocol(m) => .Lost(m.clone()), .Tls(m) | .Config(m) => elastic_said(m) } }
+
+/// Stops the request with this mark, over a connection of its own. If that does not work, it goes on.
+priv fn elastic_cancel(e: Elastic, mark: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    let .Ok(heard) = try elastic_wire(e, elastic.Request { method: "GET", path: "/_tasks?group_by=none" }, "${mark}-stop") { => std.sys.Clock.now() < until } else { return }
+    for id in elastic_tasks(heard.value ?? .Null, mark) {
+        let _ = (try elastic_wire(e, elastic.Request { method: "POST", path: "/_tasks/${elastic.part(id)}/_cancel" }, "${mark}-stop") { => std.sys.Clock.now() < until }) is .Ok(_)
+    }
+}
+
+/// The tasks that have exactly this mark. Those below them end with them.
+fn elastic_tasks(v: std.json.Value, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = v.get_view("tasks") else { return out }
+    for i in 0..items.len() {
+        let t = items[i]
+        if t.get_view("parent_task_id") is .Some(_) { continue }
+        let id = if t.get_view("id") is .Some(n) { n.encode() } else { continue }
+        if t.get_view("headers") is .Some(h) && elastic_text(h, "X-Opaque-Id") == mark { out.push("${elastic_text(t, "node")}:${id}") }
+    }
+    out
+}
+
+/// What the server says is wrong, and the name it has for that. The first cause says more than what is around it.
+fn elastic_reason(problem: std.json.Value) -> (str, str) {
+    if problem is .Str { value } { return (value.clone(), "") }
+    let kind = elastic_text(problem, "type")
+    let first = problem.clone()
+    if problem.get_view("root_cause") is .Some(.List { items }) && items.len() > 0 { first = items[0].clone() }
+    let out = elastic_text(first, "reason")
+    if out == "" { out = elastic_text(problem, "reason") }
+    let cause = problem.get("caused_by") ?? .Null
+    // What is wrong with a query is often further down.
+    for _ in 0..5 { if (try cause.get("caused_by")) is .Ok(next) { cause = next } else { break } }
+    let more = elastic_text(cause, "reason")
+    if more != "" && !out.contains(more) { out = if out == "" { more } else { "${out}\n${more}" } }
+    if out == "" { out = if kind == "" { "The server refused this without a reason." } else { kind.clone() } }
+    (out, if elastic_text(first, "type") == "search_context_missing_exception" { "search_context_missing_exception" } else { kind })
+}
+
+priv fn elastic_answer(mut e: Elastic, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        match request {
+            .Tables => {
+                let tables = elastic_tables(mut e)?
+                reply(talk, .Tables(tables.clone()))
+                .Catalog(mongo_catalog(tables))
+            }
+            .Structure(table) => elastic_structure(mut e, table)?
+            // Not every user may see this, but an answer is one.
+            .Ping => match try elastic_send(mut e, elastic.Request { method: "GET", path: "/" }) { .Err(.Lost(message)) => .Lost(message), _ => .Alive }
+            .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .EndTransaction { commit } => .Ended { commit }
+            _ => .Failed("Not yet.")
+        }
+    } catch { problem => elastic_failure(problem) }
+}
+
+priv fn elastic_run(mut e: Elastic, talk: Talk, at: u64, text: str, limit: u64) -> Reply { .Failed("Not yet.") }
+
+/// The indexes, aliases and data streams that this user can see. The name of one of the server's own starts with a dot.
+priv fn elastic_tables(mut e: Elastic) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    elastic_list(elastic_send(mut e, elastic.Request { method: "GET", path: "/_resolve/index/*" })?.value ?? .Null)
+}
+
+fn elastic_list(v: std.json.Value) -> Vec<Table> {
+    let out: Vec<Table> = []
+    for kind in ["indices", "aliases", "data_streams"] {
+        let .Some(.List { items }) = v.get_view(kind) else { continue }
+        for i in 0..items.len() {
+            let name = elastic_text(items[i], "name")
+            if name != "" && !name.starts_with(".") { out.push(Table { name, is_view: kind != "indices", is_stored: kind == "data_streams", key: ["_id"] }) }
+        }
+    }
+    out.sort_by_key { t => t.name.clone() }
+    out
+}
+
+/// The fields of an index, or of all indexes behind an alias, in the order of their names.
+priv fn elastic_fields(mut e: Elastic, table: Table) -> Vec<bloodtable.elasticlook.Field>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    elastic_read_fields(elastic_send(mut e, elastic.Request { method: "GET", path: "/${elastic.part(table.name)}/_field_caps?fields=*" })?.value ?? .Null)
+}
+
+fn elastic_read_fields(v: std.json.Value) -> Vec<bloodtable.elasticlook.Field> {
+    let out: Vec<bloodtable.elasticlook.Field> = []
+    let .Some(.Object { keys, values }) = v.get_view("fields") else { return out }
+    for i in 0..keys.len() {
+        let .Object { keys: kinds, values: about } = values[i] else { continue }
+        let f = bloodtable.elasticlook.Field { name: keys[i].clone(), kinds: [] }
+        let own = false
+        for k in 0..kinds.len() {
+            if about[k].get_view("metadata_field") is .Some(.Bool { value: true }) { own = true }
+            // Some indexes behind an alias do not have it.
+            if kinds[k] == "unmapped" { continue }
+            f.kinds.push(kinds[k].clone())
+            if !(about[k].get_view("searchable") is .Some(.Bool { value: true })) { f.searchable = false }
+            if !(about[k].get_view("aggregatable") is .Some(.Bool { value: true })) { f.aggregatable = false }
+        }
+        if !own && !f.kinds.is_empty() { out.push(f) }
+    }
+    out.sort_by_key { f => f.name.clone() }
+    out
+}
+
+/// The fields as columns, and the mapping as its text.
+priv fn elastic_structure(mut e: Elastic, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let fields = elastic_fields(mut e, table)?
+    let mapping = elastic_send(mut e, elastic.Request { method: "GET", path: "/${elastic.part(table.name)}/_mapping" })?
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    for f in fields {
+        let holds = f.kinds == ["object"] || f.kinds == ["nested"]
+        let sorts = (try bloodtable.elasticlook.sorted(f.name, fields)) is .Ok(_)
+        let more = if holds { "" } else if !f.searchable && !sorts { "cannot be filtered or sorted" } else if !f.searchable { "cannot be filtered" } else if !sorts { "cannot be sorted" } else { "" }
+        out.columns.push(structure.Column { name: f.name.clone(), kind: if more == "" { f.kind() } else { "${f.kind()} (${more})" } })
+    }
+    .Structure { found: out, sql: bloodtable.laid_out(mapping.text) }
+}

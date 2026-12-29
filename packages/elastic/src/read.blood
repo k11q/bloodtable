@@ -1,0 +1,126 @@
+/// Reads one statement: which request to send, and what it does.
+namespace elastic
+
+@derive(Copy, Eq, Show) pub enum Effect { Reads, Changes, Destroys }
+
+/// `at` is a place in the text.
+@derive(Eq, Show) pub struct Problem { pub at: u64, pub message: str }
+
+/// `lines` means that the body has one JSON value on each line, as `_bulk` wants it.
+@derive(Eq, Show) pub struct Request { pub method: str, pub path: str, pub body: str = "", pub lines: bool = false }
+
+@derive(Eq, Show) pub enum Statement { Send(Request), Sql(str) }
+
+pub fn read(text: str) -> Statement fails { Problem } {
+    let all = [t for t in tokens(text) if t.kind != .Space && t.kind != .Comment]
+    if all.is_empty() { fail Problem { at: 0, message: "Write a request, such as GET /_cat/indices." } }
+    let first = all[0]
+    if first.kind == .Sql { return .Sql(text[first.start..first.end].clone()) }
+    if first.kind != .Method || all.len() < 2 || all[1].kind != .Path { fail Problem { at: first.start, message: "Begin with a method and a path, such as GET /products/_search." } }
+    let path = text[all[1].start..all[1].end].clone()
+    if path.contains("://") || path.starts_with("kbn:") { fail Problem { at: all[1].start, message: "Write only the path, such as /products/_search. Requests go to the server of this connection." } }
+    if !path.starts_with("/") { path = "/${path}" }
+    for b in std.bytes.of_str(path) { if b > 126 || b < 33 { fail Problem { at: all[1].start, message: "Write letters like é in a path as % codes." } } }
+    if path.contains("#") { fail Problem { at: all[1].start, message: "Write # in a path as %23." } }
+    if all.len() > 2 && !text[all[1].end..all[2].start].contains("\n") && all[2].kind != .Symbol { fail Problem { at: all[2].start, message: "A path has no spaces. Write one as %20." } }
+    let lines = is_among(last_word(path), ["_bulk", "_msearch"]) || path_of(path).ends_with("/_msearch/template")
+    let r = Request { method: std.text.upper(text[first.start..first.end]), path, lines }
+    let from: u64 = 2
+    while from < all.len() {
+        let to = value_end(text, all, from)?
+        let raw = plain(text, all, from, to)?
+        let v = try { std.json.Value.parse(raw)? } catch { e => fail Problem { at: std.num.min(all[from].start + e.at, all[to - 1].end), message: "The body is not valid JSON here." } }
+        // On one line there, and otherwise as it is written.
+        if lines { r.body.push("${v.encode()}\n") } else if r.body != "" { fail Problem { at: all[from].start, message: "Only _bulk and _msearch take several JSON values." } } else { r.body = raw }
+        from = to
+    }
+    .Send(r)
+}
+
+/// The place after the value that begins at `from`.
+priv fn value_end(text: str, all: [Token], from: u64) -> u64 fails { Problem } {
+    let depth: u64 = 0
+    for i in from..all.len {
+        if all[i].kind == .Symbol {
+            match text.byte(all[i].start) {
+                '{' | '[' => depth += 1
+                '}' | ']' => { if depth == 0 { fail Problem { at: all[i].start, message: "This bracket closes nothing." } }; depth -= 1 }
+                _ => {}
+            }
+        }
+        if depth == 0 { return i + 1 }
+    }
+    fail Problem { at: all[from].start, message: "This bracket is not closed." }
+}
+
+/// The JSON between two places. Comments become spaces, so that places stay the same, and a text in three quotes gets one.
+priv fn plain(text: str, all: [Token], from: u64, to: u64) -> str fails { Problem } {
+    let out = ""
+    for i in from..to {
+        if i > from { for b in std.bytes.of_str(text[all[i - 1].end..all[i].start]) { out.push(if b == '\n' { "\n" } else { " " }) } }
+        let part = text[all[i].start..all[i].end]
+        if !part.starts_with("\"\"\"") { out.push(part); continue }
+        if part.len() < 6 || !part.ends_with("\"\"\"") { fail Problem { at: all[i].start, message: "This text has no end." } }
+        out.push(std.json.encode(part[3..part.len() - 3].clone()))
+    }
+    out
+}
+
+/// The path without its options.
+priv fn path_of(path: str) -> str { path[0..path.find("?") ?? path.len()].clone() }
+
+priv fn last_word(path: str) -> str { let parts = path_of(path).split("/"); parts[parts.len() - 1].clone() }
+
+priv fn is_among(word: str, words: [str]) -> bool { [w == word for w in words].contains(true) }
+
+/// What can only be read with `GET`. All others count as a change, because `GET /_refresh` and `GET /_flush` do something.
+const LOOKS: [str; 70] = ["_search", "_count", "_doc", "_source", "_mget", "_msearch", "_cat", "_cluster", "_nodes", "_mapping", "_mappings", "_settings", "_alias", "_aliases", "_stats", "_segments", "_recovery", "_shard_stores", "_field_caps", "_analyze", "_explain", "_validate", "_termvectors", "_mtermvectors", "_sql", "_eql", "_query", "_ingest", "_template", "_index_template", "_component_template", "_data_stream", "_ilm", "_slm", "_snapshot", "_tasks", "_license", "_xpack", "_info", "_resolve", "_ssl", "_security", "_ml", "_transform", "_enrich", "_ccr", "_remote", "_features", "_health_report", "_rollup", "_scripts", "_synonyms", "_async_search", "_terms_enum", "_rank_eval", "_render", "_search_shards", "_migration", "_script_context", "_script_language", "_autoscaling", "_watcher", "_inference", "_application", "_query_rules", "_knn_search", "_lifecycle", "_metering", "_searchable_snapshots", "_logstash"]
+/// What only reads although it is sent with `POST`, up to its options.
+const ASKS: [str; 28] = ["_search", "_search/scroll", "_search/template", "_count", "_msearch", "_msearch/template", "_mget", "_field_caps", "_analyze", "_validate/query", "_termvectors", "_mtermvectors", "_rank_eval", "_render/template", "_search_shards", "_terms_enum", "_pit", "_async_search", "_eql/search", "_knn_search", "_query", "_query/async", "_sql", "_sql/translate", "_ingest/pipeline/_simulate", "_ingest/_simulate", "_index_template/_simulate", "_scripts/painless/_execute"]
+
+pub fn Request.effect(r: Request) -> Effect {
+    let path = path_of(r.path)
+    let parts: Vec<str> = [p.clone() for p in path.split("/")]
+    let _ = (try parts.remove(0)) is .Ok(_)
+    // One slash at the end means nothing.
+    if parts.len() > 1 && parts[parts.len() - 1] == "" { let _ = (try parts.pop()) is .Ok(_) }
+    let at = parts.len()
+    for i in 0..parts.len() {
+        // The server may read such a path in another way than this does.
+        if parts[i] == "." || parts[i] == ".." || parts[i] == "" && parts.len() > 1 { return .Changes }
+        if std.text.lower(parts[i]).contains("%5f") || std.text.lower(parts[i]).contains("%2e%2e") { return .Changes }
+        if at == parts.len() && parts[i].starts_with("_") && parts[i] != "_all" { at = i }
+    }
+    // Only the first part can be the name of an index.
+    if at > 1 && at < parts.len() { return if r.method == "DELETE" { .Destroys } else { .Changes } }
+    let word = if at < parts.len() { parts[at].clone() } else { "" }
+    let rest = std.text.join([parts[i].clone() for i in at..parts.len()], "/")
+    match r.method {
+        "GET" | "HEAD" => if word == "" || is_among(word, LOOKS) { .Reads } else { .Changes }
+        "DELETE" => if is_among(word, ["_doc", "_pit", "_async_search"]) || rest == "_search/scroll" { .Changes } else { .Destroys }
+        "POST" => if is_among(rest, ASKS) || word == "_explain" { .Reads }
+            else if word == "_delete_by_query" || word == "_update_by_query" || r.body.contains("remove_index") { .Destroys }
+            else { .Changes }
+        _ => .Changes
+    }
+}
+
+/// The effect of a statement. One that cannot be read is never sent, so it changes nothing.
+pub fn effect(text: str) -> Effect {
+    match try read(text) {
+        .Ok(.Send(r)) => r.effect()
+        .Ok(.Sql(sql)) => {
+            let end = run(sql, 0, { b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' })
+            if is_among(std.text.lower(sql[0..end]), ["select", "show", "describe", "desc", "explain", "with", "sys"]) || sql.starts_with("(") { .Reads } else { .Changes }
+        }
+        .Err(_) => .Reads
+    }
+}
+
+/// A part of a path, such as the name of an index or the `_id` of a document.
+pub fn part(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    // These would lead to another place.
+    if out == "." { "%2E" } else if out == ".." { "%2E%2E" } else { out }
+}

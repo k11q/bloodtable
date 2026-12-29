@@ -1,0 +1,149 @@
+/// Splits text with requests into tokens and statements. It never fails: what is unfinished runs to the end.
+namespace elastic
+
+/// `Method` is such as `GET`, and `Name` is the name of a field. `Sql` is a whole statement in that language.
+@derive(Copy, Eq, Show) pub enum Kind { Space, Comment, Method, Path, Name, Text, Number, Word, Symbol, Sql }
+
+/// Byte offsets into the text, up to but not including `end`.
+@derive(Copy, Eq, Show) pub struct Token { pub kind: Kind, pub start: u64, pub end: u64 }
+
+@derive(Copy, Eq, Show) pub struct Span { pub start: u64, pub end: u64 }
+
+/// Every byte of `text` belongs to exactly one token.
+pub fn tokens(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let (at, depth): (u64, u64) = (0, 0)
+    // Whether a request is open, whose body can follow.
+    let open = false
+    while at < text.len() {
+        let c = text.byte(at)
+        let (kind, end): (Kind, u64) = if std.bytes.is_space(c) { (.Space, run(text, at, { b => std.bytes.is_space(b) })) }
+            else if is_after_method(out) { (.Path, run(text, at, { b => !std.bytes.is_space(b) })) }
+            else if comment_end(text, at, !open) is .Some(end) { (.Comment, end) }
+            else if depth == 0 && c == ';' { open = false; (.Symbol, at + 1) }
+            else if depth == 0 && starts_line(text, at) && method_end(text, at) is .Some(end) { open = true; (.Method, end) }
+            // A lone word after a request begins something new.
+            else if !open || depth == 0 && starts_line(text, at) && is_letter(c) { open = false; (.Sql, sql_end(text, at)) }
+            else { next(text, at) }
+        if kind == .Symbol {
+            if c == '{' || c == '[' { depth += 1 }
+            if (c == '}' || c == ']') && depth > 0 { depth -= 1 }
+        }
+        out.push(Token { kind, start: at, end })
+        at = end
+    }
+    out
+}
+
+priv fn is_after_method(all: [Token]) -> bool { all.len > 1 && all[all.len - 1].kind == .Space && all[all.len - 2].kind == .Method }
+
+/// A token of JSON.
+priv fn next(text: str, at: u64) -> (Kind, u64) {
+    let c = text.byte(at)
+    if text[at..text.len()].starts_with("\"\"\"") { return (.Text, triple_end(text, at)) }
+    if c == '"' {
+        let end = quote_end(text, at)
+        return (if peek(text, run(text, end, { b => std.bytes.is_space(b) })) == ':' { .Name } else { .Text }, end)
+    }
+    if c == '-' || is_digit(c) { return (.Number, run(text, at + 1, { b => is_digit(b) || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' })) }
+    if is_letter(c) { return (.Word, run(text, at, { b => is_letter(b) || is_digit(b) })) }
+    (.Symbol, at + 1)
+}
+
+/// Each request with its body, and each statement of SQL, without what is around them.
+pub fn statements(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let open: Option<Span> = .None
+    let depth: u64 = 0
+    for t in tokens(text) {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        if t.kind == .Method || t.kind == .Sql || depth == 0 && t.kind == .Symbol && text.byte(t.start) == ';' {
+            if open is .Some(span) { out.push(span) }
+            open = .None
+            if t.kind == .Symbol { continue }
+        }
+        if t.kind == .Symbol { match text.byte(t.start) { '{' | '[' => depth += 1, '}' | ']' => depth = depth.saturating_sub(1), _ => {} } }
+        open = .Some(Span { start: if open is .Some(span) { span.start } else { t.start }, end: t.end })
+    }
+    if open is .Some(span) { out.push(span) }
+    out
+}
+
+/// The end of `GET` and the like at `at`, if a path follows. In small letters it could be a word of SQL, so there the
+/// path must look like one.
+priv fn method_end(text: str, at: u64) -> Option<u64> {
+    for m in ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"] {
+        let end = at + m.len()
+        if end >= text.len() || !text.is_char_boundary(end) || !std.text.eq_ignore_ascii_case(text[at..end], m) { continue }
+        let path = run(text, end, { b => b == ' ' || b == '\t' })
+        if path == end || path >= text.len() || text.byte(path) == '\n' || text.byte(path) == '\r' { continue }
+        if text[at..end] == m || text.byte(path) == '/' || text.byte(path) == '_' { return .Some(end) }
+    }
+    .None
+}
+
+/// Whether there are only spaces, comments or the end of another statement before `at` on its line.
+priv fn starts_line(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t') { i -= 1 }
+    i == 0 || text.byte(i - 1) == '\n' || text.byte(i - 1) == '\r' || text.byte(i - 1) == ';' || i > 1 && text[0..i].ends_with("*/")
+}
+
+/// The end of a comment at `at`, if there is one. Two dashes only begin one where SQL could be.
+priv fn comment_end(text: str, at: u64, dashes: bool) -> Option<u64> {
+    let (c, after) = (text.byte(at), peek(text, at + 1))
+    if c == '#' || c == '/' && after == '/' || dashes && c == '-' && after == '-' { return .Some(run(text, at, { b => b != '\n' })) }
+    if c != '/' || after != '*' { return .None }
+    let end = at + 2
+    while end < text.len() { if text.byte(end) == '*' && peek(text, end + 1) == '/' { return .Some(end + 2) }; end += 1 }
+    .Some(end)
+}
+
+/// The end of a statement of SQL: a semicolon, or a line that begins a request. Without the spaces before that.
+priv fn sql_end(text: str, at: u64) -> u64 {
+    let (i, last) = (at, at)
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == ';' || i > at && starts_line(text, i) && method_end(text, i) is .Some(_) { break }
+        if c == '\'' || c == '"' { i = sql_quote_end(text, i); last = i; continue }
+        if c != '#' && comment_end(text, i, true) is .Some(end) { i = end; last = i; continue }
+        i += 1
+        if !std.bytes.is_space(c) { last = i }
+    }
+    last
+}
+
+/// A doubled quote does not end the text, and a backslash means nothing.
+priv fn sql_quote_end(text: str, at: u64) -> u64 { std.num.min(run(text, at + 1, { b => b != text.byte(at) }) + 1, text.len()) }
+
+/// The byte at `at`, or zero past the end.
+fn peek(text: str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0 } }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Bytes from 128 up are parts of letters outside ASCII.
+priv fn is_letter(b: u8) -> bool { b == '_' || b >= 128 || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+/// The end of the bytes from `at` that satisfy `keep`.
+@inline
+fn run(text: str, at: u64, keep: |u8| -> bool) -> u64 {
+    let end = at
+    while end < text.len() && keep(text.byte(end)) { end += 1 }
+    end
+}
+
+/// A text in quotes ends with its line, even if it is unfinished.
+priv fn quote_end(text: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < text.len() && text.byte(end) != '\n' {
+        if text.byte(end) == '"' { return end + 1 }
+        end += if text.byte(end) == '\\' { 2 } else { 1 }
+    }
+    std.num.min(end, text.len())
+}
+
+priv fn triple_end(text: str, at: u64) -> u64 {
+    let end = at + 3
+    while end < text.len() { if text.byte(end) == '"' && peek(text, end + 1) == '"' && peek(text, end + 2) == '"' { return end + 3 }; end += 1 }
+    end
+}

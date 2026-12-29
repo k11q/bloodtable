@@ -1,0 +1,89 @@
+/// Tests against a real Elasticsearch. `check.sh` starts it; without it these are skipped. Each has indexes of its own.
+namespace bloodtable.elastic_tests
+
+/// The address of the test server.
+priv fn url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_ELASTIC") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Elastic(bloodtable.session.Address { url: url.clone() }) }
+
+/// The replies to `requests`, without the first list of tables.
+priv fn ask(url: str, writable: bool, requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable }, requests.clone())?
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    [all[i].clone() for i in 1..all.len() if all[i] != .Apart]
+}
+
+/// Sends requests around the app, so that a test does not need what it tests.
+priv fn fill(url: str, requests: [str]) needs { std.r#test.Asserts, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { httpwire.Error, elastic.Problem, connections.BadUrl } {
+    let found = connections.read_url(url)?
+    let .Host { host, port } = found.connection.place.clone() else { return }
+    let login = std.enc.base64_str(std.bytes.of_str("${found.connection.user}:${found.password}"), .Standard)
+    for text in requests {
+        let .Send(r) = elastic.read(text)? else { continue }
+        let answer = httpwire.send(httpwire.Server { host: host.clone(), port }, .None, .None, httpwire.Request { method: r.method.clone(), path: r.path.clone(), headers: [("Authorization", "Basic ${login}"), ("Content-Type", "application/json")], body: r.body.clone() })?
+        let raw = std.bytes.Bytes.new()
+        while (try answer.read(mut raw)) is .Ok(true) {}
+        let status = answer.status
+        answer.close()
+        let said = std.text.from_utf8_lossy(raw.view_of())
+        if status >= 400 && r.method != "DELETE" || said.contains("\"errors\":true") { std.r#test.fail_msg("${r.path}: ${said}") }
+    }
+}
+
+test "a server says what it is, or why not" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        let tested = bloodtable.session_tests.ask(.Test(target(at)), [])?[0]
+        if !(tested is .Tested { server, .. } && server.starts_with("Elasticsearch 8.")) { std.r#test.fail_msg("${tested}") }
+        assert bloodtable.session_tests.ask(.Test(target(at.replace(":test@", ":s3cret@"))), [])?[0] is .Failed(why) && why.contains("unable to authenticate") && !why.contains("s3cret")
+        // An API key that does not exist.
+        assert bloodtable.session_tests.ask(.Test(target(at.replace("elastic:test@", ":aWQ6a2V5@"))), [])?[0] is .Failed(why) && !why.contains("aWQ6a2V5")
+        assert bloodtable.session_tests.ask(.Test(target("elasticsearch://127.0.0.1:1/?sslmode=disable")), [])?[0] is .Lost(_)
+        // Nothing is sent without encryption to somewhere else.
+        assert bloodtable.session_tests.ask(.Test(target("elasticsearch://a:b@db.example:9200/?sslmode=disable")), [])?[0] is .Failed(why) && why.contains("nothing was sent")
+    }
+}
+
+test "indexes, aliases and data streams are listed, and fields shown" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, ["DELETE /_data_stream/bt_list_stream", "DELETE /bt_list_a,bt_list_bc%C3%A9,.bt_list_hidden?ignore_unavailable=true", "DELETE /_index_template/bt_list",
+            "PUT /bt_list_a\n{\"mappings\": {\"properties\": {\"name\": {\"type\": \"text\", \"fields\": {\"raw\": {\"type\": \"keyword\"}}}, \"n\": {\"type\": \"long\"}, \"o\": {\"properties\": {\"x\": {\"type\": \"date\"}}}, \"off\": {\"type\": \"integer\", \"index\": false, \"doc_values\": false}}}, \"aliases\": {\"bt_list_alias\": {}}}"
+            "PUT /bt_list_bc%C3%A9\n{\"mappings\": {\"properties\": {\"n\": {\"type\": \"keyword\"}}}, \"aliases\": {\"bt_list_alias\": {}}}"
+            "PUT /.bt_list_hidden", "PUT /_index_template/bt_list\n{\"index_patterns\": [\"bt_list_stream\"], \"data_stream\": {}}", "PUT /_data_stream/bt_list_stream"])?
+        let index = bloodtable.session.Table { name: "bt_list_a", key: ["_id"] }
+        let alias = bloodtable.session.Table { name: "bt_list_alias", is_view: true, key: ["_id"] }
+        let all = ask(at, false, [.Tables, .Structure(index.clone()), .Structure(alias.clone()), .Structure(bloodtable.session.Table { name: "bt_list_no" }), .Ping])?
+        let .Tables(tables) = all[0] else { std.r#test.fail_msg("${all[0]}"); return }
+        assert [t.clone() for t in tables if t.name.starts_with("bt_list") || t.name.starts_with(".")] == [index, alias, bloodtable.session.Table { name: "bt_list_bcé", key: ["_id"] }, bloodtable.session.Table { name: "bt_list_stream", is_view: true, is_stored: true, key: ["_id"] }]
+        let .Structure { found, sql } = all[1] else { std.r#test.fail_msg("${all[1]}"); return }
+        assert ["${c.name} ${c.kind}" for c in found.columns] == ["n long", "name text", "name.raw keyword", "o object", "o.x date", "off integer (cannot be filtered or sorted)"]
+        assert sql.contains("\"bt_list_a\": {\n")
+        // Behind an alias, a field can have several types.
+        assert all[2] is .Structure { found, .. } && found.columns[0].kind.contains(" or ")
+        assert all[3] is .Failed(why) && why.contains("no such index")
+        assert all[4] == .Alive
+    }
+}
+
+test "what a server says is made readable" {
+    let v = std.json.Value.parse("{\"root_cause\":[{\"type\":\"a\",\"reason\":\"failed\"}],\"type\":\"b\",\"reason\":\"all shards failed\",\"caused_by\":{\"type\":\"c\",\"reason\":\"x\",\"caused_by\":{\"type\":\"d\",\"reason\":\"For input string: \\\"y\\\"\"}}}")?
+    assert bloodtable.session.elastic_reason(v) == ("failed\nFor input string: \"y\"", "b")
+    assert bloodtable.session.elastic_reason(.Str { value: "no" }) == ("no", "") && bloodtable.session.elastic_reason(.Null).0 != ""
+    assert bloodtable.session.elastic_is_old("7.11.2") && !bloodtable.session.elastic_is_old("7.12.0") && !bloodtable.session.elastic_is_old("10.0.0-SNAPSHOT") && bloodtable.session.elastic_is_old("x")
+}
+
+test "a login is a password or a key" {
+    assert bloodtable.session.elastic_login("a", "b") == "Basic YTpi" && bloodtable.session.elastic_login("", "") == ""
+    assert bloodtable.session.elastic_login("", " aWQ6a2V5 ") == "ApiKey aWQ6a2V5" && bloodtable.session.elastic_login("", "id:key") == "ApiKey aWQ6a2V5"
+}
+
+test "only tasks of this app are stopped" {
+    let v = std.json.Value.parse("{\"tasks\":[{\"node\":\"n\",\"id\":1,\"headers\":{\"X-Opaque-Id\":\"m-1\"}},{\"node\":\"n\",\"id\":2,\"headers\":{\"X-Opaque-Id\":\"m-11\"}},{\"node\":\"n\",\"id\":3,\"headers\":{}},{\"node\":\"n\",\"id\":4,\"parent_task_id\":\"n:1\",\"headers\":{\"X-Opaque-Id\":\"m-1\"}}]}")?
+    assert bloodtable.session.elastic_tasks(v, "m-1") == ["n:1"]
+}
