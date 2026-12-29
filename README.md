@@ -76,6 +76,7 @@ into the app instead.
 | Shift-Command-P | See every change of the rows and all SQL that a save will run |
 | Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
 | Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
+| Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
 | Backspace or Delete | Delete the selected rows when saving. Again keeps them |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
