@@ -157,7 +157,15 @@ Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. Combine conditions, or
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
-Safe Mode.
+Safe Mode. **Turn off** keeps the filter for later.
+
+Right-click a cell to copy it, to filter by its value, or to follow its foreign key. Right-click the name of a
+column to sort, freeze or hide it, or to choose among its values. bloodtable remembers this for each table of a saved
+connection.
+
+At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
+count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
+100,000". For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average.
 
 ## Follow rows
 
