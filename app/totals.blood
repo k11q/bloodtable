@@ -1,0 +1,107 @@
+/// How many rows a table has, and going through its pages.
+namespace bloodtable
+
+@derive(Copy, Eq, Show)
+pub enum PageMsg {
+    First, Last
+    /// Counts exactly, however long that takes.
+    Count
+}
+
+/// `n` as it is read easily, such as `1,234,567`.
+pub fn grouped(n: u64) -> str { commas("${n}") }
+
+fn commas(digits: str) -> str {
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn total_text(total: bloodtable.session.Total) -> str {
+    match total {
+        .Exact(n) => grouped(n)
+        .Over(n) => "more than ${grouped(n)}"
+        .About(n) => {
+            if n < 1_000_000 { return "about ${grouped((n + 500) / 1000 * 1000)}" }
+            let (unit, name): (u64, str) = if n < 1_000_000_000 { (1_000_000, "M") } else { (1_000_000_000, "B") }
+            let tenths = (n + unit / 20) / (unit / 10)
+            "about ${grouped(tenths / 10)}${if tenths % 10 == 0 { "" } else { ".${tenths % 10}" }} ${name}"
+        }
+    }
+}
+
+/// Which rows of how many are shown, or `None` if all are.
+pub fn Tab.range_text(t: Tab) -> Option<str> {
+    let .Some(p) = t.page else { return .None }
+    let len = t.rows.rows.len()
+    if len == 0 || p.offset == 0 && !t.rows.more { return .None }
+    .Some("${grouped(p.offset + 1)} to ${grouped(p.offset + len)}${if t.total is .Some(n) { " of ${total_text(n)}" } else if t.rows.more { " of more" } else { "" }}")
+}
+
+fn Tab.forget_total(mut t: Tab) { t.total = .None; t.counted = false }
+
+/// Takes from `t.rows` what they tell about the number of rows.
+fn Tab.learn_total(mut t: Tab) {
+    let .Some(p) = t.page else { return }
+    let end = p.offset + t.rows.rows.len()
+    if !t.rows.more && (end > p.offset || p.offset == 0) { t.total = .Some(.Exact(end)) }
+    // Others added or deleted some.
+    else if !t.rows.more || t.total is .Some(.Exact(n)) && n <= end { t.forget_total() }
+}
+
+/// Finds out by itself how many rows the shown table has, if that is quick. The user can go on meanwhile.
+/// Not in a transaction, where even reading can hold on to something.
+fn Workspace.count_soon(mut w: Workspace) {
+    let t = w.tab
+    if w.counting || w.busy || w.pinging || w.state != .Ready || w.transaction != .None || t.counted || t.total is .Some(_) || !t.rows.more { return }
+    let .Some(p) = t.page else { return }
+    let table = w.tables[p.table].clone()
+    // A view can take any time, and so can SQL that someone wrote.
+    if table.is_view && !table.is_stored || t.look.sql is .Some(_) { return }
+    w.calls.push(.Ask { link: w.link, request: .Count { table, look: t.look.clone(), exact: false } })
+    w.tab.counted = true
+    w.counting = true
+}
+
+fn Workspace.count_all(mut w: Workspace, then_last: bool) {
+    let .Some(p) = w.tab.page else { return }
+    if !w.can_ask() { return }
+    let (table, look) = (w.tables[p.table].clone(), w.tab.look.clone())
+    w.tab.to_last = then_last
+    let sql = bloodtable.look.count_sql(table, look, w.dialect())
+    let request = bloodtable.session.Request.Count { table, look: look.clone(), exact: true }
+    if look.sql is .Some(_) { w.send_safely(request, "Counting…", [sql]) } else { w.send(request, "Counting…") }
+}
+
+/// Gives a total to every tab that shows these rows.
+fn Workspace.take_total(mut w: Workspace, table: bloodtable.session.Table, look: bloodtable.look.Look, total: Option<bloodtable.session.Total>) {
+    if total is .None { return }
+    for i in 0..w.left.len() { if w.left[i].page is .Some(p) && w.tables[p.table] == table && w.left[i].look.finds_like(look) { w.left[i].total = total } }
+    for i in 0..w.right.len() { if w.right[i].page is .Some(p) && w.tables[p.table] == table && w.right[i].look.finds_like(look) { w.right[i].total = total } }
+    if w.tab.page is .Some(p) && w.tables[p.table] == table && w.tab.look.finds_like(look) { w.tab.total = total }
+}
+
+/// The answer to `count_all`.
+fn Workspace.take_count(mut w: Workspace, total: Option<bloodtable.session.Total>) {
+    w.tab.status = if total is .Some(n) { "${total_text(n)} rows in all${time_text(w.took, 1)}" } else { "The rows could not be counted" }
+    if std.mem.replace(mut w.tab.to_last, false) { w.go_last() }
+}
+
+fn Workspace.on_page(mut w: Workspace, msg: PageMsg) {
+    let .Some(p) = w.tab.page else { return }
+    match msg {
+        .Count => w.count_all(false)
+        .First => if p.offset > 0 { w.browse(Page { offset: 0, ..p }, w.tab.look.clone()) }
+        .Last => if w.tab.rows.more { if w.tab.total is .Some(.Exact(_)) { w.go_last() } else { w.count_all(true) } }
+    }
+}
+
+/// Of Redis, not all keys can be reached.
+priv fn Workspace.go_last(mut w: Workspace) {
+    let (.Some(p), .Some(.Exact(n) | .Over(n))) = (w.tab.page, w.tab.total) else { return }
+    let offset = n.saturating_sub(1) / w.settings.page_rows * w.settings.page_rows
+    if offset != p.offset { w.browse(Page { offset, ..p }, w.tab.look.clone()) }
+}

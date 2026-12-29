@@ -10,6 +10,7 @@ pub enum Compare {
     Between
     /// `value` has commas in it.
     InList, NotInList
+    InListOrNull
     IsNull, NotNull
     /// NULL counts as empty.
     IsEmpty, NotEmpty
@@ -28,11 +29,13 @@ pub struct Look {
     pub any: bool = false
     /// What comes after `where`, instead of the conditions.
     pub sql: Option<str> = .None
+    /// All of that is kept for later, and not used.
+    pub off: bool = false
 }
 
 pub fn compares(dialect: sqltext.Dialect) -> Vec<Compare> {
     if dialect == .Redis { return [.Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .InList, .NotInList] }
-    let all: Vec<Compare> = [.Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .IsNull, .NotNull, .IsEmpty, .NotEmpty]
+    let all: Vec<Compare> = [.Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .InListOrNull, .IsNull, .NotNull, .IsEmpty, .NotEmpty]
     if dialect != .Sqlite && dialect != .Mssql { all.push(.Matches) }
     all
 }
@@ -41,7 +44,7 @@ pub fn Compare.label(c: Compare) -> str {
     match c {
         .Equals => "equals", .NotEquals => "does not equal", .Contains => "contains", .NotContains => "does not contain"
         .StartsWith => "starts with", .EndsWith => "ends with", .Greater => "is greater than", .Less => "is less than"
-        .AtLeast => "is at least", .AtMost => "is at most", .Between => "is between", .InList => "is one of", .NotInList => "is not one of"
+        .AtLeast => "is at least", .AtMost => "is at most", .Between => "is between", .InList => "is one of", .NotInList => "is not one of", .InListOrNull => "is one of, or NULL"
         .IsNull => "is NULL", .NotNull => "is not NULL", .IsEmpty => "is empty", .NotEmpty => "is not empty", .Matches => "matches pattern"
     }
 }
@@ -61,6 +64,26 @@ pub fn Look.toggle_sort(mut l: Look, column: str, add: bool) {
     for s in l.sort { if s.column != column { out.push(s.clone()) } else if new is .Some(n) { out.push(n.clone()) } }
     if old is .None && new is .Some(n) { out.push(n.clone()) }
     l.sort = out
+}
+
+pub fn Look.is_filtered(l: Look) -> bool { !l.off && (l.sql is .Some(_) || [c.on for c in l.conditions].contains(true)) }
+
+/// Whether there is something to turn off or on.
+pub fn Look.has_filter(l: Look) -> bool { l.sql is .Some(_) || !l.conditions.is_empty() }
+
+/// The conditions that one more can be added to. SQL, or where any condition is enough, has none.
+pub fn Look.partners(l: Look) -> Vec<Condition> {
+    if l.sql is .Some(_) || l.any { return [] }
+    [Condition { on: c.on && !l.off, ..c.clone() } for c in l.conditions]
+}
+
+/// Whether both find the same rows, in any order.
+pub fn Look.finds_like(l: Look, other: Look) -> bool { l.off == other.off && l.sql == other.sql && l.any == other.any && l.conditions == other.conditions }
+
+/// How `column` is sorted: from high to low, or the other way, or not at all.
+pub fn Look.sorted(l: Look, column: str) -> Option<bool> {
+    for s in l.sort { if s.column == column { return .Some(s.descending) } }
+    .None
 }
 
 /// Why `sql` cannot come after `where`, if it cannot. It must not end the statement it is put in.
@@ -97,6 +120,37 @@ pub fn value_sql(table: bloodtable.session.Table, column: str, move conditions: 
     if dialect == .Mssql { "select top 1 ${rest}" } else { "select ${rest} limit 1" }
 }
 
+/// The statement that counts what `look` finds.
+pub fn count_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dialect) -> str { "select ${count_word(dialect)} from ${table_name(table, dialect)}${where_sql(look, dialect)}" }
+
+/// The statement that counts the rows of a table, but not further than `most`.
+pub fn few_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect, most: u64) -> str {
+    let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
+    "select ${count_word(dialect)} from (select ${top}1 as n from ${table_name(table, dialect)}${limit}) as counted"
+}
+
+/// The statement that lists the values of a column, the most common first.
+pub fn values_sql(table: bloodtable.session.Table, column: str, look: Look, dialect: sqltext.Dialect, most: u64) -> str {
+    let (name, count) = (sqltext.quote(column, dialect), count_word(dialect))
+    let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
+    "select ${top}${name}, ${count} from ${table_name(table, dialect)}${where_sql(look, dialect)} group by ${name} order by ${count} desc, ${name}${limit}"
+}
+
+priv fn count_word(dialect: sqltext.Dialect) -> str { if dialect == .Mssql { "count_big(*)" } else { "count(*)" } }
+
+/// The statement that asks what the server wrote down about the number of rows. SQLite writes nothing down.
+pub fn estimate_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> Option<str> {
+    let (name, whole) = (sqltext.literal(table.name, dialect), sqltext.literal(table_name(table, dialect), dialect))
+    let schema = sqltext.literal(table.schema, dialect)
+    match dialect {
+        .Postgres => .Some("select reltuples::bigint from pg_class where oid = to_regclass(${whole})")
+        .Mysql => .Some("select table_rows from information_schema.tables where table_schema = ${if table.schema == "" { "database()" } else { schema }} and table_name = ${name}")
+        .Mssql => .Some("select sum(rows) from sys.partitions where object_id = object_id(${whole}) and index_id in (0, 1)")
+        .Clickhouse => .Some("select total_rows from system.tables where database = ${if table.schema == "" { "currentDatabase()" } else { schema }} and name = ${name}")
+        .Sqlite | .Redis => .None
+    }
+}
+
 /// The statement that reads every row.
 pub fn all_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dialect) -> str {
     let sql = "select * from ${table_name(table, dialect)}${where_sql(look, dialect)}"
@@ -112,6 +166,7 @@ pub fn table_name(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> 
 }
 
 priv fn where_sql(look: Look, dialect: sqltext.Dialect) -> str {
+    if look.off { return "" }
     if look.sql is .Some(sql) { return " where (${sql})" }
     let parts = [condition_sql(c, dialect) for c in look.conditions if c.on]
     if parts.is_empty() { "" } else { " where ${std.text.join(parts, if look.any { " or " } else { " and " })}" }
@@ -137,6 +192,7 @@ priv fn condition_sql(c: Condition, dialect: sqltext.Dialect) -> str {
         .EndsWith => "${text} ${like} ${pattern("%", c.value, "", dialect)}"
         .InList => "${name} in (${list(c.value, dialect)})"
         .NotInList => "${name} not in (${list(c.value, dialect)})"
+        .InListOrNull => "(${name} in (${list(c.value, dialect)}) or ${name} is null)"
         .IsNull => "${name} is null"
         .NotNull => "${name} is not null"
         .IsEmpty => "(${name} is null or ${as_text(name, dialect)} = '')"
@@ -153,7 +209,42 @@ priv fn as_text(name: str, dialect: sqltext.Dialect) -> str {
     "cast(${name} as ${if dialect == .Mysql { "char" } else { "text" }})"
 }
 
-priv fn list(value: str, dialect: sqltext.Dialect) -> str { std.text.join([sqltext.literal(std.text.trim(v), dialect) for v in value.split(",")], ", ") }
+priv fn list(value: str, dialect: sqltext.Dialect) -> str { std.text.join([sqltext.literal(v, dialect) for v in split_list(value)], ", ") }
+
+/// The values between the commas. One in double quotes can have a comma in it, and a quote as two.
+pub fn split_list(text: str) -> Vec<str> {
+    let (out, start): (Vec<str>, u64) = ([], 0)
+    loop {
+        let end = piece_end(text, start)
+        let piece = std.text.trim(text[start..end]).clone()
+        if piece.len() > 1 && piece.starts_with("\"") && quote_end(piece, 0) == .Some(piece.len()) { let inner = piece[1..piece.len() - 1].clone(); piece = inner.replace("\"\"", "\"") }
+        out.push(piece)
+        if end == text.len() { return out }
+        start = end + 1
+    }
+}
+
+/// Where the comma after the value at `start` is, or the end.
+priv fn piece_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    // Without a second quote, the first is only a sign.
+    if i < text.len() && text.byte(i) == '"' && quote_end(text, i) is .Some(end) { i = end }
+    while i < text.len() && text.byte(i) != ',' { i += 1 }
+    i
+}
+
+/// The place behind the quote that ends what begins with the one at `start`.
+priv fn quote_end(text: str, start: u64) -> Option<u64> {
+    let i = start + 1
+    while i < text.len() {
+        if text.byte(i) == '"' { if i + 1 < text.len() && text.byte(i + 1) == '"' { i += 1 } else { return .Some(i + 1) } }
+        i += 1
+    }
+    .None
+}
+
+pub fn join_list(all: [str]) -> str { std.text.join([if v == "" || v.contains(",") || v.contains("\"") || std.text.trim(v) != v { "\"${v.replace("\"", "\"\"")}\"" } else { v.clone() } for v in all], ", ") }
 
 priv fn pattern(before: str, value: str, after: str, dialect: sqltext.Dialect) -> str {
     // It has only this one way to mark a sign.

@@ -73,7 +73,7 @@ into the app instead.
 | Command-Period | Stop the running statement |
 | Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
-| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
+| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
 | Command-] and [ | Move the selected lines right or left |
@@ -88,10 +88,15 @@ into the app instead.
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
+| Command-[ and ] | Show the page of a table before or after, in a tab without SQL |
 | Command-R | Load the list of tables and the shown table again. Unsaved changes stay, and no query runs again |
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |
 | Shift-Command-O | Find a table, a saved query or an earlier one |
+| Command-K | Switch to another database of this server |
+| Control-Command-C | Switch to another connection, open or saved |
+| Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
+| Command-Return, in the search window | Open the table in a new tab |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -129,8 +134,10 @@ is about, if the server says that.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
 
-**Find** looks through tables, saved queries and the history. A query that you pick opens in a tab and
-does not run by itself. The history keeps the last 10,000 runs. Your queries, history and tabs are in
+**Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
+a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
+that you pick opens in a tab and does not run by itself. Right-click a result for its structure, to copy it, or to
+rename or delete a saved query. The history keeps the last 10,000 runs. Your queries, history and tabs are in
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
 
@@ -156,7 +163,15 @@ Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. Combine conditions, or
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
-Safe Mode.
+Safe Mode. **Turn off** keeps the filter for later.
+
+Right-click a cell to copy it, to filter by its value, or to follow its foreign key. Right-click the name of a
+column to sort, freeze or hide it, or to choose among its values. bloodtable remembers this for each table of a saved
+connection.
+
+At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
+count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
+100,000". For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average.
 
 ## Follow rows
 

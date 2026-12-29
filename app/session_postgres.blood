@@ -90,6 +90,20 @@ priv fn postgres_answer(mut conn: pg.Conn, talk: Talk, manual: bool, request: Re
     }
 }
 
+/// Reading something for the app that is stopped or fails must not undo what the user did in a transaction. This begins
+/// that, and says whether there is a transaction.
+priv fn postgres_aside(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let inside = conn.tx_status() != .Idle
+    if inside { let _ = conn.simple_query("savepoint bloodtable_aside")? }
+    inside
+}
+
+priv fn postgres_back(mut conn: pg.Conn, inside: bool, r: Reply) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if !inside || r is .Lost(_) { return }
+    let _ = conn.simple_query("rollback to savepoint bloodtable_aside")?
+    let _ = conn.simple_query("release savepoint bloodtable_aside")?
+}
+
 priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     try {
         match request {
@@ -99,6 +113,18 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
                 .Catalog(postgres_catalog(mut conn))
             }
             .Browse { table, look, offset, rows } => postgres_run(mut conn, bloodtable.look.page_sql(table, look, .Postgres, rows + 1, offset), rows)?
+            .Values { column, sql } => {
+                let inside = postgres_aside(mut conn)?
+                let r = try { postgres_run(mut conn, sql, bloodtable.MOST_VALUES)? } catch { e => postgres_failure(e, true) }
+                postgres_back(mut conn, inside, r)?
+                values_of(column, r)
+            }
+            .Count { table, look, exact } => {
+                let inside = postgres_aside(mut conn)?
+                let r = count_rows(table, look, exact, .Postgres) { sql => try { postgres_run(mut conn, sql, 1)? } catch { e => postgres_failure(e, true) } }
+                postgres_back(mut conn, inside, r)?
+                r
+            }
             .Explain { sql, measure } if is_cockroach(conn) => last_result(conn.simple_query("explain ${if measure { "analyze " } else { "" }}${sql}")?, QUERY_ROWS)
             .Explain { sql, measure } => {
                 let found = conn.simple_query("explain (format json${if measure { ", analyze" } else { "" }}) ${sql}")?
