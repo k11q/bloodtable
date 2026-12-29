@@ -1,0 +1,307 @@
+/// Writes sheets row by row, so that there can be any number of them.
+namespace xlsx
+
+pub const MAX_ROWS: u64 = 1048576
+pub const MAX_COLUMNS: u64 = 16384
+/// As UTF-16 counts them.
+pub const MAX_TEXT: u64 = 32767
+const MAX_NAME: u64 = 31
+/// Compressed once this much is waiting.
+const PIECE: u64 = 65536
+/// More digits than this are lost in Excel.
+const DIGITS: u64 = 15
+
+const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const LINKS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const PACKAGE: str = "http://schemas.openxmlformats.org/package/2006"
+const TYPES: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+/// The columns are wide enough for a date with its time, which Excel does not show otherwise.
+const SHEET: str = "<sheetFormatPr defaultColWidth=\"22\" defaultRowHeight=\"15\"/><sheetData>"
+/// The places in `cellXfs` are 0 for all but dates, then dates, with a time, and with parts of a second.
+const STYLES: str = "<numFmts count=\"3\"><numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy\\-mm\\-dd\\ hh:mm:ss\"/><numFmt numFmtId=\"166\" formatCode=\"yyyy\\-mm\\-dd\\ hh:mm:ss.000\"/></numFmts><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"4\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/><xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/><xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs>"
+
+/// `Number` and `Date` are as a database writes them. Where Excel would change them, they become texts.
+@derive(Eq, Show) pub enum Cell { Empty, Text(str), Number(str), Bool(bool), Date(str) }
+
+/// A file that is being written.
+pub struct Book {
+    priv parts: Parts = Parts {}
+    /// The part of the sheet that is not compressed yet.
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv names: Vec<str> = []
+    /// What the sheet was to be called.
+    priv name: str = ""
+    /// The names of the columns, which come again if the rows go on in another sheet.
+    priv header: Vec<str> = []
+    priv rows: u64 = 0
+    /// Fewer in tests.
+    most: u64 = MAX_ROWS
+    /// How many texts were cut, and where the first one is.
+    priv cut: u64 = 0
+    priv cut_at: str = ""
+    /// How many numbers became texts.
+    priv long: u64 = 0
+    /// The sheets that others go on in.
+    priv more: Vec<str> = []
+    /// Why there will be no file.
+    pub problem: Option<str> = .None
+}
+
+pub fn Book.new() -> Book { Book {} }
+
+/// Starts a sheet. `name` is made legal and unique. Without names in `header`, the first row is one of the data.
+pub fn Book.sheet(mut b: Book, name: str, header: [str]) {
+    b.end_sheet()
+    b.names.push(sheet_name(name, b.names))
+    b.name = name.clone()
+    b.rows = 0
+    b.header = header.to_vec()
+    b.parts.begin("xl/worksheets/sheet${b.names.len()}.xml")
+    b.text.push_str("${HEAD}<worksheet xmlns=\"${MAIN}\">${SHEET}")
+    if header.len > 0 { b.line([Cell.Text(h.clone()) for h in header]) }
+}
+
+pub fn Book.row(mut b: Book, cells: [Cell]) {
+    if b.problem is .Some(_) { return }
+    if b.rows == b.most {
+        let (name, header) = (b.name.clone(), b.header.clone())
+        b.sheet(name, header)
+        b.more.push(b.names[b.names.len() - 1].clone())
+    }
+    b.line(cells)
+}
+
+priv fn Book.line(mut b: Book, cells: [Cell]) {
+    if cells.len > MAX_COLUMNS { b.problem = .Some("Excel has room for 16,384 columns, and these are ${cells.len}. Choose another format."); return }
+    b.rows += 1
+    b.text.push_str("<row r=\"${b.rows}\">")
+    for i in 0..cells.len {
+        if cells[i] == .Empty { continue }
+        b.text.push_str("<c r=\"${letters(i)}${b.rows}\"")
+        match cells[i] {
+            .Empty => {}
+            .Text(text) => b.words(text, i)
+            .Bool(yes) => b.text.push_str(" t=\"b\"><v>${if yes { "1" } else { "0" }}</v></c>")
+            .Number(text) => if is_safe(text) { b.text.push_str("><v>${text}</v></c>") } else {
+                // Such as NaN, which has no digits to lose.
+                if digits(text) is .Some(_) { b.long += 1 }
+                b.words(text, i)
+            }
+            .Date(text) => if serial(text) is .Some((n, style)) { b.text.push_str(" s=\"${style}\"><v>${n}</v></c>") } else { b.words(text, i) }
+        }
+    }
+    b.text.push_str("</row>")
+    if b.text.len() >= PIECE { b.squeeze() }
+}
+
+/// The rest of a cell with a text.
+priv fn Book.words(mut b: Book, text: str, column: u64) {
+    b.text.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+    if fitting(text, MAX_TEXT) is .Some(short) {
+        if b.cut == 0 { b.cut_at = "${letters(column)}${b.rows} of “${b.names[b.names.len() - 1]}”" }
+        b.cut += 1
+        escape(mut b.text, short)
+    } else { escape(mut b.text, text) }
+    b.text.push_str("</t></is></c>")
+}
+
+priv fn Book.squeeze(mut b: Book) {
+    let text = std.mem.replace(mut b.text, std.bytes.Bytes.new())
+    b.parts.put(text.view_of())
+    if b.parts.is_full() { b.problem = .Some("The Excel file would have more than 4 GB. Export fewer rows, or choose another format.") }
+}
+
+priv fn Book.end_sheet(mut b: Book) {
+    if b.names.is_empty() { return }
+    b.text.push_str("</sheetData></worksheet>")
+    b.squeeze()
+    b.parts.end()
+}
+
+/// Adds what comes after the last row.
+pub fn Book.finish(mut b: Book) {
+    // A file without sheets is damaged for Excel.
+    if b.names.is_empty() { b.sheet("Sheet1", []) }
+    b.end_sheet()
+    let (sheets, links, types) = ("", "", "")
+    for i in 1..b.names.len() + 1 {
+        let name = std.bytes.Bytes.new()
+        escape(mut name, b.names[i - 1])
+        sheets.push("<sheet name=\"${std.text.from_utf8_lossy(name.view_of())}\" sheetId=\"${i}\" r:id=\"rId${i}\"/>")
+        links.push("<Relationship Id=\"rId${i}\" Type=\"${LINKS}/worksheet\" Target=\"worksheets/sheet${i}.xml\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet${i}.xml\" ContentType=\"${TYPES}.worksheet+xml\"/>")
+    }
+    b.parts.whole("xl/workbook.xml", "${HEAD}<workbook xmlns=\"${MAIN}\" xmlns:r=\"${LINKS}\"><sheets>${sheets}</sheets></workbook>")
+    b.parts.whole("xl/_rels/workbook.xml.rels", "${HEAD}<Relationships xmlns=\"${PACKAGE}/relationships\">${links}<Relationship Id=\"rId${b.names.len() + 1}\" Type=\"${LINKS}/styles\" Target=\"styles.xml\"/></Relationships>")
+    b.parts.whole("xl/styles.xml", "${HEAD}<styleSheet xmlns=\"${MAIN}\">${STYLES}</styleSheet>")
+    b.parts.whole("_rels/.rels", "${HEAD}<Relationships xmlns=\"${PACKAGE}/relationships\"><Relationship Id=\"rId1\" Type=\"${LINKS}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+    b.parts.whole("[Content_Types].xml", "${HEAD}<Types xmlns=\"${PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"${TYPES}.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"${TYPES}.styles+xml\"/>${types}</Types>")
+    b.parts.finish()
+}
+
+/// How many bytes `take` would give.
+pub fn Book.waiting(b: Book) -> u64 { b.parts.out.len() }
+
+/// The bytes of the file since the last time.
+pub fn Book.take(mut b: Book) -> std.bytes.Bytes { b.parts.take() }
+
+/// What is not in the file as it was, as sentences.
+pub fn Book.notes(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.cut == 1 { out.push("The text in ${b.cut_at} was cut, because Excel has only room for 32,767 characters in a cell.") }
+    if b.cut > 1 { out.push("${b.cut} texts were cut, because Excel has only room for 32,767 characters in a cell. The first is in ${b.cut_at}.") }
+    if b.long > 0 { out.push("${b.long} ${if b.long == 1 { "number has" } else { "numbers have" }} more digits than Excel keeps, so ${if b.long == 1 { "it is a text" } else { "they are texts" }} in the file.") }
+    if !b.more.is_empty() { out.push("Excel has only room for 1,048,576 rows in a sheet, so they go on in ${std.text.join(["“${name}”" for name in b.more], ", ")}.") }
+    out
+}
+
+/// The name of a column, from `A`.
+pub fn letters(column: u64) -> str {
+    let (out, n): (str, u64) = ("", column + 1)
+    while n > 0 {
+        out = "${std.text.from_utf8_lossy([(65 + (n - 1) % 26).to_u8()])}${out}"
+        n = (n - 1) / 26
+    }
+    out
+}
+
+/// As much of `text` as fits into `most` units of UTF-16, or `None` if all of it does.
+priv fn fitting(text: str, most: u64) -> Option<str> {
+    if text.len() <= most { return .None }
+    let (size, out) = (0u64, std.bytes.Bytes.new())
+    for c: u32 in text.chars() {
+        size += if c >= 0x10000 { 2 } else { 1 }
+        if size > most { return .Some(std.text.from_utf8_lossy(out.view_of())) }
+        let _ = out.push_scalar(c)
+    }
+    .None
+}
+
+/// `name` as Excel allows it, and not like one of `used`, where upper and lower case are the same.
+pub fn sheet_name(name: str, used: [str]) -> str {
+    let clean = std.bytes.Bytes.new()
+    for c: u32 in name.chars() {
+        let n = c
+        let _ = clean.push_scalar(if n < 32 || c == '[' || c == ']' || c == ':' || c == '*' || c == '?' || c == '/' || c == '\\' { 0x2d } else { n })
+    }
+    let base = apart(std.text.from_utf8_lossy(clean.view_of()))
+    base = apart(fitting(base, MAX_NAME) ?? base)
+    // Excel keeps this name for itself.
+    if base == "" || std.text.lower(base) == "history" { base = "${if base == "" { "Sheet" } else { base }}1" }
+    let taken = [std.text.lower(u) for u in used]
+    let (out, n): (str, u64) = (base.clone(), 1)
+    while taken.contains(std.text.lower(out)) {
+        n += 1
+        out = "${fitting(base, MAX_NAME - 1 - "${n}".len()) ?? base} ${n}"
+    }
+    out
+}
+
+/// Without spaces and `'` at the ends.
+priv fn apart(name: str) -> str {
+    let out = std.text.trim(name)
+    while out.starts_with("'") || out.ends_with("'") { out = std.text.trim(if out.starts_with("'") { out[1..out.len()] } else { out[0..out.len() - 1] }) }
+    out
+}
+
+/// Characters that XML cannot have are written as `_x0001_`, and what looks like that in the text gets its `_` written so.
+priv fn escape(mut out: std.bytes.Bytes, text: str) {
+    let data = std.bytes.of_str(text)
+    let start: u64 = 0
+    for i in 0..data.len() {
+        let b = data[i]
+        let is_code = b == '_' && i + 6 < data.len() && data[i + 1] == 'x' && data[i + 6] == '_' && ![is_hex(data[k]) for k in i + 2..i + 6].contains(false)
+        let last = b == 0xef && data[i + 1] == 0xbf && data[i + 2] >= 0xbe
+        if !(b < 32 && b != '\t' && b != '\n' || b == '&' || b == '<' || b == '>' || b == '"' || is_code || last) { continue }
+        out.push_bytes(data[start..i])
+        start = i + 1
+        if b == '&' { out.push_str("&amp;") } else if b == '<' { out.push_str("&lt;") } else if b == '>' { out.push_str("&gt;") } else if b == '"' { out.push_str("&quot;") }
+        else if is_code { out.push_str("_x005F_") }
+        else if last { out.push_str(if data[i + 2] == 0xbe { "_xFFFE_" } else { "_xFFFF_" }); start = i + 3 }
+        else { out.push_str("_x00"); out.push_hex(b.to_u64(), 2, .Upper); out.push_str("_") }
+    }
+    out.push_bytes(data[start..data.len()])
+}
+
+fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
+
+/// The digits of a number without the zeros at both ends, and the place of its point. `None` for what is no number,
+/// or begins with a zero that Excel would drop.
+priv fn digits(text: str) -> Option<(str, i64)> {
+    let data = std.bytes.of_str(text)
+    let i: u64 = if data.len() > 0 && data[0] == '-' { 1 } else { 0 }
+    let (start, out, point): (u64, str, i64) = (i, "", 0)
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' { out.push_byte(data[i]); i += 1 }
+    if i == start || i - start > 1 && data[start] == '0' { return .None }
+    point = (i - start).to_i64()
+    if i < data.len() && data[i] == '.' {
+        i += 1
+        let first = i
+        while i < data.len() && data[i] >= '0' && data[i] <= '9' { out.push_byte(data[i]); i += 1 }
+        if i == first { return .None }
+    }
+    if i < data.len() && (data[i] == 'e' || data[i] == 'E') {
+        let below = i + 1 < data.len() && data[i + 1] == '-'
+        if below || i + 1 < data.len() && data[i + 1] == '+' { i += 1 }
+        if data.len() - i - 1 == 0 || data.len() - i - 1 > 4 { return .None }
+        let e: i64 = 0
+        for b in data[i + 1..data.len()] { if b < '0' || b > '9' { return .None }; e = e * 10 + (b - '0').to_i64() }
+        point += if below { -e } else { e }
+        i = data.len()
+    }
+    if i < data.len() { return .None }
+    let (a, z): (u64, u64) = (0, out.len())
+    while a < z && out.byte(a) == '0' { a += 1; point -= 1 }
+    while z > a && out.byte(z - 1) == '0' { z -= 1 }
+    .Some((out[a..z].clone(), if a == z { 0 } else { point }))
+}
+
+/// Whether Excel gives the same number back. It counts in doubles, and keeps 15 digits of whole numbers.
+priv fn is_safe(text: str) -> bool {
+    let .Some(found) = digits(text) else { return false }
+    if found.1 > 300 || found.1 < -300 { return false }
+    if found.0.len() <= DIGITS { return true }
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") { return false }
+    let near = try { std.num.parse_f64(text)? } catch { _ => return false }
+    digits("${near}") == .Some(found)
+}
+
+const MONTHS: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+/// The days since the start of 1900 for `2024-02-29` or `2024-02-29 12:30:00.5`, and the style for it. `None` for what
+/// Excel cannot have: zones, parts of milliseconds, and days before March 1900, which it counts wrong.
+priv fn serial(text: str) -> Option<(str, u64)> {
+    let data = std.bytes.of_str(text)
+    let shape = "0000-00-00 00:00:00"
+    if data.len() != 10 && data.len() < shape.len() { return .None }
+    for i in 0..std.num.min(data.len(), shape.len()) {
+        let is_right = if shape.byte(i) == '0' { data[i] >= '0' && data[i] <= '9' } else { data[i] == shape.byte(i) || i == 10 && data[i] == 'T' }
+        if !is_right { return .None }
+    }
+    let (year, month, day) = (number(data[0..4]), number(data[5..7]), number(data[8..10]))
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if month < 1 || month > 12 || day < 1 || day > MONTHS[month - 1] + if leap && month == 2 { 1 } else { 0 } { return .None }
+    if year < 1900 || year == 1900 && month < 3 { return .None }
+    // Excel thinks that 1900 had a February 29, so all days from March on count one more.
+    let leaps: u64 = if year == 1900 { 0 } else { (year - 1901) / 4 - (year - 1901) / 100 + (year - 1601) / 400 }
+    let days = (year - 1900) * 365 + leaps + day + 1
+    for m in 1..month { days += MONTHS[m - 1] + if leap && m == 2 { 1 } else { 0 } }
+    if data.len() == 10 { return .Some(("${days}", 1)) }
+    let (hour, minute, second) = (number(data[11..13]), number(data[14..16]), number(data[17..19]))
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let ms: u64 = 0
+    if data.len() > 19 {
+        if data[19] != '.' || data.len() == 20 { return .None }
+        for i in 20..data.len() { if data[i] < '0' || data[i] > '9' || i > 22 && data[i] != '0' { return .None } }
+        for i in 20..23 { ms = ms * 10 + if i < data.len() { (data[i] - '0').to_u64() } else { 0 } }
+    }
+    let part = ((hour * 60 + minute) * 60 + second) * 1000 + ms
+    .Some((if part == 0 { "${days}" } else { "${days.to_f64() + part.to_f64() / 86400000.0}" }, if ms == 0 { 2 } else { 3 }))
+}
+
+priv fn number(data: [u8]) -> u64 {
+    let out: u64 = 0
+    for b in data { out = out * 10 + (b - '0').to_u64() }
+    out
+}

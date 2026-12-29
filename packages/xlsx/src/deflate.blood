@@ -1,0 +1,172 @@
+/// Compresses in pieces, and collects the parts of a ZIP file. The standard library and `zip` want all of it at once.
+namespace xlsx
+
+const TABLE: u64 = 8192
+const WINDOW: u64 = 32768
+/// Sizes and places have 32 bits, because not every program reads larger files.
+const MOST_BYTES: u64 = 0xffffffff
+
+/// One block with the fixed codes of DEFLATE, which goes on until `end`. Repeats are only found inside of a piece.
+struct Deflate {
+    priv open: bool = false
+    priv buffer: u64 = 0
+    priv count: u64 = 0
+    /// The code of each symbol, with its first bit lowest, and how long it is.
+    priv codes: Vec<(u64, u64)> = []
+}
+
+priv fn code(symbol: u64) -> (u64, u64) {
+    let (code, size): (u64, u64) = if symbol < 144 { (0x30 + symbol, 8) } else if symbol < 256 { (0x190 + symbol - 144, 9) } else if symbol < 280 { (symbol - 256, 7) } else { (0xc0 + symbol - 280, 8) }
+    (reversed(code, size), size)
+}
+
+priv fn reversed(code: u64, size: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..size { out = out << 1 | (code >> i & 1) }
+    out
+}
+
+priv fn Deflate.bits(mut f: Deflate, value: u64, size: u64, mut out: std.bytes.Bytes) {
+    f.buffer = f.buffer | value << f.count
+    f.count += size
+    while f.count >= 8 {
+        out.push_byte((f.buffer & 0xff).to_u8())
+        f.buffer = f.buffer >> 8
+        f.count -= 8
+    }
+}
+
+priv fn Deflate.symbol(mut f: Deflate, symbol: u64, mut out: std.bytes.Bytes) {
+    let (code, size) = f.codes[symbol]
+    f.bits(code, size, mut out)
+}
+
+priv fn log2(n: u64) -> u64 { 63 - n.leading_zeros() }
+
+fn Deflate.put(mut f: Deflate, data: [u8], mut out: std.bytes.Bytes) {
+    if f.codes.is_empty() { f.codes = [code(s) for s in 0..288] }
+    // The last block, with fixed codes.
+    if !f.open { f.open = true; f.bits(3, 3, mut out) }
+    // Where the same four bytes were last, plus 1.
+    let last: Vec<u64> = [0 for _ in 0..TABLE]
+    let i: u64 = 0
+    while i < data.len {
+        let (size, from): (u64, u64) = (0, 0)
+        if i + 4 <= data.len {
+            let four = data[i].to_u64() | data[i + 1].to_u64() << 8 | data[i + 2].to_u64() << 16 | data[i + 3].to_u64() << 24
+            let spot = (four * 2654435761 & 0xffffffff) >> 19
+            if last[spot] > 0 && i + 1 - last[spot] <= WINDOW {
+                from = last[spot] - 1
+                while size < 258 && i + size < data.len && data[from + size] == data[i + size] { size += 1 }
+            }
+            last[spot] = i + 1
+        }
+        if size < 4 { f.symbol(data[i].to_u64(), mut out); i += 1; continue }
+        let n = size - 3
+        if size == 258 { f.symbol(285, mut out) } else if n < 8 { f.symbol(257 + n, mut out) } else {
+            let more = log2(n) - 2
+            f.symbol(257 + 4 * more + (n >> more), mut out)
+            f.bits(n & ((1 << more) - 1), more, mut out)
+        }
+        let d = i - from - 1
+        if d < 4 { f.bits(reversed(d, 5), 5, mut out) } else {
+            let more = log2(d) - 1
+            f.bits(reversed(2 * more + (d >> more), 5), 5, mut out)
+            f.bits(d & ((1 << more) - 1), more, mut out)
+        }
+        i += size
+    }
+}
+
+fn Deflate.end(mut f: Deflate, mut out: std.bytes.Bytes) {
+    f.symbol(256, mut out)
+    if f.count > 0 { f.bits(0, 8 - f.count, mut out) }
+    f.open = false
+}
+
+struct Part { name: str, start: u64, crc: u32 = 0, packed: u64 = 0, size: u64 = 0 }
+
+/// A ZIP file. Each part says its size after its data, so nothing has to be known before.
+struct Parts {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What was taken from `out` already.
+    gone: u64 = 0
+    priv all: Vec<Part> = []
+    priv flate: Deflate = Deflate {}
+}
+
+priv fn Parts.at(z: Parts) -> u64 { z.gone + z.out.len() }
+
+fn Parts.is_full(z: Parts) -> bool { z.at() > MOST_BYTES || !z.all.is_empty() && z.all[z.all.len() - 1].size > MOST_BYTES }
+
+fn Parts.take(mut z: Parts) -> std.bytes.Bytes {
+    z.gone += z.out.len()
+    std.mem.replace(mut z.out, std.bytes.Bytes.new())
+}
+
+/// DEFLATE, names in UTF-8, sizes after the data, 1980-01-01.
+priv fn Parts.header(mut z: Parts, p: Part) {
+    z.out.push_u16_le(20)
+    z.out.push_u16_le(0x0808)
+    z.out.push_u16_le(8)
+    z.out.push_u16_le(0)
+    z.out.push_u16_le(0x21)
+    for n in [p.crc, short(p.packed), short(p.size)] { z.out.push_u32_le(n) }
+    z.out.push_u16_le(p.name.len().to_u16())
+    z.out.push_u16_le(0)
+}
+
+/// `is_full` says when this is not right any more.
+priv fn short(n: u64) -> u32 { (n & 0xffffffff).to_u32() }
+
+fn Parts.begin(mut z: Parts, name: str) {
+    let p = Part { name: name.clone(), start: z.at() }
+    z.out.push_u32_le(0x04034b50)
+    z.header(p)
+    z.out.push_str(name)
+    z.all.push(p)
+}
+
+/// Adds to the last part.
+fn Parts.put(mut z: Parts, data: [u8]) {
+    let (at, before) = (z.all.len() - 1, z.out.len())
+    z.flate.put(data, mut z.out)
+    z.all[at].crc = std.hash.crc32_from(z.all[at].crc, data)
+    z.all[at].size += data.len
+    z.all[at].packed += z.out.len() - before
+}
+
+fn Parts.end(mut z: Parts) {
+    let (at, before) = (z.all.len() - 1, z.out.len())
+    z.flate.end(mut z.out)
+    z.all[at].packed += z.out.len() - before
+    z.out.push_u32_le(0x08074b50)
+    for n in [z.all[at].crc, short(z.all[at].packed), short(z.all[at].size)] { z.out.push_u32_le(n) }
+}
+
+fn Parts.whole(mut z: Parts, name: str, text: str) {
+    z.begin(name)
+    z.put(std.bytes.of_str(text))
+    z.end()
+}
+
+/// Says where all parts are.
+fn Parts.finish(mut z: Parts) {
+    let start = z.at()
+    let all = std.mem.take(mut z.all)
+    for p in all {
+        z.out.push_u32_le(0x02014b50)
+        z.out.push_u16_le(20)
+        z.header(p)
+        for _ in 0..3 { z.out.push_u16_le(0) }
+        z.out.push_u32_le(0)
+        z.out.push_u32_le(short(p.start))
+        z.out.push_str(p.name)
+    }
+    let size = z.at() - start
+    z.out.push_u32_le(0x06054b50)
+    for n in [0u64, 0, all.len(), all.len()] { z.out.push_u16_le(n.to_u16()) }
+    z.out.push_u32_le(short(size))
+    z.out.push_u32_le(short(start))
+    z.out.push_u16_le(0)
+}
