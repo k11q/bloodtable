@@ -1,0 +1,354 @@
+/// A tab with the users and roles of a server: what they may do, and how to change that.
+namespace bloodtable
+
+pub struct People {
+    pub found: bloodtable.session.Roles = bloodtable.session.Roles {}
+    pub loaded: bool = false
+    pub grid: datagrid.Grid
+    /// The chosen one, by name and host.
+    pub chosen: Option<(str, str)> = .None
+    /// What that one may do. `None` until the server said it.
+    pub grants: Option<Vec<bloodtable.session.Grant>> = .None
+    pub grants_grid: datagrid.Grid
+    pub form: Option<RoleForm> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum RoleAction { New, Password, Grant, Revoke, Drop }
+
+/// What is being changed. Its password is nowhere else, and gone with it.
+pub struct RoleForm {
+    pub action: RoleAction
+    pub role: bloodtable.session.Role
+    pub password: ui.TextField = ui.TextField {}
+    pub level: bloodtable.session.Level = .Database
+    /// What was typed for the name of the database, schema or table.
+    pub place: str = ""
+    /// The rights to choose from, and the chosen ones.
+    pub offered: Vec<str> = []
+    pub rights: Vec<str> = []
+    /// Where to take rights from.
+    pub from: Option<bloodtable.session.Place> = .None
+    /// The question with the SQL, once everything is filled in.
+    pub sql: Option<codeedit.Editor> = .None
+    /// The server is doing it.
+    pub busy: bool = false
+    pub problem: str = ""
+}
+
+pub enum PeopleMsg {
+    Open
+    Refresh
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    Grants { action: datagrid.Action, view: datagrid.Size }
+    Do(RoleAction)
+    Name(str)
+    Host(str)
+    Login
+    Password(ui.FieldChange)
+    Level(bloodtable.session.Level)
+    Place(str)
+    Right(str)
+    /// Shows the SQL, and asks.
+    Ask
+    Read(codeedit.Event)
+    /// Back to the fields.
+    Back
+    Confirm
+    Close
+}
+
+/// Whether this app can show and change the users.
+pub fn has_people(e: connections.Engine) -> bool { e == .Postgres || e == .Mysql || e == .Mariadb }
+
+pub fn People.new() -> People { People { grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)), grants_grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) } }
+
+pub fn People.place(x: People) -> Option<u64> {
+    let (name, host) = x.chosen.clone()?
+    for i in 0..x.found.all.len() { if x.found.all[i].name == name && x.found.all[i].host == host { return .Some(i) } }
+    .None
+}
+
+pub fn People.role(x: People) -> Option<bloodtable.session.Role> { .Some(x.found.all[x.place()?].clone()) }
+
+/// The rights that are chosen in their list.
+pub fn People.grant(x: People) -> Option<bloodtable.session.Grant> {
+    let all = x.grants.clone()?
+    let row = x.grants_grid.cursor.row
+    if row < all.len() { .Some(all[row].clone()) } else { .None }
+}
+
+pub fn people_columns(dialect: sqltext.Dialect) -> Vec<str> { if dialect == .Mysql { ["Name", "From", "Signs in", "On the whole server", "Has the roles"] } else { ["Name", "Signs in", "On the whole server", "Has the roles"] } }
+
+pub fn people_cell(r: bloodtable.session.Role, column: str) -> str {
+    match column { "From" => r.host.clone(), "Signs in" => if r.login { "Yes" } else { "No" }, "On the whole server" => r.powers.clone(), "Has the roles" => r.member_of.clone(), _ => "${r.name}${if r.own { " (you)" } else { "" }}" }
+}
+
+pub fn grant_columns() -> Vec<str> { ["Where", "Name", "Rights"] }
+
+pub fn grant_cell(g: bloodtable.session.Grant, column: str) -> str {
+    match column {
+        "Where" => level_label(g.place.level)
+        "Name" => if g.place.level == .Server { "Everything" } else if g.place.schema == "" { g.place.name.clone() } else { "${g.place.schema}.${g.place.name}" }
+        _ => if g.owner { "Owner, may do everything" } else { std.text.lower(std.text.join(g.rights, ", ")) }
+    }
+}
+
+pub fn level_label(l: bloodtable.session.Level) -> str { match l { .Server => "Server", .Database => "Database", .Schema => "Schema", .Table => "Table" } }
+
+pub fn levels(dialect: sqltext.Dialect) -> Vec<bloodtable.session.Level> { if dialect == .Mysql { [.Database, .Table] } else { [.Database, .Schema, .Table] } }
+
+/// The rights that are useful on each level. Rarer ones can be given with SQL.
+pub fn rights_for(level: bloodtable.session.Level, dialect: sqltext.Dialect) -> Vec<str> {
+    match level {
+        .Server => []
+        .Database => if dialect == .Mysql { ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "INDEX", "REFERENCES", "TRIGGER", "EXECUTE", "CREATE VIEW", "SHOW VIEW"] } else { ["CONNECT", "CREATE", "TEMPORARY"] }
+        .Schema => ["USAGE", "CREATE"]
+        .Table => if dialect == .Mysql { ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "INDEX", "REFERENCES", "TRIGGER", "SHOW VIEW"] } else { ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] }
+    }
+}
+
+/// The databases, schemas or tables that rights can be given on, as they are written in the form.
+fn Workspace.places(w: Workspace, level: bloodtable.session.Level) -> Vec<bloodtable.session.Place> {
+    let .Some(x) = w.tab.people else { return [] }
+    match level {
+        .Server => []
+        .Database => [bloodtable.session.Place { level, name: d.clone() } for d in x.found.databases]
+        .Schema => [bloodtable.session.Place { level, name: s.clone() } for s in x.found.schemas]
+        .Table => [bloodtable.session.Place { level, schema: if t.schema == "" { w.connection.database.clone() } else { t.schema.clone() }, name: t.name.clone() } for t in w.tables]
+    }
+}
+
+pub fn place_text(p: bloodtable.session.Place) -> str { if p.schema == "" { p.name.clone() } else { "${p.schema}.${p.name}" } }
+
+/// Those that fit what was typed, unless it is one of them already.
+pub fn Workspace.place_hints(w: Workspace, f: RoleForm) -> Vec<str> {
+    let typed = std.text.lower(std.text.trim(f.place))
+    let out: Vec<str> = []
+    for p in w.places(f.level) {
+        let text = place_text(p)
+        if text == f.place { return [] }
+        if out.len() < 6 && std.text.lower(text).contains(typed) { out.push(text) }
+    }
+    out
+}
+
+priv enum Filled { Ready(bloodtable.session.RoleChange), Missing(str) }
+
+/// What the form asks for, or in a sentence what is missing.
+priv fn Workspace.role_change(w: Workspace, f: RoleForm) -> Filled {
+    let name = std.text.trim(f.role.name)
+    match f.action {
+        .New => {
+            if name == "" { return .Missing("Give it a name.") }
+            if f.role.login && f.password.value == "" { return .Missing("Give it a password.") }
+            .Ready(.Create { login: f.role.login })
+        }
+        .Password => if f.password.value == "" { .Missing("Type the new password.") } else { .Ready(.Password) }
+        .Drop => .Ready(.Drop)
+        .Revoke => if f.rights.is_empty() { .Missing("Choose what to take away.") } else if f.from is .Some(place) { .Ready(.Revoke { place: place.clone(), rights: f.rights.clone() }) } else { .Missing("Choose what to take away.") }
+        .Grant => {
+            if f.rights.is_empty() { return .Missing("Choose at least one right.") }
+            for p in w.places(f.level) {
+                if place_text(p) != std.text.trim(f.place) { continue }
+                let place = p.clone()
+                // There these two stand for any character, so a name like `my_shop` would mean others too.
+                if f.level == .Database && w.dialect() == .Mysql && w.tab.people is .Some(x) && x.found.wild { place.name = p.name.replace("_", "\\_").replace("%", "\\%") }
+                return .Ready(.Grant { place, rights: f.rights.clone() })
+            }
+            .Missing("There is no ${std.text.lower(level_label(f.level))} with this name.")
+        }
+    }
+}
+
+/// The chosen role with the changes that the server needs.
+priv fn Workspace.form_role(w: Workspace, f: RoleForm) -> bloodtable.session.Role {
+    if f.action != .New { return f.role.clone() }
+    let host = std.text.trim(f.role.host)
+    bloodtable.session.Role { name: std.text.trim(f.role.name).clone(), host: if w.dialect() != .Mysql { "" } else if host == "" { "%" } else { host.clone() }, ..f.role.clone() }
+}
+
+/// What can be done now with the chosen one.
+pub fn Workspace.role_actions(w: Workspace) -> Vec<RoleAction> {
+    let .Some(x) = w.tab.people else { return [] }
+    if w.safety == .ReadOnly { return [] }
+    let .Some(role) = x.role() else { return [] }
+    let out: Vec<RoleAction> = [.Grant]
+    if x.grant() is .Some(g) && !g.owner { out.push(.Revoke) }
+    if role.login { out.push(.Password) }
+    if !role.own { out.push(.Drop) }
+    out
+}
+
+fn Workspace.on_people(mut w: Workspace, move msg: PeopleMsg) {
+    if msg is .Open { w.open_people(); return }
+    let .Some(x) = w.tab.people.clone() else { return }
+    match move msg {
+        .Open => {}
+        .Refresh => { w.look_at_people(); return }
+        .Grid { action, view } => {
+            w.tab.view = view
+            x.grid.apply(action, view)
+            x.grid.whole_rows = true
+            x.grid.anchor = x.grid.cursor
+            let row = x.grid.cursor.row
+            if action is .Copy && x.role() is .Some(r) { w.copied = .Some(if x.grid.cursor.col == 0 { r.name.clone() } else { people_cell(r, people_columns(w.dialect())[x.grid.cursor.col]) }) }
+            if row < x.found.all.len() && x.place() != .Some(row) && !(action is .Scroll { .. }) {
+                x.chosen = .Some((x.found.all[row].name.clone(), x.found.all[row].host.clone()))
+                x.grants = .None
+                w.tab.people = .Some(x)
+                w.ask_grants()
+                return
+            }
+        }
+        .Grants { action, view } => {
+            x.grants_grid.apply(action, view)
+            x.grants_grid.whole_rows = true
+            x.grants_grid.anchor = x.grants_grid.cursor
+            if action is .Copy && x.grant() is .Some(g) { w.copied = .Some(grant_cell(g, grant_columns()[x.grants_grid.cursor.col])) }
+        }
+        .Do(action) => {
+            let role = x.role()
+            if action == .New && w.safety != .ReadOnly { role = .Some(bloodtable.session.Role { name: "", host: "%" }) } else if !w.role_actions().contains(action) { return }
+            if role is .Some(r) {
+                let f = RoleForm { action, role: r.clone(), offered: rights_for(.Database, w.dialect()) }
+                if action == .Revoke && x.grant() is .Some(g) { f.from = .Some(g.place.clone()); f.offered = g.rights.clone(); f.rights = g.rights.clone() }
+                x.form = .Some(f)
+                // Nothing to fill in.
+                if action == .Drop { w.tab.people = .Some(x); w.on_people(.Ask); return }
+                w.focus = if action == .New { .Some(.RoleName) } else if action == .Password { .Some(.RolePassword) } else { w.focus }
+            }
+        }
+        // What was sent goes on, and its answer comes below the list.
+        .Close => x.form = .None
+        .Confirm => {
+            let .Some(f) = x.form.clone() else { return }
+            // The connection can have become read-only since the question.
+            if f.busy || f.sql is .None || w.safety == .ReadOnly { return }
+            let .Ready(change) = w.role_change(f) else { return }
+            f.busy = true
+            f.problem = ""
+            x.form = .Some(f.clone())
+            w.tab.people = .Some(x)
+            let role = w.form_role(f)
+            let done = match f.action { .New => "Created ${role.name}.", .Password => "Changed the password of ${role.name}.", .Grant => "Gave rights to ${role.name}.", .Revoke => "Took rights from ${role.name}.", .Drop => "Dropped ${role.name}." }
+            w.ask_aside(.Change { done }, .ChangeRole { role, change, password: bloodtable.session.Secret { text: f.password.value.clone() } })
+            return
+        }
+        other => if x.form.clone() is .Some(f) && !f.busy {
+            x.form = .Some(w.fill_role_form(f, move other))
+        }
+    }
+    w.tab.people = .Some(x)
+}
+
+/// Does what was typed or chosen in the form.
+priv fn Workspace.fill_role_form(mut w: Workspace, form: RoleForm, move msg: PeopleMsg) -> RoleForm {
+    let f = form.clone()
+    f.problem = ""
+    match move msg {
+        .Name(text) => f.role.name = text
+        .Host(text) => f.role.host = text
+        .Login => f.role.login = !f.role.login
+        .Password(change) => { let _ = f.password.apply_change(change) }
+        .Level(level) => { f.level = level; f.place = ""; f.offered = rights_for(level, w.dialect()); f.rights = [] }
+        .Place(text) => f.place = text
+        .Right(right) => f.rights = if f.rights.contains(right) { [r.clone() for r in f.rights if r != right] } else { [r.clone() for r in f.offered if r == right || f.rights.contains(r)] }
+        .Ask => match w.role_change(f) {
+            .Ready(change) => f.sql = .Some(codeedit.Editor.new(bloodtable.session.role_sql(w.form_role(f), change, w.dialect(), "'${bloodtable.session.DOTS}'")))
+            .Missing(why) => f.problem = why.clone()
+        }
+        .Read(event) => if f.sql.clone() is .Some(sql) && w.may_read(event, sql.selected()) { sql.apply(event.action, event.frame); f.sql = .Some(sql) }
+        .Back => f.sql = .None
+        .Open | .Refresh | .Grid { .. } | .Grants { .. } | .Do(_) | .Confirm | .Close => {}
+    }
+    f
+}
+
+priv fn Workspace.open_people(mut w: Workspace) {
+    if !has_people(w.connection.engine) { return }
+    let there = w.each({ tab => tab.people is .Some(_) })
+    if there.contains(true) { for i in 0..there.len() { if there[i] { w.go(i) } } }
+    else {
+        if !w.tab.is_blank() { w.add_tab() }
+        w.tab.people = .Some(People.new())
+        w.tab.status = "Loading…"
+    }
+    w.focus = .Some(.Grid)
+    w.look_at_people()
+}
+
+fn Workspace.look_at_people(mut w: Workspace) {
+    if w.tab.people is .None || w.state == .Connecting || w.is_asking(.Roles) { return }
+    w.ask_aside(.Roles, .Roles)
+}
+
+priv fn Workspace.ask_grants(mut w: Workspace) {
+    let .Some(x) = w.tab.people else { return }
+    if x.role() is .Some(role) { w.ask_aside(.Grants { name: role.name.clone(), host: role.host.clone() }, .Grants(role)) }
+}
+
+fn Workspace.take_people(mut w: Workspace, found: bloodtable.session.Roles) {
+    let .Some(x) = w.tab.people.clone() else { return }
+    if !x.loaded || w.tab.failed { w.tab.status = ""; w.tab.failed = false }
+    x.loaded = true
+    x.found = found.clone()
+    if x.place() is .None { x.chosen = .None; x.grants = .None }
+    let columns = people_columns(w.dialect())
+    let rows = [[people_cell(r, c) for c in columns] for r in found.all]
+    x.grid = list_grid(columns, rows, x.grid, x.place(), w.tab.view)
+    w.tab.people = .Some(x)
+    w.ask_grants()
+}
+
+fn Workspace.take_grants(mut w: Workspace, name: str, host: str, all: Vec<bloodtable.session.Grant>) {
+    let .Some(x) = w.tab.people.clone() else { return }
+    // Someone else was chosen since.
+    if x.chosen != .Some((name.clone(), host.clone())) { return }
+    let columns = grant_columns()
+    x.grants_grid = list_grid(columns, [[grant_cell(g, c) for c in columns] for g in all], x.grants_grid, .None, w.tab.view)
+    x.grants = .Some(all.clone())
+    w.tab.people = .Some(x)
+}
+
+/// The server did it.
+fn Workspace.take_change(mut w: Workspace, done: str) {
+    let .Some(x) = w.tab.people.clone() else { return }
+    if x.form is .Some(f) && f.busy {
+        let role = w.form_role(f)
+        if f.action == .New { x.chosen = .Some((role.name.clone(), role.host.clone())); x.grants = .None }
+        x.form = .None
+    }
+    w.tab.people = .Some(x)
+    w.tab.failed = false
+    w.tab.status = done.clone()
+    w.look_at_people()
+}
+
+/// The form says itself what went wrong, and can be sent again by hand.
+fn Workspace.change_failed(mut w: Workspace, message: str) {
+    let .Some(x) = w.tab.people.clone() else { return }
+    // It was closed in the meantime.
+    let .Some(f) = x.form.clone() else { w.warn(message); return }
+    if !f.busy { w.warn(message); return }
+    f.busy = false
+    f.problem = message.clone()
+    x.form = .Some(f)
+    w.tab.people = .Some(x)
+}
+
+/// A list with these texts, scrolled as `old` was. Without `at`, no row is chosen.
+fn list_grid(columns: [str], rows: [Vec<str>], old: datagrid.Grid, at: Option<u64>, view: datagrid.Size) -> datagrid.Grid {
+    let widths: Vec<f64> = []
+    for col in 0..columns.len {
+        let texts = ["${columns[col]}  "].to_vec()
+        for r in rows { if texts.len() <= FIRST_ROWS { texts.push(r[col].clone()) } }
+        widths.push(std.f64.max(std.f64.min(datagrid.fit_width(texts), 480.0), COL_W))
+    }
+    let out = datagrid.Grid.new(datagrid.Layout.new(widths, rows.len, ROW_H))
+    out.whole_rows = true
+    out.cursor = datagrid.Cell { row: at ?? rows.len, col: 0 }
+    out.anchor = out.cursor
+    out.scroll = old.scroll
+    out.apply(.Scroll { dx: 0.0, dy: 0.0 }, view)
+    out
+}

@@ -1,0 +1,177 @@
+/// The tab with users and roles, and that a password stays where it was typed.
+namespace bloodtable.people_tests
+
+const VIEW: datagrid.Size = datagrid.Size { w: 600.0, h: 300.0 }
+
+priv fn on_server(engine: connections.Engine) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine, place: .Host { host: "db", port: 5432 }, user: "me", database: "my_shop", safety: .Off, ..connections.at_file("") })
+    w.calls = []
+    w
+}
+
+priv fn role(name: str, host: str = "") -> bloodtable.session.Role { bloodtable.session.Role { name: name.clone(), host: host.clone(), own: name == "me" } }
+
+priv fn grants() -> Vec<bloodtable.session.Grant> {
+    [
+        bloodtable.session.Grant { place: bloodtable.session.Place { level: .Database, name: "my_shop" }, owner: true }
+        bloodtable.session.Grant { place: bloodtable.session.Place { level: .Table, schema: "public", name: "orders" }, rights: ["SELECT", "UPDATE"] }
+    ]
+}
+
+/// The tab with `me` and `ann`, of whom `ann` is chosen.
+priv fn showing(engine: connections.Engine) -> bloodtable.Workspace {
+    let w = on_server(engine)
+    let host = if engine == .Postgres { "" } else { "%" }
+    w.on(.People(.Open))
+    w.receive_aside(.Alive)
+    w.receive_aside(.Roles(bloodtable.session.Roles { all: [role("ann", host), role("me", host)], databases: ["my_shop"], schemas: ["public"], wild: engine != .Postgres }))
+    w.on(.People(.Grid { action: .Select(datagrid.Cell { row: 0, col: 0 }), view: VIEW }))
+    w.receive_aside(.Grants(grants()))
+    w.calls = []
+    w
+}
+
+priv fn form(w: bloodtable.Workspace) -> bloodtable.RoleForm { if w.tab.people is .Some(x) && x.form is .Some(f) { f.clone() } else { bloodtable.RoleForm { action: .New, role: role("none") } } }
+
+priv fn is_open(w: bloodtable.Workspace) -> bool { w.tab.people is .Some(x) && x.form is .Some(_) }
+
+priv fn sql(w: bloodtable.Workspace) -> str { if form(w).sql is .Some(e) { e.text().to_owned() } else { "" } }
+
+priv fn type_password(mut w: bloodtable.Workspace, text: str) { w.on(.People(.Password(ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: text.clone() }))) }
+
+test "users come over the second connection, with the rights of the chosen one" {
+    let w = showing(.Postgres)
+    assert w.count() == 1 && w.tab.running.is_empty() && !w.busy
+    assert w.tab.people is .Some(x) && x.role() is .Some(r) && r.name == "ann" && x.grants is .Some(all) && all.len() == 2
+    w.on(.People(.Grid { action: .Select(datagrid.Cell { row: 1, col: 0 }), view: VIEW }))
+    assert bloodtable.watch_tests.asked(w) == [.Grants(role("me"))]
+    w.on(.People(.Grid { action: .Select(datagrid.Cell { row: 0, col: 0 }), view: VIEW }))
+    // The answer for the first one comes late.
+    w.receive_aside(.Grants([]))
+    assert w.tab.people is .Some(x) && x.grants is .None
+    w.receive_aside(.Grants(grants()))
+    assert w.tab.people is .Some(x) && x.grants is .Some(all) && all.len() == 2
+    w.calls = []
+    w.on(.Side(.Reload))
+    assert bloodtable.watch_tests.asked(w) == [.Roles]
+}
+
+test "a new user is made only after its SQL was shown, and the password is only sent" {
+    let w = showing(.Postgres)
+    w.on(.People(.Do(.New)))
+    w.on(.People(.Ask))
+    assert form(w).problem == "Give it a name." && form(w).sql is .None
+    w.on(.People(.Name(" bob ")))
+    w.on(.People(.Ask))
+    assert form(w).problem == "Give it a password."
+    type_password(mut w, "s3'cret")
+    w.on(.People(.Confirm))
+    assert w.calls.is_empty()
+    w.on(.People(.Ask))
+    assert sql(w) == "create role \"bob\" login password '••••••••'" && w.calls.is_empty()
+    w.on(.People(.Confirm))
+    w.on(.People(.Confirm))
+    let asked = bloodtable.watch_tests.asked(w)
+    assert asked.len() == 1 && asked[0] is .ChangeRole { role: r, change: .Create { login: true }, password } && r.name == "bob" && password.text == "s3'cret"
+    assert !"${asked}".contains("cret") && !"${w.aside.asked}".contains("cret") && w.tab.running.is_empty()
+    w.calls = []
+    w.receive_aside(.Failed("role \"bob\" already exists"))
+    assert is_open(w) && form(w).problem.contains("already") && !form(w).busy && w.calls.is_empty()
+    w.on(.People(.Confirm))
+    w.receive_aside(.Changed)
+    assert !is_open(w) && w.tab.status == "Created bob." && !w.desk("x").tabs.contains(bloodtable.Kept { sql: "s3'cret" })
+    assert bloodtable.watch_tests.asked(w)[1] == .Roles
+}
+
+test "rights are given and taken at the right place" {
+    let w = showing(.Mysql)
+    w.on(.People(.Do(.Grant)))
+    w.on(.People(.Right("INSERT")))
+    w.on(.People(.Right("SELECT")))
+    w.on(.People(.Place("my_sh")))
+    w.on(.People(.Ask))
+    assert form(w).problem == "There is no database with this name." && w.place_hints(form(w)) == ["my_shop"]
+    w.on(.People(.Place("my_shop")))
+    w.on(.People(.Ask))
+    // Or else it would also be for a database called `myxshop`.
+    assert sql(w) == "grant select, insert on `my\\_shop`.* to `ann`@`%`"
+    w.on(.People(.Back))
+    w.on(.People(.Level(.Table)))
+    w.on(.People(.Right("SELECT")))
+    w.on(.People(.Place("my_shop.orders")))
+    w.on(.People(.Ask))
+    assert sql(w) == "grant select on `my_shop`.`orders` to `ann`@`%`"
+    let w = showing(.Postgres)
+    // What it owns cannot be taken.
+    w.on(.People(.Grants { action: .Select(datagrid.Cell { row: 0, col: 0 }), view: VIEW }))
+    assert !w.role_actions().contains(.Revoke)
+    w.on(.People(.Grants { action: .Select(datagrid.Cell { row: 1, col: 0 }), view: VIEW }))
+    w.on(.People(.Do(.Revoke)))
+    w.on(.People(.Right("SELECT")))
+    w.on(.People(.Ask))
+    assert sql(w) == "revoke update on table \"public\".\"orders\" from \"ann\""
+}
+
+test "dropping asks, and is not for oneself or a read-only connection" {
+    let w = showing(.Mysql)
+    w.on(.People(.Do(.Drop)))
+    assert sql(w) == "drop user `ann`@`%`" && w.calls.is_empty()
+    w.safety = .ReadOnly
+    w.on(.People(.Confirm))
+    assert w.calls.is_empty() && w.role_actions().is_empty()
+    w.on(.People(.Close))
+    w.on(.People(.Do(.New)))
+    assert !is_open(w)
+    w.safety = .Off
+    w.on(.People(.Grid { action: .Select(datagrid.Cell { row: 1, col: 0 }), view: VIEW }))
+    w.on(.People(.Do(.Drop)))
+    assert !is_open(w) && w.role_actions().contains(.Password)
+}
+
+test "a change is never sent again, and says if it is not known" {
+    let w = showing(.Postgres)
+    w.on(.People(.Do(.Drop)))
+    w.on(.People(.Confirm))
+    w.calls = []
+    for _ in 0..60 { w.beat(true) }
+    assert w.calls.is_empty()
+    w.receive_aside(.Lost("Connection reset by peer"))
+    assert form(w).problem.contains("not known") && bloodtable.watch_tests.asked(w).is_empty()
+    // Closing the window does not hide how it went.
+    w.on(.People(.Confirm))
+    w.on(.People(.Close))
+    w.receive_aside(.Alive)
+    w.receive_aside(.Failed("some objects depend on it"))
+    assert w.tab.failed && w.tab.status.contains("depend")
+}
+
+test "the tab and its forms are drawn, and the password is dots" {
+    let app = bloodtable.app_tests.showing(showing(.Postgres))
+    let scene = bloodtable.draw_tests.open(app, 1200.0, 800.0)
+    let main = bloodtable.panel().child("body").child("main")
+    assert bloodtable.draw_tests.painted(scene).contains("ann") && bloodtable.draw_tests.painted(scene).contains("select, update")
+    bloodtable.draw_tests.click(mut scene, mut app, main.child("chosen").child("password"))
+    assert app.has_dialog() && is_open(app.works[0])
+    type_password(mut app.works[0], "s3cret")
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert sql(app.works[0]) == "alter role \"ann\" password '••••••••'"
+    for text in bloodtable.draw_tests.painted(scene) { assert !text.contains("s3cret") }
+    // Return showed it, and does not also do it.
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.works[0].aside.asked.is_empty()
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("role").child("buttons").child("confirm"))
+    assert app.works[0].aside.asked.len() == 1
+    app.works[0].receive_aside(.Changed)
+    for action in [bloodtable.RoleAction.New, .Grant] {
+        app.works[0].on(.People(.Do(action)))
+        for (w, h) in [(1200.0f32, 800.0f32), (300.0, 120.0)] { let _ = bloodtable.draw_tests.open(app, w, h) }
+        app.works[0].on(.People(.Close))
+    }
+}
+
+test "only servers with such users have the tab" {
+    for e in [connections.Engine.Sqlite, .DuckDb, .Cockroach, .Tidb, .Redis, .Mssql, .Mongo, .Clickhouse] { assert !bloodtable.has_people(e) }
+    let w = on_server(.Cockroach)
+    w.on(.People(.Open))
+    assert !w.tab.is_server() && w.calls.is_empty()
+}
