@@ -1,0 +1,152 @@
+/// Writes what to send to a server, and reads the lines that come back. See
+/// https://github.com/tursodatabase/libsql/blob/main/docs/HRANA_3_SPEC.md
+namespace hrana
+
+/// A value without any loss. Numbers are written as the server writes them.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Int(str)
+    Real(str)
+    /// The server does not say which of the two it is.
+    Infinite
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// `values` are for `$1` and so on, and `None` is NULL.
+pub struct Step { pub sql: str, pub values: Vec<Option<str>> = [] }
+
+/// A line of the answer to `cursor`.
+@derive(Eq, Show)
+pub enum Entry {
+    /// The first one. Without a baton, the stream is closed. `url` is where to go on.
+    Stream { baton: Option<str>, url: Option<str> }
+    /// Step `step` runs, and has these columns.
+    Begin { step: u64, columns: Vec<str> }
+    Row(Vec<Value>)
+    End
+    /// Step `step` failed, or without one all that is left.
+    Failed { step: Option<u64>, error: Problem }
+    /// Something that newer servers say.
+    Other
+}
+
+/// What a server says is wrong. `code` is such as `SQLITE_CONSTRAINT`, or empty.
+@derive(Eq, Show) pub struct Problem { pub code: str = "", pub message: str }
+
+/// The answer to `state` or `parse`. `problem` is what is wrong with the request, and not with the stream.
+@derive(Eq, Show) pub struct Answer { pub baton: Option<str> = .None, pub url: Option<str> = .None, pub alone: bool = true, pub problem: Option<Problem> = .None }
+
+/// The server sent something else than an answer.
+@derive(Eq, Show) pub struct Strange {}
+
+/// Runs `steps` one after the other, also after one that fails. Then come two more: one with `changes()` and
+/// `total_changes()`, and one that only begins if no transaction is open.
+pub fn cursor(baton: Option<str>, steps: [Step]) -> str {
+    let all = ["{\"stmt\":${statement(s)}}" for s in steps]
+    all.push("{\"stmt\":{\"sql\":\"select changes(), total_changes()\"}}")
+    all.push("{\"stmt\":{\"sql\":\"select 1\"},\"condition\":{\"type\":\"is_autocommit\"}}")
+    "{\"baton\":${maybe(baton)},\"batch\":{\"steps\":[${std.text.join(all, ",")}]}}"
+}
+
+/// Finds out whether the stream is still there, and whether a transaction is open.
+pub fn state(baton: str) -> str { pipeline(baton, ["{\"type\":\"get_autocommit\"}"]) }
+
+/// Finds out whether `sql` can run, without running it.
+pub fn parse(baton: str, sql: str) -> str { pipeline(baton, ["{\"type\":\"describe\",\"sql\":${quoted(sql)}}", "{\"type\":\"get_autocommit\"}"]) }
+
+/// Ends the stream, and undoes its open transaction.
+pub fn close(baton: str) -> str { pipeline(baton, ["{\"type\":\"close\"}"]) }
+
+priv fn pipeline(baton: str, requests: Vec<str>) -> str { "{\"baton\":${quoted(baton)},\"requests\":[${std.text.join(requests, ",")}]}" }
+
+priv fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+priv fn maybe(text: Option<str>) -> str { if text is .Some(t) { quoted(t) } else { "null" } }
+
+priv fn statement(s: Step) -> str {
+    let args: Vec<str> = []
+    for i in 0..s.values.len() {
+        let value = if s.values[i] is .Some(text) { "{\"type\":\"text\",\"value\":${quoted(text)}}" } else { "{\"type\":\"null\"}" }
+        args.push("{\"name\":\"$$${i + 1}\",\"value\":${value}}")
+    }
+    "{\"sql\":${quoted(s.sql)}${if args.is_empty() { "" } else { ",\"named_args\":[${std.text.join(args, ",")}]" }}}"
+}
+
+/// Reads one line of the answer to `cursor`.
+pub fn entry(line: str) -> Entry fails { Strange } {
+    let v = json(line)?
+    let step: Option<u64> = if v.get_view("step") is .Some(n) { n.as_u64() } else { .None }
+    match text(v, "type") ?? "" {
+        "" => {
+            if !(v.get_view("baton") is .Some(_)) { fail Strange {} }
+            .Stream { baton: text(v, "baton"), url: text(v, "base_url") }
+        }
+        "step_begin" => .Begin { step: step ?? fail Strange {}, columns: if v.get_view("cols") is .Some(.List { items }) { [text(items[i], "name") ?? "" for i in 0..items.len()] } else { fail Strange {} } }
+        "row" => if v.get_view("row") is .Some(.List { items }) {
+            let row: Vec<Value> = []
+            for i in 0..items.len() { row.push(value(items[i])?) }
+            .Row(row)
+        } else { fail Strange {} }
+        "step_end" => .End
+        "step_error" => .Failed { step: .Some(step ?? fail Strange {}), error: problem(v)? }
+        "error" => .Failed { step: .None, error: problem(v)? }
+        _ => .Other
+    }
+}
+
+/// Reads the answer to `state`, `parse` or `close`.
+pub fn answer(body: str) -> Answer fails { Strange } {
+    let v = json(body)?
+    let out = Answer { baton: text(v, "baton"), url: text(v, "base_url") }
+    let .Some(.List { items: results }) = v.get_view("results") else { fail Strange {} }
+    for i in 0..results.len() {
+        if text(results[i], "type") == .Some("error") { if out.problem is .None { out.problem = .Some(problem(results[i])?) }; continue }
+        if results[i].get_view("response") is .Some(r) && r.get_view("is_autocommit") is .Some(alone) { out.alone = alone.as_bool() ?? fail Strange {} }
+    }
+    out
+}
+
+/// What is wrong, from the body of an answer that is no answer, such as one with the status 400.
+pub fn refusal(status: u16, body: str) -> Problem {
+    let found: Option<Problem> = if (try json(body)) is .Ok(v) {
+        if text(v, "message") is .Some(message) { .Some(Problem { code: text(v, "code") ?? "", message: plain(message) }) }
+        else if text(v, "error") is .Some(message) { .Some(Problem { message: plain(message) }) }
+        else { .None }
+    } else { .None }
+    if found is .Some(p) { return p.clone() }
+    let line = std.text.trim(body)
+    Problem { message: if line == "" || line.starts_with("<") || line.len() > 300 { "The server answered with the status ${status}." } else { line.clone() } }
+}
+
+priv fn json(text: str) -> std.json.Value fails { Strange } { try { std.json.Value.parse(text)? } catch { _ => fail Strange {} } }
+
+priv fn text(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn problem(v: std.json.Value) -> Problem fails { Strange } {
+    let .Some(e) = v.get_view("error") else { fail Strange {} }
+    Problem { code: text(e, "code") ?? "", message: plain(text(e, "message") ?? "The server refused this without a reason.") }
+}
+
+/// The message as SQLite has it.
+priv fn plain(message: str) -> str {
+    let out = message.clone()
+    if out.starts_with("Internal Error: `") && out.ends_with("`") { out = out["Internal Error: `".len()..out.len() - 1].clone() }
+    for start in ["SQLite error: ", "SQL input error: ", "SQL string could not be parsed: "] { if out.starts_with(start) { out = out[start.len()..out.len()].clone() } }
+    out
+}
+
+priv fn value(v: std.json.Value) -> Value fails { Strange } {
+    match text(v, "type") ?? "" {
+        "null" => .Null
+        "integer" => .Int(text(v, "value") ?? fail Strange {})
+        "text" => .Text(text(v, "value") ?? fail Strange {})
+        "float" => if v.get_view("value") is .Some(.Number { value }) { .Real(value.text.clone()) } else { .Infinite }
+        "blob" => {
+            let raw = (text(v, "base64") ?? fail Strange {}).replace("=", "")
+            .Blob(try { std.enc.base64_decode_vec(std.bytes.of_str(raw), .StandardNoPad)? } catch { _ => fail Strange {} })
+        }
+        _ => fail Strange {}
+    }
+}

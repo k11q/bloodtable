@@ -23,7 +23,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -65,6 +65,14 @@ if docker info >/dev/null 2>&1; then
     export BLOODTABLE_TEST_MONGO="mongodb://root:te%3Ast%2F%40%C3%A9@$(docker port "$mongo" 27017/tcp)/?tls=false"
     export BLOODTABLE_TEST_MONGO_ALONE="mongodb://$(docker port "$mongo" 27018/tcp)/?tls=false"
 
+    # Two servers, because a transaction that waits is taken away when another test writes. The key and the token are only for this.
+    libsql=$(docker run -d --rm -e SQLD_AUTH_JWT_KEY=bwHRqrNa9h0zI9DaEAGWOEnknnCFVkQ9AinlWZszAC4 -p 127.0.0.1::8080 -p 127.0.0.1::8081 --entrypoint sh ghcr.io/tursodatabase/libsql-server:latest \
+        -c '/bin/sqld -d /tmp/one --http-listen-addr 0.0.0.0:8080 & exec /bin/sqld -d /tmp/two --http-listen-addr 0.0.0.0:8081')
+    libsql_token=eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicncifQ.J1rRa0rrqQbN0u3_OgIzEtTEDD-eQEaNMSQHVeVWxbOGWXmh6ecixFb60xKFz0mXK8RwR0LNCC6wpKfT9puKCw
+    wait_for "$libsql" curl -sf "http://$(docker port "$libsql" 8080/tcp)/health"
+    wait_for "$libsql" curl -sf "http://$(docker port "$libsql" 8081/tcp)/health"
+    export BLOODTABLE_TEST_LIBSQL="libsql://:$libsql_token@$(docker port "$libsql" 8080/tcp)" BLOODTABLE_TEST_LIBSQL_ALONE="libsql://:$libsql_token@$(docker port "$libsql" 8081/tcp)"
+
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
         apk add -q openssh-server openssh-server-pam google-authenticator dante-server python3 sqlite
@@ -89,7 +97,7 @@ if docker info >/dev/null 2>&1; then
     proxy_port=$(docker port "$ssh" 1080/tcp)
     export BLOODTABLE_TEST_PROXY="${proxy_port##*:}"
     export BLOODTABLE_TEST_SSH_CODE="${code_port##*:}"
-    export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")" BLOODTABLE_TEST_SSH_CLICKHOUSE="$(inside "$clickhouse")" BLOODTABLE_TEST_SSH_MONGO="$(inside "$mongo")"
+    export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")" BLOODTABLE_TEST_SSH_CLICKHOUSE="$(inside "$clickhouse")" BLOODTABLE_TEST_SSH_MONGO="$(inside "$mongo")" BLOODTABLE_TEST_SSH_LIBSQL="$(inside "$libsql")"
 
     # Docker cannot share a socket with a Mac, so `ssh` makes one.
     install -m 600 app/testdata/ssh_key "$keys/key"

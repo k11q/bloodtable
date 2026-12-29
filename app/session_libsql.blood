@@ -1,0 +1,310 @@
+/// SQLite on a libSQL server or on Turso, over HTTP. Each request has its own connection, and a baton keeps together what
+/// belongs to one stream, which is what the server calls a connection to the database.
+namespace bloodtable.session
+
+/// A server forgets a stream after about 10 seconds without use. After this long, it is asked first.
+const DOUBT_NS: u64 = 5_000_000_000
+/// How often to say that an open transaction is still needed.
+const KEEP_NS: u64 = 4_000_000_000
+/// How long the state of a stream may take.
+const STATE_NS: u64 = 15_000_000_000
+
+const TAKEN: str = "The server ended the transaction, because it was open for too long or another program waited to write. Nothing in it was saved."
+const CUT_SHORT: str = "The server stopped in the middle of the result. This happens when a text in it is not valid UTF-8: read such a column with cast(… as blob). If the statement changes something, look whether it did."
+const NOT_STOPPED: str = "The server did not stop the statement in time, and may still finish it."
+
+/// Where a stream lives.
+struct Spot { server: httpwire.Server, encrypted: bool, path: str = "" }
+
+struct Hrana {
+    home: Spot
+    /// Where the server wants the stream to go on, if it said so.
+    away: Option<Spot> = .None
+    door: bloodtable.route.Door
+    ca_file: Option<str>
+    token: str
+    stop: Option<sqlite.Stopper>
+    /// How many seconds a statement may take, or 0.
+    limit: u64
+    /// The settings that each new stream needs.
+    settings: Vec<str>
+    baton: Option<str> = .None
+    /// When the server last said something, or 0.
+    used: u64 = 0
+    is_open: bool = false
+    /// The server ended a transaction, and the user does not know yet.
+    taken: bool = false
+    changes: i64 = 0
+    total: i64 = 0
+}
+
+/// How several statements went.
+struct Ended { more: bool = false, failures: Vec<(u64, sqlite.Error)> = [] }
+
+fn libsql_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try { sqlite_serve(.Hrana(hrana_config(url, door, errand)?), errand) } catch { e => .Some(sqlite_failure(e)) }
+}
+
+/// How to reach the server. Refuses to send a token where others can read it.
+fn hrana_config(url: str, door: bloodtable.route.Door, errand: Errand) -> Hrana fails { sqlite.Error } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail trouble(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail trouble("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    if !encrypted && found.password != "" && !bloodtable.server.is_private(url, door) { fail trouble("Others on the network could read the token, so nothing was sent. Turn on the encryption, or connect through SSH.") }
+    let (stop, limit, settings): (Option<sqlite.Stopper>, u64, Vec<str>) = match errand {
+        .Serve { talk, start, .. } => (.Some(talk.stop.sqlite), start.limit, [sql.clone() for sql in start.sql if first_word(sql) == "pragma"])
+        .Version | .Halt(_) => (.None, 0, [])
+    }
+    let server_at = if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+    Hrana { home: Spot { server: server_at, encrypted }, door: door.clone(), ca_file: server.ca_file.clone(), token: found.password.clone(), stop, limit, settings }
+}
+
+priv fn trouble(message: str) -> sqlite.Error { sqlite.Error { code: 0, message: message.clone() } }
+
+priv fn first_word(sql: str) -> str {
+    let all = sqltext.tokens(sql, .Sqlite)
+    if all.is_empty() { "" } else { std.text.lower(sql[all[0].start..all[0].end]) }
+}
+
+/// Whether it can end a transaction. Those are never stopped halfway, and are needed after a stop, like settings.
+priv fn is_control(sql: str) -> bool {
+    let word = first_word(sql)
+    word == "commit" || word == "end" || word == "rollback" || word == "release"
+}
+
+/// The next statement gets a new stream.
+priv fn Hrana.leave(mut h: Hrana) {
+    h.baton = .None
+    h.away = .None
+    h.is_open = false
+    h.total = 0
+}
+
+/// The stream is of no use any more. Returns what to tell the user about `e`.
+priv fn Hrana.lost(mut h: Hrana, e: sqlite.Error) -> sqlite.Error {
+    let was_open = h.is_open
+    h.leave()
+    if was_open { sqlite.Error { code: GONE, message: "The open transaction is gone. ${e.message}" } } else { e.clone() }
+}
+
+/// The server wants to go on at `url`. Without encryption that is only followed on the same server, and never through a
+/// tunnel, which leads to only one place.
+fn Hrana.move_to(mut h: Hrana, url: str) {
+    if !(h.door is .Direct) { return }
+    let Ok(found) = try std.url.parse_view(url) else { return }
+    let encrypted = std.text.lower(url).starts_with("https:")
+    let host: str = found.host.to_owned()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    let port = found.port ?? (if encrypted { 443 } else { 80 })
+    let same = host == h.home.server.host && port == h.home.server.port && encrypted == h.home.encrypted
+    if !encrypted && !same { return }
+    let path: str = found.path.to_owned()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    h.away = .Some(Spot { server: httpwire.Server { host, port, timeout_ms: h.home.server.timeout_ms }, encrypted, path })
+}
+
+/// Sends `body`, and returns once the answer begins.
+priv fn Hrana.post(h: Hrana, what: str, body: str, going: || -> bool) -> httpwire.Answer
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let at = if h.away is .Some(a) { a } else { h.home }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if h.token != "" { headers.push(("Authorization", "Bearer ${h.token}")) }
+    let request = httpwire.Request { path: "${at.path}/v3/${what}", headers, body: body.clone() }
+    let roots: Option<tls.TrustStore> = if !at.encrypted { .None }
+        else if h.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { e => fail trouble("${e}") }) }
+        else { .Some(try { tls.TrustStore.system()? } catch { e => fail trouble("${e}") }) }
+    let socket = try { bloodtable.route.open(h.door)? } catch { e => fail sqlite.Error { code: GONE, message: "${e}" } }
+    try { httpwire.send_while(at.server, move socket, move roots, request) { => going() }? } catch { e => fail hrana_wire(e) }
+}
+
+priv fn hrana_wire(e: httpwire.Error) -> sqlite.Error {
+    match e {
+        .Stopped => sqlite.Error { code: INTERRUPTED, message: STOPPED }
+        .Io(m) | .Protocol(m) => sqlite.Error { code: GONE, message: m.clone() }
+        .Tls(m) | .Config(m) => trouble(m)
+    }
+}
+
+/// Why the server gave no answer.
+priv fn Hrana.refused(h: Hrana, status: u16, body: str) -> sqlite.Error {
+    let p = hrana.refusal(status, body)
+    if status != 401 && status != 403 { return trouble(p.message) }
+    trouble(if h.token == "" { "The server wants a token." } else { "The server does not accept this token. ${p.message}" })
+}
+
+/// Asks for something that is quick, and learns whether a transaction is open. Without a baton afterwards, the stream is gone.
+priv fn Hrana.ask(mut h: Hrana, body: str) -> Option<hrana.Problem>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let until = std.sys.Clock.now() + STATE_NS
+    let (status, text) = try {
+        let answer = h.post("pipeline", body) { => std.sys.Clock.now() < until }?
+        defer answer.close()
+        let raw = std.bytes.Bytes.new()
+        try { while answer.read_while(mut raw, { => std.sys.Clock.now() < until })? {} } catch { e => fail hrana_wire(e) }
+        (answer.status, std.text.from_utf8_lossy(raw.view_of()))
+    } catch { e => fail if e.stopped() { sqlite.Error { code: GONE, message: "The server does not answer." } } else { e } }
+    if status != 200 { h.baton = .None; fail h.refused(status, text) }
+    let found = try { hrana.answer(text)? } catch { _ => fail sqlite.Error { code: GONE, message: NOT_LIBSQL } }
+    h.baton = found.baton.clone()
+    if found.url is .Some(url) { h.move_to(url) }
+    h.used = std.sys.Clock.now()
+    h.is_open = !found.alone
+    found.problem.clone()
+}
+
+const NOT_LIBSQL: str = "The server sent something that is not from libSQL."
+
+/// Learns whether the transaction is still there, and remembers if it is not.
+fn Hrana.check(mut h: Hrana) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let .Some(baton) = h.baton.clone() else { return }
+    let was_open = h.is_open
+    if (try h.ask(hrana.state(baton))) is .Err(e) {
+        if h.baton is .Some(_) { fail e }
+        // The server did answer, but does not know the stream any more.
+        h.leave()
+    }
+    // The old stream would refuse one more statement because of it.
+    if was_open && !h.is_open { h.taken = true; h.leave() }
+}
+
+/// Before each request of the user. A stream that was forgotten without a transaction does not matter.
+fn Hrana.wake(mut h: Hrana) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if std.sys.Clock.now() - h.used > DOUBT_NS { h.check()? }
+    if h.taken { h.taken = false; fail trouble(TAKEN) }
+}
+
+fn Hrana.close(mut h: Hrana) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // If this does not arrive, the server ends the stream by itself.
+    if h.baton is .Some(baton) { let _ = (try h.ask(hrana.close(baton))) is .Ok(_) }
+}
+
+/// Runs all of `queries`, also after one that fails. `on` gets the place of a query, its columns, and then each row, and can say
+/// that it needs no more.
+fn Hrana.run(mut h: Hrana, queries: [Query], on: |u64, [str], move Option<Vec<Field>>| -> bool) -> Ended
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let was_open = h.is_open
+    // SQL that cannot be read would end the stream, and the transaction with it.
+    if was_open && h.baton is .Some(_) {
+        for q in queries {
+            if q.sure { continue }
+            let checked = try h.ask(hrana.parse(h.baton.clone() ?? "", q.sql))
+            match checked {
+                .Err(e) => fail h.lost(e)
+                .Ok(_) if !h.is_open => { h.leave(); fail trouble(TAKEN) }
+                .Ok(.Some(p)) => fail trouble(p.message)
+                .Ok(.None) => {}
+            }
+        }
+    }
+    let steps: Vec<hrana.Step> = []
+    if h.baton is .None && h.used > 0 { for sql in h.settings { steps.push(hrana.Step { sql: sql.clone() }) } }
+    let lead = steps.len()
+    for q in queries { steps.push(hrana.Step { sql: q.sql.clone(), values: q.values.clone() }) }
+    let calm = queries.len == 1 && (is_control(queries[0].sql) || first_word(queries[0].sql) == "pragma")
+    let until = if h.limit > 0 && !calm { std.sys.Clock.now() + h.limit * 1_000_000_000 } else { std.u64.MAX }
+    let stop: Option<sqlite.Stopper> = if calm { .None } else { h.stop }
+    let answer = match try h.post("cursor", hrana.cursor(h.baton, steps), { => std.sys.Clock.now() < until && !(stop is .Some(s) && s.is_stopped()) }) { .Ok(a) => a, .Err(e) => fail h.lost(stopped_by(e, until)) }
+    h.baton = .None
+    let out = Ended {}
+    let left = false
+    let read: Result<(), sqlite.Error> = try {
+        let raw = std.bytes.Bytes.new()
+        if answer.status != 200 {
+            while raw.len() < MAX_WHOLE_BYTES && (try answer.read_while(mut raw, { => std.sys.Clock.now() < until })) is .Ok(true) {}
+            fail h.refused(answer.status, std.text.from_utf8_lossy(raw.view_of()))
+        }
+        let (step, count, seen): (u64, u64, u64) = (0, 0, 0)
+        let columns: Vec<str> = []
+        let alone = false
+        loop {
+            while seen < raw.len() && raw.byte(seen) != '\n' { seen += 1 }
+            if seen == raw.len() {
+                let more = try { answer.read_while(mut raw, { => std.sys.Clock.now() < until && !(stop is .Some(s) && s.is_stopped()) })? } catch { e => fail hrana_wire(e) }
+                if more { continue }
+                if !raw.is_empty() { fail sqlite.Error { code: GONE, message: CUT_SHORT } }
+                break
+            }
+            let line = std.text.from_utf8_lossy(raw.view_range(0, seen))
+            raw.consume(seen + 1)
+            seen = 0
+            match try { hrana.entry(line)? } catch { _ => fail sqlite.Error { code: GONE, message: NOT_LIBSQL } } {
+                .Stream { baton, url } => { h.baton = baton.clone(); if url is .Some(to) { h.move_to(to) } }
+                .Begin { step: at, columns: names } => {
+                    step = at
+                    count = 0
+                    columns = names.clone()
+                    if at == steps.len() + 1 { alone = true }
+                    if at >= lead && at < steps.len() { let _ = on(at - lead, columns, .None) }
+                }
+                .Row(values) => {
+                    if step == steps.len() {
+                        if values.len() == 2 { h.changes = number_in(values[0]); h.total = number_in(values[1]) }
+                        continue
+                    }
+                    if step < lead || step > steps.len() { continue }
+                    let q = queries[step - lead].clone()
+                    if q.most is .Some(most) && count >= most || out.more {
+                        out.more = true
+                        // Leaving ends the statement, which could undo what it changes.
+                        if queries.len == 1 && sqltext.effect(q.sql, .Sqlite) == .Reads { left = true; break }
+                        continue
+                    }
+                    count += 1
+                    out.more = !on(step - lead, columns, .Some(fields_of(values, q.cut)?))
+                }
+                .Failed { step: at, error } => {
+                    let taken = error.code == "TRANSACTION_TIMEOUT"
+                    // Then even the step that looks for that fails.
+                    alone = alone || taken
+                    let e = trouble(if taken { TAKEN } else { error.message })
+                    let .Some(place) = at else { fail e }
+                    if place >= lead { out.failures.push((std.num.min(place - lead, queries.len - 1), e)) }
+                }
+                .End | .Other => {}
+            }
+        }
+        if !left { h.is_open = !alone }
+        .Ok(())
+    } catch { e => .Err(e) }
+    answer.close()
+    h.used = std.sys.Clock.now()
+    let .Some(baton) = h.baton.clone() else { if read is .Err(e) { fail h.lost(stopped_by(e, until)) }; h.is_open = false; return out }
+    if read is .Err(_) || left {
+        // The statement ends because nobody listens any more, and the stream waits for that.
+        if (try h.ask(hrana.state(baton))) is .Err(e) {
+            h.leave()
+            fail sqlite.Error { code: GONE, message: if read is .Err(why) && why.stopped() { NOT_STOPPED } else { e.message } }
+        }
+    }
+    if read is .Err(e) {
+        if was_open && !h.is_open { fail trouble("${stopped_by(e, until).message}\n${TAKEN}") }
+        // The server still answers, so it was not the way there.
+        fail if e.code == GONE { trouble(CUT_SHORT) } else { stopped_by(e, until) }
+    }
+    if was_open && !h.is_open && out.failures.is_empty() && queries.len == 1 && !is_control(queries[0].sql) { fail trouble(TAKEN) }
+    out
+}
+
+/// Tells the time limit from the user.
+priv fn stopped_by(e: sqlite.Error, until: u64) -> sqlite.Error needs { std.sys.Clock } { if e.stopped() && std.sys.Clock.now() >= until { trouble(TOO_LONG) } else { e.clone() } }
+
+priv fn number_in(v: hrana.Value) -> i64 { if v is .Int(text) { std.num.parse_i64(text) ?? 0 } else { 0 } }
+
+/// Everything of a text comes, as it is here already. Blobs only come without a `cut`.
+fn fields_of(values: [hrana.Value], cut: Option<u64>) -> Vec<Field> fails { sqlite.Error } {
+    let out: Vec<Field> = []
+    for v in values {
+        out.push(match v {
+            .Null => Field { kind: .Null }
+            .Int(text) => Field { kind: .Int, text: text.clone() }
+            .Real(text) => Field { kind: .Real, text: text.clone() }
+            .Infinite => if cut is .None { fail trouble("There is an infinite number, and the server does not say whether it is below zero. Leave it out, or read it with cast(… as text).") } else { Field { kind: .Real } }
+            .Text(text) => Field { kind: .Text, text: text.clone(), size: text.len() }
+            .Blob(bytes) => Field { kind: .Blob, bytes: if cut is .None { bytes.clone() } else { [] }, size: bytes.len() }
+        })
+    }
+    out
+}
