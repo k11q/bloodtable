@@ -1,0 +1,239 @@
+/// Comparing the structure of two databases, and making one like the other.
+namespace bloodtable.compare_tests
+
+priv fn shape(name: str, columns: str) -> bloodtable.session.Shape {
+    let sql = "CREATE TABLE ${name}(${columns})"
+    bloodtable.session.Shape { found: structure.parse(sql, .Sqlite) ?? structure.Structure { name: name.clone() }, made: bloodtable.dump.Made { table: bloodtable.session.Table { name: name.clone() }, make: [sql] } }
+}
+
+priv fn answer(mut app: bloodtable.App, i: u64, reply: bloodtable.session.Reply) { app.receive(bloodtable.session.Answer { link: app.works[i].link, reply: reply.clone() }) }
+
+priv fn attempt(app: bloodtable.App) -> bloodtable.session.Link { if app.attempt is .Some(w) { w.link } else { bloodtable.session.Link { work: 99, attempt: 0 } } }
+
+/// `a.db`, `b.db` and `c.db` are open, and `b.db` is shown.
+priv fn three() -> bloodtable.App {
+    let app = bloodtable.App.new()
+    for file in ["/a.db", "/b.db", "/c.db"] {
+        app.connect(connections.at_file(file), connections.Secrets {})
+        app.receive(bloodtable.session.Answer { link: attempt(app), reply: .Tables([bloodtable.session.Table { name: "t" }]) })
+    }
+    app.switch(1)
+    app.calls = []
+    app
+}
+
+/// `b.db` was compared with `c.db`, which is not the same.
+priv fn compared() -> bloodtable.App {
+    let app = three()
+    app.on(.Compare(.Start))
+    app.on(.Compare(.Choose(1)))
+    // The answers can come in any order.
+    answer(mut app, 2, .Shapes([shape("t", "a int, old int"), shape("gone", "a int")]))
+    answer(mut app, 1, .Shapes([shape("t", "a int, new int"), shape("fresh", "a int")]))
+    app
+}
+
+priv fn asked(app: bloodtable.App) -> Vec<(u64, bloodtable.session.Request)> {
+    let out: Vec<(u64, bloodtable.session.Request)> = []
+    for c in app.calls { if c is .Ask { link, request } { out.push((link.work, request.clone())) } }
+    out
+}
+
+priv fn it(app: bloodtable.App) -> bloodtable.Compare { app.compare.clone() ?? bloodtable.Compare { step: .Run, model: 0 } }
+
+test "both are read, and what is not the same is listed by where it is" {
+    let app = three()
+    app.on(.Compare(.Start))
+    assert it(app).step == .Pick([.Open(app.works[0].link.work), .Open(app.works[2].link.work)]) && app.has_dialog()
+    let app = compared()
+    assert [(work, r == .Shapes) for (work, r) in asked(app)] == [(app.works[1].link.work, true), (app.works[2].link.work, true)]
+    assert [(g.table.name.clone(), g.at, g.picked) for g in it(app).items] == [("fresh", bloodtable.Where.Model, true), ("t", .Both, false), ("gone", .Target, false)]
+    assert it(app).items[1].risks[0].contains("column old") && it(app).items[2].risks[0].contains("all its rows")
+    assert ![w.busy for w in app.works].contains(true)
+    app.on(.Compare(.Close))
+    assert app.compare is .None && !app.has_dialog()
+}
+
+test "only the one that can change gets the statements, also after others close" {
+    let app = compared()
+    let (model, target) = (app.works[1].link.work, app.works[2].link.work)
+    app.calls = []
+    // Now both have another place.
+    app.close(0)
+    app.on(.Compare(.Toggle(2)))
+    app.on(.Compare(.Review))
+    let t = app.place_of(target) ?? 9
+    assert app.current == t && app.works[t].connection.title() == "c.db" && asked(app).is_empty()
+    assert app.works[t].confirm is .Some(c) && c.title == "Change c.db to be like b.db?" && c.destroys && c.losses.len() == 1 && c.sql.text() == "CREATE TABLE fresh(a int);\ndrop table gone;"
+    app.on(.Work(.Confirm))
+    let all = asked(app)
+    assert all.len() == 1 && all[0].0 == target && target != model
+    assert all[0].1 is .Alter { statements, kind: .Match(has) } && statements == ["CREATE TABLE fresh(a int)", "drop table gone"] && [s.found.name.clone() for s in has] == ["t", "gone"]
+    // Then both are read again.
+    app.calls = []
+    answer(mut app, t, .Altered)
+    answer(mut app, t, .Tables([]))
+    assert [(work, r == .Shapes) for (work, r) in asked(app) if r != .Tables] == [(model, true), (target, true)] && it(app).step == .Read
+}
+
+test "after a swap, the other one would change" {
+    let app = compared()
+    let (model, target) = (app.works[1].link.work, app.works[2].link.work)
+    app.calls = []
+    app.on(.Compare(.Swap))
+    assert (it(app).model, it(app).target) == (target, model) && asked(app).is_empty()
+    assert [(g.table.name.clone(), g.at) for g in it(app).items] == [("gone", bloodtable.Where.Model), ("t", .Both), ("fresh", .Target)]
+    app.on(.Compare(.Review))
+    app.on(.Work(.Confirm))
+    assert app.current == 1 && asked(app).len() == 1 && asked(app)[0].0 == model && asked(app)[0].1 is .Alter { statements, .. } && statements == ["CREATE TABLE gone(a int)"]
+}
+
+test "nothing runs without a yes, or on a read-only connection" {
+    let app = compared()
+    app.calls = []
+    app.works[2].safety = .Off
+    app.on(.Compare(.Review))
+    assert it(app).step == .Ask && app.works[2].confirm is .Some(_) && asked(app).is_empty()
+    app.on(.Work(.CancelConfirm))
+    assert it(app).step == .Show && it(app).items[0].picked && asked(app).is_empty()
+    app.works[2].safety = .ReadOnly
+    app.on(.Compare(.Review))
+    assert app.works[2].confirm is .None && it(app).step == .Show
+}
+
+test "a failure is shown, and both are read again" {
+    let app = compared()
+    app.on(.Compare(.Review))
+    app.on(.Work(.Confirm))
+    app.calls = []
+    answer(mut app, 2, .Failed("no such thing"))
+    assert it(app).step == .Read && it(app).problem == "no such thing" && asked(app).len() == 2
+    // One that cannot be read says which one it is.
+    answer(mut app, 1, .Failed("not allowed"))
+    assert it(app).step == .Show && it(app).problem == "b.db: not allowed" && it(app).items.is_empty()
+    // What still comes from the other is for nobody.
+    answer(mut app, 2, .Shapes([]))
+    assert it(app).model_has is .None && !app.works[2].busy
+}
+
+test "a busy connection or an open transaction is not read" {
+    let app = three()
+    app.works[2].transaction = .Open
+    app.on(.Compare(.Start))
+    app.on(.Compare(.Choose(1)))
+    assert it(app).problem.contains("c.db has an open transaction") && asked(app).is_empty()
+}
+
+test "a saved connection opens first" {
+    let app = three()
+    let saved = connections.Connection { id: "d", ..connections.at_file("/d.db") }
+    app.connections = [saved.clone()]
+    app.on(.Compare(.Start))
+    app.on(.Compare(.Choose(2)))
+    let opens = [c.id.clone() for wish in app.wishes if wish is .Open { connection: c, .. }]
+    assert opens == ["d"] && it(app).step is .Open(_) && !app.has_dialog()
+    app.connect(saved, connections.Secrets {})
+    app.receive(bloodtable.session.Answer { link: attempt(app), reply: .Tables([]) })
+    assert it(app).step == .Read && it(app).target == app.works[3].link.work && it(app).model == app.works[1].link.work
+    // If it does not open, that is all.
+    let app = three()
+    app.connections = [connections.Connection { id: "d", ..connections.at_file("/d.db") }]
+    app.on(.Compare(.Start))
+    app.on(.Compare(.Choose(2)))
+    app.connect(app.connections[0].clone(), connections.Secrets {})
+    app.on(.CancelAttempt)
+    assert app.compare is .None
+}
+
+test "a comparison ends with one of its connections" {
+    let app = compared()
+    app.close(2)
+    app.on(.Tick)
+    assert app.compare is .None
+}
+
+/// Two different databases of each kind: what both begin with, then what only the model and only the target has.
+struct Two { name: str, model: bloodtable.session.Target, target: bloodtable.session.Target, dialect: sqltext.Dialect, both: Vec<str>, here: Vec<str>, there: Vec<str> }
+
+priv fn twos(dir: std.r#test.TempDir) -> Vec<Two>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error, std.sys.IoError } {
+    let files = [dir.join("a.db")?, dir.join("b.db")?]
+    for f in files { sqlite.Db.open(f, .Create)?.close() }
+    let out = [Two {
+        name: "sqlite", model: .Sqlite(files[0].clone()), target: .Sqlite(files[1].clone()), dialect: .Sqlite
+        both: ["create table p(id integer primary key, a text)", "create table k(id int, p int references p(id) on delete cascade)", "create view v as select id from p", "create table gone(id int primary key)", "create table leads(g int)", "insert into p values (1, 'x')", "insert into k values (1, 1)"]
+        here: ["alter table p add column n int default 5", "create index i on p(a) where a > 'b'", "create table fresh(id int primary key, p int references p(id)) without rowid", "create view w as select * from fresh", "drop view v", "create view v as select id, n from p", "drop table gone", "drop table k", "create table k(id int not null, p int references p(id) on delete cascade)"]
+        there: ["create view spare as select 1", "create trigger tr after insert on p begin select 1; end"]
+    }]
+    if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .Some(url) {
+        bloodtable.dump_tests.renew(.Postgres(bloodtable.session.Address { url: url.clone() }), ["compare_a", "compare_b"])?
+        out.push(Two {
+            name: "postgres", model: .Postgres(bloodtable.dump_tests.at(url, "compare_a")), target: .Postgres(bloodtable.dump_tests.at(url, "compare_b")), dialect: .Postgres
+            both: ["create schema s", "create table p(id serial primary key, a varchar(5) not null default 'x', b int, constraint u unique (b))", "create table s.k(id int, p int references p)", "create view v as select id from p", "create table gone(id int primary key)", "create table gone2(g int references gone)", "insert into p(a, b) values ('x', 1)", "insert into s.k values (1, 1)"]
+            here: [
+                "alter table p alter a type varchar(9), alter a drop not null, add n int default 5, add constraint c check (b > 0)", "create index i on p(lower(a)) include (b)", "comment on column p.a is 'it''s'", "alter table p drop constraint u", "alter table p add constraint u2 unique nulls not distinct (b)"
+                "create table one(id bigint generated always as identity primary key, two int)", "create table two(id int primary key, one bigint references one)", "alter table one add foreign key (two) references two", "alter table s.k add t int constraint k2 references two", "drop view v", "create view v as select n from p", "create materialized view m as select * from v", "drop table gone2", "drop table gone"
+            ]
+            there: ["create view spare as select 1", "create table s.more(id int, exclude using btree (id with =))"]
+        })
+    }
+    for name in ["MYSQL", "MARIADB"] {
+        let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { continue }
+        bloodtable.dump_tests.renew(.Mysql(bloodtable.session.Address { url: url.clone() }), ["compare_a", "compare_b"])?
+        out.push(Two {
+            name: name.clone(), model: .Mysql(bloodtable.dump_tests.at(url, "compare_a")), target: .Mysql(bloodtable.dump_tests.at(url, "compare_b")), dialect: .Mysql
+            both: ["create table p(id int auto_increment primary key, a varchar(5) not null default 'x', b int, key kb (b))", "create table k(id int, p int, foreign key (p) references p(id))", "create view v as select id from p", "create table gone(id int primary key)", "create table gone2(g int, foreign key (g) references gone(id))", "insert into p(a, b) values ('x', 1)", "insert into k values (1, 1)"]
+            here: [
+                "alter table p modify a varchar(9) character set latin1 null comment 'it''s', add n int unsigned default 5, add check (b > 0), drop key kb, add unique key kb (b desc)", "alter table p comment 'all'"
+                "create table one(id bigint auto_increment primary key, two int)", "create table two(id int primary key, one bigint, foreign key (one) references one(id))", "alter table one add foreign key (two) references two(id)", "drop view v", "create view v as select n from p", "drop table gone2", "drop table gone"
+            ]
+            there: ["create view spare as select 1", "insert into p(a) values ('y')"]
+        })
+    }
+    out
+}
+
+priv fn shapes(target: bloodtable.session.Target) -> Vec<bloodtable.session.Shape>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if bloodtable.dump_tests.ask(target, [.Shapes])?[0] is .Shapes(all) { all.clone() } else { [] }
+}
+
+test "a real database becomes like another one, and keeps its rows" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for t in twos(dir)? {
+            for sql in [t.both.clone(), t.here.clone()] { let _ = bloodtable.dump_tests.ask(t.model, [.Run([s.clone()]) for s in sql])? }
+            for sql in [t.both.clone(), t.there.clone()] { let _ = bloodtable.dump_tests.ask(t.target, [.Run([s.clone()]) for s in sql])? }
+            let (model, target) = (shapes(t.model)?, shapes(t.target)?)
+            assert bloodtable.compare(model, model, t.dialect).is_empty()
+            let gaps = bloodtable.compare(model, target, t.dialect)
+            let wrong = [g.problem.clone() for g in gaps if g.problem != ""]
+            if gaps.is_empty() || !wrong.is_empty() { std.r#test.fail_msg("${t.name} ${wrong}") }
+            let sql = bloodtable.statements(gaps, t.dialect)
+            let change: bloodtable.session.Request = .Alter { statements: sql.clone(), kind: .Match(target.clone()) }
+            // Someone was faster.
+            let late = bloodtable.session_tests.ask(.Open { target: t.target.clone(), writable: true }, [.Run(["create table late(id int)"]), change.clone(), .Run(["drop table late"]), .Shapes])?
+            if !(late[2] is .Failed(why) && why.contains("has changed since")) || !(late[4] is .Shapes(same) && same == target) { std.r#test.fail_msg("${t.name} ${late}") }
+            let done = bloodtable.session_tests.ask(.Open { target: t.target.clone(), writable: true }, [change])?[1].clone()
+            if done != .Altered { std.r#test.fail_msg("${t.name} ${done}\n${std.text.join(sql, ";\n")}") }
+            let left = bloodtable.compare(model, shapes(t.target)?, t.dialect)
+            if !left.is_empty() { std.r#test.fail_msg("${t.name} ${left}") }
+            // Nothing was removed with a table that was built again.
+            let k = if t.name == "postgres" { "s.k" } else { "k" }
+            let rows = bloodtable.dump_tests.ask(t.target, [.Run(["select a, n from p order by id limit 1"]), .Run(["select id from ${k}"])])?
+            assert rows[0] is .Rows(p) && p.rows == [[.Text("x"), .Text("5")]] && rows[1] is .Rows(r) && r.rows.len() == 1
+        }
+    }
+}
+
+test "a read-only connection is never made like another one" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("a.db")?
+        sqlite.Db.open(file, .Create)?.close()
+        let all = bloodtable.session_tests.ask(.Open { target: .Sqlite(file), writable: false }, [.Alter { statements: ["create table t(a int)"], kind: .Match([]) }, .Shapes])?
+        assert all[1] is .Failed(_) && all[2] == .Shapes([])
+    }
+}
