@@ -71,7 +71,7 @@ into the app instead.
 | Option-Command-Return | Run without the limit of 10,000 rows |
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
-| Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it |
+| Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
 | Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write |
 | Shift-Command-P | See every change of the rows and all SQL that a save will run |
 | Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
