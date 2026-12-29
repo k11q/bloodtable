@@ -265,9 +265,22 @@ parts of a column that have no place of their own, such as `auto_increment` or `
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
 the list, and that of the table is above it.
 
-Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
-tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
-the list again, and hides schemas that you do not need. **Find** still looks in those.
+Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
+A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
+tables selected, this is for all of them. The **+** below the list makes a table, which starts with a number and a name for each row, a view, or
+what else the database can have. The **⋯** beside it loads the list again, and hides schemas that you do not need. **Find** still looks in those.
+
+The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. The clock below the list shows only the tables
+that you opened last, and their menu removes one of those or clears them all.
+
+The **⋯** below the list also chooses what it shows: the comments of tables, about how many rows they have, and the tables of the server itself, which cannot be changed here.
+The rows are what the server last estimated, so nothing is counted. SQLite has no comments and estimates, and MongoDB, Redis and Elasticsearch have none of the three.
+
+**All tables and sizes** there lists every table with its rows, size and comment. A click on a title sorts, typing a name goes to it, and Return opens it. It is there for PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse and DuckDB.
+
+**Drop** and **Remove all rows** only mark a table in the list, in red or in amber, and the same command takes the mark off. Nothing happens
+until you save: **Save** below the list, or Command-S if the tab has no changes of its own, shows all the SQL and asks, also where changes run at once.
+There PostgreSQL can take along what depends on the tables, and MySQL and MariaDB can ignore foreign keys. Marks are gone when the connection closes, so it asks first.
 
 ## Diagram
 
@@ -507,6 +520,9 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
+| `app/alltables.blood` | The window with all tables |
+| `app/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
+| `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |

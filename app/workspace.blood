@@ -138,9 +138,6 @@ pub struct Tab {
     pub glance: Option<Glance> = .None
     /// The calendar below a cell.
     pub date: Option<DatePick> = .None
-    /// What the server said about the table, and whether it was asked.
-    pub facts: Option<(bloodtable.session.Table, bloodtable.session.Rows)> = .None
-    pub waits_facts: bool = false
     /// The fields of a saved query that Tab goes to next.
     pub fields: Vec<queries.Field> = []
     pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
@@ -245,6 +242,10 @@ pub struct Workspace {
     pub slide: Slide = Slide {}
     /// What was opened last, the newest first.
     pub recent: Vec<Opened> = []
+    /// The one of them that was shown the last time someone looked.
+    pub noted: Option<Opened> = .None
+    /// The window with all tables, while it is open.
+    pub all: Option<AllTables> = .None
     /// Where the user put tables in diagrams.
     pub arranged: Vec<Arranged> = []
     /// The number of tabs made so far, and the one whose request waits for a reply.
@@ -408,6 +409,8 @@ pub enum WorkMsg {
     Call(CallMsg)
     Menu(MenuMsg)
     Side(SideMsg)
+    Mark(MarkMsg)
+    All(AllMsg)
     /// Shows the rows, the structure or a chart.
     View(TabView)
     /// Goes to the row that a foreign key means.
@@ -470,6 +473,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
     let moves = msg is .Grid { .. } || msg is .Seek { .. } || msg is .Edit(_) || msg is .EditCell(_) || msg is .Hints(_)
     if !(msg is .Edit(_) || msg is .Hints(_)) { w.tab.hints = .None }
     if !(msg is .Tabs(.Name(_)) || msg is .Tabs(.DropName)) { w.keep_title() }
+    // Whoever does something else does not want the new name.
+    if w.renaming() is .Some(_) && !(msg is .Menu(_) || msg is .Side(.Scroll { .. })) { w.menu = .None }
     // These are about rows that the user must see.
     if w.shows_chart() && (msg is .DeleteRow || msg is .AddRow(_) || msg is .Seek { .. } || msg is .Cells(.CopyRows) || msg is .Cells(.Paste) || msg is .Cells(.Set(_))) {
         w.tab.chart = .None
@@ -555,6 +560,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Call(m) => w.on_call(move m)
         .Menu(m) => w.on_menu(move m)
         .Side(m) => w.on_side(move m)
+        .Mark(m) => w.on_mark(m)
+        .All(m) => w.on_all(move m)
         .Follow => { let cell = w.tab.grid.cursor; w.follow(cell) }
         .View(view) => w.go_view(view)
         .Back => w.retrace(false)
@@ -581,12 +588,12 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .CancelCell => w.close_cell()
         .AddRow(view) => w.add_row(view)
         .DeleteRow => w.delete_rows()
-        .Save => if w.tab.file is .Some(_) && w.tab.is_saved() { w.sql_step = .Some(.Save) } else { w.save() }
+        .Save => if w.saves_marks() { w.review_marks() } else if w.tab.file is .Some(_) && w.tab.is_saved() { w.sql_step = .Some(.Save) } else { w.save() }
         .Sql(step) => {
             w.tab.clash = false
             if step != .Cancel { w.sql_step = .Some(step) }
         }
-        .Discard => w.discard()
+        .Discard => if w.saves_marks() { w.on_mark(.Discard) } else { w.discard() }
     }
     w.keep_viewer()
     w.renew_chart()
@@ -642,7 +649,7 @@ fn schema_sql(schema: str, dialect: sqltext.Dialect) -> str {
 pub fn Workspace.schemas(w: Workspace) -> Vec<str> {
     if w.dialect() != .Postgres && w.dialect() != .DuckDb { return [] }
     let out: Vec<str> = []
-    for t in w.tables { if !out.contains(t.schema) { out.push(t.schema.clone()) } }
+    for t in w.own_tables() { if !out.contains(t.schema) { out.push(t.schema.clone()) } }
     if out.len() > 1 || w.schema != "" { out } else { [] }
 }
 
@@ -875,7 +882,7 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
     if reply is .Apart { w.apart = true; return }
     if reply is .Things(all) { w.take_things(all); return }
     if reply is .NoThings(message) { w.side.asks = false; w.warn(message); return }
-    if reply is .Catalog(catalog) { w.catalog = catalog.clone(); w.fit_links(); w.renew_diagrams(); return }
+    if reply is .Catalog(catalog) { w.catalog = catalog.clone(); w.fit_system(); w.fit_links(); w.renew_diagrams(); return }
     let shown = w.visit_asker()
     let count = w.count()
     w.take(move reply)
@@ -1015,7 +1022,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             w.tab.note = ""
             w.warn(message)
             // Those before the one that failed are done.
-            if w.may_have_changed() { w.load_tables() }
+            if w.may_have_changed() || w.altering is .Marked(_) { w.altering = .Design; w.load_tables() }
         }
         .Things(_) | .NoThings(_) | .Shapes(_) | .Tested { .. } | .Alive | .Sessions(_) | .Stopped(_) | .Roles(_) | .Grants(_) | .Changed | .Installed | .NoLibrary | .Lost(_) | .Part { .. } | .Reached(_) | .Moved(_) | .Noted(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
     }
@@ -1046,7 +1053,7 @@ priv fn Workspace.may_have_changed(w: Workspace) -> bool { !w.tab.explains && [s
 priv fn Workspace.connected(mut w: Workspace, tables: [bloodtable.session.Table]) {
     w.set_tables(tables)
     w.state = .Ready
-    w.tab.status = if w.tries == 0 { count(w.tables.len(), w.noun()) }
+    w.tab.status = if w.tries == 0 { count(w.own_tables().len(), w.noun()) }
         else if w.interrupted { "Connected again. What was running may or may not have finished, and any open transaction was undone." }
         else { "Connected again. Any open transaction was undone." }
     w.tries = 0
