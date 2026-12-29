@@ -211,6 +211,9 @@ The triangle beside a condition uses only that one, and its menu duplicates and 
 name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
 Escape first takes such changes back.
 
+**⌘F** finds text in the loaded rows. Its menu looks for whole words, for a regular expression or in one column only. **⌥⌘F** also replaces:
+the new text is taken as it is, and nothing is saved until you save. **Search all rows** asks the database, in place of the filter.
+
 **Colour…** in the menu of a cell colours all rows, or only the cells, with the same value. **Colour rules…** there lists the rules of the
 table, for other comparisons too. The first rule that fits decides. Those for the result of a query are not saved.
 

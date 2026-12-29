@@ -1,8 +1,23 @@
 /// Finding text in the rows that are loaded.
 namespace bloodtable
 
-/// `found` are the cells with the text, row by row.
-pub struct Seek { pub text: str = "", pub any_case: bool = true, pub found: Vec<datagrid.Cell> = [], pub cut: bool = false }
+/// `found` are the cells with the text, row by row, and `column` is the only one to look in.
+pub struct Seek {
+    pub text: str = ""
+    pub any_case: bool = true
+    /// Only whole words.
+    pub words: bool = false
+    /// `text` is a regular expression.
+    pub pattern: bool = false
+    pub column: Option<str> = .None
+    pub found: Vec<datagrid.Cell> = []
+    pub cut: bool = false
+    /// What comes instead, while the field for it is there.
+    pub with: Option<str> = .None
+    /// Why the pattern cannot be used, or what replacing did.
+    pub note: str = ""
+    pub menu: bool = false
+}
 
 pub enum SeekMsg {
     Open, Close
@@ -11,25 +26,68 @@ pub enum SeekMsg {
     Next, Prev
     /// Lets the database look at every row of the table.
     Everywhere
+    /// Looks for what the cell of the cursor has.
+    Selection
+    /// Shows the field for what comes instead, or hides it.
+    Replacing(bool)
+    With(str)
+    Replace, ReplaceAll
+    Menu(bool)
+    /// One of `seek_items`.
+    Pick(u64)
 }
 
 /// shortcut: more cells than this are not looked at, because the window waits for it. Look in another task if that is too few.
 const SEEK_CELLS: u64 = 2_000_000
 
-/// Whether `text` is in what a cell shows.
-fn Seek.fits(s: Seek, shown: bloodtable.session.Cell) -> bool {
-    let (.Text(text) | .Partial(text)) = shown else { return false }
-    s.text != "" && if s.any_case { std.text.lower(text).contains(std.text.lower(s.text)) } else { text.contains(s.text) }
+/// What finds the places of the text in a value.
+priv fn Seek.matcher(s: Seek) -> regex.Matcher fails { regex.Refused } {
+    let text = if s.pattern { "(?:${s.text})" } else { literal_pattern(s.text) }
+    regex.Matcher.compile("${if s.any_case { "(?i)" } else { "" }}${text}", regex.CompileOptions { word: s.words, budget: .Runtime })?
+}
+
+/// A pattern that finds only this text.
+priv fn literal_pattern(text: str) -> str {
+    let out = text.clone()
+    for sign in ["\\", ".", "+", "*", "?", "(", ")", "|", "[", "]", "{", "}", "^", "$$"] { out = out.replace(sign, "\\${sign}") }
+    out
+}
+
+/// Whether a cell has the text.
+pub fn Seek.has(s: Seek, cell: datagrid.Cell) -> bool {
+    let (low, high): (u64, u64) = (0, s.found.len())
+    while low < high {
+        let mid = (low + high) / 2
+        let f = s.found[mid]
+        if f == cell { return true }
+        if f.row < cell.row || f.row == cell.row && f.col < cell.col { low = mid + 1 } else { high = mid }
+    }
+    false
 }
 
 /// Looks again, after the text or the rows changed.
 fn Workspace.seek_again(mut w: Workspace) {
     let .Some(s) = w.tab.seek.clone() else { return }
-    let (rows, cols) = (w.tab.grid.layout.rows(), w.tab.grid.layout.cols())
-    let last = if cols == 0 { 0 } else { std.num.min(rows, SEEK_CELLS / cols) }
-    s.cut = last < rows
     s.found = []
-    if s.text != "" { for row in 0..last { for col in 0..cols { let cell = datagrid.Cell { row, col }; if s.fits(w.cell_at(cell)) { s.found.push(cell) } } } }
+    s.note = ""
+    s.cut = false
+    if s.text == "" { w.tab.seek = .Some(s); return }
+    let plain = !s.words && !s.pattern
+    let m: Option<regex.Matcher> = .None
+    if !plain { m = try { .Some(s.matcher()?) } catch { e => { s.note = "Not a pattern: ${e.why}"; w.tab.seek = .Some(s); return } } }
+    let wanted = if s.any_case { std.text.lower(s.text) } else { s.text.clone() }
+    let cols = [col for col in 0..w.tab.grid.layout.cols() if s.column is .None || s.column == .Some(w.tab.rows.columns[col].clone())]
+    let rows = w.tab.grid.layout.rows()
+    let last = if cols.is_empty() { 0 } else { std.num.min(rows, SEEK_CELLS / cols.len()) }
+    s.cut = last < rows
+    for row in 0..last {
+        for col in cols {
+            let cell = datagrid.Cell { row, col }
+            let (.Text(text) | .Partial(text)) = w.cell_at(cell) else { continue }
+            let fits = if m is .Some(m) { regex.is_match(m, text) } else if s.any_case { std.text.lower(text).contains(wanted) } else { text.contains(wanted) }
+            if fits { s.found.push(cell) }
+        }
+    }
     w.tab.seek = .Some(s)
 }
 
@@ -57,22 +115,53 @@ fn Workspace.on_seek(mut w: Workspace, move msg: SeekMsg, view: datagrid.Size) {
         w.focus = .Some(.Seek)
         return
     }
+    if msg is .Selection {
+        if w.tab.rows.columns.is_empty() || !(w.cell_at(w.tab.grid.cursor) is .Text(_)) { return }
+        let text = if w.cell_at(w.tab.grid.cursor) is .Text(text) { text.clone() } else { "" }
+        w.tab.search = .None
+        w.tab.seek = .Some(Seek { text, ..w.tab.seek.clone() ?? Seek {} })
+        w.seek_again()
+        return
+    }
+    if msg is .Replacing(on) {
+        if w.tab.seek is .None { w.on_seek(.Open, view) }
+        if w.tab.seek.clone() is .Some(s) { w.tab.seek = .Some(Seek { with: if on && w.can_replace() { .Some(s.with.clone() ?? "") } else { .None }, ..s }) }
+        w.focus = .Some(if on && w.can_replace() && w.tab.seek is .Some(s) && s.text != "" { .SeekWith } else { .Seek })
+        return
+    }
     let .Some(s) = w.tab.seek.clone() else { return }
     match move msg {
-        .Open => {}
+        .Open | .Selection | .Replacing(_) => {}
+        .With(with) => w.tab.seek = .Some(Seek { with: .Some(with), note: "", ..s })
+        .Replace => w.replace_one(view)
+        .ReplaceAll => w.replace_all()
+        .Menu(on) => w.tab.seek = .Some(Seek { menu: on, ..s })
+        .Pick(i) => {
+            s.menu = false
+            match i {
+                0 => s.any_case = !s.any_case
+                1 => s.words = !s.words
+                2 => s.pattern = !s.pattern
+                3 => s.column = .None
+                _ => s.column = .Some(w.seek_column())
+            }
+            w.tab.seek = .Some(s)
+            w.seek_again()
+            w.seek_to(true, true, view)
+        }
         .Close => { w.tab.seek = .None; w.focus = .Some(.Grid) }
         .Type(text) => { w.tab.seek = .Some(Seek { text, ..s }); w.seek_again(); w.seek_to(true, true, view) }
         .MatchCase => { w.tab.seek = .Some(Seek { any_case: !s.any_case, ..s }); w.seek_again(); w.seek_to(true, true, view) }
         .Next => w.seek_to(true, false, view)
         .Prev => w.seek_to(false, false, view)
-        .Everywhere => w.seek_everywhere(s.text)
+        .Everywhere => w.seek_everywhere(s)
     }
 }
 
 /// Which found cell has the cursor, and how many there are.
 pub fn Workspace.sought(w: Workspace) -> str {
     let .Some(s) = w.tab.seek else { return "" }
-    if s.text == "" { return "" }
+    if s.text == "" || s.note != "" { return "" }
     let many = "${grouped(s.found.len())}${if s.cut { " or more" } else { "" }}"
     for i in 0..s.found.len() { if s.found[i] == w.tab.grid.cursor { return "${grouped(i + 1)} of ${many}" } }
     if s.found.is_empty() { "None" } else { many }
@@ -92,12 +181,80 @@ pub fn Workspace.seekable(w: Workspace) -> Vec<str> {
     [c.clone() for c in shown if !odd.contains(c)]
 }
 
+/// The column that the menu offers to look in alone.
+priv fn Workspace.seek_column(w: Workspace) -> str {
+    if w.tab.seek is .Some(Seek { column: .Some(name), .. }) { return name.clone() }
+    w.tab.rows.columns[std.num.min(w.tab.grid.cursor.col, w.tab.rows.columns.len() - 1)].clone()
+}
+
+pub fn Workspace.seek_items(w: Workspace) -> Vec<MenuItem> {
+    let .Some(s) = w.tab.seek else { return [] }
+    [
+        MenuItem { label: "Match capital letters", on: !s.any_case }, MenuItem { label: "Whole words", on: s.words }, MenuItem { label: "Regular expression", on: s.pattern }
+        MenuItem { label: "In all columns", on: s.column is .None, line: true }, MenuItem { label: "Only in ${w.seek_column()}", on: s.column is .Some(_) }
+    ]
+}
+
+/// Whether the database can look for the same. It knows no whole words, and not every one knows patterns.
+pub fn Workspace.can_seek_everywhere(w: Workspace) -> bool {
+    w.tab.page is .Some(_) && w.tab.seek is .Some(s) && s.text != "" && !s.words && (!s.pattern || bloodtable.look.compares(w.dialect()).contains(.Matches))
+}
+
 /// Takes the place of the filter, because "in any column" cannot be one condition among others.
-priv fn Workspace.seek_everywhere(mut w: Workspace, text: str) {
+priv fn Workspace.seek_everywhere(mut w: Workspace, s: Seek) {
     let .Some(page) = w.tab.page else { return }
-    let columns = w.seekable()
-    if text == "" || columns.is_empty() { return }
-    let look = bloodtable.look.Look { sort: w.tab.look.sort.clone(), any: columns.len() > 1, conditions: [bloodtable.look.Condition { column: c.clone(), compare: .Contains, value: text.clone() } for c in columns] }
+    let columns = [c.clone() for c in w.seekable() if s.column is .None || s.column == .Some(c.clone())]
+    if !w.can_seek_everywhere() || columns.is_empty() { return }
+    let look = bloodtable.look.Look { sort: w.tab.look.sort.clone(), any: columns.len() > 1, conditions: [bloodtable.look.Condition { column: c.clone(), compare: if s.pattern { .Matches } else { .Contains }, value: s.text.clone() } for c in columns] }
     w.browse(Page { offset: 0, ..page }, look)
     if w.tab.look == look { w.tab.filter = .Some(Filter { look }) }
+}
+
+/// Whether found text can be replaced at all.
+pub fn Workspace.can_replace(w: Workspace) -> bool { w.tab.page is .Some(_) && w.safety != .ReadOnly && !w.is_fixed() }
+
+/// The value of a cell with the new text, and how many places changed. `None` if it cannot be changed or is not here as a whole.
+priv fn Workspace.replaced(w: Workspace, cell: datagrid.Cell, m: regex.Matcher, with: str) -> Option<(str, u64)> {
+    let .Text(text) = w.cell_at(cell) else { return .None }
+    if w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(_) { return .None }
+    let (out, from, places): (str, u64, u64) = ("", 0, 0)
+    let spans = regex.find_all(m, text)
+    for i in 0..spans.len() { let span = spans[i]; out.push("${text[from..span.lo]}${with}"); from = span.hi; places += 1 }
+    out.push(text[from..text.len()])
+    .Some((out, places))
+}
+
+/// Replaces what the cell of the cursor has, and goes on to the next one.
+priv fn Workspace.replace_one(mut w: Workspace, view: datagrid.Size) {
+    let .Some(s) = w.tab.seek.clone() else { return }
+    let (.Some(with), .Ok(m)) = (s.with.clone(), try s.matcher()) else { return }
+    if w.busy || !w.can_replace() || s.found.is_empty() { return }
+    let cell = w.tab.grid.cursor
+    if !s.has(cell) { w.seek_to(true, false, view); return }
+    let rows = datagrid.Span { first: cell.row, end: cell.row + 1 }
+    let .Some((text, _)) = w.replaced(cell, m, with) else {
+        w.warn(w.refusal(rows, cell.col) ?? "Load the whole value first.")
+        return
+    }
+    if w.set_cells(rows, cell.col, .Some(text)) { w.seek_to(true, false, view) }
+}
+
+/// Replaces all that was found, as one step to undo. Nothing is saved by that.
+priv fn Workspace.replace_all(mut w: Workspace) {
+    let .Some(s) = w.tab.seek.clone() else { return }
+    let (.Some(with), .Ok(m)) = (s.with.clone(), try s.matcher()) else { return }
+    if w.busy || !w.can_replace() { return }
+    let (edits, places, rows, last): (Vec<bloodtable.edits.Edit>, u64, u64, Option<u64>) = ([], 0, 0, .None)
+    for cell in s.found {
+        let .Some((text, n)) = w.replaced(cell, m, with) else { continue }
+        edits.push(bloodtable.edits.Edit { row: cell.row, col: cell.col, value: .Some(text) })
+        places += n
+        if last != .Some(cell.row) { rows += 1; last = .Some(cell.row) }
+    }
+    let left = s.found.len() - edits.len()
+    if w.dialect().has_documents() { if !w.set_fields(edits.clone()) { return } }
+    else { w.change { mut e, loaded => for x in edits { e.set(loaded, x.row, x.col, x.value) } } }
+    if w.tab.seek.clone() is .Some(now) {
+        w.tab.seek = .Some(Seek { note: "${if places == 0 { "Nothing to replace" } else { "Replaced ${count(places, "place")} in ${count(rows, "row")}" }}${if left == 0 { "" } else { ". ${count(left, "cell")} cannot be changed" }}", ..now })
+    }
 }
