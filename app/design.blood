@@ -15,6 +15,7 @@ pub struct Design {
     pub before: Vec<(Option<structure.Section>, structure.Structure)> = []
     /// Part of the name to look for.
     pub find: str = ""
+    pub dialect: sqltext.Dialect = .Sqlite
     /// Whether the database has comments.
     pub comments: bool = false
     /// Only names and types are known.
@@ -27,7 +28,7 @@ pub struct Typing { pub cell: datagrid.Cell, pub editor: codeedit.Editor, pub ty
 
 /// `old` without any changes yet.
 pub fn Design.new(old: structure.Structure, sql: str, dialect: sqltext.Dialect = .Sqlite) -> Design {
-    let d = Design { brief: dialect == .Elastic, comments: structure.has_comments(dialect), new: old.draft(), old: old.clone(), sql: codeedit.Editor.new(sql), grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
+    let d = Design { dialect, brief: dialect == .Elastic, comments: structure.has_comments(dialect), new: old.draft(), old: old.clone(), sql: codeedit.Editor.new(sql), grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
     d.fit()
     d
 }
@@ -63,7 +64,16 @@ pub enum DesignMsg {
     /// Goes to the first part with this in its name.
     Find { text: str, view: datagrid.Size }
     FindNext(datagrid.Size)
+    /// Closes the question or the list of what is missing.
+    CloseAsk
+    /// Goes to the cell where something is missing.
+    Mend(u64)
+    /// Forgets a table that was never saved.
+    Forget
 }
+
+/// What is in the way of a structure: what is still missing before it can be saved, or that a new table would be gone.
+pub enum DesignAsk { Flaws(Vec<structure.Flaw>), Forget }
 
 /// Whether the table is not there yet.
 pub fn Design.is_fresh(d: Design) -> bool { d.old.columns.is_empty() }
@@ -111,6 +121,7 @@ fn Design.fit(mut d: Design) {
 }
 
 fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
+    let ask = std.mem.replace(mut w.design_ask, .None)
     if msg is .Go { parts } { w.keep_part(); if parts != (w.tab.design is .Some(_)) { w.toggle_design() }; return }
     // Whatever else is done keeps what was typed.
     if !(msg is .Type(_) || msg is .Look { .. } || msg is .Pick(_) || msg is .Keep { .. } || msg is .Drop || msg is .Grid { action: .Scroll { .. } | .Hover(_) | .Drag(_) | .Drop, .. }) { w.keep_part() }
@@ -177,6 +188,17 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             if !same { d.note() }
             d.new.comment = text
         } else { return }
+        .CloseAsk => return
+        .Forget => { w.tab.design = .None; w.tab.status = "New table discarded"; return }
+        .Mend(i) => {
+            let .Some(.Flaws(all)) = ask else { return }
+            if i >= all.len() { return }
+            let .Some((s, row, col)) = all[i].at else { if d.is_fresh() { w.focus = .Some(.NewName) }; return }
+            w.on_design(.Show(.Some(s)))
+            w.on_design(.Grid { action: .Select(datagrid.Cell { row, col }), view: w.tab.view })
+            w.open_part(datagrid.Cell { row, col }, .None)
+            return
+        }
         .Find { text, view } => { d.find = text; d.go_find(0, view) }
         .FindNext(view) => d.go_find(d.grid.cursor.row + 1, view)
         .Add(view) => {
@@ -353,17 +375,61 @@ priv fn Workspace.pick_part(mut w: Workspace, d: Design, i: u64) {
     if list { w.focus = .Some(.InCell) } else { w.keep_part() }
 }
 
-fn Workspace.save_design(mut w: Workspace, d: Design) {
+/// Saves the structure, or asks first if something can be lost, or with `ask`.
+fn Workspace.save_design(mut w: Workspace, d: Design, ask: bool = false) {
     if d.is_saved() || !w.can_ask() || !w.is_settled() { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
     let new = structure.Structure { name: std.text.trim(d.new.name).clone(), ..d.new.clone() }
-    let sql = try { structure.changes(d.old, new, w.dialect())? } catch { structure.Problem { message } => { w.warn(message); return } }
+    let sql = try { structure.changes(d.old, new, w.dialect())? } catch {
+        structure.Problem { message } => {
+            let flaws = structure.flaws(new, w.dialect())
+            w.design_ask = .Some(.Flaws(if flaws.is_empty() { [structure.Flaw { message: message.clone() }] } else { flaws }))
+            w.warn(message)
+            return
+        }
+    }
     if sql.is_empty() { w.discard_design(d); return }
     let kind: bloodtable.session.Altering = if d.is_fresh() { .Create(bloodtable.session.Table { schema: new.schema.clone(), name: new.name.clone() }) } else { .Design }
-    w.send_warned(.Alter { statements: sql.clone(), kind }, "Saving…", sql, structure.losses(d.old, new))
+    w.send_warned(.Alter { statements: sql.clone(), kind }, "Saving…", sql.clone(), structure.losses(d.old, new), ask)
+    let .Some(c) = w.confirm.clone() else { return }
+    let name = table_label(bloodtable.session.Table { schema: new.schema.clone(), name: new.name.clone() })
+    let review = Review.new(d.review_lines(), c.sql.clone(), ["", "Part", "Field", "Before", "After"])
+    if structure.rebuilds(sql) { review.script = structure.script(sql) }
+    w.confirm = .Some(Confirm { title: if d.is_fresh() { "Create ${name}?" } else { "Change the structure of ${name}?" }, review: .Some(review), ..c })
+}
+
+/// Such as "2 columns changed, 1 index added".
+pub fn Design.changes_text(d: Design) -> str {
+    if d.is_fresh() { return "New table with ${count([true for c in d.new.columns if !c.gone].len(), "column")}" }
+    let parts: Vec<str> = []
+    for s in structure.sections() {
+        let (changed, added, gone) = d.new.counts(d.old, s)
+        for (n, did) in [(changed, "changed"), (added, "added"), (gone, "deleted")] { if n > 0 { parts.push("${count(n, s.noun())} ${did}") } }
+    }
+    if d.new.has_new_options(d.old) { parts.push("options of the table changed") }
+    if parts.is_empty() { "Nothing to save" } else { std.text.join(parts, ", ") }
+}
+
+/// Each change, with what was there before.
+pub fn Design.review_lines(d: Design) -> Vec<ReviewLine> {
+    let out: Vec<ReviewLine> = []
+    if d.new.comment != d.old.comment { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Comment", old: d.old.comment.clone(), new: d.new.comment.clone() }) }
+    if d.new.more != d.old.more { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Options", old: d.old.more.clone(), new: d.new.more.clone() }) }
+    for s in structure.sections() {
+        for row in 0..d.new.count(s) {
+            let name = d.new.cell(s, row, 0)
+            let part = "${s.noun()}${if name == "" { "" } else { " ${name}" }}"
+            if d.new.is_new(s, row) { out.push(ReviewLine { did: .Added, part, new: d.new.definition(s, row, d.dialect) }); continue }
+            if d.new.is_gone(s, row) { out.push(ReviewLine { did: .Deleted, part, old: d.new.definition(s, row, d.dialect) }); continue }
+            for col in 0..structure.headers(s).len() { if d.new.differs(d.old, s, row, col) { out.push(ReviewLine { did: .Changed, part: part.clone(), column: structure.headers(s)[col].clone(), old: d.new.before(d.old, s, row, col), new: d.new.cell(s, row, col) }) } }
+        }
+    }
+    out
 }
 
 fn Workspace.discard_design(mut w: Workspace, d: Design) {
-    if d.is_fresh() { w.tab.design = .None; return }
+    // Undo cannot bring it back.
+    if d.is_fresh() { if d.before.is_empty() { w.tab.design = .None } else { w.design_ask = .Some(.Forget) }; return }
     let kept = d.clone()
     kept.typing = .None
     kept.note()

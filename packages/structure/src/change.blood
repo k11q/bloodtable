@@ -56,7 +56,8 @@ priv fn mysql_text(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'
 pub fn changes(old: Structure, new: Structure, dialect: sqltext.Dialect) -> Vec<str> fails { Problem } {
     // Nothing else can be changed there.
     if dialect == .Clickhouse { return comments(old, new, dialect) }
-    check(new, dialect)?
+    let wrong = flaws(new, dialect)
+    if !wrong.is_empty() { fail problem(wrong[0].message) }
     if old.columns.is_empty() { return create(new, dialect) }
     match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new), .Mssql => server(old, new)?, .Redis | .Clickhouse | .Mongo | .DuckDb | .Elastic => [] }
 }
@@ -76,6 +77,12 @@ pub fn losses(old: Structure, new: Structure) -> Vec<str> {
 /// Whether `statements` put another table in the place of an old one.
 pub fn rebuilds(statements: [str]) -> bool { [sql.starts_with("create table ${NEW}") || sql.starts_with("create table \"${NEW}") for sql in statements].contains(true) }
 
+/// The statements of a table that is made again, for someone who runs them by hand. With foreign keys on, SQLite would remove
+/// the rows that lead to the old table together with that.
+pub fn script(statements: Vec<str>) -> str {
+    "-- If you use foreign keys, turn them on again afterwards: pragma foreign_keys = on;\npragma foreign_keys = off;\npragma legacy_alter_table = on;\nbegin;\n${std.text.join(statements, ";\n")};\ncommit;\npragma legacy_alter_table = off;\n"
+}
+
 pub fn Structure.named(s: Structure, dialect: sqltext.Dialect) -> str { table_name(s, dialect) }
 
 priv fn table_name(s: Structure, dialect: sqltext.Dialect) -> str {
@@ -85,47 +92,58 @@ priv fn table_name(s: Structure, dialect: sqltext.Dialect) -> str {
 
 priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
 
+/// Something that is missing or wrong, and in which cell that is.
+@derive(Eq, Show) pub struct Flaw { pub message: str, pub at: Option<(Section, u64, u64)> = .None }
+
 /// Finds what no database would take, and text that would end the statement.
-priv fn check(s: Structure, dialect: sqltext.Dialect) fails { Problem } {
-    if s.name == "" { fail problem("The table has no name.") }
+pub fn flaws(s: Structure, dialect: sqltext.Dialect) -> Vec<Flaw> {
+    let out: Vec<Flaw> = []
+    if s.name == "" { out.push(Flaw { message: "The table has no name." }) }
     let names: Set<str> = Set.new()
-    for c in s.columns {
+    for row in 0..s.columns.len() {
+        let c = s.columns[row]
         if c.gone { continue }
-        if c.name == "" { fail problem("A column has no name.") }
         let low = std.text.lower(c.name)
-        if names.contains(low) { fail problem("The column ${c.name} is there twice.") }
+        if c.name == "" { out.push(Flaw { message: "A column has no name.", at: .Some((.Columns, row, 0)) }) }
+        else if names.contains(low) { out.push(Flaw { message: "The column ${c.name} is there twice.", at: .Some((.Columns, row, 0)) }) }
         let _ = names.insert(low)
-        for sql in [c.kind.clone(), c.default.clone(), c.more.clone()] { check_sql(sql, dialect)? }
+        if c.name != "" && c.kind == "" && dialect != .Sqlite && !is_calculated(c) { out.push(Flaw { message: "The column ${c.name} needs a type.", at: .Some((.Columns, row, 1)) }) }
+        for (col, sql) in [(1u64, c.kind.clone()), (3, c.default.clone()), (5, c.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Columns, row, col)) }) } }
     }
-    if names.len() == 0 { fail problem("A table needs at least one column.") }
-    for i in s.indexes {
+    if names.len() == 0 { out.push(Flaw { message: "A table needs at least one column." }) }
+    for row in 0..s.indexes.len() {
+        let i = s.indexes[row]
         if i.gone { continue }
-        if i.name == "" && !i.inline { fail problem("An index has no name.") }
-        if i.columns == "" { fail problem("The index ${i.name} has no columns.") }
-        for sql in [i.columns.clone(), i.condition.clone(), i.kind.clone(), i.more.clone()] { check_sql(sql, dialect)? }
+        if i.name == "" && !i.inline { out.push(Flaw { message: "An index has no name.", at: .Some((.Indexes, row, 0)) }) }
+        if i.columns == "" { out.push(Flaw { message: "The index ${i.name} has no columns.", at: .Some((.Indexes, row, 2)) }) }
+        for (col, sql) in [(2u64, i.columns.clone()), (3, i.condition.clone()), (4, i.kind.clone()), (5, i.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Indexes, row, col)) }) } }
     }
-    for l in s.links {
+    for row in 0..s.links.len() {
+        let l = s.links[row]
         if l.gone { continue }
-        if l.columns == "" || l.table == "" { fail problem("A foreign key needs its columns, and the table that it leads to.") }
-        for sql in [l.columns.clone(), l.table.clone(), l.to.clone(), l.on_delete.clone(), l.on_update.clone(), l.more.clone()] { check_sql(sql, dialect)? }
+        if l.columns == "" { out.push(Flaw { message: "A foreign key needs its columns.", at: .Some((.Links, row, 1)) }) }
+        if l.table == "" { out.push(Flaw { message: "A foreign key needs the table that it leads to.", at: .Some((.Links, row, 2)) }) }
+        for (col, sql) in [(1u64, l.columns.clone()), (2, l.table.clone()), (3, l.to.clone()), (4, l.on_delete.clone()), (5, l.on_update.clone()), (6, l.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Links, row, col)) }) } }
     }
-    for c in s.checks {
+    for row in 0..s.checks.len() {
+        let c = s.checks[row]
         if c.gone { continue }
-        if c.sql == "" { fail problem("A check has no condition.") }
-        check_sql(c.sql, dialect)?
+        if c.sql == "" { out.push(Flaw { message: "A check has no condition.", at: .Some((.Checks, row, 1)) }) }
+        if sql_flaw(c.sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Checks, row, 1)) }) }
     }
+    out
 }
 
 /// A part of a statement must not end it, or hide what follows.
-priv fn check_sql(sql: str, dialect: sqltext.Dialect) fails { Problem } {
+priv fn sql_flaw(sql: str, dialect: sqltext.Dialect) -> Option<str> {
     let open: i64 = 0
     for t in sqltext.tokens(sql, dialect) {
         let text = sql[t.start..t.end]
         if text == "(" { open += 1 }
         if text == ")" { open -= 1 }
-        if t.kind == .Comment || t.kind == .Symbol && text == ";" || open < 0 { fail problem("This cannot be a part of a statement: ${sql}") }
+        if t.kind == .Comment || t.kind == .Symbol && text == ";" || open < 0 { return .Some("This cannot be a part of a statement: ${sql}") }
     }
-    if open != 0 { fail problem("This cannot be a part of a statement, because a bracket is missing: ${sql}") }
+    if open != 0 { .Some("This cannot be a part of a statement, because a bracket is missing: ${sql}") } else { .None }
 }
 
 /// Everything in the brackets, and what comes after them.
@@ -203,6 +221,17 @@ priv fn index_sql(i: Index, table: str, dialect: sqltext.Dialect) -> str {
     let end = if i.condition == "" { "" } else { " where ${i.condition}" }
     if dialect == .Mssql { return "create ${if i.unique { "unique " } else { "" }}${if i.kind == "" { "" } else { "${i.kind} " }}index ${sqltext.name_as(i.name, dialect)} on ${table} (${i.columns})${after(i.more)}${end}" }
     "create ${if i.unique { "unique " } else { "" }}index ${sqltext.name_as(i.name, dialect)} on ${table}${after(i.more)} (${i.columns})${end}"
+}
+
+/// A part as it is in a statement, or the statement that makes it.
+pub fn Structure.definition(t: Structure, s: Section, row: u64, dialect: sqltext.Dialect) -> str {
+    match s {
+        .Columns => column_sql(t.columns[row], dialect)
+        .Indexes => { let i = t.indexes[row]; if i.inline || dialect == .Mysql { inline_index(i, dialect) } else { index_sql(i, table_name(t, dialect), dialect) } }
+        .Links => link_part(t.links[row], dialect)
+        .Checks => check_part(t.checks[row], dialect)
+        .Triggers => t.triggers[row].sql.clone()
+    }
 }
 
 priv fn check_part(c: Check, dialect: sqltext.Dialect) -> str { "${named(c.name, dialect)}check (${c.sql})" }
