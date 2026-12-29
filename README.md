@@ -146,8 +146,9 @@ If you run several queries, each has its own result, named after the comment abo
 a result to keep it when you run something else, or right-click on it for more. A long result shows its first
 rows, and a click on **more exist** at the bottom runs the query again for all of them.
 
-If a query fails, what the server said takes the place of the rows. **Show in the editor** selects the part it
-is about, if the server says that.
+If a query fails, what the server said takes the place of the rows. **Show in Editor** selects the part it
+is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
+there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
 
