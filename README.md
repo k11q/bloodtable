@@ -182,7 +182,7 @@ A saved query can have a **keyword**. Type it and press Tab to put the query in.
 are fields, and Tab goes from one to the next.
 
 Write `:country` for a value that you want to fill in. When you run the query, a field for each name
-appears below the editor. Its menu has text, a number and NULL. The history keeps the
+appears below the editor. Its menu has text, a number, a date, yes or no, and NULL. The history keeps the
 names and not the values.
 
 **Explain** shows how the database would run a statement, without running it: each step, its share of the
