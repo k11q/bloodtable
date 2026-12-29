@@ -72,7 +72,7 @@ into the app instead.
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
 | Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
-| Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write |
+| Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write. In a structure, only undo |
 | Shift-Command-P | See every change of the rows and all SQL that a save will run |
 | Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
 | Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
@@ -89,6 +89,7 @@ into the app instead.
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
+| Option-Command-1 and 2 | Show the data of a table, or its structure |
 | Option-Command-I | Show the whole row beside the grid |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
@@ -190,14 +191,17 @@ at once.
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
-it. Change them like rows: double-click a cell, press **Add** or **Remove**, and save. Under **More** are the
+it. Change them like rows: double-click a cell or type into it, press **Add** or **Remove** below the list, and save. Types,
+tables, columns and what happens on delete are offered in a list, which gets shorter while you type, and anything else can
+be typed too. Yes and no turn around at once. Command-Z takes back the last change. Under **More** are the
 parts of a column that have no place of their own, such as `auto_increment` or `collate`.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
-tables selected, this is for all of them, after one question. The **⋯** below the list makes a table or a view, loads
+tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
 the list again, and hides schemas that you do not need. **Find** still looks in those.
 
-You see the SQL of each change first. Afterwards:
+You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
+also where changes run at once. Afterwards:
 
 - SQLite and PostgreSQL do all of it or nothing. MySQL and MariaDB cannot undo a statement that changes a
   table, so if a later one fails, the app says how many did run.
@@ -223,12 +227,17 @@ MySQL and MariaDB do not have this, because they commit some statements on their
 **Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
 updates or a list for `in`. A single selected cell stands for its whole row.
 
-It also exports every row of the table, with its filter and order, or of the last query, which runs
-again for that. The new file replaces an old one only once it is complete.
+**Export** opens a window where you choose the rows (the whole table with its filter and order, the last query, which
+runs again for that, the rows on screen, or the selected ones), the format and the name of the file, and see how it will
+begin. It shows how far it is, can be stopped, and shows the file in Finder at the end. The new file replaces an old one
+only once it is complete.
 
-**Import** adds the rows of a CSV, TSV or JSON file to the open table. The first row of CSV must have the
-names of the columns. It also runs files of SQL. If anything goes wrong, nothing is kept, except where
-the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, which they cannot undo.
+**Import** first reads the whole CSV, TSV or JSON file and shows its columns with their first values. Choose where each
+one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
+belong and missing keys are named before anything is written. The first row of CSV must have the names of the columns. It
+also runs files of SQL, and shows how they begin and whether they drop something. If anything goes wrong, nothing is kept,
+except where the file has its own `begin` and `commit`, where MySQL and MariaDB change a table, or in ClickHouse, which
+cannot undo anything.
 
 ## Limits
 
@@ -340,8 +349,10 @@ Encrypted files are not supported yet.
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
 | `app/look.blood` | Which rows of a table to show, and the SQL for that |
-| `app/actions.blood` | Copying, and what to export or import |
+| `app/actions.blood` | Copying, and the menu for that, exports and imports |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
+| `app/exporting.blood` | The window for exports |
+| `app/intake.blood` | The window for imports |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |

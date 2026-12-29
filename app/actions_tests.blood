@@ -68,15 +68,43 @@ test "unsaved changes are copied as they are shown" {
     assert w.copied == .Some("Bea")
 }
 
+priv fn set(mut w: bloodtable.Workspace, move msg: bloodtable.ExportMsg) { w.on(.Exporting(move msg)) }
+
 test "a table is exported with its filter and order" {
     let w = people()
     w.tab.look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "name" }], sql: .Some("id > 1") }
-    w.on(.Act(.Export(.Csv)))
-    assert w.file_wish == .Some(.Export { format: .Csv, name: "people.csv" }) && w.calls.is_empty()
-    w.export(.Csv, "/x/people.csv")
-    assert bloodtable.workspace_tests.asked(w) == [.Export(bloodtable.session.Export { sql: "select * from \"public\".\"people\" where (id > 1) order by \"name\", \"id\"", format: .Csv, table: "\"public\".\"people\"", path: "/x/people.csv" })]
+    w.on(.Act(.Export))
+    assert w.exports() == [.All, .Shown] && w.exporting is .Some(e) && w.export_preview(e)[0..2].to_vec() == ["id,name,ok", "1,Ann,true"]
+    set(mut w, .Header)
+    set(mut w, .Name("a/b "))
+    set(mut w, .Start)
+    assert w.file_wish == .Some(.Export("a-b.csv")) && w.calls.is_empty()
+    w.export("/x/people.csv")
+    assert bloodtable.workspace_tests.asked(w) == [.Export(bloodtable.session.Export { sql: "select * from \"public\".\"people\" where (id > 1) order by \"name\", \"id\"", format: .Csv, table: "\"public\".\"people\"", path: "/x/people.csv", header: false })]
+    w.receive(.Moved(700))
+    assert w.moved == 700 && w.is_exporting() && w.tab.status == "Exporting, 700 rows so far"
     w.receive(.Exported(1))
     assert w.tab.status == "1 row exported" && !w.tab.failed && !w.busy && w.tab.rows.rows.len() == 3
+    assert w.exporting is .Some(e) && e.done == .Some(1)
+    set(mut w, .Show)
+    assert w.file_wish == .Some(.Show("/x/people.csv"))
+}
+
+test "selected rows go to a file as they are here, but never parts of values" {
+    let w = people()
+    select(mut w, (0, 0), (1, 0))
+    w.on(.Act(.Export))
+    set(mut w, .Which(.Selected))
+    set(mut w, .Format(.Sql))
+    set(mut w, .Table("t"))
+    w.export("/x/a.sql")
+    assert bloodtable.workspace_tests.asked(w) == [.Write { path: "/x/a.sql", text: "insert into t (\"id\", \"name\", \"ok\") values\n  (1, 'Ann', true),\n  (2, null, false);\n", rows: 2 }]
+    w.receive(.Failed("disk full"))
+    assert w.exporting is .Some(e) && e.problem == "disk full" && e.path == ""
+    w.calls = []
+    set(mut w, .Which(.Shown))
+    w.export("/x/a.sql")
+    assert w.calls.is_empty() && w.exporting is .Some(e) && e.problem.contains("the whole table") && !w.busy
 }
 
 /// Runs `sql` in the editor, which gives one row.
@@ -92,42 +120,68 @@ priv fn after(sql: str) -> bloodtable.Workspace {
 
 test "a query runs again for its export, unless it changes something" {
     let w = after("select 1 as n")
-    w.on(.Act(.Export(.Json)))
-    assert w.file_wish == .Some(.Export { format: .Json, name: "query.json" })
-    w.export(.Json, "/x/q.json")
+    w.on(.Act(.Export))
+    w.export("/x/q.json")
     assert bloodtable.workspace_tests.asked(w)[0] is .Export(e) && e.sql == "select 1 as n"
     w.receive(.Failed("disk full"))
     w.calls = []
     // The rows are still those of the query.
-    w.export(.Json, "/y/q.json")
+    w.export("/y/q.json")
     assert bloodtable.workspace_tests.asked(w).len() == 1
 
-    let w = after("insert into people values (4) returning id as n")
-    w.export(.Json, "/x/q.json")
-    assert w.calls.is_empty() && w.tab.failed && w.tab.status.contains("not run again")
+    // Only what is here can go to a file.
+    assert after("insert into people values (4) returning id as n").exports() == [.Shown]
 
     let w = after("select 1 as n")
     w.safety = .AskAll
-    w.export(.Json, "/x/q.json")
-    assert w.calls.is_empty() && w.confirm is .Some(_)
+    w.on(.Act(.Export))
+    w.export("/x/q.json")
+    assert w.calls.is_empty() && w.confirm is .Some(_) && !w.is_exporting()
 }
 
-test "an import asks first, adds rows, and shows them" {
+/// A file with these columns and two rows.
+priv fn file_of(names: [str]) -> bloodtable.session.Reply {
+    .Peeked(bloodtable.session.Peek { mark: [7], count: 2, columns: [bloodtable.session.FileColumn { name: name.clone(), samples: ["a", "b"], empty: .Some(2), odd: .Some((1, "a")) } for name in names] })
+}
+
+priv fn take(mut w: bloodtable.Workspace, from: u64, to: u64) {
+    w.on(.Intake(.Choose(from)))
+    w.on(.Intake(.Take(to)))
+}
+
+test "an import looks at the file first, adds rows, and shows them" {
     let w = people()
-    w.safety = .AskChanges
+    w.catalog = sqltext.Catalog { tables: [sqltext.Shape { schema: "public", name: "people", columns: [sqltext.Column { name: "id", kind: "integer" }, sqltext.Column { name: "name", kind: "text" }] }] }
     w.on(.Act(.Import))
     assert w.file_wish == .Some(.Import)
     w.import("/x/new.CSV")
-    assert w.calls.is_empty() && w.confirm is .Some(c) && c.statements == ["Add the rows of new.CSV to people"]
-    w.on(.Confirm)
-    assert bloodtable.workspace_tests.asked(w) == [.Import(bloodtable.session.Import { path: "/x/new.CSV", into: .Some(bloodtable.session.Into { table: "\"public\".\"people\"", columns: ["id", "name", "ok"], format: .Csv }) })]
+    assert bloodtable.workspace_tests.asked(w) == [.Peek { path: "/x/new.CSV", format: .Some(.Csv) }]
+    w.calls = []
+    w.on(.Intake(.Start))
+    assert w.calls.is_empty()
+    w.receive(file_of(["ID", "full name", "x"]))
+    assert w.intake is .Some(i) && i.takes == [.Some(0), .None, .None] && w.stops(i) is .None
+    assert w.intake is .Some(i) && w.doubts(i) == ["Not imported: full name, x", "Row 1 has “a” for id, which is a number.", "Row 2 has nothing for id, which is part of the key."]
+    take(mut w, 1, 1)
+    assert w.intake is .Some(i) && w.stops(i) == .Some("Several columns go to id.")
+    w.on(.Intake(.Start))
+    assert w.calls.is_empty()
+    take(mut w, 1, 2)
+    w.on(.Intake(.Start))
+    assert bloodtable.workspace_tests.asked(w) == [.Import(bloodtable.session.Import { path: "/x/new.CSV", mark: [7], into: .Some(bloodtable.session.Into { table: "\"public\".\"people\"", columns: ["id", "name", "ok"], format: .Csv, takes: [.Some(0), .Some(1), .None] }) })]
+    w.receive(.Moved(1))
+    assert w.is_importing() && w.moved == 1
+    w.receive(.Failed("Rows 1 to 2: no"))
+    assert w.intake is .Some(i) && i.problem == "Rows 1 to 2: no" && !w.busy
+    w.on(.Intake(.Start))
     w.calls = []
     w.receive(.Imported(2))
-    assert bloodtable.workspace_tests.asked(w)[0] is .Browse { .. } && w.busy
+    assert w.intake is .None && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. } && w.busy
     w.receive(.Rows(bloodtable.session.Rows { columns: ["id"], kinds: [.Number], rows: [[.Text("1")]] }))
     assert w.tab.status == "2 rows added. 1 row"
     w.import("/x/new.csv")
-    w.on(.Confirm)
+    w.receive(file_of(["id"]))
+    w.on(.Intake(.Start))
     w.receive(.Imported(2))
     w.receive(.Failed("no"))
     w.on(.PickTable(0))
@@ -135,13 +189,38 @@ test "an import asks first, adds rows, and shows them" {
     assert w.tab.status == "1 row"
 }
 
-test "a file of SQL can change the tables, so they are loaded again" {
+test "a file that cannot be read as a whole is not imported" {
     let w = people()
-    w.import("/x/dump.sql")
-    assert bloodtable.workspace_tests.asked(w) == [.Import(bloodtable.session.Import { path: "/x/dump.sql" })]
+    w.import("/x/a.csv")
+    w.receive(.Peeked(bloodtable.session.Peek { count: 1, columns: [bloodtable.session.FileColumn { name: "id" }], problem: "Line 3 has 1 values" }))
     w.calls = []
-    w.receive(.RanFile(3))
-    assert bloodtable.workspace_tests.asked(w) == [.Tables] && w.tab.status == "Done, 3 statements run" && w.tab.page is .None
+    w.on(.Intake(.Start))
+    assert w.calls.is_empty()
+    w.on(.Intake(.Close))
+    w.import("/x/b.csv")
+    w.receive(.Failed("Could not read /x/b.csv"))
+    assert w.intake is .Some(i) && i.peek is .None && i.problem.contains("Could not read")
+    // An answer for a window that is gone does nothing.
+    w.on(.Intake(.Close))
+    w.receive(file_of(["id"]))
+    assert w.intake is .None
+}
+
+test "a file of SQL is shown, and can change the tables, so they are loaded again" {
+    let app = bloodtable.app_tests.opened()
+    app.works[0] = people()
+    app.works[0].import("/x/dump.sql")
+    app.works[0].calls = []
+    app.works[0].receive(.Peeked(bloodtable.session.Peek { mark: [1], count: 3, statements: ["drop table a", "create table a (n int)"], destroys: 1, together: false }))
+    assert app.works[0].intake is .Some(i) && i.sql.text().ends_with("-- and 1 more statement") && app.works[0].doubts(i).len() == 2
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    // Return is not enough for a file that drops something.
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.calls.is_empty()
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("intake").child("buttons").child("start"))
+    assert app.calls.len() == 1 && app.works[0].is_importing()
+    app.works[0].receive(.RanFile(3))
+    assert app.works[0].intake is .None && bloodtable.workspace_tests.asked(app.works[0]) == [.Tables] && app.works[0].tab.status == "Done, 3 statements run" && app.works[0].tab.page is .None
 }
 
 test "an import that makes no sense is refused" {
@@ -149,7 +228,7 @@ test "an import that makes no sense is refused" {
         let w = people()
         w.tab.page = if page < 2 { .Some(bloodtable.Page { table: page, offset: 0 }) } else { .None }
         w.import(file)
-        assert w.calls.is_empty() && w.confirm is .None && w.tab.failed && w.tab.status.starts_with(reason)
+        assert w.calls.is_empty() && w.intake is .None && w.tab.failed && w.tab.status.starts_with(reason)
     }
     let w = people()
     w.safety = .ReadOnly
@@ -164,12 +243,22 @@ test "the list of actions opens with a key, and a choice asks for a file" {
     bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'e' }, mods: ui.Mods { cmd: true, shift: true } })
     assert app.works[0].choosing_action
     let labels = [a.label() for a in app.works[0].actions()]
-    assert labels.len() == 15
-    // The export as CSV comes after the eight ways to copy.
+    assert labels.len() == 10
+    // The export comes after the eight ways to copy.
     bloodtable.draw_tests.click(mut scene, mut app, bloodtable.draw_tests.menu_id("actions").child("8"))
-    assert !app.works[0].choosing_action && app.wishes == [.WorkFile(.Export { format: .Csv, name: "people.csv" })]
-    app.chose_work_file(.Export { format: .Csv, name: "people.csv" }, "/x/people.csv")
+    assert !app.works[0].choosing_action && app.works[0].exporting is .Some(_)
+    let panel = bloodtable.dialog_id("export")
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("format").child("pick").child("2"))
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("buttons").child("start"))
+    assert app.wishes == [.WorkFile(.Export("people.json"))]
+    app.chose_work_file(.Export("people.json"), "/x/people.json")
     assert app.calls.len() == 1 && app.works[0].busy
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("buttons").child("stop"))
+    assert app.works[0].stopping
+    app.works[0].receive(.Failed(bloodtable.session.STOPPED))
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    assert scene.rect_of(panel.child("problem")) is .Some(_)
 }
 
 test "all selected rows are deleted, or kept after all" {
