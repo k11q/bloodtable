@@ -1,0 +1,157 @@
+/// DuckDB's library, which is not part of this app: getting it, and whether it is still the same. Whoever can change it
+/// can do all that this app can, so its sums are written here.
+namespace bloodtable.library
+
+const NAME: str = "libduckdb.dylib"
+/// Another version needs another driver, and has another folder.
+const VERSION: str = "2.0.1"
+const MOST_UNPACKED: u64 = 100_000_000
+const MOST_MOVES: u64 = 3
+/// Someone waits for the first answer, but not for all of it.
+const CONNECT_MS: u64 = 15_000
+
+/// `archive` and `library` are SHA-256 sums. Only `hosts` are asked, and only with TLS if `scheme` says so.
+pub struct Source { pub url: str, scheme: str = "https://", hosts: Vec<str> = ["github.com", "release-assets.githubusercontent.com"], archive: str, library: str, pub size: u64, most: u64 = 25_000_000 }
+
+/// For this Mac.
+pub fn source() -> Source { source_for(std.os.host_cpu()) }
+
+fn source_for(cpu: std.os.CpuArch) -> Source {
+    let (name, archive, library, size) = if cpu is .Aarch64 { ("arm64", "d71e4800350f1135bc3f80a2e5cbcc01e199ca03759edf5a376db308b514b341", "3a6cdbca6264639ac578f0a7ec34cc5548f4fe2094e6270c8292ca8c8e86a57f", 19_317_344u64) }
+        else { ("amd64", "e12f174ef01575590ec6e27a5d475308680a9e15292691623d9848c0fc5a9ba8", "00992b37eba5c068b57b8355d2c0a2eae8ca6601f686cff7ccbaab68a3e464ab", 21_632_950u64) }
+    Source { url: "https://github.com/duckdb/duckdb/releases/download/v${VERSION}/duckdb-shared-libs-osx-${name}.tar.gz", archive, library, size }
+}
+
+/// Where the library is, for a user whose home folder is `home`.
+pub fn file_in(home: str) -> str { "${home}/Library/Application Support/bloodtable/duckdb-${VERSION}/${NAME}" }
+
+/// Downloads the library, or takes it out of the archive at `path`.
+pub fn install(talk: bloodtable.session.Talk, path: Option<str>) -> bloodtable.session.Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let from = source()
+    try {
+        let archive = if path is .Some(p) { read(p, from.most)? } else { download(from) { n => bloodtable.session.reply(talk, .Moved(n)) }? }
+        put(from, archive, file_in(std.sys.Env.var("HOME") ?? ""))?
+        .Installed
+    } catch { e => .Failed(e.message) }
+}
+
+priv fn read(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    try { std.sys.Fs.read_regular_bounded(path, most)?.view_of().to_vec() } catch { std.sys.IoError { .. } => fail problem("Could not read ${path}, or it is too large.") }
+}
+
+/// The archive as it came. `on` gets how many bytes there are so far.
+fn download(from: Source, on: |u64| -> ()) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodtable.store.Error } {
+    let url = from.url.clone()
+    for _ in 0..=MOST_MOVES {
+        let .Some((server, path)) = from.address(url) else { fail problem("The download leads to another address, which this app does not trust: ${url}") }
+        let roots: Option<tls.TrustStore> = if from.scheme != "https://" { .None } else { .Some(try { tls.TrustStore.system()? } catch { _ => fail problem("The certificates of this Mac could not be read.") }) }
+        match try from.fetch(server, path, move roots, { n => on(n) }) {
+            .Ok(.Body(data)) => return data
+            .Ok(.Moved(to)) => url = to
+            .Err(e) => fail e
+        }
+    }
+    fail problem("The download was sent on too many times.")
+}
+
+priv enum Fetched { Body(Vec<u8>), Moved(str) }
+
+priv fn Source.fetch(from: Source, server: httpwire.Server, path: str, move roots: Option<tls.TrustStore>, on: |u64| -> ()) -> Fetched
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodtable.store.Error } {
+    try {
+        let answer = httpwire.send(server, .None, move roots, httpwire.Request { method: "GET", path: path.clone(), headers: [("User-Agent", "bloodtable")] })?
+        defer answer.close()
+        if answer.status >= 301 && answer.status <= 308 { return .Moved(header(answer.headers, "location")) }
+        if answer.status != 200 { fail httpwire.Error.Protocol("${server.host} answered with the status ${answer.status}.") }
+        let data = std.bytes.Bytes.new()
+        while answer.read(mut data)? {
+            if data.len() > from.most { fail httpwire.Error.Protocol("It is larger than it should be.") }
+            on(data.len())
+        }
+        .Body(data.view_of().to_vec())
+    } catch { httpwire.Error.Config(why) | httpwire.Error.Tls(why) | httpwire.Error.Io(why) | httpwire.Error.Protocol(why) => fail problem("Could not download DuckDB. ${why}") }
+}
+
+/// Where `url` leads, if that is one of the hosts. A name or a port in it would make it another host.
+fn Source.address(from: Source, url: str) -> Option<(httpwire.Server, str)> {
+    if !url.starts_with(from.scheme) { return .None }
+    let rest = url[from.scheme.len()..url.len()].clone()
+    let at = rest.find("/") ?? return .None
+    let host = rest[0..at].clone()
+    if !from.hosts.contains(host) { return .None }
+    let mark = host.find(":") ?? host.len()
+    let port: u16 = if mark == host.len() { 443 } else { std.num.parse_u16(host[mark + 1..host.len()]) ?? return .None }
+    .Some((httpwire.Server { host: host[0..mark].clone(), port, timeout_ms: CONNECT_MS }, rest[at..rest.len()].clone()))
+}
+
+priv fn header(lines: str, name: str) -> str {
+    for line in lines.split("\r\n") {
+        let mark = line.find(":") ?? continue
+        if std.text.lower(line[0..mark]) == name { return std.text.trim(line[mark + 1..line.len()]).clone() }
+    }
+    ""
+}
+
+const WRONG: str = "This is not the DuckDB ${VERSION} that this app was made for, so it was not used."
+
+/// Puts the library of `archive` at `file`, if both are the right ones.
+fn put(from: Source, archive: [u8], file: str) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    // Before anything looks into it.
+    if std.enc.hex_32(std.crypto.sha256(archive)) != from.archive { fail problem(WRONG) }
+    let library = unpack(archive)?
+    if std.enc.hex_32(std.crypto.sha256(library)) != from.library { fail problem(WRONG) }
+    let folder = std.path.parent(file) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(folder) ?? ".")?
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+        let out = std.sys.AtomicFile.create(file, 0o600u32)?
+        let written = try out.write_all(library)
+        if written is .Err(e) { (move out).abort(); fail e }
+        (move out).commit()?
+    } catch { std.sys.IoError { .. } => fail problem("Could not write ${file}. Is there enough room?") }
+}
+
+/// The library in `archive`, which is a tar file made smaller with gzip. Everything else in it is skipped.
+fn unpack(archive: [u8]) -> Vec<u8> fails { bloodtable.store.Error } {
+    let data = try { std.compress.gzip.decompress(archive, MOST_UNPACKED)? } catch { _ => fail problem(WRONG) }
+    let at: u64 = 0
+    while data.len() - at >= BLOCK && data[at] != 0 {
+        let start = at + BLOCK
+        let size = octal_at(data, at + 124) ?? data.len()
+        if size > data.len() - start { break }
+        // The kind of a plain file is 0, or in old archives nothing.
+        if (data[at + 156] == '0' || data[at + 156] == 0) && is_named(data, at) { return data[start..start + size].to_vec() }
+        at = std.num.min(start + (size + BLOCK - 1) / BLOCK * BLOCK, data.len())
+    }
+    fail problem(WRONG)
+}
+
+priv const BLOCK: u64 = 512
+
+/// Whether the entry at `at` is called `NAME`, and in no folder.
+priv fn is_named(data: [u8], at: u64) -> bool {
+    data[at..at + NAME.len()] == std.bytes.of_str(NAME) && data[at + NAME.len()] == 0 && data[at + 345] == 0
+}
+
+/// The 11 digits at `at`.
+priv fn octal_at(data: [u8], at: u64) -> Option<u64> {
+    let out: u64 = 0
+    for b in data[at..at + 11] { if b < '0' || b > '7' { return .None }; out = out * 8 + (b - '0').to_u64() }
+    .Some(out)
+}
+
+/// Whether `file` is still the library with this `sum`.
+fn is_whole(file: str, sum: str) -> bool needs { std.sys.Fs } {
+    let hash = std.crypto.Sha256.new()
+    let read = try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let part = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut part)? > 0 { hash.update(part.view_of()); part.clear() }
+    }
+    read is .Ok(_) && std.enc.hex_32(hash.finish()) == sum
+}
+
+priv fn problem(message: str) -> bloodtable.store.Error { bloodtable.store.Error { message: message.clone() } }

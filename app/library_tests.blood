@@ -1,0 +1,178 @@
+namespace bloodtable.library
+
+/// A tar archive with these files: the name, the kind, and what is in it.
+priv fn tar(files: [(str, u8, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (name, kind, text) in files {
+        let head = std.bytes.of_str(name)
+        while head.len() < 124 { head.push(0) }
+        for b in std.bytes.of_str(octal(text.len())) { head.push(b) }
+        while head.len() < 156 { head.push(0) }
+        head.push(kind)
+        while head.len() < 512 { head.push(0) }
+        for b in head { out.push(b) }
+        for b in std.bytes.of_str(text) { out.push(b) }
+        while out.len() % 512 != 0 { out.push(0) }
+    }
+    for _ in 0..1024 { out.push(0) }
+    out
+}
+
+priv fn octal(n: u64) -> str {
+    let out = ""
+    for i in 0..11 { out.push("${(n >> ((10 - i) * 3)) & 7}") }
+    out
+}
+
+priv fn sum(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// Where a server on this Mac has an archive with `text` as the library.
+priv fn local(port: u16, archive: [u8], text: str) -> Source {
+    Source { url: "http://127.0.0.1:${port}/start", scheme: "http://", hosts: ["127.0.0.1:${port}"], archive: sum(archive), library: sum(std.bytes.of_str(text)), size: archive.len(), most: 5000 }
+}
+
+priv fn packed(text: str) -> Vec<u8> { std.compress.gzip.compress(tar([("duckdb.h", '0', "a header"), (NAME, '0', text.clone())])) }
+
+/// The answer of a server that has all of `body`.
+priv fn whole(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len}\r\n\r\n")
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn moved(to: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 302 Found\r\nlocation: ${to}\r\nContent-Length: 0\r\n\r\n") }
+
+/// Gives each connection the next of `answers`. `PORT` in one is its own port.
+priv fn play(listener: std.os.Fd, answers: [Vec<u8>]) needs { std.sys.Net } {
+    for answer in answers {
+        let _ = (try {
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut got, 10000)?
+            std.sys.Net.send(fd, answer)?
+        }) is .Ok(_)
+    }
+}
+
+/// Sends the start of an answer, and then waits for the other side.
+priv fn play_half(listener: std.os.Fd) needs { std.sys.Net } {
+    let _ = (try {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\nabc"))?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut got, 1000)? > 0 {}
+    }) is .Ok(_)
+}
+
+/// What installing from a server that says `answers` leads to: the library, or the problem.
+priv fn got(answers: |u16| -> Vec<Vec<u8>>, change: |mut Source| -> ()) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let all = answers(port)
+    let from = local(port, packed("the library"), "the library")
+    change(mut from)
+    let file = file_in(dir.path())
+    let problem = ""
+    scope {
+        let playing = fork { play(listener, all) }
+        problem = try { let archive = download(from) { _ => () }?; put(from, archive, file)?; "" } catch { e => e.message }
+        // Those that never came.
+        playing.cancel()
+    }
+    if problem == "" { return std.sys.Fs.read_text(file)? }
+    assert !std.sys.Fs.exists(std.path.parent(file) ?? "")?
+    problem
+}
+
+test "the library comes over a redirect, and nothing else of the archive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert got({ port => [moved("http://127.0.0.1:${port}/next?a=b"), whole(packed("the library"))] }, { mut _ => () })? == "the library"
+    }
+}
+
+test "only the two hosts are asked, and only with TLS" {
+    let s = source_for(.Aarch64)
+    for url in [s.url.clone(), "https://release-assets.githubusercontent.com/a?b=c"] { assert s.address(url) is .Some(_) }
+    for url in ["http://github.com/a", "https://evil.example/a", "https://github.com.evil.example/a", "https://github.com@evil.example/a", "https://github.com:8443/a", "https://github.com", "/a", "file:///a", ""] {
+        assert s.address(url) is .None
+    }
+    assert s.address("https://github.com/a?b") is .Some((server, path)) && server.host == "github.com" && server.port == 443 && path == "/a?b"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for to in ["http://localhost:1/a", "https://127.0.0.1/a", "/a"] { assert got({ _ => [moved(to)] }, { mut _ => () })?.contains("another address") }
+        assert got({ port => [moved("http://127.0.0.1:${port}/a") for _ in 0..5] }, { mut _ => () })?.contains("too many times")
+    }
+}
+
+test "an archive that is not the right one is never unpacked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert got({ _ => [whole(packed("something else"))] }, { mut _ => () })? == WRONG
+        let cut = whole(packed("the library"))
+        cut.truncate(cut.len() - 5)
+        assert got({ _ => [cut.clone()] }, { mut _ => () })?.contains("in the middle")
+        assert got({ _ => [std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno")] }, { mut _ => () })?.contains("404")
+        assert got({ _ => [whole(packed("the library"))] }, { mut s => s.most = 10 })?.contains("larger")
+        assert got({ _ => [whole(packed("the library"))] }, { mut s => s.archive = "00" })? == WRONG
+        // Right on the outside, and wrong inside.
+        assert got({ _ => [whole(packed("the library"))] }, { mut s => s.library = "00" })? == WRONG
+    }
+}
+
+/// What is taken from an archive with `files`.
+priv fn one(files: [(str, u8, str)]) -> Option<str> { if (try unpack(std.compress.gzip.compress(tar(files)))) is .Ok(data) { .Some(std.text.from_utf8_lossy(data)) } else { .None } }
+
+test "only a plain file with exactly this name is taken from an archive" {
+    assert one([(NAME, '0', "x"), (NAME, '0', "y")]) == .Some("x") && one([("a", '0', ""), (NAME, 0, "x")]) == .Some("x")
+    for name in ["../${NAME}", "/${NAME}", "a/${NAME}", "${NAME}/", "${NAME}x"] { assert one([(name.clone(), '0', "x")]) is .None }
+    // Links and folders.
+    for kind in b"125" { assert one([(NAME, kind, "/etc/passwd")]) is .None }
+    let long = tar([(NAME, '0', "x")])
+    // Says that it is longer than the archive.
+    for i in 124..135 { long[i] = '7' }
+    assert (try unpack(std.compress.gzip.compress(long))) is .Err(_)
+    for i in 124..135 { long[i] = 'x' }
+    assert (try unpack(std.compress.gzip.compress(long))) is .Err(_)
+    assert (try unpack(std.bytes.of_str("no archive"))) is .Err(_) && (try unpack(std.compress.gzip.compress(std.bytes.of_str("short")))) is .Err(_)
+}
+
+test "a library that was changed later is noticed, and a new one takes its place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (file, archive) = (file_in(dir.path()), packed("the library"))
+        let from = local(1, archive, "the library")
+        assert !is_whole(file, from.library)
+        put(from, archive, file)?
+        assert is_whole(file, from.library)
+        assert std.sys.Fs.stat(std.path.parent(file) ?? "")?.mode & 0o777 == 0o700
+        std.sys.write_text(file, "the Library")?
+        assert !is_whole(file, from.library)
+        put(from, archive, file)?
+        assert is_whole(file, from.library) && std.sys.Fs.list(std.path.parent(file) ?? "")?.len() == 1
+    }
+}
+
+test "a download that hangs can be given up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let from = local(std.sys.Net.local_port(listener)?, [], "")
+        let begun = std.sync.Channel.unbounded<u64>()
+        defer begun.release()
+        let seen: u64 = 0
+        scope {
+            let playing = fork { play_half(listener) }
+            let getting = fork { let _ = (try download(from) { n => { let _ = begun.send(n) } }) is .Ok(_); let _ = begun.send(0) }
+            seen = begun.recv() ?? 0
+            getting.cancel()
+            // Ends once the other side is gone.
+            playing.join_ok()
+        }
+        assert seen == 3
+    }
+}
