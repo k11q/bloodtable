@@ -3,8 +3,8 @@ namespace bloodtable.edits
 
 /// `row` counts from the top of the page. Added rows come after the loaded ones.
 /// With `is_default`, the database is asked for the column's default instead of `value`.
-/// In MongoDB, there is no field then, and `exact` is the value with its type.
-@derive(Eq, Show) pub struct Edit { pub row: u64, pub col: u64, pub value: Option<str>, pub is_default: bool = false, pub exact: str = "" }
+/// In MongoDB, there is no field then, and `exact` is the value with its type. With `is_bytes`, `value` is written as hex.
+@derive(Eq, Show) pub struct Edit { pub row: u64, pub col: u64, pub value: Option<str>, pub is_default: bool = false, pub exact: str = "", pub is_bytes: bool = false }
 
 /// How the fields of a document follow each other, once all of it was changed.
 @derive(Eq, Show) pub struct Order { pub row: u64, pub names: Vec<str> }
@@ -112,7 +112,7 @@ pub fn nameless(table: bloodtable.session.Table, rows: bloodtable.session.Rows, 
     if row >= rows.rows.len() { return .None }
     for name in table.key {
         let .Some(col) = column(rows, name) else { return .Some("The primary key is not in these rows.") }
-        if rows.rows[row][col] is .Partial(_) { return .Some("This row's primary key is too long to edit it.") }
+        if rows.rows[row][col] is .Partial(_) || rows.rows[row][col] is .Blob { .. } { return .Some("This row's primary key is too long to edit it.") }
     }
     .None
 }
@@ -143,7 +143,7 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
         let c = bloodtable.session.Change { sql: "update ${name} set " }
         for i in 0..edits.len() {
             if i > 0 { c.sql.push(", ") }
-            c.sql.push("${sqltext.quote(rows.columns[edits[i].col], dialect)} = ${if edits[i].is_default { "default" } else { bind(mut c.values, edits[i].value, dialect) }}")
+            c.sql.push("${sqltext.quote(rows.columns[edits[i].col], dialect)} = ${if edits[i].is_default { "default" } else { bind_edit(mut c.values, edits[i], dialect) }}")
         }
         if dialect == .DuckDb { add_place(mut c, table, rows, row, edits) } else {
             add_key(mut c, table, rows, row, dialect)
@@ -161,7 +161,7 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
             for i in 0..edits.len() {
                 if i > 0 { names.push(", "); values.push(", ") }
                 names.push(sqltext.quote(rows.columns[edits[i].col], dialect))
-                values.push(bind(mut c.values, edits[i].value, dialect))
+                values.push(bind_edit(mut c.values, edits[i], dialect))
             }
             c.sql.push(" (${names}) values (${values})")
         }
@@ -209,7 +209,7 @@ priv fn add_place(mut c: bloodtable.session.Change, table: bloodtable.session.Ta
     let fits = if parts.is_empty() || parts.len() < table.key.len() { whole_row(rows, row, .DuckDb) } else {
         for edit in edits {
             let name = sqltext.quote(rows.columns[edit.col], .DuckDb)
-            match rows.rows[row][edit.col] { .Null | .Missing => parts.push("${name} is null"), .Text(old) => parts.push("cast(${name} as text) = ${sqltext.literal(old, .DuckDb)}"), .Partial(_) => {} }
+            match rows.rows[row][edit.col] { .Null | .Missing => parts.push("${name} is null"), .Text(old) => parts.push("cast(${name} as text) = ${sqltext.literal(old, .DuckDb)}"), .Blob { start, size } => parts.push(duck_same_bytes(name, start, size)), .Partial(_) => {} }
         }
         std.text.join(parts, " and ")
     }
@@ -233,6 +233,7 @@ pub fn whole_row(rows: bloodtable.session.Rows, row: u64, dialect: sqltext.Diale
                     else if text.starts_with("[") || text.starts_with("{") { "(toString(${name}) = ${value} or toJSONString(${name}) = ${value})" }
                     else { "toString(${name}) = ${value}" })
             }
+            .Blob { start, size } => if dialect == .DuckDb { parts.push(duck_same_bytes(name, start, size)) }
             .Partial(_) => {}
         }
     }
@@ -243,6 +244,30 @@ pub fn whole_row(rows: bloodtable.session.Rows, row: u64, dialect: sqltext.Diale
 pub fn Edits.of_row(e: Edits, row: u64) -> Vec<Edit> { [edit.clone() for edit in e.cells[e.place(row, 0)..e.place(row + 1, 0)]] }
 
 priv fn sets_of(rows: bloodtable.session.Rows, edits: [Edit]) -> Vec<(str, Option<str>)> { [(rows.columns[edit.col].clone(), edit.value.clone()) for edit in edits if !edit.is_default] }
+
+/// Like `bind`, for a new value of a cell.
+priv fn bind_edit(mut values: Vec<Option<str>>, edit: Edit, dialect: sqltext.Dialect) -> str { if edit.is_bytes { bind_bytes(mut values, edit.value ?? "", dialect) } else { bind(mut values, edit.value, dialect) } }
+
+/// Adds bytes that are written as hex.
+priv fn bind_bytes(mut values: Vec<Option<str>>, hex: str, dialect: sqltext.Dialect) -> str {
+    let place = bind(mut values, .Some(hex.clone()), dialect)
+    match dialect { .Postgres => "decode(${place}, 'hex')", .Mssql => "convert(varbinary(max), ${place}, 2)", _ => "unhex(${place})" }
+}
+
+/// Requires a value to still have this size and begin with these bytes, which are all that was loaded of it.
+priv fn add_same_bytes(mut c: bloodtable.session.Change, name: str, start: [u8], size: u64, dialect: sqltext.Dialect) {
+    let (length, part) = match dialect {
+        .Postgres => ("octet_length", "substring(${name} from 1 for ${start.len})")
+        .Mssql => ("datalength", "substring(${name}, 1, ${start.len})")
+        .Mysql | .Sqlite => ("length", "substr(${name}, 1, ${start.len})")
+        // Never here, like in `add_same_text`.
+        .Redis | .Clickhouse | .Mongo | .DuckDb => return
+    }
+    c.sql.push(" and ${length}(${name}) = ${size} and ${part} = ${bind_bytes(mut c.values, std.enc.hex_str(start), dialect)}")
+}
+
+/// The same for DuckDB, where the values are in the SQL.
+priv fn duck_same_bytes(name: str, start: [u8], size: u64) -> str { "octet_length(${name}) = ${size} and starts_with(hex(${name}), '${std.enc.hex_str_in(start, .Upper)}')" }
 
 /// Adds a parameter and returns its place in the SQL.
 priv fn bind(mut values: Vec<Option<str>>, value: Option<str>, dialect: sqltext.Dialect) -> str {
@@ -275,6 +300,7 @@ priv fn add_unchanged(mut c: bloodtable.session.Change, rows: bloodtable.session
         .Text(old) if dialect == .Mssql && is_exact(rows, rows.columns[edit.col]) => c.sql.push(" and ${name} = ${bind(mut c.values, .Some(old.clone()), dialect)}")
         .Null | .Missing => c.sql.push(" and ${name} is null")
         .Text(old) => add_same_text(mut c, name, old, dialect)
+        .Blob { start, size } => add_same_bytes(mut c, name, start, size, dialect)
         .Partial(_) => {}
     }
 }

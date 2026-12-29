@@ -1,0 +1,183 @@
+/// Other ways to read the values of a column. Only what is painted changes: editing, copying, filters and exports have the stored value.
+namespace bloodtable
+
+/// `SwappedUuid` is what `uuid_to_bin(…, 1)` of MySQL writes, where the parts of the time have changed places.
+@derive(Copy, Eq, Show, std.Json) pub enum ShowAs { Text, Json, Hex, Uuid, SwappedUuid, Seconds, Millis }
+
+@derive(Eq, Show, std.Json) pub struct ShownAs { pub column: str, pub form: ShowAs }
+
+const FORMS: [ShowAs; 7] = [.Text, .Json, .Hex, .Uuid, .SwappedUuid, .Seconds, .Millis]
+/// How many bytes are painted as hex.
+const HEX_SHOWN: u64 = 64
+
+pub fn ShowAs.label(f: ShowAs) -> str {
+    match f { .Text => "Text", .Json => "JSON", .Hex => "Hex", .Uuid => "UUID", .SwappedUuid => "UUID, swapped by MySQL", .Seconds => "Unix time in seconds", .Millis => "Unix time in milliseconds" }
+}
+
+/// Behind the name of a column.
+fn ShowAs.mark(f: ShowAs) -> str { match f { .SwappedUuid => "UUID", .Seconds | .Millis => "local time", _ => f.label() } }
+
+/// How far the local time is from UTC, in seconds: from each moment on, up to the next one.
+@derive(Eq, Show) pub struct Zone { pub steps: Vec<(i64, i64)> = [] }
+
+/// A month, in which no zone changes its clocks twice, and the years that are looked through.
+const ZONE_STEP: i64 = 2_592_000
+const ZONE_END: i64 = 4_102_444_800
+
+priv fn offset_at(at: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1_000_000_000 })? }
+
+/// Asks macOS once, because painting cannot.
+pub fn Zone.read() -> Zone needs { std.sys.Clock } fails { std.sys.IoError } {
+    let z = Zone { steps: [(0, offset_at(0)?)] }
+    let at: i64 = 0
+    while at < ZONE_END {
+        let (old, next) = (z.steps[z.steps.len() - 1].1, at + ZONE_STEP)
+        let new = offset_at(next)?
+        if new != old {
+            let (low, high) = (at, next)
+            while high - low > 1 {
+                let middle = (low + high) / 2
+                if offset_at(middle)? == old { low = middle } else { high = middle }
+            }
+            z.steps.push((high, new))
+        }
+        at = next
+    }
+    z
+}
+
+pub fn Zone.offset(z: Zone, at: i64) -> i64 {
+    let found: i64 = if z.steps.is_empty() { 0 } else { z.steps[0].1 }
+    for (from, offset) in z.steps { if from <= at { found = offset } }
+    found
+}
+
+pub fn Columns.form(c: Columns, column: str) -> Option<ShowAs> {
+    for s in c.shown { if s.column == column { return .Some(s.form) } }
+    .None
+}
+
+/// What a cell shows in this form, or nothing if its value cannot be read that way.
+pub fn ShowAs.of(f: ShowAs, cell: bloodtable.session.Cell, kind: bloodtable.session.Kind, zone: Zone) -> Option<str> {
+    // PostgreSQL writes short bytes as text.
+    let (bytes, size): (Vec<u8>, u64) = match cell {
+        .Blob { start, size } => (start.clone(), size)
+        .Text(text) => if kind == .Bytes && bloodtable.session.value_of(.Bytes, text) is .Bytes(b) { (b.clone(), b.len()) } else { (std.bytes.of_str(text), text.len()) }
+        _ => return .None
+    }
+    let is_whole = bytes.len() == size
+    match f {
+        .Text => {
+            let text = readable(bytes)?
+            .Some(if is_whole { text } else { "${text}…" })
+        }
+        .Json => if is_whole { without_spaces(readable(bytes)?) } else { .None }
+        .Hex => if kind == .Number { .None } else { .Some("0x${std.enc.hex_str(bytes[0..std.num.min(bytes.len(), HEX_SHOWN)])}${if size > HEX_SHOWN { "…" } else { "" }}") }
+        .Uuid | .SwappedUuid => {
+            if size == 32 { bytes = std.enc.hex_decode_vec(readable(bytes)?) ?? [] }
+            if bytes.len() != 16 { return .None }
+            let b = if f == .Uuid { bytes } else { [bytes[i] for i in [4u64, 5, 6, 7, 2, 3, 0, 1, 8, 9, 10, 11, 12, 13, 14, 15]] }
+            .Some("${std.enc.hex_str(b[0..4])}-${std.enc.hex_str(b[4..6])}-${std.enc.hex_str(b[6..8])}-${std.enc.hex_str(b[8..10])}-${std.enc.hex_str(b[10..16])}")
+        }
+        .Seconds => moment(number_in_text(readable(bytes)?)?, 0, zone)
+        .Millis => {
+            let n = number_in_text(readable(bytes)?)?
+            let part = (n % 1000 + 1000) % 1000
+            let text = moment((n - part) / 1000, part, zone)?
+            .Some(text)
+        }
+    }
+}
+
+/// `bytes` as text. The last character can be cut off.
+priv fn readable(bytes: [u8]) -> Option<str> {
+    for less in 0..std.num.min(bytes.len, 3) + 1 { if (try std.text.from_utf8_slice(bytes[0..bytes.len - less])) is .Ok(text) { return .Some(text) } }
+    .None
+}
+
+/// JSON without the spaces between its parts.
+priv fn without_spaces(text: str) -> Option<str> {
+    if (try std.json.format_pretty(text)) is .Err(_) { return .None }
+    let (out, quoted, escaped) = ("", false, false)
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quoted { if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { quoted = false } }
+        else if c == '"' { quoted = true }
+        else if c == ' ' || c == '\n' || c == '\r' || c == '\t' { out.push(text[from..i]); from = i + 1 }
+    }
+    out.push(text[from..text.len()])
+    .Some(out)
+}
+
+/// The local time with its distance from UTC, such as `2026-01-02 03:04:05 +01:00`. Only years that std can count.
+priv fn moment(seconds: i64, millis: i64, zone: Zone) -> Option<str> {
+    if seconds < -9_000_000_000 || seconds > 9_000_000_000 { return .None }
+    let offset = zone.offset(seconds)
+    let t = std.time.at_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }, offset)
+    let away = if offset < 0 { -offset } else { offset }
+    let part = if millis == 0 { "" } else { ".${"${1000 + millis}"[1..4]}" }
+    .Some("${t.date.year}-${two(t.date.month.to_i64())}-${two(t.date.day.to_i64())} ${two(t.time.hour.to_i64())}:${two(t.time.minute.to_i64())}:${two(t.time.second.to_i64())}${part} ${if offset < 0 { "-" } else { "+" }}${two(away / 3600)}:${two(away / 60 % 60)}")
+}
+
+priv fn number_in_text(text: str) -> Option<i64> { try std.num.parse_i64(text) }
+
+priv fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// What a cell shows instead of its value, if its column is shown differently.
+fn Workspace.shown_as(w: Workspace, cell: datagrid.Cell) -> Option<str> {
+    if w.tab.columns.shown.is_empty() { return .None }
+    let form = w.tab.columns.form(w.tab.rows.columns[cell.col])?
+    form.of(w.cell_at(cell), if cell.col < w.tab.rows.kinds.len() { w.tab.rows.kinds[cell.col] } else { .Text }, w.zone)
+}
+
+/// What the menu for the forms offers, the stored values first.
+pub fn Workspace.form_items(w: Workspace) -> Vec<MenuItem> {
+    let .Some(col) = w.showing_as else { return [] }
+    let now = w.tab.columns.form(w.tab.rows.columns[col])
+    let out: Vec<MenuItem> = [MenuItem { label: "As it is stored", on: now is .None }]
+    for i in 0..FORMS.len() { out.push(MenuItem { label: FORMS[i].label(), on: now == .Some(FORMS[i]), line: i == 0 }) }
+    out
+}
+
+/// Shows a column in the form at this place of the menu, or closes the menu.
+fn Workspace.show_as(mut w: Workspace, place: Option<u64>) {
+    let .Some(col) = std.mem.replace(mut w.showing_as, .None) else { return }
+    let .Some(i) = place else { return }
+    let name = w.tab.rows.columns[col].clone()
+    let old = w.tab.columns.shown.clone()
+    w.tab.columns.shown = [s.clone() for s in old if s.column != name]
+    if i > 0 {
+        w.tab.columns.shown.push(ShownAs { column: name.clone(), form: FORMS[i - 1] })
+        if w.shown_texts(col, FIRST_ROWS).is_empty() {
+            w.tab.columns.shown = old
+            w.warn("None of the first values of ${name} can be read as ${FORMS[i - 1].label()}.")
+            return
+        }
+    }
+    w.tab.failed = false
+    w.tab.status = ""
+    w.tab.grid.resize_col(col, std.f64.max(w.shown_width(col, FIRST_ROWS), COL_W), w.tab.view)
+    w.note_width(col)
+}
+
+/// The first `count` values that are not shown as they are stored.
+priv fn Workspace.shown_texts(w: Workspace, col: u64, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..std.num.min(w.tab.rows.rows.len(), count) { if w.shown_as(datagrid.Cell { row, col }) is .Some(text) { out.push(text) } }
+    out
+}
+
+/// Like `col_width`, for what is painted.
+fn Workspace.shown_width(w: Workspace, col: u64, count: u64) -> f64 {
+    let texts = w.shown_texts(col, count)
+    if texts.is_empty() { return col_width(w.tab.rows, col, count) }
+    texts.push("${w.head_name(col)}  ")
+    datagrid.fit_width(texts)
+}
+
+/// The name of a column, and how it is shown if that is not as it is stored.
+fn Workspace.head_name(w: Workspace, col: u64) -> str {
+    let name = w.tab.rows.columns[col].clone()
+    if w.tab.columns.form(name) is .Some(f) { "${name} (${f.mark()})" } else { name }
+}
