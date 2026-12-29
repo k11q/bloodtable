@@ -196,6 +196,9 @@ tables, columns and what happens on delete are offered in a list, which gets sho
 be typed too. Yes and no turn around at once. Command-Z takes back the last change. Under **More** are the
 parts of a column that have no place of their own, such as `auto_increment` or `collate`.
 
+PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
+the list, and that of the table is above it.
+
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
 tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
 the list again, and hides schemas that you do not need. **Find** still looks in those.

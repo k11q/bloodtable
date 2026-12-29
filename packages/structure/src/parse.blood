@@ -2,18 +2,18 @@
 namespace structure
 
 /// A token that is not a space or comment. `spaced` means that there was one before it.
-priv struct Word { text: str, low: str, quoted: bool, spaced: bool, kind: sqltext.Kind }
+priv struct Word { text: str, low: str, quoted: bool, spaced: bool, kind: sqltext.Kind, start: u64, end: u64 }
 
-priv struct Reader { words: Vec<Word>, dialect: sqltext.Dialect }
+priv struct Reader { words: Vec<Word>, dialect: sqltext.Dialect, sql: str }
 
 priv fn reader(sql: str, dialect: sqltext.Dialect) -> Reader {
-    let out = Reader { words: [], dialect }
+    let out = Reader { words: [], dialect, sql: sql.clone() }
     let spaced = false
     for t in sqltext.tokens(sql, dialect) {
         if t.kind == .Space || t.kind == .Comment { spaced = true; continue }
         let text = sql[t.start..t.end].clone()
         let quoted = t.kind == .Name && (text.starts_with("\"") || text.starts_with("`") || text.starts_with("["))
-        out.words.push(Word { low: if quoted { "" } else { std.text.lower(text) }, text, quoted, spaced, kind: t.kind })
+        out.words.push(Word { low: if quoted { "" } else { std.text.lower(text) }, text, quoted, spaced, kind: t.kind, start: t.start, end: t.end })
         spaced = false
     }
     out
@@ -40,6 +40,27 @@ priv fn Reader.text(r: Reader, a: u64, b: u64) -> str {
         if i > a && r.words[i].spaced { out.push(" ") }
         out.push(r.words[i].text)
     }
+    out
+}
+
+/// Everything after the word before `a` and before the one at `b`, also what only some servers understand, such as `/*T! … */`.
+priv fn Reader.between(r: Reader, a: u64, b: u64) -> str { std.text.trim(r.sql[r.words[a - 1].end..r.words[b].start]).clone() }
+
+/// The text of a comment as MySQL writes it.
+priv fn unquoted(text: str) -> str {
+    if text.len() < 2 { return "" }
+    let (out, i): (str, u64) = ("", 1)
+    let start = i
+    while i < text.len() - 1 {
+        let b = text.byte(i)
+        if b != '\\' && b != '\'' { i += 1; continue }
+        out.push(text[start..i])
+        // The next one is what is meant.
+        match text.byte(i + 1) { 'n' if b == '\\' => out.push("\n"), 'r' if b == '\\' => out.push("\r"), '0' if b == '\\' => out.push("\0"), _ => { start = i + 1; i += 2; continue } }
+        i += 2
+        start = i
+    }
+    out.push(text[start..text.len() - 1])
     out
 }
 
@@ -84,6 +105,7 @@ pub fn parse(sql: str, dialect: sqltext.Dialect) -> Option<Structure> {
     let close = r.after(open)
     if r.at(open) != "(" || close > r.words.len() { return .None }
     let out = Structure { name, more: r.text(close, r.words.len()) }
+    if dialect == .Mysql { r.read_comment(close, mut out) }
     let start = open + 1
     let j = start
     while j < close {
@@ -93,6 +115,19 @@ pub fn parse(sql: str, dialect: sqltext.Dialect) -> Option<Structure> {
     }
     for i in 0..out.columns.len() { if [std.text.eq_ignore_ascii_case(k, out.columns[i].name) for k in out.key].contains(true) { out.columns[i].key = true } }
     .Some(out)
+}
+
+/// Takes the comment out of what comes after the brackets. A partition can have its own.
+priv fn Reader.read_comment(r: Reader, from: u64, mut out: Structure) {
+    let i = from
+    while i + 2 < r.words.len() && r.at(i) != "partition" {
+        if r.at(i) == "comment" && r.at(i + 1) == "=" {
+            out.comment = unquoted(r.words[i + 2].text)
+            out.more = std.text.trim("${r.text(from, i)} ${r.text(i + 3, r.words.len())}").clone()
+            return
+        }
+        i = if r.at(i) == "(" { r.after(i) } else { i + 1 }
+    }
 }
 
 /// Reads one part of the list in the brackets, from `a` to `b`.
@@ -182,6 +217,9 @@ priv fn Reader.read_column(r: Reader, a: u64, b: u64, mut out: Structure) {
     let more: Vec<str> = []
     let own = sqltext.name_as(c.name, r.dialect)
     let sqlite = r.dialect == .Sqlite
+    let mysql = r.dialect == .Mysql
+    // MariaDB wants a check after everything else.
+    let check = b
     while i < b {
         let start = i
         // A name for what comes next.
@@ -219,6 +257,13 @@ priv fn Reader.read_column(r: Reader, a: u64, b: u64, mut out: Structure) {
                 i = end
                 continue
             }
+            "comment" if mysql && i + 1 < b => {
+                c.comment = unquoted(r.words[i + 1].text)
+                c.said = r.between(a + 1, i)
+                c.said_after = r.between(i + 2, b)
+                i += 2
+                continue
+            }
             "check" if sqlite => {
                 let end = r.after(i + 1)
                 out.checks.push(Check { name, sql: r.text(i + 2, end - 1) })
@@ -230,6 +275,7 @@ priv fn Reader.read_column(r: Reader, a: u64, b: u64, mut out: Structure) {
                 i += 1
                 continue
             }
+            "check" => { check = std.num.min(check, start); i += 1 }
             // `on update now()` has an own `on`, but `set null` after `on delete` was read above.
             "on" => i += 3
             _ => i += 1
@@ -240,6 +286,10 @@ priv fn Reader.read_column(r: Reader, a: u64, b: u64, mut out: Structure) {
         more.push(r.text(start, i))
     }
     c.more = std.text.join(more, " ")
+    if mysql && c.comment == "" {
+        c.said = r.between(a + 1, check)
+        if check < b { c.said_after = r.between(check, b) }
+    }
     out.columns.push(c)
 }
 

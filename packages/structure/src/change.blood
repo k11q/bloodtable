@@ -21,13 +21,41 @@ pub fn create(s: Structure, dialect: sqltext.Dialect) -> Vec<str> {
     let name = table_name(s, dialect)
     let out = ["create table ${name} ${body(s, dialect)}"]
     if dialect != .Mysql { for i in s.indexes { if !i.inline && !i.gone { out.push(index_sql(i, name, dialect)) } } }
+    for sql in comments(Structure { name: "" }, s, dialect) { out.push(sql.clone()) }
     for t in s.triggers { out.push(t.sql.clone()) }
     out
 }
 
+/// The statements for comments that are different. MySQL has them in its other statements.
+priv fn comments(old: Structure, new: Structure, dialect: sqltext.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    if !has_comments(dialect) || dialect == .Mysql { return out }
+    if new.comment != old.comment { out.push(comment_sql(new, "", old.comment, new.comment, dialect)) }
+    for c in new.columns {
+        let before = if c.was is .Some(i) { old.columns[i].comment.clone() } else { "" }
+        if !c.gone && c.comment != before { out.push(comment_sql(new, c.name, before, c.comment, dialect)) }
+    }
+    out
+}
+
+/// Without a `column`, it is about the table.
+priv fn comment_sql(s: Structure, column: str, old: str, new: str, dialect: sqltext.Dialect) -> str {
+    let (table, name, text) = (table_name(s, dialect), sqltext.name_as(column, dialect), sqltext.literal(new, dialect))
+    if dialect == .Clickhouse { return if column == "" { "alter table ${table} modify comment ${text}" } else { "alter table ${table} comment column ${name} ${text}" } }
+    if dialect == .Postgres { return "comment on ${if column == "" { "table ${table}" } else { "column ${table}.${name}" }} is ${if new == "" { "null" } else { text }}" }
+    // The tools of Microsoft keep them there.
+    let place = "N'SCHEMA', ${sqltext.literal(if s.schema == "" { "dbo" } else { s.schema.clone() }, dialect)}, N'TABLE', ${sqltext.literal(s.name, dialect)}${if column == "" { "" } else { ", N'COLUMN', ${sqltext.literal(column, dialect)}" }}"
+    if new == "" { "exec sys.sp_dropextendedproperty N'MS_Description', ${place}" } else { "exec sys.sp_${if old == "" { "add" } else { "update" }}extendedproperty N'MS_Description', ${text}, ${place}" }
+}
+
+/// A comment for MySQL, which takes no other form of text here.
+priv fn mysql_text(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "''")}'" }
+
 /// The statements that make the table `old` like `new`, which is a changed `old.draft()`. If `old` has no
 /// columns, there is no such table yet.
 pub fn changes(old: Structure, new: Structure, dialect: sqltext.Dialect) -> Vec<str> fails { Problem } {
+    // Nothing else can be changed there.
+    if dialect == .Clickhouse { return comments(old, new, dialect) }
     check(new, dialect)?
     if old.columns.is_empty() { return create(new, dialect) }
     match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new), .Mssql => server(old, new)?, .Redis | .Clickhouse | .Mongo => [] }
@@ -110,7 +138,7 @@ priv fn body(s: Structure, dialect: sqltext.Dialect) -> str {
     for i in s.indexes { if !i.gone && (i.inline || dialect == .Mysql) { out.push(inline_index(i, dialect)) } }
     for c in s.checks { if !c.gone { out.push(check_part(c, dialect)) } }
     for l in s.links { if !l.gone { out.push(link_part(l, dialect)) } }
-    "(\n  ${std.text.join(out, ",\n  ")}\n)${after(s.more)}"
+    "(\n  ${std.text.join(out, ",\n  ")}\n)${if dialect == .Mysql && s.comment != "" { " comment=${mysql_text(s.comment)}" } else { "" }}${after(s.more)}"
 }
 
 /// `text` with a space before it, if there is any.
@@ -148,6 +176,7 @@ priv fn column_sql(c: Column, dialect: sqltext.Dialect) -> str {
     // Without it, MySQL gives some times a value of their own.
     if c.nullable && dialect == .Mysql && !c.key { out.push(" null") }
     if c.default != "" { out.push(" default ${c.default}") }
+    if dialect == .Mysql && c.comment != "" { out.push(" comment ${mysql_text(c.comment)}") }
     "${out}${after(more)}"
 }
 
@@ -259,6 +288,7 @@ priv fn postgres(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
     for i in added { out.push(if i.inline { "alter table ${table} add ${inline_index(i, d)}" } else { index_sql(i, table, d) }) }
     for c in diff.checks.1 { out.push("alter table ${table} add ${check_part(c, d)}") }
     for l in diff.links.1 { out.push("alter table ${table} add ${link_part(l, d)}") }
+    for sql in comments(old, new, d) { out.push(sql.clone()) }
     out
 }
 
@@ -278,6 +308,11 @@ priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
         let .Some(i) = c.was else { continue }
         let o = old.columns[i]
         if c.gone { parts.push("drop column ${sqltext.name_as(o.name, d)}") }
+        // In its own words nothing gets lost, such as a setting that has no field here.
+        else if c.comment != o.comment && o.said != "" && (Column { was: .None, key: o.key, comment: o.comment.clone(), ..c.clone() }) == o {
+            let name = sqltext.name_as(o.name, d)
+            parts.push("change column ${name} ${name}${after(o.said)} comment ${mysql_text(c.comment)}${after(o.said_after)}")
+        }
         else if (Column { was: .None, key: o.key, ..c.clone() }) != o { parts.push("change column ${sqltext.name_as(o.name, d)} ${column_sql(c, d)}") }
     }
     for c in new.columns { if !c.gone && c.was is .None { parts.push("add column ${column_sql(c, d)}") } }
@@ -286,6 +321,7 @@ priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
     for i in diff.indexes.1 { parts.push("add ${inline_index(i, d)}") }
     for c in diff.checks.1 { parts.push("add ${check_part(c, d)}") }
     for l in diff.links.1 { parts.push("add ${link_part(l, d)}") }
+    if new.comment != old.comment { parts.push("comment = ${mysql_text(new.comment)}") }
     let table = table_name(old, d)
     ["alter table ${table}\n  ${std.text.join(p, ",\n  ")}" for p in [first, parts] if !p.is_empty()]
 }
@@ -333,6 +369,7 @@ priv fn server(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
     for i in added { out.push(make_index(i, table)) }
     for c in diff.checks.1 { out.push("alter table ${table} add ${check_part(c, d)}") }
     for l in diff.links.1 { out.push("alter table ${table} add ${link_part(l, d)}") }
+    for sql in comments(old, new, d) { out.push(sql.clone()) }
     out
 }
 
