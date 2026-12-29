@@ -1,0 +1,341 @@
+/// Who is connected to a server, what runs there and what waits for what. And how to stop exactly that.
+namespace bloodtable.session
+
+/// `Open` waits for its user in the middle of a transaction. `Hidden` means that this user may not know.
+@derive(Copy, Eq, Show) pub enum Doing { Running, Waiting, Open, Idle, Hidden }
+
+/// One connection to a server, or in ClickHouse a statement that runs.
+@derive(Eq, Show) pub struct Session {
+    /// What the server calls it. It can give the same name again later.
+    pub id: str
+    /// Tells it apart from a later one with the same `id`, as far as the server knows how.
+    pub start: str = ""
+    /// The same for its statement.
+    pub run: str = ""
+    pub user: str = ""
+    pub client: str = ""
+    pub app: str = ""
+    pub database: str = ""
+    pub doing: Doing = .Idle
+    /// How long it has been doing that.
+    pub ms: u64 = 0
+    /// What runs, or what ran last.
+    pub sql: str = ""
+    /// The `id`s of those that it waits for.
+    pub blockers: Vec<str> = []
+    pub can_stop: bool = false
+    pub can_end: bool = false
+    /// It belongs to this app.
+    pub own: bool = false
+}
+
+/// `missing` says in a sentence what this user may not see.
+@derive(Eq, Show) pub struct Activity { pub sessions: Vec<Session> = [], pub missing: str = "" }
+
+/// Files have nobody else to show.
+const ALONE: str = "This database has no sessions."
+/// Longer statements are cut.
+const MOST_SQL: u64 = 20000
+
+/// What this app calls its connections, on all of its lines.
+fn own_names(stop: Stop) -> Vec<str> { let first = stop.token - stop.token % bloodtable.lines.LINES; [app_name(Stop { token: first + i, ..stop }) for i in 0..bloodtable.lines.LINES] }
+
+/// Reads rows with these columns: id, start, run, user, client, app, database, doing, ms, sql, blockers, can_stop, can_end, own.
+fn sessions_of(rows: [Vec<str>]) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for r in rows {
+        if r.len() != 14 { continue }
+        let blockers: Vec<str> = []
+        for id in r[10].split(",") { if id != "" && id != "0" && !blockers.contains(id) { blockers.push(id.clone()) } }
+        let doing: Doing = match r[7] { "running" => .Running, "waiting" => .Waiting, "open" => .Open, "hidden" => .Hidden, _ => .Idle }
+        out.push(Session { id: r[0].clone(), start: r[1].clone(), run: r[2].clone(), user: r[3].clone(), client: r[4].clone(), app: r[5].clone(), database: r[6].clone(), doing, ms: std.num.parse_u64(r[8]) ?? 0, sql: std.text.trim(r[9]).clone(), blockers, can_stop: is_yes(r[11]), can_end: is_yes(r[12]), own: is_yes(r[13]) })
+    }
+    out
+}
+
+priv fn is_yes(text: str) -> bool { text == "t" || text == "1" || text == "true" }
+
+/// Adds what waits for what, as pairs of `id`s.
+fn note_waits(mut sessions: Vec<Session>, waits: [Vec<str>]) {
+    for i in 0..sessions.len() {
+        for pair in waits {
+            if pair.len() != 2 || pair[0] != sessions[i].id || pair[1] == pair[0] || sessions[i].blockers.contains(pair[1]) { continue }
+            sessions[i].blockers.push(pair[1].clone())
+            sessions[i].doing = .Waiting
+        }
+    }
+    // MySQL's list of transactions can be older than what waits for them.
+    for i in 0..sessions.len() { if sessions[i].doing == .Idle && [true for s in sessions if s.blockers.contains(sessions[i].id)].contains(true) { sessions[i].doing = .Open } }
+}
+
+priv fn texts_of(rows: [Vec<Option<Vec<u8>>>]) -> Vec<Vec<str>> { [[cell_text(cell) ?? "" for cell in row] for row in rows] }
+
+priv fn quoted_names(names: [str], dialect: sqltext.Dialect) -> str { std.text.join([sqltext.literal(n, dialect) for n in names], ", ") }
+
+// PostgreSQL
+
+const POSTGRES_HIDDEN: str = "<insufficient privilege>"
+const POSTGRES_START: str = "coalesce(to_char(a.backend_start at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '')"
+const POSTGRES_RUN: str = "coalesce(to_char(a.query_start at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '')"
+
+/// Reading the kind as JSON works with old servers too, which do not have it. Asking who blocks is slow, so only for those that wait.
+fn postgres_sessions_sql(names: [str], me: str) -> str {
+    let columns: Vec<str> = [
+        "a.pid::text", POSTGRES_START, POSTGRES_RUN, "coalesce(a.usename::text, '')"
+        "case when a.client_port = -1 then 'Socket' else coalesce(host(a.client_addr) || ':' || a.client_port, '') end", "coalesce(a.application_name, '')", "coalesce(a.datname::text, '')"
+        "case when a.query = '${POSTGRES_HIDDEN}' then 'hidden' when a.wait_event_type = 'Lock' then 'waiting' when a.state = 'active' then 'running' when a.state like 'idle in%' then 'open' else 'idle' end"
+        "coalesce(greatest(extract(epoch from clock_timestamp() - case when a.state = 'active' then a.query_start else a.state_change end) * 1000, 0)::bigint, 0)"
+        "left(coalesce(a.query, ''), ${MOST_SQL})", "case when a.wait_event_type = 'Lock' then array_to_string(pg_blocking_pids(a.pid), ',') else '' end"
+        "coalesce(a.state = 'active', false)", "true", "coalesce(a.application_name in (${quoted_names(names, .Postgres)}), false)"
+    ]
+    "select ${std.text.join(columns, ", ")} from pg_stat_activity a where (a.datid is not null or to_jsonb(a) ->> 'backend_type' = 'walsender') and to_jsonb(a) ->> 'backend_type' is distinct from 'parallel worker' and a.application_name is distinct from ${sqltext.literal(me, .Postgres)}"
+}
+
+/// In one statement, so that nothing can change between the look and the end.
+fn postgres_end_sql(s: Session, whole: bool) -> str {
+    let same = if whole { "" } else { " and a.state = 'active' and ${POSTGRES_RUN} = ${sqltext.literal(s.run, .Postgres)}" }
+    "select ${if whole { "pg_terminate_backend" } else { "pg_cancel_backend" }}(a.pid) from pg_stat_activity a where a.pid::text = ${sqltext.literal(s.id, .Postgres)} and ${POSTGRES_START} = ${sqltext.literal(s.start, .Postgres)}${same}"
+}
+
+priv fn postgres_sessions(mut conn: pg.Conn, talk: Talk) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if is_cockroach(conn) { return cockroach_sessions(mut conn, talk)? }
+    let sessions = sessions_of(texts_of(conn.simple_query(postgres_sessions_sql(own_names(talk.stop), app_name(talk.stop)))?[0].rows))
+    let missing = ""
+    for i in 0..sessions.len() { if sessions[i].sql == POSTGRES_HIDDEN { sessions[i].sql = ""; missing = "This user cannot see what others run. The role pg_monitor allows that." } }
+    .Sessions(Activity { sessions, missing })
+}
+
+priv fn postgres_end(mut conn: pg.Conn, s: Session, whole: bool) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if is_cockroach(conn) {
+        // Such as "CANCEL QUERIES 1".
+        return .Stopped(!conn.simple_query(cockroach_end_sql(s, whole))?[0].command_tag.ends_with(" 0"))
+    }
+    .Stopped(texts_of(conn.simple_query(postgres_end_sql(s, whole))?[0].rows) == [["t"]])
+}
+
+// CockroachDB
+
+/// Only with `all` may this user look for open transactions.
+fn cockroach_sessions_sql(names: [str], me: str, all: bool) -> str {
+    let open = if all { "s.session_id in (select t.session_id from crdb_internal.cluster_transactions t)" } else { "false" }
+    "select s.session_id, '', coalesce(s.active_query_start::string, ''), s.user_name, coalesce(s.client_address, ''), s.application_name, '', case when s.active_queries <> '' then 'running' when ${open} then 'open' else 'idle' end, case when s.active_queries <> '' then greatest(extract(epoch from now() - s.active_query_start) * 1000, 0)::int8 else 0 end, left(case when s.active_queries <> '' then s.active_queries else s.last_active_query end, ${MOST_SQL}), '', s.active_queries <> '', true, s.application_name in (${quoted_names(names, .Postgres)}) from [show cluster sessions] s where s.status <> 'CLOSED' and s.application_name <> ${sqltext.literal(me, .Postgres)}"
+}
+
+const COCKROACH_WAITS_SQL: str = "select distinct w.session_id, h.session_id from crdb_internal.cluster_locks lw join crdb_internal.cluster_locks lh on lh.lock_key = lw.lock_key and lh.granted and lh.txn_id <> lw.txn_id join crdb_internal.cluster_transactions w on w.id = lw.txn_id join crdb_internal.cluster_transactions h on h.id = lh.txn_id where not lw.granted"
+
+fn cockroach_end_sql(s: Session, whole: bool) -> str {
+    let id = sqltext.literal(s.id, .Postgres)
+    if whole { "cancel sessions if exists (select session_id from [show cluster sessions] where session_id = ${id})" }
+    else { "cancel queries if exists (select query_id from [show cluster statements] where session_id = ${id} and start::string = ${sqltext.literal(s.run, .Postgres)})" }
+}
+
+priv fn cockroach_sessions(mut conn: pg.Conn, talk: Talk) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let waits: Option<Vec<Vec<str>>> = match try conn.simple_query(COCKROACH_WAITS_SQL) { .Ok(found) => Option.Some(texts_of(found[0].rows)), .Err(e) => if e is .Server(_) { .None } else { fail e } }
+    let sessions = sessions_of(texts_of(conn.simple_query(cockroach_sessions_sql(own_names(talk.stop), app_name(talk.stop), waits is .Some(_)))?[0].rows))
+    if waits is .Some(pairs) { note_waits(mut sessions, pairs) }
+    .Sessions(Activity { sessions, missing: if waits is .Some(_) { "" } else { "This user only sees its own sessions, and not what waits for what. The right VIEWACTIVITY allows that." } })
+}
+
+// MySQL, MariaDB and TiDB
+
+@derive(Copy, Eq, Show) enum Maria { Mysql, OldMysql, Mariadb, Tidb }
+
+fn mysql_brand(version: str) -> Maria { if version.contains("TiDB") { .Tidb } else if version.contains("MariaDB") { .Mariadb } else if version.starts_with("5.") { .OldMysql } else { .Mysql } }
+
+const MYSQL_START: str = "concat(p.user, ' ', p.host)"
+
+/// With `trx`, it also looks for open transactions, which needs a right.
+fn mysql_sessions_sql(names: [str], brand: Maria, trx: bool) -> str {
+    let (from, open) = if brand == .Tidb { ("information_schema.cluster_processlist p", "p.txnstart <> ''") }
+        else if trx { ("information_schema.processlist p left join information_schema.innodb_trx t on t.trx_mysql_thread_id = p.id", "t.trx_id is not null") }
+        else { ("information_schema.processlist p", "false") }
+    let waits = "p.state like 'Waiting for %lock%'${if brand != .Tidb && trx { " or t.trx_state = 'LOCK WAIT'" } else { "" }}"
+    let own = std.text.join(["is_used_lock(concat('${n} ', p.id)) is not null" for n in names], " or ")
+    let runs = "p.command not in ('Sleep', 'Binlog Dump', 'Binlog Dump GTID') and p.info is not null"
+    "select p.id, ${MYSQL_START}, md5(coalesce(p.info, '')), p.user, p.host, '', coalesce(p.db, ''), case when ${waits} then 'waiting' when ${runs} then 'running' when ${open} then 'open' else 'idle' end, greatest(p.time, 0) * 1000, left(coalesce(p.info, ''), ${MOST_SQL}), '', if(${runs}, 1, 0), 1, if(${own}, 1, 0) from ${from} where p.command <> 'Daemon' and p.id <> connection_id()"
+}
+
+/// Who waits for a row or, in MySQL, also for a whole table. A table is held by everyone who uses it, but only someone who
+/// changes it must wait for all of them.
+fn mysql_waits_sql(brand: Maria) -> str {
+    match brand {
+        .Mariadb | .OldMysql => "select r.trx_mysql_thread_id, b.trx_mysql_thread_id from information_schema.innodb_lock_waits w join information_schema.innodb_trx r on r.trx_id = w.requesting_trx_id join information_schema.innodb_trx b on b.trx_id = w.blocking_trx_id"
+        .Tidb => "select r.session_id, b.session_id from information_schema.data_lock_waits w join information_schema.cluster_tidb_trx r on r.id = w.trx_id join information_schema.cluster_tidb_trx b on b.id = w.current_holding_trx_id"
+        .Mysql => "select r.processlist_id, b.processlist_id from performance_schema.data_lock_waits w join performance_schema.threads r on r.thread_id = w.requesting_thread_id join performance_schema.threads b on b.thread_id = w.blocking_thread_id union select r.processlist_id, b.processlist_id from performance_schema.metadata_locks w join performance_schema.metadata_locks h on h.object_type = w.object_type and h.object_schema <=> w.object_schema and h.object_name <=> w.object_name and h.owner_thread_id <> w.owner_thread_id and (w.lock_type = 'EXCLUSIVE' and h.lock_status = 'GRANTED' or h.lock_type in ('EXCLUSIVE', 'SHARED_NO_READ_WRITE')) join performance_schema.threads r on r.thread_id = w.owner_thread_id join performance_schema.threads b on b.thread_id = h.owner_thread_id where w.lock_status = 'PENDING'"
+    }
+}
+
+/// Finds the session if it is still the same, and for only its statement, if that is still the same one: it cannot have run
+/// for a shorter time than before.
+fn mysql_same_sql(s: Session, whole: bool, brand: Maria) -> str {
+    let same = if whole { "" } else { " and p.info is not null and md5(p.info) = ${sqltext.literal(s.run, .Mysql)} and p.time >= ${s.ms / 1000}" }
+    "select 1 from information_schema.${if brand == .Tidb { "cluster_processlist" } else { "processlist" }} p where p.id = ${std.num.parse_u64(s.id) ?? 0} and ${MYSQL_START} = ${sqltext.literal(s.start, .Mysql)}${same}"
+}
+
+priv fn mysql_texts(mut conn: mysql.Conn, sql: str) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } { texts_of(conn.query(sql, std.u64.MAX)?.rows) }
+
+priv fn mysql_brand_of(mut conn: mysql.Conn) -> Maria needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } { mysql_brand(mysql_texts(mut conn, "select version()")?[0][0]) }
+
+priv fn mysql_sessions(mut conn: mysql.Conn, talk: Talk) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let brand = mysql_brand_of(mut conn)?
+    // Asked by itself, because the server only says no to this if there is something to join it with.
+    let all = mysql_allows(mut conn, if brand == .Tidb { mysql_waits_sql(brand) } else { "select count(*) from information_schema.innodb_trx" })?
+    let sessions = sessions_of(mysql_texts(mut conn, mysql_sessions_sql(own_names(talk.stop), brand, all))?)
+    if !all { return .Sessions(Activity { sessions, missing: "This user only sees its own sessions. The right PROCESS shows all of them, and what waits for what." }) }
+    if !mysql_allows(mut conn, mysql_waits_sql(brand))? { return .Sessions(Activity { sessions, missing: "This user cannot see what waits for what. The right to select from performance_schema allows that." }) }
+    note_waits(mut sessions, mysql_texts(mut conn, mysql_waits_sql(brand))?)
+    .Sessions(Activity { sessions, missing: "" })
+}
+
+/// Whether the server answers `sql`.
+priv fn mysql_allows(mut conn: mysql.Conn, sql: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    match try conn.query(sql, 1) { .Ok(_) => true, .Err(e) => if e is .Server { .. } { false } else { fail e } }
+}
+
+priv fn mysql_end(mut conn: mysql.Conn, s: Session, whole: bool) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let brand = mysql_brand_of(mut conn)?
+    if mysql_texts(mut conn, mysql_same_sql(s, whole, brand))?.is_empty() { return .Stopped(false) }
+    try { let _ = conn.query("kill ${if whole { "" } else { "query " }}${std.num.parse_u64(s.id) ?? 0}", 0)? } catch {
+        // It left in between.
+        mysql.Error.Server { code: 1094, .. } => return .Stopped(false)
+        e => fail e
+    }
+    .Stopped(true)
+}
+
+// SQL Server
+
+const MSSQL_START: str = "convert(nvarchar(30), s.login_time, 121)"
+
+/// Without the right to see all, the server also says no to the parts about statements and addresses.
+fn mssql_sessions_sql(names: [str], all: bool) -> str {
+    let doing = "case when r.blocking_session_id > 0 then 'waiting' when r.session_id is not null then 'running' when s.open_transaction_count > 0 then 'open' else 'idle' end"
+    let ms = "cast(case when r.session_id is not null then datediff_big(ms, r.start_time, getdate()) else datediff_big(ms, coalesce(s.last_request_end_time, s.login_time), getdate()) end as bigint)"
+    let sql = if all { "left(coalesce(case when r.session_id is null then t.text else substring(t.text, r.statement_start_offset / 2 + 1, case when r.statement_end_offset < 1 then ${MOST_SQL} else (r.statement_end_offset - r.statement_start_offset) / 2 + 1 end) end, ''), ${MOST_SQL})" } else { "''" }
+    let client = if all { "concat(s.host_name, case when c.client_net_address is not null then concat(' ', c.client_net_address) end)" } else { "coalesce(s.host_name, '')" }
+    let more = if all { " left join sys.dm_exec_connections c on c.session_id = s.session_id and c.parent_connection_id is null outer apply sys.dm_exec_sql_text(coalesce(r.sql_handle, c.most_recent_sql_handle)) t" } else { "" }
+    "set transaction isolation level read uncommitted; select cast(s.session_id as nvarchar(10)), ${MSSQL_START}, '', s.login_name, ${client}, coalesce(s.program_name, ''), coalesce(db_name(s.database_id), ''), ${doing}, cast(${ms} as nvarchar(20)), ${sql}, cast(coalesce(r.blocking_session_id, 0) as nvarchar(10)), '0', '1', case when s.program_name in (${quoted_names(names, .Mssql)}) then '1' else '0' end from sys.dm_exec_sessions s left join sys.dm_exec_requests r on r.session_id = s.session_id${more} where s.is_user_process = 1 and s.session_id <> @@spid"
+}
+
+fn mssql_end_sql(s: Session) -> str {
+    let id = std.num.parse_u64(s.id) ?? 0
+    "if exists (select 1 from sys.dm_exec_sessions s where s.session_id = ${id} and ${MSSQL_START} = ${sqltext.literal(s.start, .Mssql)}) begin kill ${id}; select '1' end else select '0'"
+}
+
+priv fn mssql_sessions(mut conn: tds.Conn, talk: Talk) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+    let all = mssql_texts(mut conn, "select cast(coalesce(has_perms_by_name(null, null, 'VIEW SERVER STATE'), 0) as nvarchar(1))")? == [["1"]]
+    let missing = if all { "" } else { "This user only sees its own sessions, and not their statements. The right VIEW SERVER STATE shows all." }
+    .Sessions(Activity { sessions: sessions_of(mssql_texts(mut conn, mssql_sessions_sql(own_names(talk.stop), all))?), missing })
+}
+
+// ClickHouse
+
+/// It knows no sessions, only statements that run.
+fn house_sessions_sql(names: [str], me: str) -> str {
+    let own = std.text.join(["startsWith(query_id, ${sqltext.literal(n, .Clickhouse)})" for n in names], " or ")
+    "select query_id, '', query_id, user, concat(toString(address), ':', toString(port)), if(client_name != '', client_name, http_user_agent), current_database, 'running', toString(toUInt64(elapsed * 1000)), substring(query, 1, ${MOST_SQL}), '', '1', '0', if(${own}, '1', '0') from system.processes where is_initial_query and not startsWith(query_id, ${sqltext.literal(me, .Clickhouse)})"
+}
+
+priv fn house_sessions(mut h: House, talk: Talk) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let first = talk.stop.token - talk.stop.token % bloodtable.lines.LINES
+    let names = [house_name(Stop { token: first + i, ..talk.stop }) for i in 0..bloodtable.lines.LINES]
+    let sessions = sessions_of(house_texts(mut h, house_sessions_sql(names, house_name(talk.stop)))?)
+    // Old servers do not know this question.
+    let limited = (try house_texts(mut h, "check grant show processes on *.*")) is .Ok(found) && found == [["0"]]
+    .Sessions(Activity { sessions, missing: if limited { "This user only sees its own statements. The right SHOW PROCESSES shows all of them." } else { "" } })
+}
+
+priv fn house_end(mut h: House, s: Session) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    .Stopped(!house_texts(mut h, "kill query where query_id = ${sqltext.literal(s.run, .Clickhouse)} async")?.is_empty())
+}
+
+// Redis
+
+/// What `CLIENT LIST` says. It has the last command of each client, without its values.
+fn redis_sessions(text: str, names: Vec<str>, me: str) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for line in text.split("\n") {
+        let (id, addr, name, user, db, cmd, flags) = ("", "", "", "", "", "", "")
+        let idle: u64 = 0
+        for word in std.text.trim(line).split(" ") {
+            let at = word.find("=") ?? word.len()
+            if at == word.len() { continue }
+            let value = word[at + 1..word.len()].clone()
+            match word[0..at] { "id" => id = value, "addr" => addr = value, "name" => name = value, "user" => user = value, "db" => db = value, "cmd" => cmd = value, "flags" => flags = value, "idle" => idle = std.num.parse_u64(value) ?? 0, _ => {} }
+        }
+        if id == "" || name == me { continue }
+        let blocked = flags.contains("b")
+        out.push(Session { id, start: addr.clone(), user, client: addr, app: name.clone(), database: db, doing: if blocked { .Waiting } else if flags.contains("x") { .Open } else { .Idle }, ms: idle * 1000, sql: if cmd == "NULL" { "" } else { cmd.replace("|", " ") }, can_stop: blocked, can_end: true, own: names.contains(name) })
+    }
+    out
+}
+
+priv fn redis_activity(mut c: redis.Client, talk: Talk) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let first = talk.stop.token - talk.stop.token % bloodtable.lines.LINES
+    let text = try { redis_text(ask(mut c, ["CLIENT", "LIST"])?) } catch {
+        redis.Error.Server(s) if s.raw.starts_with("NOPERM") => return .Sessions(Activity { missing: "This user may not see who is connected. The rule +client|list allows that." })
+        e => fail e
+    }
+    if text.starts_with("NOPERM") { return .Sessions(Activity { missing: "This user may not see who is connected. The rule +client|list allows that." }) }
+    .Sessions(Activity { sessions: redis_sessions(text, [redis_name(Stop { token: first + i, ..talk.stop }) for i in 0..bloodtable.lines.LINES], redis_name(talk.stop)) })
+}
+
+/// A number is never given again, unless the server started anew. Then the address is another one.
+priv fn redis_end(mut c: redis.Client, s: Session, whole: bool) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    if whole { return .Stopped(redis_text(ask(mut c, ["CLIENT", "KILL", "ID", s.id.clone(), "ADDR", s.start.clone()])?) != "0") }
+    let there = redis_sessions(redis_text(ask(mut c, ["CLIENT", "LIST"])?), [], "")
+    if [true for x in there if x.id == s.id && x.start == s.start && x.can_stop].is_empty() { return .Stopped(false) }
+    .Stopped(redis_text(ask(mut c, ["CLIENT", "UNBLOCK", s.id.clone(), "ERROR"])?) != "0")
+}
+
+// MongoDB
+
+priv fn mongo_field(d: mongo.Doc, name: str) -> str { match d.get(name) { .None | .Some(.Null) => "", .Some(.Text(text)) => text, .Some(v) => v.to_text(.Shell) } }
+
+priv fn mongo_is(d: mongo.Doc, name: str) -> bool { d.get(name) is .Some(.Bool(true)) }
+
+/// One operation as `$currentOp` shows it.
+fn mongo_session(d: mongo.Doc, names: Vec<str>) -> Session {
+    let active = mongo_is(d, "active") && d.get_view("opid") is .Some(_)
+    let user = if d.get("effectiveUsers") is .Some(.List(all)) && !all.is_empty() && all[0] is .Doc(first) { mongo_field(first, "user") } else { "" }
+    let sql = ""
+    // The rest of a command is what the driver adds.
+    if d.get("command") is .Some(.Doc(command)) { let kept = mongo.Doc { fields: [(name.clone(), v.clone()) for (name, v) in command.fields if name != "lsid" && name != "txnNumber" && !name.starts_with("$$")] }; if !kept.fields.is_empty() { sql = bloodtable.shortened(kept.to_text(.Shell), MOST_SQL) } }
+    let ns = mongo_field(d, "ns")
+    let app = mongo_field(d, "appName")
+    let waits = mongo_is(d, "waitingForLock") || mongo_is(d, "waitingForFlowControl")
+    let ms = if d.get("microsecs_running") is .Some(v) { (v.as_i64() ?? 0).to_u64() / 1000 } else { 0 }
+    Session {
+        id: mongo_field(d, "connectionId"), start: mongo_field(d, "client"), run: if d.get("opid") is .Some(v) { v.to_text(.Shell) } else { "" }, user, client: mongo_field(d, "client"), app: app.clone()
+        database: ns[0..ns.find(".") ?? ns.len()].clone(), doing: if active && waits { .Waiting } else if active { .Running } else if d.get_view("transaction") is .Some(_) { .Open } else { .Idle }
+        ms, sql, can_stop: active, own: names.contains(app)
+    }
+}
+
+priv fn mongo_operations(mut conn: mongo.Conn, everyone: bool, only: mongo.Doc) -> Vec<mongo.Doc> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mongo.Error } {
+    let look = mongo.Doc { fields: [("allUsers", .Bool(everyone)), ("idleConnections", .Bool(true))] }
+    let command = mongo.Doc { fields: [("aggregate", .Int(1)), ("pipeline", .List([.Doc(mongo.Doc { fields: [("$$currentOp", .Doc(look))] }), .Doc(mongo.Doc { fields: [("$$match", .Doc(only.clone()))] })])), ("cursor", .Doc(mongo.Doc {}))] }
+    conn.query("admin", command, QUERY_ROWS)?.docs
+}
+
+priv fn mongo_sessions(mut conn: mongo.Conn, talk: Talk) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mongo.Error } {
+    // The server's own work has no client.
+    let only = mongo.Doc { fields: [("client", .Doc(mongo.Doc { fields: [("$$exists", .Bool(true))] })), ("appName", .Doc(mongo.Doc { fields: [("$$ne", .Text(app_name(talk.stop)))] }))] }
+    let missing = ""
+    let docs = try { mongo_operations(mut conn, true, only)? } catch {
+        mongo.Error.Server { code: 13, .. } => { missing = "This user only sees its own operations. The role clusterMonitor shows all of them."; mongo_operations(mut conn, false, only)? }
+        e => fail e
+    }
+    .Sessions(Activity { sessions: [mongo_session(d, own_names(talk.stop)) for d in docs], missing })
+}
+
+priv fn mongo_end(mut conn: mongo.Conn, s: Session) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mongo.Error } {
+    let op = mongo.Value.from_text(s.run)?
+    let only = mongo.Doc { fields: [("opid", op.clone()), ("client", .Text(s.client.clone())), ("active", .Bool(true))] }
+    let there = try { mongo_operations(mut conn, true, only)? } catch { mongo.Error.Server { code: 13, .. } => mongo_operations(mut conn, false, only)?, e => fail e }
+    if [true for d in there if mongo_field(d, "connectionId") == s.id].is_empty() { return .Stopped(false) }
+    let _ = conn.command("admin", mongo.Doc { fields: [("killOp", .Int(1)), ("op", op)] })?
+    .Stopped(true)
+}

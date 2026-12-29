@@ -1,0 +1,243 @@
+/// Sessions of real servers. `check.sh` starts those; without them these are skipped. Only what a test opened is ever ended.
+namespace bloodtable.session_activity_tests
+
+/// The names of the variables with test servers, and what makes a session wait and what blocks it, if the server can say that.
+priv struct Server { name: str, slow: str, before: Vec<str> = [], hold: Vec<str> = [], wait: str = "" }
+
+priv fn servers() -> Vec<Server> {
+    let rows: Vec<str> = ["drop table if exists bt_wait", "create table bt_wait(id int primary key, n int)", "insert into bt_wait values (1, 1)"]
+    [
+        Server { name: "POSTGRES", slow: "create table bt_slow as select 1 as a from pg_sleep(60)", before: rows.clone(), hold: ["begin", "update bt_wait set n = 2 where id = 1"], wait: "update bt_wait set n = 3 where id = 1" }
+        Server { name: "COCKROACH", slow: "explain analyze select pg_sleep(60), 'bt_slow'", before: rows.clone(), hold: ["begin", "update bt_wait set n = 2 where id = 1"], wait: "update bt_wait set n = 3 where id = 1" }
+        Server { name: "MYSQL", slow: "select sleep(60), 'bt_slow'", before: rows.clone(), hold: ["begin", "update bt_wait set n = 2 where id = 1"], wait: "update bt_wait set n = 3 where id = 1" }
+        Server { name: "MARIADB", slow: "select sleep(60), 'bt_slow'", before: rows.clone(), hold: ["begin", "update bt_wait set n = 2 where id = 1"], wait: "update bt_wait set n = 3 where id = 1" }
+        Server { name: "TIDB", slow: "select sleep(60), 'bt_slow'", before: rows.clone(), hold: ["begin", "update bt_wait set n = 2 where id = 1"], wait: "update bt_wait set n = 3 where id = 1" }
+        Server { name: "MSSQL", slow: "waitfor delay '0:01:00' /* bt_slow */", before: rows.clone(), hold: ["begin transaction", "update bt_wait set n = 2 where id = 1"], wait: "update bt_wait set n = 3 where id = 1" }
+        Server { name: "CLICKHOUSE", slow: "select sleepEachRow(1), 'bt_slow' from numbers(60) settings max_block_size = 1" }
+        Server { name: "REDIS", slow: "blpop bt_slow 60" }
+        Server { name: "VALKEY", slow: "blpop bt_slow 60" }
+        Server { name: "MONGO", slow: "db.getSiblingDB('admin').aggregate([{$$currentOp: {}}, {$$limit: 1}, {$$project: {bt_slow: {$$function: {body: 'function() { sleep(60000); return 1 }', args: [], lang: 'js'}}}}])" }
+    ]
+}
+
+priv fn target(name: str, url: str) -> bloodtable.session.Target {
+    let address = bloodtable.session.Address { url: url.clone() }
+    match name { "POSTGRES" | "COCKROACH" => .Postgres(address), "MYSQL" | "MARIADB" | "TIDB" => .Mysql(address), "MSSQL" => .Mssql(address), "CLICKHOUSE" => .Clickhouse(address), "MONGO" => .Mongo(address), _ => .Redis(address) }
+}
+
+/// One worker, and what it answered.
+priv struct Line { to: view std.sync.Channel<bloodtable.session.Request>, from: view std.sync.Channel<bloodtable.session.Answer> }
+
+/// The next answer that is not only about the tables.
+priv fn Line.next(l: Line) -> bloodtable.session.Reply {
+    loop {
+        let .Ok(a) = try l.from.recv() else { return .Lost("The worker is gone.") }
+        if !(a.reply is .Catalog(_) || a.reply is .Reached(_) || a.reply is .Apart || a.reply is .Part { .. }) { return a.reply.clone() }
+    }
+}
+
+priv fn Line.ask(l: Line, request: bloodtable.session.Request) -> bloodtable.session.Reply { let _ = l.to.send(request.clone()); l.next() }
+
+/// Asks to end something, and says what came instead of `done`.
+priv fn Line.ends(l: Line, session: bloodtable.session.Session, whole: bool, done: bool) needs { std.r#test.Asserts } {
+    let r = l.ask(.EndSession { session: session.clone(), whole })
+    if r != .Stopped(done) { std.r#test.fail_msg("${r} for ${session}, not ${done}") }
+}
+
+priv fn Line.sessions(l: Line) -> Vec<bloodtable.session.Session> needs { std.r#test.Asserts } {
+    match l.ask(.Sessions) { .Sessions(a) => { if a.missing != "" { std.r#test.fail_msg(a.missing) }; a.sessions.clone() }, r => { std.r#test.fail_msg("${r}"); [] } }
+}
+
+/// Looks until a session fits, for some seconds.
+priv fn Line.find(l: Line, fits: |bloodtable.session.Session| -> bool) -> Option<bloodtable.session.Session> needs { std.r#test.Asserts, std.sys.Clock } {
+    for _ in 0..50 {
+        for s in l.sessions() { if fits(s) { return .Some(s.clone()) } }
+        std.time.sleep(std.time.millis(100))
+    }
+    .None
+}
+
+/// Runs `body` with three workers: the first two belong to another app, and the last one looks.
+@inline
+priv fn with_lines(server: Server, token: u64, body: |Line, Line, Line| -> ())
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${server.name}") else { return }
+    let target = target(server.name, url)
+    let first = bloodtable.session.Stop.new(token)?
+    let second = bloodtable.session.Stop { token: token + 1, ..first }
+    let looks = bloodtable.session.Stop { token: token + 1600, ..first }
+    let requests: Vec<std.sync.Channel<bloodtable.session.Request>> = []
+    for _ in 0..3 { requests.push(std.sync.Channel.unbounded<bloodtable.session.Request>()) }
+    let answers: Vec<std.sync.Channel<bloodtable.session.Answer>> = []
+    for _ in 0..3 { answers.push(std.sync.Channel.unbounded<bloodtable.session.Answer>()) }
+    let link = bloodtable.session.Link { work: 1, attempt: 1 }
+    scope {
+        let one = fork { bloodtable.session.work(bloodtable.session.Talk { link, requests: requests[0], replies: answers[0], stop: first }, .Open { target: target.clone(), writable: true }) }
+        let two = fork { bloodtable.session.work(bloodtable.session.Talk { link, requests: requests[1], replies: answers[1], stop: second }, .Open { target: target.clone(), writable: true }) }
+        let three = fork { bloodtable.session.work(bloodtable.session.Talk { link, requests: requests[2], replies: answers[2], stop: looks }, .Open { target: target.clone(), writable: true, start: bloodtable.session.Start { quiet: true } }) }
+        let lines = [Line { to: requests[i], from: answers[i] } for i in 0..3]
+        assert lines[0].next() is .Tables(_)
+        assert lines[1].next() is .Tables(_)
+        assert lines[2].next() == .Alive
+        body(lines[0], lines[1], lines[2])
+        for r in requests { r.close() }
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+    }
+    for r in move requests { (move r).release() }
+    for a in move answers { (move a).release() }
+}
+
+/// Starts something slow, looks at it, stops exactly that, and then ends the whole session if the server can.
+priv fn look_and_stop(name: str)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if std.sys.Env.var("BLOODTABLE_TEST_${name}") is .None { std.r#test.skip("no test server") }
+    let redis = name == "REDIS" || name == "VALKEY"
+    for server in servers() {
+        if server.name != name { continue }
+        with_lines(server, 16) { busy, _, looks =>
+            let _ = busy.to.send(.Run([server.slow.clone()]))
+            let .Some(s) = looks.find({ s => s.can_stop && s.sql.contains(if redis { "blpop" } else { "bt_slow" }) }) else { std.r#test.fail_msg("${looks.sessions()}"); return }
+            assert s.id != "" && s.client != "" && !s.own && s.doing == (if redis { bloodtable.session.Doing.Waiting } else { .Running })
+            if name != "MONGO" && name != "COCKROACH" && name != "MSSQL" { assert s.user != "" || name == "VALKEY" }
+            // Another one with the same number, and another statement, are left alone.
+            let other = if name == "COCKROACH" { bloodtable.session.Session { id: "00000000000000010000000000000001", ..s.clone() } } else if name == "CLICKHOUSE" { bloodtable.session.Session { run: "x", ..s.clone() } } else { bloodtable.session.Session { start: "2001-01-01 00:00:00.000000", client: "x", ..s.clone() } }
+            if s.can_end || name == "CLICKHOUSE" { looks.ends(other, s.can_end, false) }
+            if name == "POSTGRES" || name == "MYSQL" || name == "MARIADB" || name == "TIDB" || name == "COCKROACH" { looks.ends(bloodtable.session.Session { run: "x", ..s.clone() }, false, false) }
+            looks.ends(s, false, true)
+            let stopped = busy.next()
+            assert stopped is .Failed(_) || stopped is .Rows(_)
+            // The session is still there, but its statement is not.
+            if name == "MONGO" || name == "CLICKHOUSE" { return }
+            assert busy.ask(.Ping) == .Alive
+            let .Some(now) = looks.find({ x => x.id == s.id && x.start == s.start && x.doing == .Idle }) else { std.r#test.fail_msg("${looks.sessions()}"); return }
+            looks.ends(s, false, false)
+            looks.ends(now, true, true)
+            // CockroachDB first says that it was cancelled, and then hangs up.
+            let ended = busy.ask(.Ping)
+            if name == "COCKROACH" && ended is .Failed(_) { ended = busy.ask(.Ping) }
+            if !(ended is .Lost(_)) { std.r#test.fail_msg("${ended}") }
+            // It can take a moment to leave.
+            for _ in 0..50 { if [true for x in looks.sessions() if x.id == s.id && x.start == s.start].is_empty() { break }; std.time.sleep(std.time.millis(100)) }
+            looks.ends(now, true, false)
+        }?
+    }
+}
+
+/// One session holds a row, and another waits for it.
+priv fn look_at_waits(name: str)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if std.sys.Env.var("BLOODTABLE_TEST_${name}") is .None { std.r#test.skip("no test server") }
+    for server in servers() {
+        if server.name != name { continue }
+        with_lines(server, 32) { holds, waits, looks =>
+            assert !(holds.ask(.Run(server.before.clone())) is .Failed(_)) && !(holds.ask(.Run(server.hold.clone())) is .Failed(_))
+            let _ = waits.to.send(.Run([server.wait.clone()]))
+            let .Some(s) = looks.find({ s => s.doing == .Waiting && !s.blockers.is_empty() }) else { std.r#test.fail_msg("${looks.sessions()}"); return }
+            assert std.text.lower(s.sql).contains("bt_wait") && s.blockers.len() == 1
+            let .Some(holder) = looks.find({ x => x.id == s.blockers[0] }) else { assert false; return }
+            if holder.doing != .Open || !holder.blockers.is_empty() { std.r#test.fail_msg("${holder} ${s}") }
+            assert !(holds.ask(.Run(["rollback"])) is .Failed(_)) && waits.next() is .Done(_)
+            let _ = holds.ask(.Run(["drop table bt_wait"]))
+        }?
+    }
+}
+
+test "PostgreSQL: a session is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("POSTGRES")? } }
+test "PostgreSQL: who waits for whom" { provide { bloodtable.session.Machine } { look_at_waits("POSTGRES")? } }
+test "CockroachDB: a session is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("COCKROACH")? } }
+test "CockroachDB: who waits for whom" { provide { bloodtable.session.Machine } { look_at_waits("COCKROACH")? } }
+test "MySQL: a session is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("MYSQL")? } }
+test "MySQL: who waits for whom" { provide { bloodtable.session.Machine } { look_at_waits("MYSQL")? } }
+test "MariaDB: a session is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("MARIADB")? } }
+test "MariaDB: who waits for whom" { provide { bloodtable.session.Machine } { look_at_waits("MARIADB")? } }
+test "TiDB: a session is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("TIDB")? } }
+test "TiDB: who waits for whom" { provide { bloodtable.session.Machine } { look_at_waits("TIDB")? } }
+test "SQL Server: who waits for whom" { provide { bloodtable.session.Machine } { look_at_waits("MSSQL")? } }
+test "ClickHouse: a statement is found and stopped" { provide { bloodtable.session.Machine } { look_and_stop("CLICKHOUSE")? } }
+test "Redis: a client is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("REDIS")? } }
+test "Valkey: a client is found, stopped and ended" { provide { bloodtable.session.Machine } { look_and_stop("VALKEY")? } }
+test "MongoDB: an operation is found and stopped" { provide { bloodtable.session.Machine } { look_and_stop("MONGO")? } }
+
+test "SQL Server: a session is ended, and only the one that was shown" {
+    provide { bloodtable.session.Machine } {
+        if std.sys.Env.var("BLOODTABLE_TEST_MSSQL") is .None { std.r#test.skip("no test server") }
+        for server in servers() {
+            if server.name != "MSSQL" { continue }
+            with_lines(server, 48) { busy, _, looks =>
+                let _ = busy.to.send(.Run([server.slow.clone()]))
+                let .Some(s) = looks.find({ s => s.doing == .Running && s.sql.contains("waitfor") }) else { std.r#test.fail_msg("${looks.sessions()}"); return }
+                assert !s.can_stop && s.can_end && s.start != ""
+                looks.ends(bloodtable.session.Session { start: "2001-01-01 00:00:00.000", ..s.clone() }, true, false)
+                looks.ends(s, true, true)
+                assert busy.next() is .Lost(_)
+            }?
+        }
+    }
+}
+
+test "a session of this app is known, and one that only reads ends nothing" {
+    provide { bloodtable.session.Machine } {
+        let some = false
+        for server in servers() {
+            let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${server.name}") else { continue }
+            some = true
+            let replies = bloodtable.session_tests.ask(.Open { target: target(server.name, url), writable: false, start: bloodtable.session.Start { quiet: true } }, [.Sessions, .EndSession { session: bloodtable.session.Session { id: "1" }, whole: true }])?
+            assert replies.len() == 3 && replies[0] == .Alive && replies[1] is .Sessions(_)
+            assert replies[2] is .Failed(why) && why.contains("read-only")
+            with_lines(server, 64) { one, _, _ =>
+                if server.name == "CLICKHOUSE" { return }
+                // The one that looks is left out, and its neighbour is not.
+                let found = [s.clone() for s in one.sessions() if s.own]
+                assert found.len() == 1
+            }?
+        }
+        if !some { std.r#test.skip("no test server") }
+        assert some
+    }
+}
+
+test "what a user without rights may see comes with a reason" {
+    provide { bloodtable.session.Machine } {
+        let some = false
+        for (name, make, drop) in [
+            ("POSTGRES", ["drop role if exists bt_weak", "create role bt_weak login password 'weak'"], "drop role bt_weak")
+            ("COCKROACH", ["drop user if exists bt_weak", "create user bt_weak"], "drop user bt_weak")
+            ("MYSQL", ["drop user if exists bt_weak", "create user bt_weak identified by 'weak'"], "drop user bt_weak")
+            ("MARIADB", ["drop user if exists bt_weak", "create user bt_weak identified by 'weak'"], "drop user bt_weak")
+        ] {
+            let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { continue }
+            some = true
+            let made = bloodtable.session_tests.ask(.Open { target: target(name, url), writable: true }, [.Run([m.clone() for m in make])])?
+            assert made[1] is .Done(_)
+            let weak: str = url.replace("root:test@", "bt_weak:weak@").replace("root@", "bt_weak@").replace("postgres:test@", "bt_weak:weak@").replace("/test?", "/?")
+            let found = bloodtable.session_tests.ask(.Open { target: target(name, weak), writable: true, start: bloodtable.session.Start { quiet: true } }, [.Sessions])?
+            if found.len() < 2 || !(found[1] is .Sessions(_)) { std.r#test.fail_msg("${name}: ${found}"); return }
+            if found[1] is .Sessions(a) { if a.missing == "" && name != "POSTGRES" { std.r#test.fail_msg("${name}: ${a}") } }
+            assert found[1] is .Sessions(a) && (name == "POSTGRES" || a.missing.contains("The right ")) && [true for s in a.sessions if s.sql.contains("privilege")].is_empty()
+            assert bloodtable.session_tests.ask(.Open { target: target(name, url), writable: true }, [.Run([drop.clone()])])?[1] is .Done(_)
+        }
+        if !some { std.r#test.skip("no test server") }
+        assert some
+    }
+}
+
+test "clients of Redis are read from their list" {
+    let text = "id=7 addr=10.0.0.1:5000 laddr=127.0.0.1:6379 fd=8 name=web age=90 idle=12 flags=N db=2 cmd=client|list user=default\r\nid=8 addr=10.0.0.2:1 name= age=3 idle=3 flags=b db=0 cmd=blpop user=ann\nid=9 addr=10.0.0.3:1 name=me idle=0 flags=N db=0 cmd=NULL\n"
+    let all = bloodtable.session.redis_sessions(text, ["web"], "me")
+    assert all.len() == 2 && all[0].own && all[0].sql == "client list" && all[0].database == "2" && all[0].ms == 12000 && all[0].doing == .Idle && !all[0].can_stop
+    assert all[1].doing == .Waiting && all[1].can_stop && all[1].user == "ann" && all[1].start == "10.0.0.2:1"
+}
+
+test "rows of a server become sessions" {
+    let row = ["7", "s", "r", "ann", "h:1", "psql", "shop", "waiting", "1500", " select 1 ", "0,9,9", "t", "1", "false"]
+    let all = bloodtable.session.sessions_of([[c.clone() for c in row]])
+    assert all.len() == 1 && all[0].blockers == ["9"] && all[0].sql == "select 1" && all[0].can_stop && all[0].can_end && !all[0].own && all[0].ms == 1500 && all[0].doing == .Waiting
+}
+
+test "who blocks others is in a transaction" {
+    let all = [bloodtable.session.Session { id: "1" }, bloodtable.session.Session { id: "2" }].to_vec()
+    bloodtable.session.note_waits(mut all, [["2", "1"].to_vec(), ["2", "1"].to_vec(), ["2", "2"].to_vec()])
+    assert all[0].doing == .Open && all[1].doing == .Waiting && all[1].blockers == ["1"]
+}

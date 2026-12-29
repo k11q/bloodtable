@@ -1,0 +1,123 @@
+/// A second connection to the same server, for tabs about the server itself. So those never wait for a statement of the user, are no
+/// part of a transaction, and leave nothing in the history. It is there as long as there is such a tab.
+namespace bloodtable
+
+/// Added to the number of a workspace, for its second connection.
+const ASIDE: u64 = 1 << 32
+/// After so many seconds without an answer, nobody waits any more.
+const PATIENCE: u64 = 30
+
+/// What was asked, and the tab that asked.
+@derive(Eq, Show) pub struct Quest { pub tab: u64, pub what: Asking }
+
+@derive(Eq, Show) pub enum Asking {
+    Sessions
+    /// Stops a statement, or with `whole` ends the session, of this user.
+    End { whole: bool, user: str }
+}
+
+pub struct Aside {
+    pub attempt: u64 = 0
+    pub open: bool = false
+    /// The server answered at least once.
+    pub greeted: bool = false
+    /// What has no answer yet, in order.
+    pub asked: Vec<Quest> = []
+    /// How many seconds the first of them waits.
+    pub waited: u64 = 0
+}
+
+pub fn Workspace.aside_link(w: Workspace) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + ASIDE, attempt: w.aside.attempt } }
+
+/// Whether the shown tab is about the server itself.
+pub fn Tab.is_server(t: Tab) -> bool { t.watch is .Some(_) }
+
+/// Asks over the second connection, which is opened if needed.
+fn Workspace.ask_aside(mut w: Workspace, what: Asking, move request: bloodtable.session.Request) {
+    if !w.aside.open {
+        if w.coded { w.aside_failed(w.tab.id, "The SSH server would want another code for a second connection, so this cannot be shown."); return }
+        w.aside = Aside { attempt: w.aside.attempt + 1, open: true }
+        w.calls.push(.Start { link: w.aside_link(), job: .Open { target: w.target(), writable: w.safety != .ReadOnly, start: bloodtable.session.Start { quiet: true, ..w.start() } } })
+    }
+    w.calls.push(.Ask { link: w.aside_link(), request: move request })
+    if w.aside.asked.is_empty() { w.aside.waited = 0 }
+    w.aside.asked.push(Quest { tab: w.tab.id, what: what.clone() })
+}
+
+/// Lets go of the second connection. What changes something is finished first.
+fn Workspace.leave_aside(mut w: Workspace) {
+    if !w.aside.open { return }
+    w.calls.push(if [true for q in w.aside.asked if q.what != .Sessions].is_empty() { .Cut(w.aside_link()) } else { .End(w.aside_link()) })
+    w.aside = Aside { attempt: w.aside.attempt }
+}
+
+/// Closes the second connection once no tab needs it.
+fn Workspace.settle_aside(mut w: Workspace) { if w.aside.open && !w.each({ tab => tab.is_server() }).contains(true) { w.leave_aside() } }
+
+/// Shows an answer that came over the second connection.
+pub fn Workspace.receive_aside(mut w: Workspace, reply: bloodtable.session.Reply) {
+    if reply is .Alive && !w.aside.greeted { w.aside.greeted = true; return }
+    let gone: Option<str> = match reply {
+        .Lost(message) => .Some(message.clone())
+        .Failed(message) if !w.aside.greeted => .Some(message.clone())
+        .New(_) => .Some("The way to the server is not trusted any more. Open this connection again from the list.")
+        .AsksCode { host, .. } => .Some("The SSH server ${host} wants a code for each connection, so this cannot be shown.")
+        _ => .None
+    }
+    if gone is .Some(message) { w.lose_aside(message); return }
+    if w.aside.asked.is_empty() { return }
+    let quest = w.aside.asked[0].clone()
+    w.aside.asked = [w.aside.asked[i].clone() for i in 1..w.aside.asked.len()]
+    w.aside.waited = 0
+    w.at_tab(quest.tab) { mut w =>
+        match (quest.what, reply) {
+            (_, .Failed(message)) => w.aside_failed(quest.tab, message)
+            (.Sessions, .Sessions(found)) => w.take_sessions(found)
+            (.End { whole, user }, .Stopped(done)) => w.take_end(whole, user, done)
+            _ => {}
+        }
+    }
+}
+
+/// Nothing is asked again by itself, because it is not known whether the server did it.
+priv fn Workspace.lose_aside(mut w: Workspace, message: str) {
+    let asked = w.aside.asked.clone()
+    w.calls.push(.Cut(w.aside_link()))
+    w.aside = Aside { attempt: w.aside.attempt }
+    for quest in asked { w.aside_failed(quest.tab, if quest.what == .Sessions { message } else { "${message}\nThe connection was lost, so it is not known whether this was done." }) }
+}
+
+/// Says in a tab what went wrong. It then stops looking by itself, so that a wrong password is not tried again and again.
+fn Workspace.aside_failed(mut w: Workspace, tab: u64, message: str) {
+    w.at_tab(tab) { mut w =>
+        w.warn(message)
+        if w.tab.watch.clone() is .Some(x) { x.paused = true; w.tab.watch = .Some(x) }
+    }
+}
+
+/// Runs `f` with the tab that has this `id`, if it is still there, and shows the same tab as before.
+@inline
+priv fn Workspace.at_tab(mut w: Workspace, id: u64, f: |mut Workspace| -> ()) {
+    let shown = w.place()
+    w.show_id(id)
+    if w.tab.id == id { f(mut w) }
+    w.go(shown)
+}
+
+/// A second went by. `seen` tells whether this workspace is on screen.
+pub fn Workspace.beat(mut w: Workspace, seen: bool) {
+    if !w.aside.asked.is_empty() {
+        w.aside.waited += 1
+        // A change can wait for others for long, and must not be cut off.
+        if w.aside.waited >= PATIENCE && [true for q in w.aside.asked if q.what != .Sessions].is_empty() { w.lose_aside("The server did not answer in time.") }
+        return
+    }
+    if seen { w.watch_beat() }
+}
+
+/// Whether time matters: a tab about the server is on screen, or waits for an answer.
+pub fn App.is_watching(app: App) -> bool {
+    if app.is_open() && !app.home.shown && app.works[app.current].tab.is_server() { return true }
+    for w in app.works { if !w.aside.asked.is_empty() { return true } }
+    false
+}
