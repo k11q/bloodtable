@@ -205,7 +205,11 @@ Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. Combine conditions, or
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
-Safe Mode. **Turn off** keeps the filter for later.
+Safe Mode, and suggests columns and words while you type: Tab takes one. **Turn off** keeps the filter for later.
+
+The triangle beside a condition uses only that one, and its menu duplicates and moves it. The menu of the bar saves a filter under a
+name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
+Escape first takes such changes back.
 
 Right-click a cell to copy it, to filter by its value, or to follow its foreign key. An arrow in a cell with a foreign
 key also opens the row that it means. Right-click the name of a column to sort, freeze or hide it, or to choose among
