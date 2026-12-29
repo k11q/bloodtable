@@ -109,6 +109,7 @@ priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply ne
             .Save(changes) => mysql_save(mut conn, changes)?
             .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
             .Export(e) => mysql_export(mut conn, talk, e)?
+            .Dump(d) | .Lacks(d) => mysql_dump(mut conn, talk, d, request is .Dump(_))?
             .Peek { path, format } => bloodtable.files.peek(path, format, .Mysql)
             .Import(i) => mysql_import(mut conn, talk, i)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.query("show databases", std.u64.MAX)?.rows])
@@ -196,15 +197,15 @@ priv fn mysql_write(mut conn: mysql.Conn, talk: Talk, e: Export) -> Reply needs 
     let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
-    let parts = e.parts()
-    for k in 0..parts.len() {
-        begin_part(talk, k)
-        let columns = conn.start(parts[k].sql)?
-        out.start(parts[k], [c.name.clone() for c in columns], .Mysql)
-        // The server sends all rows, also after the file is broken.
-        while conn.next()? is .Some(row) { out.row([mysql_value(columns[i], row[i]) for i in 0..row.len()]) }
-    }
+    mysql_rows(mut conn, e.sql, e.format, e.options(.Mysql), mut out)?
     out.finish()
+}
+
+priv fn mysql_rows(mut conn: mysql.Conn, sql: str, format: rowtext.Format, options: rowtext.Options, mut out: bloodtable.files.Out) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let columns = conn.start(sql)?
+    out.start(format, [c.name.clone() for c in columns], options)
+    // The server sends all rows, also after the file is broken.
+    while conn.next()? is .Some(row) { out.row([mysql_value(columns[i], row[i]) for i in 0..row.len()]) }
 }
 
 priv fn mysql_value(column: mysql.Column, value: Option<Vec<u8>>) -> rowtext.Value {
@@ -216,7 +217,10 @@ priv fn mysql_import(mut conn: mysql.Conn, talk: Talk, i: Import) -> Reply needs
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Mysql)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
+    // A file of SQL turns settings around, and sets them back only if it gets to its end.
+    if i.into is .None && (try conn.query("set @bloodtable_mode = @@sql_mode, @bloodtable_time_zone = @@time_zone, @bloodtable_links = @@foreign_key_checks, @bloodtable_unique = @@unique_checks", 0)) is .Err(e) { return mysql_failure(e, true) }
     let reply = try { mysql_run_file(mut conn, mut file)?; imported(i, file) } catch { e => mysql_failure(e, true) }
+    if i.into is .None && !(reply is .Lost(_)) && (try conn.query("set sql_mode = @bloodtable_mode, time_zone = @bloodtable_time_zone, foreign_key_checks = @bloodtable_links, unique_checks = @bloodtable_unique", 0)) is .Err(e) { return mysql_failure(e, true) }
     file.explain(reply)
 }
 

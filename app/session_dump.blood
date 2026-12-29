@@ -1,0 +1,272 @@
+/// Reads what it takes to make tables again, and writes that with their rows to one file.
+namespace bloodtable.session
+
+const NOT_ALONE: str = "Commit or roll back first, so that everything in the file is from the same moment."
+const ONLY_ROWS: str = "The structure of this database cannot be written. Export only the rows."
+
+/// Says which of the tables is being read.
+fn reach(talk: Talk, i: u64) { reply(talk, .Reached(i)) }
+
+fn Dump.options(m: bloodtable.dump.Made, dialect: sqltext.Dialect) -> rowtext.Options { rowtext.Options { table: bloodtable.look.table_name(m.table, dialect), dialect, words: m.words.clone(), one_by_one: m.one_by_one } }
+
+/// Starts the file of `d`.
+fn dump_out(d: Dump, made: [bloodtable.dump.Made], talk: Talk, dialect: sqltext.Dialect) -> bloodtable.files.Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let out = bloodtable.files.Out.create(d.path)?
+    out.talk = .Some(talk)
+    out.push(bloodtable.dump.head(d, made, dialect))
+    move out
+}
+
+priv fn sqlite_dump(mut db: Lite, talk: Talk, d: Dump, writes: bool) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if !db.is_alone() { return .Failed(NOT_ALONE) }
+    // The first statement that reads fixes what all others see.
+    db.run("begin")?
+    errdefer { let _ = (try db.run("rollback")) is .Ok(_) }
+    let made: Vec<bloodtable.dump.Made> = []
+    for i in 0..d.tables.len() { reach(talk, i); if sqlite_made(mut db, d.tables[i])? is .Some(m) { made.push(m.clone()) } }
+    if d.content.has_structure() { bloodtable.dump.note_missing(mut made, sqlite_tables(mut db)?, .Sqlite) }
+    if !writes { db.run("rollback")?; return .Lacks(bloodtable.dump.lacks(made)) }
+    let out = try { dump_out(d, made, talk, .Sqlite)? } catch { e => { db.run("rollback")?; return .Failed(e.message) } }
+    errdefer out.abort()
+    for m in made {
+        if m.select == "" || !d.content.has_rows() { continue }
+        if spot(d.tables, m.table) is .Some(i) { reach(talk, i) }
+        sqlite_write(mut db, m.select, .Sql, Dump.options(m, .Sqlite), mut out)?
+    }
+    db.run("rollback")?
+    out.push(bloodtable.dump.tail(d, made, .Sqlite))
+    out.finish()
+}
+
+priv fn spot(tables: [Table], table: Table) -> Option<u64> {
+    for i in 0..tables.len { if tables[i] == table { return .Some(i) } }
+    .None
+}
+
+/// `None` for a table that comes with another one.
+priv fn sqlite_made(mut db: Lite, table: Table) -> Option<bloodtable.dump.Made>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    // Such as the ones behind a table for searching text.
+    if sqlite_texts(mut db, "select 1 from pragma_table_list where schema = 'main' and type = 'shadow' and name = $$1", table.name)?.len() > 0 { return .None }
+    let out = bloodtable.dump.Made { table: table.clone() }
+    for row in sqlite_texts(mut db, "select type, name, sql from sqlite_schema where tbl_name = $$1 and sql is not null order by name", table.name)? {
+        match row[0] { "index" => out.after.push(row[2].clone()), "trigger" => out.lacks.push("trigger ${row[1]}"), _ => out.make.push(row[2].clone()) }
+    }
+    if out.make.is_empty() { fail sqlite.Error { code: 0, message: NO_TABLE } }
+    if table.is_view { return .Some(out) }
+    out.select = bloodtable.dump.select(table, [sqltext.quote(row[0], .Sqlite) for row in sqlite_texts(mut db, "select name from pragma_table_xinfo($$1) where hidden = 0 order by cid", table.name)?], .Sqlite)
+    if std.text.lower(out.make[0]).contains("autoincrement") {
+        let name = sqltext.literal(table.name, .Sqlite)
+        for row in sqlite_texts(mut db, "select seq from sqlite_sequence where name = $$1", table.name)? {
+            out.counters = ["delete from sqlite_sequence where name = ${name}", "insert into sqlite_sequence (name, seq) values (${name}, ${row[0]})"]
+        }
+    }
+    .Some(out)
+}
+
+priv fn duck_dump(db: duckdb.Db, talk: Talk, d: Dump, writes: bool) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
+    if duck_transaction(db) != .None { return .Failed(NOT_ALONE) }
+    db.run("begin")?
+    let r = try { duck_dump_inside(db, talk, d, writes)? } catch { e => duck_failure(e) }
+    talk.stop.duck.reset()
+    db.run("rollback")?
+    r
+}
+
+priv fn duck_dump_inside(db: duckdb.Db, talk: Talk, d: Dump, writes: bool) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
+    let made: Vec<bloodtable.dump.Made> = []
+    for i in 0..d.tables.len() { reach(talk, i); made.push(duck_made(db, d.tables[i])?) }
+    if d.content.has_structure() { bloodtable.dump.note_missing(mut made, duck_tables(db)?, .DuckDb) }
+    if !writes { return .Lacks(bloodtable.dump.lacks(made)) }
+    let out = try { dump_out(d, made, talk, .DuckDb)? } catch { e => return .Failed(e.message) }
+    errdefer out.abort()
+    for i in 0..made.len() {
+        if made[i].select == "" || !d.content.has_rows() { continue }
+        reach(talk, i)
+        duck_write(db, made[i].select, .Sql, Dump.options(made[i], .DuckDb), mut out)?
+    }
+    out.push(bloodtable.dump.tail(d, made, .DuckDb))
+    out.finish()
+}
+
+priv fn duck_made(db: duckdb.Db, table: Table) -> bloodtable.dump.Made needs { duckdb.Sys } fails { duckdb.Error } {
+    let (schema, name, kind) = (sqltext.literal(table.schema, .DuckDb), sqltext.literal(table.name, .DuckDb), if table.is_view { "view" } else { "table" })
+    let own = "${HERE} and schema_name = ${schema} and ${kind}_name = ${name}"
+    let found = duck_texts(db, "select sql, comment from system.main.duckdb_${kind}s() where ${own}")?
+    if found.is_empty() { fail duckdb.Error { kind: .Other, code: 0, message: NO_TABLE } }
+    let out = bloodtable.dump.Made { table: table.clone(), make: [found[0][0].clone()] }
+    let place = bloodtable.look.table_name(table, .DuckDb)
+    if found[0][1] != "" { out.make.push("comment on ${kind} ${place} is ${sqltext.literal(found[0][1], .DuckDb)}") }
+    if table.is_view { return out }
+    for row in duck_texts(db, "select column_name, comment, column_default from system.main.duckdb_columns() where ${own} order by column_index")? {
+        if row[1] != "" { out.make.push("comment on column ${place}.${sqltext.quote(row[0], .DuckDb)} is ${sqltext.literal(row[1], .DuckDb)}") }
+        let tokens = [t for t in sqltext.tokens(row[2], .DuckDb) if t.kind == .Text]
+        if row[2].contains("nextval(") && !tokens.is_empty() { out.lacks.push("sequence ${row[2][tokens[0].start + 1..tokens[0].end - 1]}") }
+    }
+    let shape = structure.parse(found[0][0], .DuckDb) ?? structure.Structure { name: table.name.clone() }
+    out.select = bloodtable.dump.select(table, [sqltext.quote(c.name, .DuckDb) for c in shape.columns if !std.text.lower(c.more).contains("generated always as")], .DuckDb)
+    // It checks each statement, and does not see the rows that come with it.
+    out.one_by_one = [l.table == sqltext.name_as(table.name, .DuckDb) || l.table.ends_with(".${sqltext.name_as(table.name, .DuckDb)}") for l in shape.links].contains(true)
+    out.after = [row[0].clone() for row in duck_texts(db, "select sql from system.main.duckdb_indexes() where database_name = system.main.current_database() and schema_name = ${schema} and table_name = ${name} and sql is not null order by index_name")?]
+    out
+}
+
+const PG_KIND: str = "select c.relkind::text, c.relrowsecurity, c.relhassubclass, exists (select 1 from pg_inherits i where i.inhrelid = c.oid), array_to_string(c.reloptions, ', '), obj_description(c.oid, 'pg_class') from pg_class c where c.oid = REL"
+const PG_PARTS: str = "select conname, contype::text, pg_get_constraintdef(oid) from pg_constraint where conrelid = REL and contype in ('p', 'u', 'x', 'c', 'f') and conparentid = 0 order by array_position(array['p', 'u', 'x', 'c', 'f'], contype::text), conname"
+const PG_OTHER_INDEXES: str = "select pg_get_indexdef(i.indexrelid) from pg_index i where i.indrelid = REL and not exists (select 1 from pg_constraint o where o.conindid = i.indexrelid and o.conrelid = i.indrelid and o.contype in ('p', 'u', 'x')) order by i.indexrelid"
+/// The sequences that a column owns, whether it is `serial` or an identity.
+const PG_SEQUENCES: str = "select format('%I.%I', n.nspname, c.relname), a.attname, d.deptype::text, format_type(q.seqtypid, null), format('start with %s increment by %s minvalue %s maxvalue %s cache %s%s', q.seqstart, q.seqincrement, q.seqmin, q.seqmax, q.seqcache, case when q.seqcycle then ' cycle' else '' end) from pg_depend d join pg_class c on c.oid = d.objid and c.relkind = 'S' join pg_namespace n on n.oid = c.relnamespace join pg_sequence q on q.seqrelid = c.oid join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = REL and d.deptype in ('a', 'i') order by a.attnum"
+/// Everything that the table and its parts need. What PostgreSQL itself brings is not in `pg_depend`.
+const PG_NEEDS: str = "with parts as (select 'pg_class'::regclass::oid as kind, REL::oid as id union select 'pg_attrdef'::regclass, oid from pg_attrdef where adrelid = REL union select 'pg_constraint'::regclass, oid from pg_constraint where conrelid = REL union select 'pg_class'::regclass, indexrelid from pg_index where indrelid = REL union select 'pg_rewrite'::regclass, oid from pg_rewrite where ev_class = REL) select distinct coalesce(c.relkind::text, ''), coalesce(n.nspname, ''), coalesce(c.relname, ''), pg_describe_object(d.refclassid, d.refobjid, 0) from pg_depend d join parts p on p.kind = d.classid and p.id = d.objid left join pg_class c on d.refclassid = 'pg_class'::regclass and c.oid = d.refobjid left join pg_namespace n on n.oid = c.relnamespace where d.refclassid in ('pg_class'::regclass, 'pg_type'::regclass, 'pg_proc'::regclass, 'pg_collation'::regclass, 'pg_opclass'::regclass, 'pg_operator'::regclass) and (c.oid is null or c.relkind in ('r', 'p', 'v', 'm', 'f', 'S') and c.oid <> REL) and not exists (select 1 from pg_depend o where o.classid = d.refclassid and o.objid = d.refobjid and o.refclassid = 'pg_class'::regclass and o.refobjid = REL and o.deptype in ('a', 'i')) order by 4"
+
+priv fn postgres_dump(mut conn: pg.Conn, talk: Talk, d: Dump, writes: bool) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if conn.tx_status() != .Idle { return .Failed(NOT_ALONE) }
+    let copies = is_cockroach(conn)
+    if copies && d.content.has_structure() { return .Failed(ONLY_ROWS) }
+    let _ = conn.simple_query("begin isolation level repeatable read")?
+    errdefer { let _ = roll_back(mut conn) }
+    let made = if copies { [bloodtable.dump.plain(t, .Postgres) for t in d.tables] } else { postgres_all_made(mut conn, talk, d.tables)? }
+    if !writes { let _ = roll_back(mut conn); return .Lacks(bloodtable.dump.lacks(made)) }
+    let out = try { dump_out(d, made, talk, .Postgres)? } catch { e => { let _ = roll_back(mut conn); return .Failed(e.message) } }
+    errdefer out.abort()
+    for i in 0..made.len() {
+        if made[i].select == "" || !d.content.has_rows() { continue }
+        reach(talk, i)
+        postgres_write(mut conn, made[i].select, .Sql, Dump.options(made[i], .Postgres), mut out)?
+    }
+    let _ = conn.simple_query("commit")?
+    out.push(bloodtable.dump.tail(d, made, .Postgres))
+    out.finish()
+}
+
+/// Goes on in a transaction, and changes settings until its end.
+priv fn postgres_all_made(mut conn: pg.Conn, talk: Talk, tables: [Table]) -> Vec<bloodtable.dump.Made> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // Every name then says its schema. And rows that this user may not see are an error, instead of just missing.
+    let _ = conn.simple_query("set local search_path = pg_catalog; set local row_security = off")?
+    let out: Vec<bloodtable.dump.Made> = []
+    for i in 0..tables.len { reach(talk, i); out.push(postgres_made(mut conn, tables[i], tables)?) }
+    out
+}
+
+/// `all` are those that are in the file with it.
+priv fn postgres_made(mut conn: pg.Conn, table: Table, all: [Table]) -> bloodtable.dump.Made needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let name = bloodtable.look.table_name(table, .Postgres)
+    let rel = "${sqltext.literal(name, .Postgres)}::regclass"
+    let shape = match postgres_structure(mut conn, table)? { .Structure { found, .. } => found.clone(), .Failed(why) => fail pg.Error.Unsupported(why.clone()), _ => fail pg.Error.Unsupported(NO_TABLE) }
+    let about = postgres_texts(mut conn, PG_KIND.replace("REL", rel))?[0].clone()
+    let out = bloodtable.dump.Made { table: table.clone() }
+    for row in postgres_texts(mut conn, PG_NEEDS.replace("REL", rel))? {
+        // A list of a type needs the type.
+        let what = if row[3].starts_with("type ") { row[3].replace("[]", "") } else { row[3].clone() }
+        if (row[0] == "" || row[0] == "S" || ![t.schema == row[1] && t.name == row[2] for t in all].contains(true)) && !out.lacks.contains(what) { out.lacks.push(what) }
+    }
+    for t in shape.triggers { out.lacks.push("trigger ${t.name}") }
+    let indexes = [row[0].clone() for row in postgres_texts(mut conn, PG_OTHER_INDEXES.replace("REL", rel))?]
+    if table.is_view {
+        let kind = if table.is_stored { "materialized view" } else { "view" }
+        out.make = ["create ${kind} ${name}${if about[4] == "" { "" } else { " with (${about[4]})" }} as\n${postgres_texts(mut conn, "select pg_get_viewdef(${rel})")?[0][0]}"]
+        if about[5] != "" { out.make.push("comment on ${kind} ${name} is ${sqltext.literal(about[5], .Postgres)}") }
+        for sql in indexes { out.make.push(sql.clone()) }
+        return out
+    }
+    if about[0] == "p" { out.lacks.push("division into partitions") }
+    if about[0] == "f" { out.lacks.push("server that it reads from") }
+    if about[0] != "p" && about[3] == "t" { out.lacks.push("table that it inherits from") }
+    if about[1] == "t" { out.lacks.push("rules for single rows") }
+    for row in postgres_texts(mut conn, PG_SEQUENCES.replace("REL", rel))? {
+        let (sequence, column, options) = (row[0].clone(), row[1].clone(), row[4].clone())
+        if row[2] == "a" {
+            out.make.push("create sequence ${sequence} as ${row[3]} ${options}")
+            out.after.push("alter sequence ${sequence} owned by ${name}.${sqltext.quote(column, .Postgres)}")
+        } else {
+            for i in 0..shape.columns.len() { if shape.columns[i].name == column { shape.columns[i].more = shape.columns[i].more.replace(" as identity", " as identity (sequence name ${sequence} ${options})") } }
+        }
+        let now = postgres_texts(mut conn, "select last_value, is_called from ${sequence}")?[0].clone()
+        out.counters.push("select pg_catalog.setval(${sqltext.literal(sequence, .Postgres)}, ${now[0]}, ${if now[1] == "t" { "true" } else { "false" }})")
+    }
+    if [c.more.starts_with("generated always as identity") for c in shape.columns].contains(true) { out.words = "overriding system value" }
+    let columns = [sqltext.quote(c.name, .Postgres) for c in shape.columns if !c.more.starts_with("generated always as (")]
+    out.select = bloodtable.dump.select(table, columns, .Postgres)
+    // The rows of tables that inherit from it come with those.
+    if about[0] == "r" && about[2] == "t" { out.select = out.select.replace(" from ${name}", " from only ${name}") }
+    // The server itself says the rest, and forgets nothing.
+    let bare = structure.Structure { schema: shape.schema.clone(), name: shape.name.clone(), comment: shape.comment.clone(), columns: [structure.Column { key: false, ..c.clone() } for c in shape.columns] }
+    for sql in structure.create(bare, .Postgres) { out.make.push(sql.clone()) }
+    for row in postgres_texts(mut conn, PG_PARTS.replace("REL", rel))? {
+        let sql = "alter table ${name} add constraint ${sqltext.quote(row[0], .Postgres)} ${row[2]}"
+        if row[1] == "f" { out.links.push(sql) } else { out.after.push(sql) }
+    }
+    for sql in indexes { out.after.push(sql.clone()) }
+    out
+}
+
+priv fn mysql_dump(mut conn: mysql.Conn, talk: Talk, d: Dump, writes: bool) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    if conn.in_transaction() { return .Failed(NOT_ALONE) }
+    // Times are written as they are in the whole world, and the file says so.
+    let _ = conn.query("set @bloodtable_time_zone = @@time_zone, @bloodtable_isolation = @@transaction_isolation", 0)?
+    let _ = conn.query("set session time_zone = '+00:00', session transaction_isolation = 'REPEATABLE-READ'", 0)?
+    let _ = conn.query(NO_LIMIT_SQL, 0)?
+    let _ = conn.query("start transaction with consistent snapshot", 0)?
+    let r = try { mysql_dump_inside(mut conn, talk, d, writes)? } catch { e => mysql_failure(e, true) }
+    if r is .Lost(_) { return r }
+    let _ = conn.query("rollback", 0)?
+    let _ = conn.query("set session time_zone = @bloodtable_time_zone, session transaction_isolation = @bloodtable_isolation", 0)?
+    let _ = conn.query(SELECT_LIMIT_SQL, 0)?
+    r
+}
+
+priv fn mysql_dump_inside(mut conn: mysql.Conn, talk: Talk, d: Dump, writes: bool) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let made: Vec<bloodtable.dump.Made> = []
+    for i in 0..d.tables.len() { reach(talk, i); made.push(mysql_made(mut conn, d.tables[i], d.content.has_rows())?) }
+    if d.content.has_structure() { bloodtable.dump.note_missing(mut made, mysql_tables(mut conn)?, .Mysql) }
+    if !writes { return .Lacks(bloodtable.dump.lacks(made)) }
+    let out = try { dump_out(d, made, talk, .Mysql)? } catch { e => return .Failed(e.message) }
+    errdefer out.abort()
+    for i in 0..made.len() {
+        if made[i].select == "" || !d.content.has_rows() { continue }
+        reach(talk, i)
+        mysql_rows(mut conn, made[i].select, .Sql, Dump.options(made[i], .Mysql), mut out)?
+    }
+    out.push(bloodtable.dump.tail(d, made, .Mysql))
+    out.finish()
+}
+
+/// With `counts`, a table goes on with the number that it is at.
+priv fn mysql_made(mut conn: mysql.Conn, table: Table, counts: bool) -> bloodtable.dump.Made needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let name = bloodtable.look.table_name(table, .Mysql)
+    let (schema, literal) = (if table.schema == "" { "database()" } else { sqltext.literal(table.schema, .Mysql) }, sqltext.literal(table.name, .Mysql))
+    let sql = cell_text(conn.query("show create table ${name}", 1)?.rows[0][1]) ?? ""
+    let out = bloodtable.dump.Made { table: table.clone() }
+    if table.is_view {
+        // That user may not be there where the file runs.
+        let from = sql.find(" DEFINER=") ?? 0
+        let to = sql.find(" SQL SECURITY ") ?? from
+        out.make = [if from > 0 && to > from { "${sql[0..from]}${sql[to..sql.len()]}" } else { sql }]
+        return out
+    }
+    if table.schema != "" && sql.starts_with("CREATE TABLE `") { sql = "CREATE TABLE ${sqltext.quote(table.schema, .Mysql)}.${sql["CREATE TABLE ".len()..sql.len()]}" }
+    out.make = [if counts { sql } else { without_counter(sql) }]
+    let columns: Vec<str> = []
+    for row in conn.query("select column_name, data_type, coalesce(generation_expression, '') from information_schema.columns where table_schema = ${schema} and table_name = ${literal} order by ordinal_position", std.u64.MAX)?.rows {
+        let column = sqltext.quote(cell_text(row[0]) ?? "", .Mysql)
+        // By itself, it would come with only 6 digits.
+        if cell_text(row[2]) == .Some("") { columns.push(if std.text.lower(cell_text(row[1]) ?? "") == "float" { "${column} + 0e0 as ${column}" } else { column }) }
+    }
+    out.select = bloodtable.dump.select(table, columns, .Mysql)
+    for row in conn.query("select trigger_name from information_schema.triggers where event_object_schema = ${schema} and event_object_table = ${literal} order by trigger_name", std.u64.MAX)?.rows { out.lacks.push("trigger ${cell_text(row[0]) ?? ""}") }
+    out
+}
+
+/// What `show create table` says, without the next number of the key.
+fn without_counter(sql: str) -> str {
+    let tokens = [t for t in sqltext.tokens(sql, .Mysql) if t.kind != .Space && t.kind != .Comment]
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        let text = std.text.lower(sql[tokens[i].start..tokens[i].end])
+        if text == "(" { depth += 1 }
+        if text == ")" { depth = depth.saturating_sub(1) }
+        if depth == 0 && text == "auto_increment" && i + 2 < tokens.len() { return "${sql[0..tokens[i].start]}${std.text.trim_start(sql[tokens[i + 2].end..sql.len()])}" }
+    }
+    sql.clone()
+}
