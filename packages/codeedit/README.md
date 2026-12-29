@@ -6,6 +6,8 @@ It has line numbers, coloured text, mouse and keyboard selection, undo and redo,
 indentation and macOS shortcuts, and it handles wide characters and emoji. You choose the colours,
 so it works for any language.
 
+`Look` has the font, the width of a tab, and whether there are line numbers.
+
 The last two lists are places to mark, such as those that a search found, and parts that can run by
 themselves. Each part has a symbol beside its first line.
 
