@@ -8,6 +8,10 @@ pub struct Design {
     /// The SQL that makes it. Nobody can change it here.
     pub sql: codeedit.Editor
     pub section: Option<structure.Section> = .Some(.Columns)
+    /// Shows the table as a whole instead of the SQL.
+    pub about: bool = false
+    /// What the server knows about the table, once that was asked.
+    pub facts: Vec<(str, str)> = []
     pub grid: datagrid.Grid
     /// What is being typed into a cell.
     pub typing: Option<Typing> = .None
@@ -68,6 +72,9 @@ pub enum DesignMsg {
     /// Goes to the first part with this in its name.
     Find { text: str, view: datagrid.Size }
     FindNext(datagrid.Size)
+    About(AboutMsg)
+    /// All of the SQL, to copy it, for a file, or as a query.
+    CopySql, ExportSql, OpenSql
     /// Closes the question or the list of what is missing.
     CloseAsk
     /// Goes to the cell where something is missing.
@@ -76,8 +83,9 @@ pub enum DesignMsg {
     Forget
 }
 
-/// What is in the way of a structure: what is still missing before it can be saved, or that a new table would be gone.
-pub enum DesignAsk { Flaws(Vec<structure.Flaw>), Forget }
+/// What is in the way of a structure: what is still missing before it can be saved, or that a new table would be gone. Or the
+/// choices for an option of the table.
+pub enum DesignAsk { Flaws(Vec<structure.Flaw>), Forget, Choose(structure.TableOption) }
 
 /// Whether the table is not there yet.
 pub fn Design.is_fresh(d: Design) -> bool { d.old.columns.is_empty() }
@@ -139,6 +147,7 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
         .Go { .. } => {}
         .Show(section) => {
             d.section = section
+            d.about = false
             d.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H))
             d.fit()
         }
@@ -192,20 +201,24 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             // The name of a new table is no part of these changes.
             d.new = structure.Structure { name: d.new.name.clone(), ..old }
             // The user should see what changes.
+            d.about = section is .None
             if section != d.section { d.section = section; d.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
             d.fit()
         }
         .Name(name) => if d.is_fresh() { d.new.name = std.text.trim_start(name).clone() }
         .Comment(text) => if w.can_design(true) {
             // All that is typed in one go is one change.
-            let same = if d.before.is_empty() { false } else { structure.Structure { comment: d.new.comment.clone(), ..d.before[d.before.len() - 1].1.clone() } == d.new }
-            if !same { d.note() }
+            if !d.is_going(true) { d.note() }
             d.new.comment = text
         } else { return }
+        .About(m) => { w.on_about(m, ask); return }
+        .CopySql => { w.copied = .Some("${d.sql.text()}"); return }
+        .ExportSql => { w.file_wish = .Some(.Text { name: "${if d.new.name == "" { "table" } else { d.new.name.replace("/", "-") }}.${if w.dialect().has_sql() { "sql" } else { "json" }}", text: "${d.sql.text()}\n" }); return }
+        .OpenSql => { w.open_query(Kept { name: d.new.name.clone(), sql: "${d.sql.text()}" }); return }
         .CloseAsk => return
         .Forget => { w.tab.design = .None; w.tab.status = "New table discarded"; return }
         .Mend(i) => {
-            let .Some(.Flaws(all)) = ask else { return }
+            let all: Vec<structure.Flaw> = if ask is .Some(.Flaws(all)) { all } else { structure.flaws(d.new, d.dialect) }
             if i >= all.len() { return }
             let .Some((s, row, col)) = all[i].at else { if d.is_fresh() { w.focus = .Some(.NewName) }; return }
             w.on_design(.Show(.Some(s)))
@@ -248,7 +261,24 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             d.fit()
         }
     }
+    d.renew_sql()
     w.tab.design = .Some(d)
+}
+
+/// The SQL of a new table follows what is typed.
+fn Design.renew_sql(mut d: Design) {
+    if !d.is_fresh() || d.section is .Some(_) { return }
+    let text = std.text.join(structure.changes(d.old, d.new, d.dialect) ?? [], ";\n\n")
+    if text != "" { text.push(";") }
+    if text != "${d.sql.text()}" { d.sql = codeedit.Editor.new(text) }
+}
+
+/// Whether the last change that can be taken back is still being typed, in the `comment` of the table or in one of its options.
+fn Design.is_going(d: Design, comment: bool) -> bool {
+    if d.before.is_empty() || !d.after.is_empty() { return false }
+    let last = d.before[d.before.len() - 1].1.clone()
+    if comment { last.comment = d.new.comment.clone() } else { last.more = d.new.more.clone() }
+    last == d.new
 }
 
 priv fn Workspace.toggle_design(mut w: Workspace) {
@@ -438,7 +468,9 @@ pub fn Design.changes_text(d: Design) -> str {
 pub fn Design.review_lines(d: Design) -> Vec<ReviewLine> {
     let out: Vec<ReviewLine> = []
     if d.new.comment != d.old.comment { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Comment", old: d.old.comment.clone(), new: d.new.comment.clone() }) }
-    if d.new.more != d.old.more { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Options", old: d.old.more.clone(), new: d.new.more.clone() }) }
+    let options = [o for o in structure.table_options(d.dialect) if d.new.option(o) != d.old.option(o)]
+    for o in options { out.push(ReviewLine { did: if d.old.option(o) == "" { .Added } else if d.new.option(o) == "" { .Deleted } else { .Changed }, part: "table", column: o.label(), old: d.old.option(o), new: d.new.option(o) }) }
+    if d.new.more != d.old.more && options.is_empty() { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Options", old: d.old.more.clone(), new: d.new.more.clone() }) }
     for s in structure.sections() {
         for row in 0..d.new.count(s) {
             let name = d.new.cell(s, row, 0)
@@ -470,10 +502,11 @@ fn Workspace.take_structure(mut w: Workspace, found: structure.Structure, sql: s
     if w.dialect() == .Mongo { w.take_indexes(table, found); return }
     if shows == .Query { w.open_query(Kept { name: table.name.clone(), sql: edit_sql(table, sql, w.dialect()) }); return }
     let d = Design.new(found, sql, w.dialect())
-    if w.tab.design is .Some(before) { d.section = before.section; d.grid.cursor = before.grid.cursor }
-    if shows == .Text { d.section = .None }
+    if w.tab.design is .Some(before) { d.section = before.section; d.about = before.about; d.grid.cursor = before.grid.cursor }
+    if shows == .Text { d.section = .None; d.about = false }
     d.fit()
-    w.tab.design = .Some(d)
+    w.tab.design = .Some(d.clone())
+    w.load_facts(d)
     if shows != .Changed { return }
     w.tab.status = "Saved"
     w.expire()

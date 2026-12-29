@@ -59,7 +59,7 @@ pub fn changes(old: Structure, new: Structure, dialect: sqltext.Dialect) -> Vec<
     let wrong = flaws(new, dialect)
     if !wrong.is_empty() { fail problem(wrong[0].message) }
     if old.columns.is_empty() { return create(new, dialect) }
-    match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new), .Mssql => server(old, new)?, .Redis | .Clickhouse | .Mongo | .DuckDb | .Elastic => [] }
+    match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new)?, .Mssql => server(old, new)?, .Redis | .Clickhouse | .Mongo | .DuckDb | .Elastic => [] }
 }
 
 /// What can be lost with these changes, as sentences.
@@ -115,6 +115,7 @@ pub fn flaws(s: Structure, dialect: sqltext.Dialect) -> Vec<Flaw> {
         let i = s.indexes[row]
         if i.gone { continue }
         if i.name == "" && !i.inline { out.push(Flaw { message: "An index has no name.", at: .Some((.Indexes, row, 0)) }) }
+        if dialect == .Sqlite && !i.inline && s.leaving(i.columns, dialect) is .Some(name) { out.push(Flaw { message: "The index ${i.name} needs the column ${name}, which goes away. Remove both.", at: .Some((.Indexes, row, 2)) }) }
         if i.columns == "" { out.push(Flaw { message: "The index ${i.name} has no columns.", at: .Some((.Indexes, row, 2)) }) }
         for (col, sql) in [(2u64, i.columns.clone()), (3, i.condition.clone()), (4, i.kind.clone()), (5, i.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Indexes, row, col)) }) } }
     }
@@ -122,6 +123,8 @@ pub fn flaws(s: Structure, dialect: sqltext.Dialect) -> Vec<Flaw> {
         let l = s.links[row]
         if l.gone { continue }
         if l.columns == "" { out.push(Flaw { message: "A foreign key needs its columns.", at: .Some((.Links, row, 1)) }) }
+        // PostgreSQL removes it by itself.
+        if dialect != .Postgres && s.leaving(l.columns, dialect) is .Some(name) { out.push(Flaw { message: "The foreign key ${l.name} needs the column ${name}, which goes away. Remove both.", at: .Some((.Links, row, 1)) }) }
         if l.table == "" { out.push(Flaw { message: "A foreign key needs the table that it leads to.", at: .Some((.Links, row, 2)) }) }
         for (col, sql) in [(1u64, l.columns.clone()), (2, l.table.clone()), (3, l.to.clone()), (4, l.on_delete.clone()), (5, l.on_update.clone()), (6, l.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Links, row, col)) }) } }
     }
@@ -132,6 +135,13 @@ pub fn flaws(s: Structure, dialect: sqltext.Dialect) -> Vec<Flaw> {
         if sql_flaw(c.sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Checks, row, 1)) }) }
     }
     out
+}
+
+/// The first of these columns that will be gone.
+priv fn Structure.leaving(s: Structure, columns: str, dialect: sqltext.Dialect) -> Option<str> {
+    let names = [std.text.trim(name.replace(" desc", "")).clone() for name in columns.split(",")]
+    for c in s.columns { if c.gone && names.contains(sqltext.name_as(c.name, dialect)) { return .Some(c.name.clone()) } }
+    .None
 }
 
 /// A part of a statement must not end it, or hide what follows.
@@ -311,7 +321,8 @@ priv fn postgres(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
 }
 
 /// One statement, because MySQL cannot undo several.
-priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
+priv fn mysql(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
+    for o in [TableOption.Engine, .Charset, .Next] { if new.option(o) == "" && old.option(o) != "" { fail problem("The table needs a value here: ${o.label()}. It was ${old.option(o)}.") } }
     let d = sqltext.Dialect.Mysql
     let diff = difference(old, new)
     let (first, parts): (Vec<str>, Vec<str>) = ([], [])
@@ -347,6 +358,7 @@ priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
     for c in diff.checks.1 { parts.push("add ${check_part(c, d)}") }
     for l in diff.links.1 { parts.push("add ${link_part(l, d)}") }
     if new.comment != old.comment { parts.push("comment = ${mysql_text(new.comment)}") }
+    for sql in option_changes(old, new) { parts.push(sql.clone()) }
     let table = table_name(old, d)
     ["alter table ${table}\n  ${std.text.join(p, ",\n  ")}" for p in [first, parts] if !p.is_empty()]
 }
@@ -431,7 +443,7 @@ priv fn sqlite(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
     let table = table_name(old, d)
     let diff = difference(old, new)
     let (renames, drops, adds): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
-    let again = has_new_key(old, new) || !diff.links.0.is_empty() || !diff.links.1.is_empty() || !diff.checks.0.is_empty() || !diff.checks.1.is_empty()
+    let again = old.more != new.more || has_new_key(old, new) || !diff.links.0.is_empty() || !diff.links.1.is_empty() || !diff.checks.0.is_empty() || !diff.checks.1.is_empty()
         || [i.inline for i in diff.indexes.0].contains(true) || [i.inline for i in diff.indexes.1].contains(true) || !new.moved().is_empty() || !new.squeezed().is_empty()
     for c in new.columns {
         if c.was is .Some(i) {
