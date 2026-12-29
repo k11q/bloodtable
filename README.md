@@ -51,9 +51,15 @@ connection comes back. If it fails, the connection does not open. In a read-only
 settings. There are also time limits for connecting, and for each statement where the server can do it: not for
 SQL Server, Redis and PGlite. MySQL and TiDB only stop queries.
 
-Up to 16 connections can be open, each in its own tab. If a server goes away, the app keeps your rows,
-SQL and unsaved changes, and tries to connect again for about 8 minutes. It never repeats a statement
-that was running. If a statement does not react to **Stop**, press it again to connect anew.
+While it connects, the app shows each step and how long it takes, and you can cancel. If it fails, it says why in plain
+words, with the exact message of the server to copy. You can type a wrong password again right there, or go to the
+field that is wrong. The app can remember a password that it asks for in your Keychain, but only once it worked. Codes
+are never saved.
+
+Up to 16 connections can be open, each in its own tab. If a server goes away, a bar says so. The app keeps your rows,
+SQL and unsaved changes, and tries to connect again for about 8 minutes, or at once with **Reconnect now**. It never repeats
+a statement that was running. If a statement does not react to **Stop**, press it again to connect anew. **Disconnect**, in
+the Database menu and in the list, lets go of the server and leaves everything on screen, and **Connect** brings it back.
 
 Under **General**, a connection can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these.
@@ -504,6 +510,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
+| `app/link.blood` | The steps while connecting, why it failed, and disconnecting |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
