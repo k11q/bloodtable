@@ -393,7 +393,7 @@ change that, and so can these options at the end of an address, after a `?` and 
   first time, the app shows the key of the SSH server and asks. It remembers those you accept in
   `~/Library/Application Support/bloodtable/known_hosts`, also trusts the ones in `~/.ssh/known_hosts`,
   and refuses a server whose key has changed.
-  **SSH server** can also be a name from `~/.ssh/config`, which then fills in what you leave empty.
+  **SSH server** can also be a name from `~/.ssh/config`, which the form offers while you type, and which then fills in what you leave empty.
   **Through** lists the servers on the way, such as `me@first.example:2222, second.example`. You log in
   to those with keys, and accept the key of each one. `none` goes there directly, whatever
   `~/.ssh/config` says. If a server also wants a one-time code, the app asks for it. A code works once, so

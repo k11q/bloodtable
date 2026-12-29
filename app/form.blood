@@ -7,6 +7,12 @@ pub struct Form {
     pub draft: connections.Draft
     /// How it was when the form opened.
     pub start: connections.Draft
+    /// What runs after connecting, as `draft` has it.
+    pub sql: codeedit.Editor
+    /// The editor wants the clipboard's text.
+    pub pasting: Option<codeedit.Frame> = .None
+    /// The offered SSH server that the arrow keys are on.
+    pub host_at: Option<u64> = .None
     /// The question before what was typed is lost, and what comes after it.
     pub asking: Option<Exit> = .None
     /// The window closes once this is saved.
@@ -34,6 +40,12 @@ pub struct Form {
 }
 
 @derive(Copy, Eq, Show) pub enum Exit { Close, Quit }
+
+pub fn Form.new(draft: connections.Draft) -> Form {
+    let form = Form { draft: draft.clone(), start: draft.clone(), sql: codeedit.Editor.new(draft.first_sql) }
+    form.password.set(draft.password)
+    form
+}
 
 pub fn Form.is_changed(f: Form) -> bool { f.draft.differs(f.start) }
 
@@ -148,6 +160,13 @@ pub enum FormMsg {
     Password(ui.FieldChange)
     SshPassword(ui.FieldChange)
     Via(connections.Via)
+    /// To the next SSH server that is offered, or the one before.
+    HostStep { down: bool }
+    PickHost(u64)
+    /// Something was done in the editor for what runs after connecting.
+    Sql(codeedit.Event)
+    /// Moves the keyboard to a field.
+    GoTo(connections.Field)
     /// For a file on a server.
     Copied(bool)
     ToggleFiles
@@ -195,14 +214,13 @@ pub enum FormMsg {
 }
 
 pub fn App.show_form(mut app: App, draft: connections.Draft) {
-    let form = Form { draft: draft.clone(), start: draft.clone() }
-    form.password.set(draft.password)
-    app.form = .Some(form)
+    app.form = .Some(Form.new(draft))
     app.focus = .Some(.Form)
 }
 
 fn App.on_form(mut app: App, move msg: FormMsg) {
     let .Some(form) = app.form.clone() else { return }
+    let had_ssh = form.shows_ssh()
     match move msg {
         .Set { field: .Host, text } => {
             let (shown, secret) = hide_password(text, form.secret)
@@ -214,7 +232,23 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
             form.trial = .None
             if pasted { let _ = form.fill(before.0, before.1) }
         }
-        .Set { field, text } => { form.draft.set(field, text); form.trial = .None }
+        .Set { field, text } => { form.draft.set(field, text); form.host_at = .None; form.trial = .None }
+        .HostStep { down } => {
+            let n = app.offered_hosts().len()
+            if n > 0 { form.host_at = .Some(match form.host_at { .None => if down { 0 } else { n - 1 }, .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n } }) }
+        }
+        .PickHost(i) => {
+            let all = app.offered_hosts()
+            if i < all.len() { form.draft.ssh_host = all[i].clone(); form.host_at = .None; form.trial = .None }
+        }
+        .Sql(event) => {
+            let selected = form.sql.selected()
+            if event.action == .Paste { form.pasting = .Some(event.frame) }
+            if (event.action == .Copy || event.action == .Cut) && selected != "" { app.copied = .Some(selected) }
+            form.sql.apply(event.action, event.frame)
+            form.draft.first_sql = form.sql.text().to_owned()
+        }
+        .GoTo(field) => app.focus = .Some(.InForm(field))
         .Undo => if form.filled.clone() is .Some(f) {
             form.draft = f.before.clone()
             form.secret = f.secret.clone()
@@ -281,6 +315,8 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
         .GoToProblem => app.go_to_problem(mut form)
         .Connect => if app.is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
     }
+    if form.sql.text() != form.draft.first_sql { form.sql = codeedit.Editor.new(form.draft.first_sql) }
+    if form.shows_ssh() && !had_ssh { app.wishes.push(.ReadSshHosts) }
     // After any other change, undoing would take that back too.
     if form.filled is .Some(f) && form.draft != f.after { form.filled = .None }
     app.form = .Some(form)
@@ -350,6 +386,32 @@ pub fn App.lenders(app: App, part: connections.Part) -> Vec<connections.Connecti
 }
 
 priv fn Form.marks(f: Form, field: connections.Field) -> Vec<str> { if field == .Tags { return f.draft.tag_list() }; if f.draft.group == "" { [] } else { [f.draft.group.clone()] } }
+
+priv fn Form.shows_ssh(f: Form) -> bool { f.pane == .Network && f.draft.via == .Ssh }
+
+/// More servers than this are found by typing.
+const OFFERED_HOSTS: u64 = 5
+
+/// The servers in `~/.ssh/config` that have what is typed in their name. None once it is one of them.
+pub fn App.offered_hosts(app: App) -> Vec<str> {
+    let .Some(f) = app.form else { return [] }
+    let typed = std.text.lower(std.text.trim(f.draft.ssh_host))
+    let found = [h.clone() for h in app.ssh_hosts if std.text.lower(h).contains(typed)]
+    if found.contains(std.text.trim(f.draft.ssh_host)) { return [] }
+    [h.clone() for h in found[0..std.num.min(found.len(), OFFERED_HOSTS)]]
+}
+
+fn App.take_form_paste(mut app: App) -> Option<codeedit.Frame> {
+    let .Some(form) = app.form.clone() else { return .None }
+    let frame = std.mem.replace(mut form.pasting, .None)
+    app.form = .Some(form)
+    frame
+}
+
+/// Inserts the clipboard's text where it was asked for.
+pub fn App.paste(mut app: App, text: str, frame: codeedit.Frame) {
+    if app.form is .Some(_) { app.on_form(.Sql(codeedit.Event { action: .Insert(text.clone()), frame })) } else { app.works[app.current].paste(text, frame) }
+}
 
 /// Whether a field is the path of something on this Mac.
 pub fn Form.has_path(f: Form, field: connections.Field) -> bool {
