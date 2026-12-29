@@ -1,0 +1,140 @@
+/// The menus of the bar with the filter, and the filters that have a name.
+namespace bloodtable
+
+/// It can be used on every table of the connection that has its columns.
+@derive(Eq, Show, std.Json) pub struct NamedFilter { pub name: str, pub look: bloodtable.look.Look }
+
+@derive(Copy, Eq, Show)
+enum FilterStep {
+    /// These are about the condition at a place.
+    Below(u64), Repeat(u64), Up(u64), Down(u64), Only(u64), Remove(u64)
+    AllOn, NoneOn, CopyText
+    /// Asks for a name to save it under.
+    Name
+    /// Fills the bar with the saved one at a place.
+    Take(u64)
+    /// Opens the menu that deletes a saved one.
+    Forget
+    Drop(u64)
+}
+
+/// The columns that a saved filter needs and the shown table does not have.
+priv fn Workspace.lacking(w: Workspace, look: bloodtable.look.Look) -> Vec<str> {
+    if look.sql is .Some(_) { return [] }
+    [c.column.clone() for c in look.conditions if !w.tab.rows.columns.contains(c.column)]
+}
+
+/// What the open menu of the bar offers, if it is one of steps.
+fn Workspace.filter_items(w: Workspace) -> Vec<(FilterStep, MenuItem)> {
+    let .Some(f) = w.tab.filter else { return [] }
+    let count = f.look.conditions.len()
+    match f.choosing {
+        .Some(.Line(at)) => [
+            (.Only(at), MenuItem { label: "Use only this one" }),
+            (.Below(at), MenuItem { label: "Add one below", line: true }),
+            (.Repeat(at), MenuItem { label: "Duplicate" }),
+            (.Up(at), MenuItem { label: "Move up", dim: at == 0 }),
+            (.Down(at), MenuItem { label: "Move down", dim: at + 1 >= count }),
+            (.Remove(at), MenuItem { label: "Remove", line: true })
+        ]
+        .Some(.More) => {
+            let out: Vec<(FilterStep, MenuItem)> = []
+            if f.look.sql is .None && count > 1 {
+                let on = [true for c in f.look.conditions if c.on].len()
+                out.push((.AllOn, MenuItem { label: "Turn all on", dim: on == count }))
+                out.push((.NoneOn, MenuItem { label: "Turn all off", dim: on == 0 }))
+            }
+            let text = w.filter_text(f.look)
+            if w.dialect().has_sql() || w.dialect() == .Mongo { out.push((.CopyText, MenuItem { label: if w.dialect() == .Mongo { "Copy as a document" } else { "Copy as SQL" }, dim: text == "" })) }
+            for i in 0..w.filters.len() {
+                let lacks = w.lacking(w.filters[i].look)
+                out.push((.Take(i), MenuItem { label: if lacks.is_empty() { w.filters[i].name.clone() } else { "${w.filters[i].name} (no column ${lacks[0]})" }, dim: !lacks.is_empty(), line: i == 0 }))
+            }
+            out.push((.Name, MenuItem { label: "Save this filter…", line: true, dim: !f.look.says_something() }))
+            if !w.filters.is_empty() { out.push((.Forget, MenuItem { label: "Delete a saved filter…" })) }
+            out
+        }
+        .Some(.Forget) => [(.Drop(i), MenuItem { label: w.filters[i].name.clone(), danger: true }) for i in 0..w.filters.len()]
+        _ => []
+    }
+}
+
+/// The filter as someone would write it.
+fn Workspace.filter_text(w: Workspace, look: bloodtable.look.Look) -> str {
+    if look.sql is .Some(sql) { return sql.clone() }
+    let said = [c.clone() for c in look.conditions if c.on && c.is_complete()]
+    if said.is_empty() || w.dialect() == .Elastic { "" } else { bloodtable.look.as_filter(bloodtable.look.Look { conditions: said, ..look.clone() }, w.dialect()) }
+}
+
+/// Whether the bar says something else than what the rows were read with.
+pub fn Workspace.filter_waits(w: Workspace) -> bool {
+    let .Some(f) = w.tab.filter else { return false }
+    let now = w.tab.look
+    // One without a value was only begun.
+    let said = [c.clone() for c in f.look.conditions if c.is_complete() || now.conditions.contains(c)]
+    (f.look.sql ?? "") != (now.sql ?? "") || said != now.conditions || said.len() > 1 && f.look.any != now.any
+}
+
+/// Goes back by one step: from the name, to the filter that is used, and then out of the bar.
+fn Workspace.leave_filter(mut w: Workspace) {
+    let .Some(f) = w.tab.filter.clone() else { return }
+    if f.naming is .Some(_) { w.tab.filter = .Some(Filter { naming: .None, ..f }); w.focus = .Some(.Filter); return }
+    if f.hints is .Some(_) { w.tab.filter = .Some(Filter { hints: .None, ..f }); return }
+    if !w.filter_waits() { w.tab.filter = .None; w.focus = .Some(.Grid); return }
+    let look = w.tab.look.clone()
+    if !look.has_filter() { look.conditions = [w.new_condition()] }
+    w.tab.filter = .Some(Filter { look })
+    w.focus = .Some(.Filter)
+}
+
+fn Workspace.filter_step(mut w: Workspace, step: FilterStep) {
+    let .Some(f) = w.tab.filter.clone() else { return }
+    f.choosing = .None
+    let all = f.look.conditions.clone()
+    match step {
+        .Below(at) => f.look.conditions = placed(all, at + 1, w.new_condition())
+        .Repeat(at) => f.look.conditions = placed(all, at + 1, all[at])
+        .Up(at) => { f.look.conditions[at] = all[at - 1].clone(); f.look.conditions[at - 1] = all[at].clone() }
+        .Down(at) => { f.look.conditions[at] = all[at + 1].clone(); f.look.conditions[at + 1] = all[at].clone() }
+        .Remove(at) => f.look.conditions = [all[i].clone() for i in 0..all.len() if i != at]
+        .Only(at) => {
+            f.look.conditions = [bloodtable.look.Condition { on: i == at, ..all[i].clone() } for i in 0..all.len()]
+            w.tab.filter = .Some(f.clone())
+            w.apply_filter(f.look)
+            return
+        }
+        .AllOn | .NoneOn => f.look.conditions = [bloodtable.look.Condition { on: step == .AllOn, ..c.clone() } for c in all]
+        .CopyText => w.copied = .Some(w.filter_text(f.look))
+        .Name => { f.naming = .Some(""); w.focus = .Some(.FilterName) }
+        .Take(i) => { f.look = w.filters[i].look.clone(); w.focus = .Some(.Filter) }
+        .Forget => f.choosing = .Some(.Forget)
+        .Drop(i) => w.filters = [w.filters[k].clone() for k in 0..w.filters.len() if k != i]
+    }
+    w.tab.filter = .Some(f)
+}
+
+priv fn placed(all: [bloodtable.look.Condition], at: u64, c: bloodtable.look.Condition) -> Vec<bloodtable.look.Condition> {
+    let out = [o.clone() for o in all[0..at]]
+    out.push(c.clone())
+    for o in all[at..all.len] { out.push(o.clone()) }
+    out
+}
+
+/// Whether a saved filter has the name that is typed, so that saving takes its place.
+pub fn Workspace.replaces_filter(w: Workspace) -> bool {
+    let .Some(Filter { naming: .Some(name), .. }) = w.tab.filter else { return false }
+    [f.name == std.text.trim(name) for f in w.filters].contains(true)
+}
+
+fn Workspace.save_filter(mut w: Workspace) {
+    let .Some(f) = w.tab.filter.clone() else { return }
+    let .Some(typed) = f.naming.clone() else { return }
+    let name = std.text.trim(typed).clone()
+    if name == "" { return }
+    if f.look.sql is .Some(sql) && queries.is_secret(sql) { w.warn("This filter may have a password in it, so it is not saved."); return }
+    w.filters = [old.clone() for old in w.filters if old.name != name]
+    w.filters.push(NamedFilter { name, look: bloodtable.look.Look { sort: [], off: false, ..f.look.clone() } })
+    w.filters.sort_by({ a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) })
+    w.tab.filter = .Some(Filter { naming: .None, ..f })
+    w.focus = .Some(.Filter)
+}
