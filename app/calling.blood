@@ -1,0 +1,93 @@
+/// The form with the arguments of a function or procedure. It writes the SQL, and runs nothing.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum Given { Value, Null, Default }
+
+/// `given` and `texts` are for the same `inputs`, which are those that the user can fill in.
+pub struct Call { pub inputs: Vec<bloodtable.session.Input>, pub given: Vec<Given>, pub texts: Vec<str>, pub problem: str = "" }
+
+pub enum CallMsg { Open, Close, Type { at: u64, text: str }, Give { at: u64, how: Given }, Write }
+
+pub fn Call.new(d: bloodtable.session.Definition) -> Call {
+    let inputs = [i.clone() for i in d.inputs if i.mode != "out"]
+    Call { given: [if i.optional { .Default } else { .Value } for i in inputs], texts: ["" for _ in inputs], inputs }
+}
+
+/// The SQL that calls `t`, which has all of `inputs`.
+pub fn call_sql(t: bloodtable.session.Thing, inputs: [bloodtable.session.Input], c: Call, dialect: sqltext.Dialect) -> str fails { structure.Problem } {
+    let named = thing_named(t.schema, t.name, dialect)
+    let args: Vec<str> = []
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let at: u64 = 0
+    // After one that is left out, the others need their names.
+    let skipped = false
+    for i in inputs {
+        if i.mode == "out" && t.kind == .Function { continue }
+        let value = "null"
+        if i.mode != "out" {
+            let given = c.given[at]
+            let text = c.texts[at]
+            at += 1
+            if given == .Default { skipped = true; continue }
+            if given == .Value {
+                value = if dialect == .Postgres { "${sqltext.literal(text, dialect)}::${i.kind}" } else if is_number(text) && holds_numbers(i.kind) { std.text.trim(text).clone() } else { sqltext.literal(text, dialect) }
+            }
+        }
+        if dialect == .Mysql && i.mode != "in" {
+            let variable = "@${sqltext.quote(i.name, dialect)}"
+            if i.mode == "inout" { before.push("set ${variable} = ${value};") }
+            after.push(variable.clone())
+            value = variable
+        }
+        if skipped {
+            if i.name == "" { fail structure.Problem { message: "The argument after one that is left out has no name, so give both a value." } }
+            value = "${sqltext.name_as(i.name, dialect)} => ${value}"
+        }
+        args.push(if i.mode == "variadic" { "variadic ${value}" } else { value })
+    }
+    let call = "${named}(${std.text.join(args, ", ")})"
+    before.push(if t.kind == .Procedure { "call ${call};" } else if dialect == .Postgres { "select * from ${call};" } else { "select ${call};" })
+    if !after.is_empty() { before.push("select ${std.text.join(after, ", ")};") }
+    std.text.join(before, "\n")
+}
+
+priv fn is_number(text: str) -> bool { (try std.num.parse_f64(std.text.trim(text))) is .Ok(n) && n.is_finite() }
+
+priv fn holds_numbers(kind: str) -> bool {
+    let k = std.text.lower(kind)
+    ["int", "decimal", "numeric", "float", "double", "tinyint", "smallint", "mediumint", "bigint"].to_vec().contains(k[0..(k.find("(") ?? k.find(" ") ?? k.len())])
+}
+
+/// Whether the user can call it.
+pub fn ThingTab.can_call(x: ThingTab) -> bool { (x.thing.kind == .Function || x.thing.kind == .Procedure) && x.found is .Some(d) && !d.inner }
+
+fn Workspace.on_call(mut w: Workspace, move msg: CallMsg) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let .Some(found) = x.found.clone() else { return }
+    if msg is .Open {
+        if !x.can_call() { return }
+        x.call = .Some(Call.new(found))
+        w.focus = .Some(.CallValue)
+        w.tab.thing = .Some(x.clone())
+        if x.call is .Some(c) && c.inputs.is_empty() { w.on_call(.Write) }
+        return
+    }
+    let .Some(c) = x.call.clone() else { return }
+    c.problem = ""
+    match move msg {
+        .Open => {}
+        .Close => { x.call = .None; w.tab.thing = .Some(x); w.focus = .Some(.Editor); return }
+        .Type { at, text } => { c.texts[at] = text; c.given[at] = .Value }
+        .Give { at, how } => c.given[at] = how
+        .Write => try {
+            let sql = call_sql(x.thing, found.inputs, c, w.dialect())?
+            x.call = .None
+            w.tab.thing = .Some(x)
+            w.open_query(Kept { sql })
+            return
+        } catch { structure.Problem { message } => c.problem = message }
+    }
+    x.call = .Some(c)
+    w.tab.thing = .Some(x)
+}
