@@ -19,6 +19,8 @@ const DIAGRAM_EDGE: f64 = 32.0
 const IN_SIGHT: f64 = 60.0
 const LEAST_ZOOM: f64 = 0.04
 const MOST_ZOOM: f64 = 2.0
+/// The least zoom at which a table that was looked for is shown.
+const FOUND_ZOOM: f64 = 0.7
 /// What one press of a key zooms by.
 const ZOOM_STEP: f64 = 1.25
 /// How far the pointer must go before a press moves a table.
@@ -63,6 +65,10 @@ pub struct Diagram {
     /// The line below the pointer.
     pub near: Option<u64> = .None
     pub hold: Option<Hold> = .None
+    /// Part of the name to look for.
+    pub find: str = ""
+    /// The menu of schemas is open.
+    pub choosing: bool = false
 }
 
 pub enum DiagramMsg {
@@ -81,6 +87,21 @@ pub enum DiagramMsg {
     Near(Option<u64>)
     /// Forgets where the user moved the tables.
     Tidy
+    Pick(u64)
+    /// Opens the rows of the table in this box.
+    Data(u64)
+    /// Goes to the first table with this in its name.
+    Find { text: str, view: datagrid.Size }
+    FindNext(datagrid.Size)
+    /// Goes to the field for that, or leaves it.
+    StartFind
+    EndFind
+    /// Shows only columns that are part of a key, or all.
+    Keys(bool)
+    /// Shows or hides the menu of schemas.
+    Schemas(bool)
+    /// Shows another schema, by its place in `diagram_schemas`.
+    Show(u64)
 }
 
 /// Whether the database has foreign keys to show.
@@ -90,9 +111,13 @@ fn has_foreign_keys(dialect: sqltext.Dialect) -> bool { dialect.has_sql() && dia
 
 fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
     if msg is .Open { about } { w.open_diagram(about); return }
+    if msg is .Data(i) {
+        if w.tab.diagram is .Some(d) && i < d.boxes.len() && spot_of(w.tables, d.boxes[i].schema, d.boxes[i].name) is .Some(table) { w.pick(table); w.focus = .Some(.Grid) }
+        return
+    }
     let .Some(d) = std.mem.replace(mut w.tab.diagram, .None) else { return }
     match move msg {
-        .Open { .. } => {}
+        .Open { .. } | .Data(_) => {}
         .Scroll { dx, dy, view } => { let c = d.seen(view); d.look_at(Camera { x: c.x + dx / c.zoom, y: c.y + dy / c.zoom, ..c }, view) }
         .Zoom(by) => d.camera.zoom = if d.camera.fits { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, 1.0 / LEAST_ZOOM) } else { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, MOST_ZOOM) }
         .ZoomAt { by, x, y, view } => {
@@ -131,6 +156,18 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
             d.now = d.auto.clone()
             d.camera = d.whole()
         }
+        .Pick(i) => if i < d.boxes.len() { d.picked = .Some(i) }
+        .Find { text, view } => { d.find = text; d.go_find(0, view) }
+        .FindNext(view) => d.go_find((d.picked ?? 0) + 1, view)
+        .StartFind => w.focus = .Some(.InDiagram)
+        .EndFind => { d.find = ""; w.focus = .Some(.Grid) }
+        .Keys(keys) => if keys != d.scope.keys { d = w.renewed(d, Drawn { keys, ..d.scope.clone() }) }
+        .Schemas(on) => d.choosing = on
+        .Show(i) => {
+            let all = w.diagram_schemas()
+            d.choosing = false
+            if i < all.len() && all[i] != d.scope.schema { d = w.diagram_of(Drawn { schema: all[i].clone(), keys: d.scope.keys }) }
+        }
     }
     w.tab.diagram = .Some(d)
 }
@@ -168,11 +205,18 @@ fn Workspace.renew_diagrams(mut w: Workspace) {
     let old = w.each({ tab => tab.diagram.clone() })
     for i in 0..old.len() {
         let .Some(d) = old[i].clone() else { continue }
-        let new = w.diagram_of(d.scope)
+        let new = w.renewed(d, d.scope)
         if d.camera != d.whole() { new.camera = d.camera }
-        if d.picked is .Some(p) { new.picked = new.box_of(d.boxes[p].schema, d.boxes[p].name) }
         w.on_tab(i) { mut tab => tab.diagram = .Some(new.clone()) }
     }
+}
+
+/// The same tables again, with what was picked and looked for in `d`.
+priv fn Workspace.renewed(w: Workspace, d: Diagram, scope: Drawn) -> Diagram {
+    let new = w.diagram_of(scope)
+    if d.picked is .Some(p) { new.picked = new.box_of(d.boxes[p].schema, d.boxes[p].name) }
+    new.find = d.find.clone()
+    new
 }
 
 /// What `scope` shows, where the user left it.
@@ -285,6 +329,34 @@ priv fn Diagram.move_box(mut d: Diagram, i: u64, dx: f64, dy: f64) {
 priv fn Workspace.arrange(mut w: Workspace, d: Diagram) {
     w.arranged = [a.clone() for a in w.arranged if a.scope != d.scope]
     w.arranged.push(Arranged { scope: d.scope.clone(), places: [Placed { schema: d.boxes[i].schema.clone(), name: d.boxes[i].name.clone(), x: std.f64.round(d.now.places[i].x), y: std.f64.round(d.now.places[i].y) } for i in 0..d.boxes.len()] })
+}
+
+/// Whether a line stands out, because the pointer is on it or it belongs to the picked table.
+pub fn Diagram.is_lit(d: Diagram, k: u64) -> bool { d.near == .Some(k) || d.picked is .Some(i) && (d.ties[k].link.from == i || d.ties[k].link.to == i) }
+
+/// For each box, whether it is linked with the picked one. Without that, all are.
+pub fn Diagram.linked(d: Diagram) -> Vec<bool> {
+    let .Some(p) = d.picked else { return [true for _ in d.boxes] }
+    let out = [i == p for i in 0..d.boxes.len()]
+    for t in d.ties { if t.link.from == p { out[t.link.to] = true }; if t.link.to == p { out[t.link.from] = true } }
+    out
+}
+
+priv fn Diagram.is_found(d: Diagram, i: u64) -> bool { d.find != "" && std.text.lower(d.boxes[i].name).contains(std.text.lower(d.find)) }
+
+/// Whether something has the name that is looked for.
+pub fn Diagram.finds(d: Diagram) -> bool { [d.is_found(i) for i in 0..d.boxes.len()].contains(true) }
+
+/// Picks the next table that is looked for, from `from` on, and brings it into the middle.
+priv fn Diagram.go_find(mut d: Diagram, from: u64, view: datagrid.Size) {
+    for k in 0..d.boxes.len() {
+        let i = (from + k) % d.boxes.len()
+        if !d.is_found(i) { continue }
+        let (at, size) = (d.now.places[i], d.boxes[i].size)
+        d.picked = .Some(i)
+        d.camera = Camera { x: at.x + size.w / 2.0, y: at.y + size.h / 2.0, zoom: std.f64.max(d.seen(view).zoom, FOUND_ZOOM), fits: false }
+        return
+    }
 }
 
 /// The left top and the right bottom corner of everything.
