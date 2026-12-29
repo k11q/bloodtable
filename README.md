@@ -29,7 +29,8 @@ build/bloodtable mysql://user@localhost/shop
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
-own. **New connection** asks for the kind of database first. Then paste a whole address into **Host** to fill in the form, and press **Test** to try it before you save. Passwords go
+own. **New connection** asks for the kind of database first, or takes a whole address there and fills in the form from it.
+You can also paste an address into **Host**, and **Undo** takes that back. Press **Test** to try it before you save. Passwords go
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,

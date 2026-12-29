@@ -14,7 +14,22 @@ pub struct Form {
     /// Choosing the connection to take this from.
     pub borrowing: Option<connections.Part> = .None
     pub choosing_engine: bool = false
+    /// The password of an address that is in the host field.
+    pub secret: str = ""
+    pub filled: Option<Refill> = .None
 }
+
+/// The form was filled in from an address.
+pub struct Refill { pub before: connections.Draft, pub secret: str, pub after: connections.Draft }
+
+/// An address as it is shown, with dots for its password, and that password. `secret` is what the dots in `text` stand for.
+fn hide_password(text: str, secret: str) -> (str, str) {
+    // Some dots, but not all of them, stand for nothing.
+    let whole = whole_address(text, secret).replace(bloodtable.session.DOTS[0..3], "")
+    if connections.password_in(whole) is .Some((start, end)) { ("${whole[0..start]}${bloodtable.session.DOTS}${whole[end..]}", whole[start..end].clone()) } else { (whole, "") }
+}
+
+fn whole_address(shown: str, secret: str) -> str { shown.replace(bloodtable.session.DOTS, secret) }
 
 @derive(Copy, Eq, Show) pub enum Pane { General, Route, Network, Safety, Advanced, List }
 
@@ -46,7 +61,22 @@ pub fn Form.is_wrong(f: Form, pane: Pane) -> bool {
 }
 
 /// Choosing the kind of database for a new connection.
-pub struct Picking { pub text: str = "", pub at: u64 = 0 }
+pub struct Picking {
+    pub text: str = ""
+    /// The password of the address in `text`.
+    pub secret: str = ""
+    pub at: u64 = 0
+}
+
+/// What was typed to choose a database: some of its name, or an address that is right or wrong.
+pub enum Pasted { Name, Address(connections.Found), Wrong(str) }
+
+pub fn Picking.pasted(p: Picking) -> Pasted {
+    let text = std.text.trim(p.text)
+    if !connections.is_address(text) && !text.starts_with("/") && !text.starts_with("~/") { return .Name }
+    let found = try { connections.read_url(whole_address(text, p.secret))? } catch { e => return .Wrong(e.message) }
+    .Address(found)
+}
 
 pub enum PickMsg {
     Type(str)
@@ -61,9 +91,13 @@ fn App.on_pick(mut app: App, move msg: PickMsg) {
     let .Some(p) = app.picking.clone() else { return }
     let found = found_engines(p.text)
     match move msg {
-        .Type(text) => app.picking = .Some(Picking { text })
+        .Type(text) => { let (text, secret) = hide_password(text, p.secret); app.picking = .Some(Picking { text, secret }) }
         .Move { down } => if !found.is_empty() { app.picking = .Some(Picking { at: if down { std.num.min(p.at + 1, found.len() - 1) } else { p.at.saturating_sub(1) }, ..p }) }
-        .Take => if p.at < found.len() { app.on_pick(.Pick(found[p.at])) }
+        .Take => match p.pasted() {
+            .Name => if p.at < found.len() { app.on_pick(.Pick(found[p.at])) }
+            .Address(a) => { app.picking = .None; app.show_form(connections.Draft.from_found(a)) }
+            .Wrong(_) => {}
+        }
         .Pick(engine) => { app.picking = .None; app.show_form(connections.Draft { engine }) }
         .Cancel => app.picking = .None
     }
@@ -77,6 +111,8 @@ pub fn found_engines(text: str) -> Vec<connections.Engine> {
 
 pub enum FormMsg {
     Set { field: connections.Field, text: str }
+    /// Puts back what an address changed.
+    Undo
     Password(ui.FieldChange)
     SshPassword(ui.FieldChange)
     Via(connections.Via)
@@ -117,10 +153,21 @@ pub fn App.show_form(mut app: App, draft: connections.Draft) {
 fn App.on_form(mut app: App, move msg: FormMsg) {
     let .Some(form) = app.form.clone() else { return }
     match move msg {
-        .Set { field, text } => {
-            form.draft.set(field, text)
-            // An address in the host field can bring a password.
-            if form.draft.password != form.password.value { form.password.set(form.draft.password) }
+        .Set { field: .Host, text } => {
+            let (shown, secret) = hide_password(text, form.secret)
+            let before = (form.draft.clone(), form.secret.clone())
+            // While it is typed letter by letter, its first ones can look like a whole address.
+            let pasted = whole_address(shown, secret).len() > whole_address(form.draft.host, form.secret).len() + LETTER_BYTES
+            form.draft.set(.Host, shown)
+            form.secret = secret
+            form.trial = .None
+            if pasted { let _ = form.fill(before.0, before.1) }
+        }
+        .Set { field, text } => { form.draft.set(field, text); form.trial = .None }
+        .Undo => if form.filled.clone() is .Some(f) {
+            form.draft = f.before.clone()
+            form.secret = f.secret.clone()
+            form.password.set(form.draft.password)
             form.trial = .None
         }
         .Password(change) => {
@@ -162,7 +209,29 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
         .Save => if is_ready(mut form) { app.wishes.push(.Save { connect: false }) }
         .Connect => if is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
     }
+    // After any other change, undoing would take that back too.
+    if form.filled is .Some(f) && form.draft != f.after { form.filled = .None }
     app.form = .Some(form)
+}
+
+/// The most bytes that one letter has.
+const LETTER_BYTES: u64 = 4
+
+/// Fills in the form if there is the address of a server in the host field. `before` and `secret` are for undoing that.
+priv fn Form.fill(mut f: Form, before: connections.Draft, secret: str) -> bool {
+    if !connections.is_address(f.draft.host) { return false }
+    let found = try { connections.read_url(whole_address(f.draft.host, f.secret), .Some(f.draft.engine))? } catch { connections.BadUrl { .. } => return false }
+    if found.connection.engine.is_file() { return false }
+    f.draft.fill_from(found)
+    f.secret = ""
+    f.password.set(f.draft.password)
+    f.filled = .Some(Refill { before: before.clone(), secret: secret.clone(), after: f.draft.clone() })
+    true
+}
+
+/// Says what an address changed, without the password.
+pub fn Refill.text(f: Refill) -> str {
+    "Filled in from the address${if f.after.password == "" { "" } else { ", also the password" }}.${if f.after.tls == .Off { " It turns encryption off." } else { "" }}"
 }
 
 /// Takes `part` from the connection with this `id`, or from none.
@@ -180,6 +249,8 @@ pub fn App.lenders(app: App, part: connections.Part) -> Vec<connections.Connecti
 
 /// Whether the form can be used now. From here on it shows what is wrong with it.
 priv fn is_ready(mut form: Form) -> bool {
+    // Look at it first.
+    if form.fill(form.draft.clone(), form.secret.clone()) { form.pane = .General; return false }
     form.checked = true
     for p in form.draft.problems() { form.pane = pane_of(p.field); break }
     form.draft.problems().is_empty()
@@ -232,7 +303,7 @@ pub fn App.show_trial(mut app: App, move trial: Trial) {
 
 /// What is wrong with a field, if it should be shown.
 pub fn Form.problem(f: Form, field: connections.Field) -> Option<str> {
-    if f.checked { for p in f.draft.problems() { if p.field == field { return .Some(p.message.clone()) } } }
+    if f.checked || field == .Host && connections.is_address(f.draft.host) { for p in f.draft.problems() { if p.field == field { return .Some(p.message.clone()) } } }
     .None
 }
 
