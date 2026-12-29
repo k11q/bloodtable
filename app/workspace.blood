@@ -17,9 +17,12 @@ const PING_TICKS: u64 = 3
 /// A page of a table: its place in `Workspace.tables`, and the first row.
 @derive(Copy, Eq, Show) pub struct Page { pub table: u64, pub offset: u64 }
 
-/// The cell being changed, and its text.
+/// The cell being changed, and its text. `was` is the text that it began with.
 /// With `rows`, all of them get the text.
-pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor, pub rows: Option<datagrid.Span> = .None }
+pub struct CellEditor { pub cell: datagrid.Cell, pub editor: codeedit.Editor, pub rows: Option<datagrid.Span> = .None, pub place: Place = .Large, pub was: str = "" }
+
+/// Where a cell is changed: where it is, above the rows with more room, or in the panel with the whole row.
+@derive(Copy, Eq, Show) pub enum Place { Cell, Large, Panel }
 
 /// A request that waits for the user's consent.
 pub struct Confirm {
@@ -30,6 +33,8 @@ pub struct Confirm {
     pub destroys: bool
     /// The question, if there is a better one than the usual.
     pub title: str = ""
+    /// What a save does, in full.
+    pub review: Option<Review> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -120,13 +125,20 @@ pub struct Tab {
     /// The fields of a saved query that Tab goes to next.
     pub fields: Vec<queries.Field> = []
     pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
+    /// How `edits` was before each step, and after those that were undone. The last one is the next.
+    pub undo: Vec<bloodtable.edits.Edits> = []
+    pub redo: Vec<bloodtable.edits.Edits> = []
     /// What the table is made of, while that is shown instead of the rows.
     pub design: Option<Design> = .None
     /// A table to ask about, and what to do with the answer.
     pub wish: Option<(bloodtable.session.Table, Shows)> = .None
     pub cell: Option<CellEditor> = .None
-    /// The cell whose whole value is loading, and whether to change it then.
-    pub wanted: Option<(datagrid.Cell, bool)> = .None
+    /// The cell that has a menu of all its values open.
+    pub choosing: Option<datagrid.Cell> = .None
+    /// The cell whose whole value is loading, and where to change it then, if at all.
+    pub wanted: Option<(datagrid.Cell, Option<Place>)> = .None
+    /// The room for rows when the grid was last used.
+    pub view: datagrid.Size = datagrid.Size { w: 800.0, h: 400.0 }
     pub status: str = ""
     /// What the last statements without rows did.
     pub done: str = ""
@@ -233,6 +245,8 @@ pub struct Workspace {
     pub copied: Option<str> = .None
     /// The editor wants the clipboard's text.
     pub pasting: Option<codeedit.Frame> = .None
+    /// Whether it is for the rows, and not for an editor.
+    pub pastes_cells: bool = false
 }
 
 /// `sort` of `look` is not used.
@@ -316,9 +330,10 @@ pub enum WorkMsg {
     Sql(SqlStep)
     /// Stops what is running. A second time gives up on the server.
     Stop
+    Cells(CellMsg)
+    Review(ReviewMsg)
     EditCell(codeedit.Event)
     ApplyCell
-    SetNull
     CancelCell
     AddRow(datagrid.Size)
     DeleteRow
@@ -355,10 +370,15 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
     if !(msg is .Tabs(.Name(_)) || msg is .Tabs(.DropName)) { w.keep_title() }
     match move msg {
         .Grid { action, view } => {
+            w.tab.view = view
+            // As in a spreadsheet.
+            if action is .Press { .. } || action is .PressRow { .. } || action is .Menu { .. } || action is .Head { .. } { w.apply_cell() }
             let edge = w.tab.grid.drag
             w.tab.grid.apply(action, view)
             if edge is .Some(.Edge(col)) && action is .Drag(_) { w.note_width(col) }
-            if action is .Open(cell) { w.open_cell(cell) }
+            if action is .Open(cell) { if w.choices(cell.col).is_empty() { w.open_cell(cell, .Cell) } else { w.open_choices(cell) } }
+            if action is .Type(text) { w.type_cell(text) }
+            if action is .Delete { w.delete_rows() }
             if action is .Head { col, add } { w.sort(col, add) }
             if action is .Copy { w.copy_cells() }
             if action is .Menu { on, .. } { w.row_menu = .Some(RowMenu { on, view }) }
@@ -393,7 +413,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Confirm => {
             let confirmed = w.confirm.clone()
             w.confirm = .None
-            if confirmed is .Some(c) && w.is_connected() { w.send(c.request, c.status) }
+            if confirmed is .Some(c) && w.can_ask() { w.send(c.request, c.status) }
         }
         .CancelConfirm => w.confirm = .None
         .PickTable(table) => { w.side.let_go(); w.pick(table) }
@@ -420,20 +440,13 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             w.stop()
             w.go(shown)
         }
+        .Cells(m) => w.on_cells(m)
+        .Review(m) => w.on_review(move m)
         .EditCell(event) => w.edit_cell(event)
         .ApplyCell => w.apply_cell()
-        .SetNull => if w.tab.cell.clone() is .Some(c) { w.set_cell(c.cell, .None) }
         .CancelCell => w.close_cell()
         .AddRow(view) => w.add_row(view)
-        .DeleteRow => {
-            // All selected rows go the way of the cursor's.
-            let (rows, _) = w.tab.grid.selection()
-            let deleted = w.tab.edits.is_deleted(w.tab.grid.cursor.row)
-            for row in rows.first..rows.end {
-                if !w.can_change(row) { return }
-                if w.tab.edits.is_deleted(row) == deleted { w.tab.edits.toggle_deleted(row) }
-            }
-        }
+        .DeleteRow => w.delete_rows()
         .Save => if w.tab.file is .Some(_) && w.tab.is_saved() { w.sql_step = .Some(.Save) } else { w.save() }
         .Sql(step) => {
             w.tab.clash = false
@@ -750,6 +763,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.page is .Some(p) { w.tab.grid.numbers = .Some(p.offset + 1); w.learn_fields(w.tables[p.table].clone()) }
             w.tab.learn_total()
             w.tab.saved = false
+            w.tab.forget()
         }
         .Done(changed) => w.finish("${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
         .RanFile(statements) => w.finish("${count(statements, "statement")} run")
@@ -772,6 +786,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         }
         .Saved => {
             w.tab.edits = bloodtable.edits.Edits {}
+            w.tab.forget()
             w.tab.saved = true
             if w.tab.page is .Some(page) { w.browse(page, w.tab.look.clone()) }
         }
