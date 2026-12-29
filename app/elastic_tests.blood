@@ -184,3 +184,83 @@ test "several indexes behind an alias say which one it is, and an empty one has 
         assert found(all[1]).columns == ["_id", "a", "b"] && found(all[1]).rows.is_empty()
     }
 }
+
+test "a point in time that the server forgot is made again" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, people("bt_forgot"))?
+        let stop = bloodtable.session_tests.stop()?
+        let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+        defer to.release()
+        let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+        defer from.release()
+        let page = [bloodtable.session.Request.Browse { table: index("bt_forgot"), look: bloodtable.look.Look {}, offset, rows: 1 } for offset in [0u64, 1]]
+        scope {
+            let worker = fork { bloodtable.session.work(bloodtable.session.Talk { link: bloodtable.session_tests.LINK, requests: to, replies: from, stop }, .Open { target: target(at), writable: false }) }
+            for _ in 0..2 { let _ = (try from.recv()) is .Ok(_) }
+            let _ = to.send(page[0].clone())
+            assert (try from.recv()) is .Ok(a) && found(a.reply).more
+            // This ends every point in time of an index.
+            let done: Option<()> = try fill(at, ["POST /bt_forgot/_close", "POST /bt_forgot/_open?wait_for_active_shards=1"])
+            assert done is .Some(_)
+            let _ = to.send(page[1].clone())
+            let second = try from.recv()
+            assert second is .Ok(a) && found(a.reply).rows.len() == 1
+            to.close()
+            worker.join_ok()
+        }
+    }
+}
+
+priv fn json(text: str) -> std.json.Value needs { std.r#test.Asserts } { try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { std.r#test.fail_msg(text); .Null } } }
+
+test "groups in groups become rows" {
+    let v = json("{\"took\": 1, \"hits\": {\"hits\": []}, \"aggregations\": {\"top\": {\"value\": 9.0}, \"by\": {\"buckets\": [{\"key\": 1, \"key_as_string\": \"true\", \"doc_count\": 2, \"p\": {\"value\": 1.10}, \"in\": {\"buckets\": {\"low\": {\"doc_count\": 1}, \"high\": {\"doc_count\": 0}}}}, {\"key\": 0, \"doc_count\": 5, \"s\": {\"min\": 1, \"max\": 2}}]}}}")
+    let all = bloodtable.session.elastic_tables_in(v, 10)
+    assert all.len() == 1 && all[0].columns == ["top", "by", "by count", "p", "in", "in count", "s.min", "s.max"]
+    assert all[0].rows[0] == [.Text("9.0"), .Text("true"), .Text("2"), .Text("1.10"), .Text("low"), .Text("1"), .Missing, .Missing]
+    assert all[0].rows.len() == 3 && all[0].rows[2][1] == .Text("0") && all[0].rows[2][7] == .Text("2")
+    assert bloodtable.session.elastic_tables_in(v, 1)[0].more
+}
+
+test "other answers are a row, a table, or left as they are" {
+    assert bloodtable.session.elastic_tables_in(json("{\"acknowledged\": true}"), 9)[0].rows == [[.Text("true")]]
+    assert bloodtable.session.elastic_tables_in(json("[{\"a\": \"1\"}, {\"b\": null}]"), 9)[0].rows == [[.Text("1"), .Missing], [.Missing, .Null]]
+    assert bloodtable.session.elastic_tables_in(json("{\"a\": {\"b\": 1}}"), 9).is_empty() && bloodtable.session.elastic_tables_in(json("[1]"), 9).is_empty()
+    assert bloodtable.session.elastic_changed(json("{\"errors\": true, \"items\": [{\"index\": {\"status\": 201}}, {\"index\": {\"error\": {\"type\": \"x\", \"reason\": \"no\"}}}]}")) is .Some(.Failed(why)) && why.contains("1 document of 2") && why.contains("2: no")
+    assert bloodtable.session.elastic_changed(json("{\"batches\": 1, \"updated\": 3, \"deleted\": 1, \"failures\": []}")) == .Some(.Done(4))
+    assert bloodtable.session.elastic_changed(json("{\"batches\": 1, \"updated\": 3, \"canceled\": \"by user request\"}")) is .Some(.Failed(why)) && why.contains("3 documents")
+    assert bloodtable.session.elastic_as_json("/_cat/indices?v") == "/_cat/indices?v&format=json" && bloodtable.session.elastic_as_json("/a/_search") == "/a/_search"
+}
+
+test "requests and SQL show what the server answers" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, people("bt_query"))?
+        let run = [bloodtable.session.Request.Run([text.clone()]) for text in [
+            "GET /bt_query/_search\n{\"size\": 1, \"sort\": [{\"big\": \"desc\"}], \"aggs\": {\"n\": {\"value_count\": {\"field\": \"price\"}}}}", "select big, ok from bt_query order by big desc nulls last", "GET /_cat/indices/bt_query?h=index,docs.count", "GET /bt_query/_mapping"
+            "POST /bt_query/_doc/9?refresh=true\n{\"name\": \"\"\"new \"one\" \"\"\"}", "POST /bt_query/_update_by_query?refresh=true\n{\"query\": {\"ids\": {\"values\": [\"9\"]}}}", "GET /bt_query/_doc/9", "GET /bt_query/_doc/none", "GET /bt_query/_search\n{\"query\": {\"no\": {}}}", "GET /bt_query/_search\n{", "HEAD /bt_query"
+        ]]
+        let all = ask(at, true, run)?
+        assert all[0] is .Part { at: 0, rows } && rows.rows.len() == 1 && rows.columns.contains("name") && all[1] is .Rows(rows) && rows.columns == ["n"] && rows.rows == [[.Text("2")]]
+        assert found(all[2]).columns == ["big", "ok"] && found(all[2]).rows[0] == [.Text("18446744073709551615"), .Text("true")] && found(all[2]).kinds == [.Number, .Bool]
+        assert found(all[3]).columns == ["index", "docs.count"]
+        assert found(all[4]).columns == ["answer"] && found(all[4]).rows.len() > 5
+        assert found(all[5]).rows.len() > 0 && all[6] == .Done(1)
+        assert found(all[7]).rows.len() > 0 && found(all[8]).rows[0].contains(.Text("false"))
+        assert all[9] is .Failed(why) && why.contains("[no]") && all[10] is .Failed(why) && why.contains("Line 2, column 1") && found(all[11]).rows == [[.Text("200")]]
+        // Without the right to change anything, nothing of that is sent.
+        for text in ["PUT /bt_query/_doc/1\n{}", "GET /_refresh", "POST /bt_query/_delete_by_query\n{\"query\": {\"match_all\": {}}}"] { let said = ask(at, false, [.Run(["GET /", text.clone()])])?; assert said[said.len() - 1] is .Failed(why) && why.contains("read-only") }
+    }
+}
+
+test "only the own request is stopped, also after the time limit" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, ["DELETE /bt_stop", "POST /bt_stop/_bulk?refresh=true\n${std.text.join(["{\"index\":{}}\n{\"n\":1}" for _ in 0..20000], "\n")}"])?
+        let slow = "GET /bt_stop/_search\n{\"query\": {\"script\": {\"script\": {\"source\": \"long n = 0; for (int i = 0; i < 900000; i++) { n += i % 7 } return n > 0\"}}}}"
+        assert bloodtable.route_tests.stopped(target(at), slow, "select 5")?
+        let limited = bloodtable.session_tests.ask(.Open { target: target(at), writable: false, start: bloodtable.session.Start { limit: 1 } }, [.Run([slow])])?
+        if limited[1] != .Failed(bloodtable.session.TOO_LONG) { std.r#test.fail_msg("${limited[1]}") }
+    }
+}

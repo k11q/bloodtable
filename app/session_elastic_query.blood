@@ -1,0 +1,225 @@
+/// Runs what users write, and turns the answers into rows.
+namespace bloodtable.session
+
+/// Runs a statement of the user. Of several tables in one answer, the others go to `talk`.
+priv fn elastic_run(mut e: Elastic, talk: Talk, at: u64, text: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    if !e.writable && elastic.effect(text) != .Reads { return .Failed(READ_ONLY) }
+    let r = match try elastic.read(text) {
+        .Err(p) => return .Failed(mongo_problem(mongosh.Problem { at: p.at, message: p.message }, text))
+        .Ok(.Sql(sql)) => return elastic_sql(mut e, sql, limit)?
+        .Ok(.Send(r)) => r
+    }
+    let sent = elastic.Request { path: elastic_as_json(r.path), ..r.clone() }
+    let heard = elastic_send(mut e, sent)?
+    if r.method == "HEAD" { return .Rows(Rows { columns: ["status"], kinds: [.Number], rows: [[.Text("${heard.status}")]] }) }
+    let .Some(v) = heard.value else { return .Rows(elastic_lines(heard.text, limit)) }
+    if elastic_changed(v) is .Some(reply) { return reply }
+    // What is not all there must not look as if it were.
+    if elastic_partial(v) { return .Rows(elastic_lines(bloodtable.laid_out(heard.text), limit)) }
+    let all = elastic_tables_in(v, limit)
+    if all.is_empty() { return .Rows(elastic_lines(bloodtable.laid_out(heard.text), limit)) }
+    for i in 0..all.len() - 1 { reply(talk, .Part { at, rows: all[i].clone() }) }
+    .Rows(all[all.len() - 1].clone())
+}
+
+priv fn elastic_run_all(mut e: Elastic, talk: Talk, statements: [str], limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let last = Reply.Done(0)
+    for i in 0..statements.len {
+        send_part(talk, i, last)
+        last = elastic_run(mut e, talk, i, statements[i], limit)?
+        if last is .Failed(_) { return last }
+    }
+    last
+}
+
+/// `_cat` writes a table for a terminal, unless someone asks for something else.
+fn elastic_as_json(path: str) -> str {
+    if !path.starts_with("/_cat/") || path.contains("format=") || path.contains("help") { return path.clone() }
+    "${path}${if path.contains("?") { "&" } else { "?" }}format=json"
+}
+
+/// Its own SQL. The rows come in groups, and what is left over must be given up.
+priv fn elastic_sql(mut e: Elastic, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let body = "{\"query\":${std.json.encode(sql.clone())},\"fetch_size\":${std.num.min(limit + 1, ELASTIC_STEP)}}"
+    let out: Option<Rows> = .None
+    loop {
+        let found = elastic_send(mut e, elastic.Request { method: "POST", path: "/_sql?format=json", body })?.value ?? .Null
+        let rows = elastic_table(found.get("columns") ?? .Null, found.get("rows") ?? .Null, limit)
+        if out is .Some(before) {
+            let all = before.clone()
+            for row in rows.rows { if all.rows.len() < limit { all.rows.push(row.clone()) } else { all.more = true } }
+            out = .Some(all)
+        } else { out = .Some(rows) }
+        let cursor = elastic_text(found, "cursor")
+        if cursor == "" { break }
+        body = "{\"cursor\":${std.json.encode(cursor)}}"
+        if out is .Some(all) && all.rows.len() < limit { continue }
+        out = .Some(Rows { more: true, ..out ?? Rows {} })
+        let _ = elastic_send(mut e, elastic.Request { method: "POST", path: "/_sql/close", body })?
+        break
+    }
+    .Rows(out ?? Rows {})
+}
+
+/// A list of columns with their names and types, and rows of values.
+priv fn elastic_table(columns: std.json.Value, rows: std.json.Value, limit: u64) -> Rows {
+    let out = Rows {}
+    if columns is .List { items } {
+        for i in 0..items.len() {
+            out.columns.push(elastic_text(items[i], "name"))
+            out.kinds.push(match elastic_text(items[i], "type") { "byte" | "short" | "integer" | "long" | "unsigned_long" | "double" | "float" | "half_float" | "scaled_float" => .Number, "boolean" => .Bool, _ => .Text })
+        }
+    }
+    if rows is .List { items } {
+        for i in 0..items.len() {
+            if out.rows.len() == limit { out.more = true; break }
+            if items[i] is .List { items: cells } {
+                let row: Vec<Cell> = [.Null for _ in out.columns]
+                for c in 0..std.num.min(cells.len(), row.len()) { row[c] = elastic_cell(cells[c]).0.clone() }
+                out.rows.push(row)
+            }
+        }
+    }
+    out
+}
+
+/// The answer as text, a row for each line.
+priv fn elastic_lines(text: str, limit: u64) -> Rows {
+    let lines = std.text.trim(text).split("\n")
+    Rows { columns: ["answer"], kinds: [.Text], more: lines.len() > limit, rows: [[text_cell(lines[i])] for i in 0..std.num.min(lines.len(), limit)] }
+}
+
+/// What an answer says about changes, if it is about several of them. Some of these can fail while the others work.
+fn elastic_changed(v: std.json.Value) -> Option<Reply> {
+    if v.get_view("errors") is .Some(.Bool { value: failed }) && v.get_view("items") is .Some(.List { items }) {
+        if !failed { return .Some(.Done(items.len().to_i64())) }
+        let (reasons, bad): (Vec<str>, u64) = ([], 0)
+        for i in 0..items.len() {
+            if items[i] is .Object { values, .. } && values.len() > 0 && values[0].get_view("error") is .Some(problem) {
+                bad += 1
+                if reasons.len() < 5 { reasons.push("${i + 1}: ${elastic_reason(problem).0}") }
+            }
+        }
+        return .Some(.Failed("${bloodtable.count(bad, "document")} of ${items.len()} could not be changed, and the others were.\n${std.text.join(reasons, "\n")}"))
+    }
+    if v.get_view("batches") is .None { return .None }
+    let done: i64 = 0
+    for name in ["created", "updated", "deleted"] { if v.get_view(name) is .Some(n) { done += n.as_i64() ?? 0 } }
+    let why = if v.get_view("canceled") is .Some(_) { STOPPED } else if v.get_view("timed_out") is .Some(.Bool { value: true }) { TOO_LONG }
+        else if v.get_view("failures") is .Some(.List { items }) && items.len() > 0 { elastic_reason(items[0].get("cause") ?? (items[0].get("reason") ?? .Null)).0 } else { return .Some(.Done(done)) }
+    .Some(.Failed("${why}\nBefore that, ${bloodtable.count(done.to_u64(), "document")} changed."))
+}
+
+/// The tables in an answer: what was found, and what was counted. None if it is something else.
+fn elastic_tables_in(v: std.json.Value, limit: u64) -> Vec<Rows> {
+    let out: Vec<Rows> = []
+    match v {
+        .List { items } => {
+            let found = MongoRows {}
+            for i in 0..items.len() {
+                if found.rows.len() == limit { found.more = true; break }
+                if items[i] is .Object { .. } { found.add_object(items[i]) } else { return [] }
+            }
+            if found.rows.len() > 0 { out.push(Rows { docs: [], ..found.done() }) }
+        }
+        .Object { values, .. } => {
+            if v.get_view("columns") is .Some(columns) && v.get_view("values") is .Some(rows) { return [elastic_table(columns, rows, limit)] }
+            let hits = elastic_hits(v)
+            let groups = v.get("aggregations") ?? .Null
+            if !hits.is_empty() || groups is .Null && v.get_view("hits") is .Some(_) { out.push(elastic_found(hits, limit)) }
+            if !(groups is .Null) {
+                let found = MongoRows {}
+                found.add_groups(groups, [], limit)
+                out.push(Rows { docs: [], ..found.done() })
+            }
+            if !out.is_empty() { return out }
+            for i in 0..values.len() { if values[i] is .Object { .. } || values[i] is .List { .. } { return [] } }
+            let found = MongoRows {}
+            found.add_object(v)
+            out.push(Rows { docs: [], ..found.done() })
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Hits as rows. Which index they are from only matters if there are several.
+priv fn elastic_found(hits: Vec<std.json.Value>, limit: u64) -> Rows {
+    let found = MongoRows {}
+    let several = [elastic_text(h, "_index") != elastic_text(hits[0], "_index") for h in hits].contains(true)
+    let scored = [h.get_view("_score") is .Some(s) && !(s is .Null) && s.encode() != "1.0" for h in hits].contains(true)
+    for h in hits {
+        if found.rows.len() == limit { found.more = true; break }
+        found.add_hit(h, several, true)
+        let last = found.rows.len() - 1
+        let row = found.rows[last].clone()
+        if scored { let (cell, kind) = elastic_cell(h.get("_score") ?? .Null); found.put(mut row, "_score", cell, kind) }
+        if h.get_view("fields") is .Some(.Object { keys, values }) { for i in 0..keys.len() { found.put_new(mut row, keys[i], values[i]) } }
+        for name in ["highlight", "inner_hits"] { if h.get_view(name) is .Some(v) { found.put_new(mut row, name, v) } }
+        found.rows[last] = row
+    }
+    found.done()
+}
+
+/// Adds a cell, unless there is one with this name.
+priv fn MongoRows.put_new(mut r: MongoRows, mut row: Vec<Cell>, name: str, v: std.json.Value) {
+    let place: Option<u64> = try r.places.get(name)
+    if place is .Some(col) && col < row.len() && row[col] != .Missing { return }
+    let (cell, kind) = elastic_cell(v)
+    r.put(mut row, name, cell, kind)
+}
+
+priv fn MongoRows.add_object(mut r: MongoRows, v: std.json.Value) {
+    let row: Vec<Cell> = [.Missing for _ in r.columns]
+    if v is .Object { keys, values } { for i in 0..keys.len() { r.put_new(mut row, keys[i], values[i]) } }
+    r.rows.push(row)
+}
+
+/// A row for each group in the groups, with everything that is known about those around it.
+priv fn MongoRows.add_groups(mut r: MongoRows, v: std.json.Value, above: Vec<(str, std.json.Value)>, limit: u64) {
+    let own = above.clone()
+    let inner: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let a = values[i]
+            if a.get_view("buckets") is .Some(_) { inner.push((keys[i].clone(), a.clone())); continue }
+            let .Object { keys: names, values: parts } = a else { continue }
+            // A number alone needs no name for itself.
+            if a.get_view("value") is .Some(n) { own.push((keys[i].clone(), a.get("value_as_string") ?? n.to_owned())); continue }
+            if a.get_view("doc_count") is .Some(n) {
+                own.push((keys[i].clone(), n.to_owned()))
+                for p in 0..names.len() { if parts[p].get_view("buckets") is .Some(_) { inner.push(("${keys[i]}.${names[p]}", parts[p].clone())) } else if parts[p].get_view("value") is .Some(n) { own.push(("${keys[i]}.${names[p]}", n.to_owned())) } }
+                continue
+            }
+            for p in 0..names.len() { own.push(("${keys[i]}.${names[p]}", parts[p].clone())) }
+        }
+    }
+    let some = false
+    for (name, a) in inner {
+        let buckets = a.get("buckets") ?? .Null
+        // Groups with names of their own come as an object.
+        let all: Vec<(Option<str>, std.json.Value)> = match buckets { .List { items } => [(.None, items[i].clone()) for i in 0..items.len()], .Object { keys, values } => [(.Some(keys[i].clone()), values[i].clone()) for i in 0..keys.len()], _ => [] }
+        for (key, b) in all {
+            some = true
+            let row = own.clone()
+            row.push((name.clone(), if key is .Some(k) { .Str { value: k.clone() } } else { elastic_key(b) }))
+            row.push(("${name} count", b.get("doc_count") ?? .Null))
+            r.add_groups(elastic_below(b), row, limit)
+        }
+    }
+    if some || own.is_empty() { return }
+    if r.rows.len() >= limit { r.more = true; return }
+    let row: Vec<Cell> = [.Missing for _ in r.columns]
+    for (name, value) in own { r.put_new(mut row, name, value) }
+    r.rows.push(row)
+}
+
+/// The groups and numbers in a group, without what describes it.
+priv fn elastic_below(b: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if b is .Object { keys, values } { for i in 0..keys.len() { if values[i] is .Object { .. } && keys[i] != "key" { o.push(keys[i], values[i].clone()) } } }
+    o.finish()
+}
