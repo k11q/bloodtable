@@ -1,0 +1,224 @@
+/// The row that a foreign key leads to: chosen from a list instead of typed, or looked at without leaving.
+namespace bloodtable
+
+/// How many rows the list has at most, and how many of them are in sight.
+pub const PICK_ROWS: u64 = 50
+pub const PICK_SEEN: u64 = 9
+
+pub struct RowPick {
+    /// The cell that gets the key.
+    pub cell: datagrid.Cell
+    pub link: sqltext.Link
+    pub table: bloodtable.session.Table
+    pub search: str = ""
+    /// The column that is shown beside the key. Empty for none.
+    pub beside: str = ""
+    /// What `rows` were asked with.
+    pub asked: Option<str> = .None
+    pub rows: bloodtable.session.Rows = bloodtable.session.Rows {}
+    /// The row that Return takes, and the first one in sight.
+    pub at: u64 = 0
+    pub top: u64 = 0
+    pub problem: str = ""
+    pub waits: bool = false
+    /// Whether the menu for `beside` is open.
+    pub choosing: bool = false
+}
+
+/// The row that the key in a cell leads to.
+pub struct Glance { pub title: str, pub cell: datagrid.Cell, pub rows: Option<bloodtable.session.Rows> = .None, pub problem: str = "" }
+
+pub enum RowPickMsg {
+    Open
+    Search(str)
+    Move { down: bool }
+    Scroll(f32)
+    Take(u64)
+    /// Takes the row at the cursor, or the text if no row fits.
+    Keep
+    UseText
+    Null
+    Choose
+    CloseChoice
+    Beside(u64)
+    Again
+    Glance
+    /// Goes to the row that is looked at.
+    Go
+    Close
+}
+
+fn Workspace.on_row_pick(mut w: Workspace, move msg: RowPickMsg) {
+    match msg {
+        .Open => { let cell = w.tab.grid.cursor; w.pick_row(cell); return }
+        .Glance => { let cell = w.tab.grid.cursor; w.glance(cell); return }
+        .Go => if w.tab.glance.clone() is .Some(g) { w.close_pick(); w.follow(g.cell); return }
+        .Close => { w.close_pick(); return }
+        .Again => if w.tab.glance.clone() is .Some(g) { w.glance(g.cell); return }
+        _ => {}
+    }
+    let .Some(p) = w.tab.pick.clone() else { return }
+    match move msg {
+        .Search(text) => p.search = text
+        .Move { down } => {
+            p.at = if down { std.num.min(p.at + 1, p.rows.rows.len().saturating_sub(1)) } else { p.at.saturating_sub(1) }
+            p.top = std.num.max(std.num.min(p.top, p.at), (p.at + 1).saturating_sub(PICK_SEEN))
+        }
+        .Scroll(dy) => {
+            let most = p.rows.rows.len().saturating_sub(PICK_SEEN)
+            p.top = if dy > 0.0 { std.num.min(p.top + 1, most) } else { p.top.saturating_sub(1) }
+        }
+        .Take(i) => { w.take_key(p, i); return }
+        .Keep => {
+            // The list may still be the one of an earlier search.
+            if p.waits { return }
+            if p.at < p.rows.rows.len() { w.take_key(p, p.at) } else { w.use_key_text(p) }
+            return
+        }
+        .UseText => { w.use_key_text(p); return }
+        .Null => { w.set_key(p, [.None for _ in p.link.columns]); return }
+        .Choose => p.choosing = true
+        .CloseChoice => p.choosing = false
+        .Beside(i) => {
+            let all = w.beside_choices()
+            p.choosing = false
+            if i < all.len() && all[i] != p.beside {
+                p.beside = all[i].clone()
+                p.asked = .None
+                let m = w.memory(p.table)
+                w.keep_memory(Memory { beside: .Some(p.beside.clone()), ..m })
+            }
+        }
+        .Again => p.asked = .None
+        .Open | .Glance | .Go | .Close => {}
+    }
+    w.tab.pick = .Some(p)
+    w.ask_picks()
+}
+
+/// Whether `cell` has a foreign key to a table that can be read.
+pub fn Workspace.can_pick(w: Workspace, cell: datagrid.Cell) -> bool { w.link_at(cell) is .Some(link) && spot_of(w.tables, link.schema, link.table) is .Some(_) }
+
+/// Opens the list for the foreign key of `cell`.
+fn Workspace.pick_row(mut w: Workspace, cell: datagrid.Cell) {
+    let .Some(link) = w.link_at(cell) else { w.warn("This column has no foreign key."); return }
+    if w.tab.cell is .Some(_) { w.close_cell() }
+    if !w.can_change(cell.row) { return }
+    if w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(reason) { w.warn(reason); return }
+    let .Some(at) = spot_of(w.tables, link.schema, link.table) else { w.warn("The table ${link.table} is not in the list."); return }
+    let table = w.tables[at].clone()
+    let p = RowPick { cell, link, table: table.clone() }
+    p.beside = w.memory(table).beside ?? w.telling(p)
+    w.tab.pick = .Some(p)
+    w.focus = .Some(.RowSearch)
+    w.ask_picks()
+}
+
+/// The columns that can be shown beside the key. The empty one means none.
+pub fn Workspace.beside_choices(w: Workspace) -> Vec<str> {
+    let out = [""].to_vec()
+    let .Some(p) = w.tab.pick else { return out }
+    if w.catalog.find(p.table.schema, p.table.name) is .Some(shape) { for c in shape.columns { if !p.link.to.contains(c.name) { out.push(c.name.clone()) } } }
+    out
+}
+
+/// The column that most likely tells people which row it is.
+priv fn Workspace.telling(w: Workspace, p: RowPick) -> str {
+    let .Some(shape) = w.catalog.find(p.table.schema, p.table.name) else { return "" }
+    let texts = [c.name.clone() for c in shape.columns if !p.link.to.contains(c.name) && is_text_kind(c.kind)]
+    for wanted in ["name", "title", "label", "email", "code"] {
+        for t in texts { if std.text.lower(t) == wanted { return t.clone() } }
+        for t in texts { if std.text.lower(t).contains(wanted) { return t.clone() } }
+    }
+    if texts.is_empty() { "" } else { texts[0].clone() }
+}
+
+priv fn is_text_kind(kind: str) -> bool { let k = std.text.lower(kind); k.contains("char") || k.contains("text") || k.contains("string") || k == "name" }
+
+/// Asks for the rows of the search, unless they are there or the server is busy. Then `take_picks` comes back to it.
+priv fn Workspace.ask_picks(mut w: Workspace) {
+    let .Some(p) = w.tab.pick.clone() else { return }
+    if p.waits || p.asked == .Some(p.search.clone()) || !w.can_ask() { return }
+    let columns = p.link.to.clone()
+    if p.beside != "" { columns.push(p.beside.clone()) }
+    let text = std.text.trim(p.search).clone()
+    let look = bloodtable.look.Look { any: true, conditions: [bloodtable.look.Condition { column: c.clone(), compare: .Contains, value: text.clone() } for c in columns if text != ""] }
+    let sql = bloodtable.look.some_sql(p.table, columns, p.link.to, look, w.dialect(), PICK_ROWS + 1)
+    p.waits = true
+    p.problem = ""
+    p.asked = .Some(p.search.clone())
+    w.tab.pick = .Some(p)
+    w.send(.Values { column: "", sql }, "Looking for rows…")
+}
+
+/// Shows the row that the key in `cell` leads to.
+fn Workspace.glance(mut w: Workspace, cell: datagrid.Cell) {
+    let .Some(link) = w.link_at(cell) else { return }
+    let .Some(at) = spot_of(w.tables, link.schema, link.table) else { w.warn("The table ${link.table} is not in the list."); return }
+    let (look, problem) = w.key_look(link, cell.row)
+    let g = Glance { title: link.table.clone(), cell, problem: problem.clone() }
+    if problem == "" {
+        if !w.can_ask() { return }
+        g.title = "${link.table}, ${std.text.join(["${c.column} ${c.value}" for c in look.conditions], ", ")}"
+        w.send(.Values { column: "", sql: bloodtable.look.page_sql(w.tables[at], look, w.dialect(), 1, 0) }, "Looking for the row…")
+    }
+    w.tab.glance = .Some(g)
+}
+
+fn Workspace.take_picks(mut w: Workspace, found: bloodtable.session.Rows) {
+    w.tab.status = ""
+    if std.mem.replace(mut w.tab.waits_facts, false) { if w.tab.page is .Some(p) { w.tab.facts = .Some((w.tables[p.table].clone(), found.clone())) }; return }
+    if w.tab.glance.clone() is .Some(g) { w.tab.glance = .Some(Glance { rows: .Some(found.clone()), ..g }); return }
+    let .Some(p) = w.tab.pick.clone() else { return }
+    p.waits = false
+    p.rows = found.clone()
+    p.at = 0
+    p.top = 0
+    w.tab.pick = .Some(p)
+    w.ask_picks()
+}
+
+/// Whether the list or the row waited for this failure. Then the text belongs there.
+fn Workspace.pick_failed(mut w: Workspace, message: str) -> bool {
+    w.tab.waits_facts = false
+    if w.tab.glance.clone() is .Some(g) && g.rows is .None && g.problem == "" { w.tab.glance = .Some(Glance { problem: message.clone(), ..g }); return true }
+    if w.tab.pick.clone() is .Some(p) && p.waits { w.tab.pick = .Some(RowPick { waits: false, problem: message.clone(), rows: bloodtable.session.Rows {}, ..p }); return true }
+    false
+}
+
+priv fn Workspace.close_pick(mut w: Workspace) {
+    let waits = w.tab.pick is .Some(p) && p.waits || w.tab.glance is .Some(g) && g.rows is .None && g.problem == ""
+    w.tab.pick = .None
+    w.tab.glance = .None
+    w.focus = .Some(.Grid)
+    if waits { w.stop() }
+}
+
+priv fn Workspace.take_key(mut w: Workspace, p: RowPick, i: u64) {
+    if i >= p.rows.rows.len() { return }
+    let values: Vec<Option<str>> = []
+    for k in 0..p.link.columns.len() {
+        let .Text(text) = p.rows.rows[i][k] else { w.tab.pick = .Some(RowPick { problem: "This key is too long to be used here.", ..p.clone() }); return }
+        values.push(.Some(text.clone()))
+    }
+    w.set_key(p, values)
+}
+
+/// What was typed can be the key itself, also of a row that is not there yet.
+pub fn RowPick.can_use_text(p: RowPick) -> bool {
+    let text = std.text.trim(p.search)
+    p.link.columns.len() == 1 && text != "" && ![row[0] == .Text(text.clone()) for row in p.rows.rows].contains(true)
+}
+
+priv fn Workspace.use_key_text(mut w: Workspace, p: RowPick) { if p.can_use_text() { w.set_key(p, [.Some(std.text.trim(p.search).clone())]) } }
+
+/// Gives all columns of the key their values, as one step.
+priv fn Workspace.set_key(mut w: Workspace, p: RowPick, values: [Option<str>]) {
+    let row = p.cell.row
+    w.close_pick()
+    let cols: Vec<u64> = []
+    for name in p.link.columns { for col in 0..w.tab.rows.columns.len() { if w.tab.rows.columns[col] == name { cols.push(col) } } }
+    if cols.len() != values.len { w.warn("Not all columns of this key are in the rows."); return }
+    for col in cols { if w.refusal(datagrid.Span { first: row, end: row + 1 }, col) is .Some(reason) { w.warn(reason); return } }
+    w.change { mut e, loaded => for k in 0..cols.len() { e.set(loaded, row, cols[k], values[k]) } }
+}

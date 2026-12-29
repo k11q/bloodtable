@@ -25,10 +25,12 @@ pub enum CellMsg {
     /// Gives the cell that has a menu open one of its values, or closes the menu.
     Choose(u64)
     CloseChoices
+    /// Lays out the JSON that is being changed, or takes its lines and gaps away.
+    LayOut { compact: bool }
 }
 
 /// Values that are not written.
-@derive(Copy, Eq, Show) pub enum Fill { Null, Empty, Default }
+@derive(Copy, Eq, Show) pub enum Fill { Null, Empty, Default, Now, Uuid }
 
 /// More steps than this cannot be undone, nor steps that have more cells together.
 const UNDO_STEPS: u64 = 200
@@ -54,7 +56,13 @@ fn Workspace.change(mut w: Workspace, f: |mut bloodtable.edits.Edits, bloodtable
 fn Tab.forget(mut t: Tab) {
     t.viewer = .None
     if std.mem.replace(mut t.chart, .None) is .Some(c) { c.is_fresh = false; c.near = .None; t.chart = .Some(move c) }
-    t.undo = []; t.redo = []; t.choosing = .None }
+    t.undo = []
+    t.redo = []
+    t.choosing = .None
+    t.pick = .None
+    t.glance = .None
+    t.date = .None
+}
 
 priv fn Workspace.undo(mut w: Workspace, again: bool) {
     if w.busy || w.safety == .ReadOnly || w.tab.cell is .Some(_) || w.tab.design is .Some(_) { return }
@@ -78,6 +86,7 @@ fn Workspace.on_cells(mut w: Workspace, msg: CellMsg) {
         .CopyRows => w.repeat_rows()
         .Set(fill) => w.set_value(fill)
         .Choose(i) => w.choose(i)
+        .LayOut { compact } => w.lay_out(compact)
         .CloseChoices => { w.tab.choosing = .None; w.focus = .Some(.Grid) }
         .Paste => { w.pasting = .Some(w.tab.frame); w.pastes_cells = true }
         .Go(step) => {
@@ -167,6 +176,16 @@ pub fn Workspace.choices(w: Workspace, col: u64) -> Vec<(str, str)> {
     []
 }
 
+/// Whether a column can have several of its values at once, as a set of MySQL.
+pub fn Workspace.is_set(w: Workspace, col: u64) -> bool { w.tab.page is .Some(p) && w.kind_of(w.tables[p.table], w.tab.rows.columns[col]).starts_with("set(") }
+
+/// Which of the choices a cell has.
+pub fn Workspace.ticked(w: Workspace, cell: datagrid.Cell) -> Vec<bool> {
+    let now = w.cell_at(cell)
+    let parts: Vec<str> = if w.is_set(cell.col) && now is .Text(text) { [p.clone() for p in text.split(",")] } else { [] }
+    [now == .Text(value.clone()) || parts.contains(value) for (_, value) in w.choices(cell.col)]
+}
+
 /// Opens a menu with the values of a cell. Typing still changes it as text.
 fn Workspace.open_choices(mut w: Workspace, cell: datagrid.Cell) {
     w.apply_cell()
@@ -181,13 +200,22 @@ priv fn Workspace.choose(mut w: Workspace, i: u64) {
     w.focus = .Some(.Grid)
     if !w.can_change(cell.row) { return }
     let all = w.choices(cell.col)
+    if i < all.len() && w.is_set(cell.col) {
+        // It stays open, because several of these can be chosen.
+        w.tab.choosing = .Some(cell)
+        let ticked = w.ticked(cell)
+        let text = std.text.join([all[k].1.clone() for k in 0..all.len() if ticked[k] != (k == i)], ",")
+        let _ = w.set_cells(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col, .Some(text))
+        return
+    }
     let value: Option<str> = if i < all.len() { .Some(all[i].1.clone()) } else { .None }
     let _ = w.set_cells(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col, value)
 }
 
 /// Starts to change the cell at the cursor with this text instead of its value.
 fn Workspace.type_cell(mut w: Workspace, text: str) {
-    // Space alone is too easily pressed.
+    // Space alone is too easily pressed. On a foreign key, it looks at the row there.
+    if w.tab.cell is .None && text == " " { let cell = w.tab.grid.cursor; w.glance(cell); return }
     if w.tab.cell is .None && text != " " { let cell = w.tab.grid.cursor; w.open_cell(cell, .Cell) }
     // Longer text is not replaced by one key.
     if w.tab.cell is .Some(c) && c.place == .Cell { w.edit_cell(codeedit.Event { action: .Insert(text.clone()), frame: w.tab.frame }) }
@@ -210,8 +238,18 @@ fn Workspace.apply_cell(mut w: Workspace) {
     }
     let rows = c.rows ?? datagrid.Span { first: c.cell.row, end: c.cell.row + 1 }
     let number = c.cell.col < w.tab.rows.kinds.len() && w.tab.rows.kinds[c.cell.col] == .Number
+    if text != c.was && w.json_problem(c.cell.col, text) is .Some(problem) { w.warn(problem); return }
     // Opening a value and leaving it as it was is not a change, also if it was NULL.
     if text == c.was || w.set_cells(rows, c.cell.col, if text == "" && number { .None } else { .Some(text) }) { w.close_cell() }
+}
+
+/// Why a column that only takes JSON refuses `text`. SQLite takes everything.
+priv fn Workspace.json_problem(w: Workspace, col: u64, text: str) -> Option<str> {
+    let p = w.tab.page?
+    if text == "" || !w.dialect().has_sql() || w.dialect() == .Sqlite || !std.text.lower(w.kind_of(w.tables[p.table], w.tab.rows.columns[col])).starts_with("json") { return .None }
+    let at: Option<u64> = try { let _ = std.json.Value.parse(text)?; .None } catch { e => .Some(e.at) }
+    let line = 1 + [true for i in 0..std.num.min(at?, text.len()) if text.byte(i) == '\n'].len()
+    .Some("This is not JSON yet. Look at line ${line}, or press Escape to leave it as it was.")
 }
 
 /// Gives a column of these rows a value, or says why none of them can have it.
@@ -242,6 +280,9 @@ pub fn Workspace.cannot_set(w: Workspace, fill: Fill) -> Option<str> {
     }
     for col in cols.first..cols.end {
         if w.refusal(rows, col) is .Some(reason) { return .Some(reason) }
+        let kind = if w.tab.page is .Some(p) { w.kind_of(w.tables[p.table], w.tab.rows.columns[col]) } else { "" }
+        if fill == .Now && (date_kind(kind) is .None || w.clock.len() != 19) { return .Some("${w.tab.rows.columns[col]} is not a date.") }
+        if fill == .Uuid && (!holds_uuid(kind) || w.uuid == "") { return .Some("${w.tab.rows.columns[col]} is not for UUIDs.") }
         if fill == .Empty && col < w.tab.rows.kinds.len() && w.tab.rows.kinds[col] == .Number { return .Some("${w.tab.rows.columns[col]} is a number, so it cannot be an empty text.") }
     }
     .None
@@ -259,14 +300,54 @@ fn Workspace.set_value(mut w: Workspace, fill: Fill) {
         w.tab.failed = !w.set_fields(all)
         return
     }
+    let uuid = w.uuid.clone()
+    let nows = [if fill == .Now && w.tab.page is .Some(p) && date_kind(w.kind_of(w.tables[p.table], w.tab.rows.columns[col])) == .Some(false) { w.clock[0..10].clone() } else { w.clock.clone() } for col in cols.first..cols.end]
     w.change { mut e, loaded =>
         for row in rows.first..rows.end {
             for col in cols.first..cols.end {
-                match fill { .Null => e.set(loaded, row, col, .None), .Empty => e.set(loaded, row, col, .Some("")), .Default => e.set_default(loaded, row, col) }
+                match fill { .Null => e.set(loaded, row, col, .None), .Empty => e.set(loaded, row, col, .Some("")), .Default => e.set_default(loaded, row, col), .Now => e.set(loaded, row, col, .Some(nows[col - cols.first].clone())), .Uuid => e.set(loaded, row, col, .Some(uuid_after(uuid, (row - rows.first) * (cols.end - cols.first) + col - cols.first))) }
             }
         }
     }
     w.tab.failed = false
+}
+
+priv fn holds_uuid(kind: str) -> bool { let k = std.text.lower(kind); k.contains("uuid") || k == "uniqueidentifier" || k == "char(36)" || k == "varchar(36)" || k == "character(36)" || k == "character varying(36)" }
+
+/// The UUID that is `n` after this one.
+fn uuid_after(uuid: str, n: u64) -> str {
+    let head = uuid.len() - 8
+    let at = (std.num.parse_u64_radix(uuid[head..], 16) ?? 0) + n
+    "${uuid[0..head]}${std.enc.hex_str([(at >> 24 & 255).to_u8(), (at >> 16 & 255).to_u8(), (at >> 8 & 255).to_u8(), (at & 255).to_u8()])}"
+}
+
+/// The JSON without lines and gaps between its parts. Numbers and texts stay as they are written.
+fn compacted(text: str) -> str {
+    let (out, from, quoted, i): (str, u64, bool, u64) = ("", 0, false, 0)
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted { if c == '\\' { i += 1 } else if c == '"' { quoted = false } }
+        else if c == '"' { quoted = true }
+        else if c == ' ' || c == '\n' || c == '\t' || c == '\r' { out.push(text[from..i]); from = i + 1 }
+        i += 1
+    }
+    out.push(text[from..])
+    out
+}
+
+/// Whether the editor has JSON that can be laid out.
+pub fn CellEditor.has_json(c: CellEditor) -> bool { let text = std.text.trim(c.editor.text()); text.starts_with("{") || text.starts_with("[") }
+
+priv fn Workspace.lay_out(mut w: Workspace, compact: bool) {
+    let .Some(c) = w.tab.cell.clone() else { return }
+    let text = std.text.trim(c.editor.text()).clone()
+    let pretty: Option<str> = try std.json.format_pretty(text)
+    let .Some(new) = pretty else { w.warn("This is not JSON yet."); return }
+    if compact { new = compacted(text) }
+    w.tab.failed = false
+    w.tab.status = ""
+    w.edit_cell(codeedit.Event { action: .SelectAll, frame: w.tab.frame })
+    w.edit_cell(codeedit.Event { action: .Insert(new), frame: w.tab.frame })
 }
 
 /// Why a column of these rows cannot be changed, if it cannot.

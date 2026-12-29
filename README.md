@@ -82,6 +82,7 @@ into the app instead.
 | Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
 | Backspace or Delete | Delete the selected rows when saving. Again keeps them |
 | Click a value in the panel with the whole row | Change it there for all selected rows |
+| Space | On a foreign key, look at the row that it means |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
@@ -217,9 +218,18 @@ count them all, which can take long and can be stopped. SQLite has no estimate, 
 
 ## Follow rows
 
-If a cell has a foreign key, **→** below the editor opens the row that it means, in its own tab. The panel
-with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once.
+If a cell has a foreign key, its arrow opens the row that it means in the same tab, and Back returns. Right-click the
+cell to open it in a new tab. **Space** shows the row without leaving. **Return** lists the rows of the other table to
+choose one: search them, and pick the column that is shown beside the key.
+
+The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
+at once. It can also show the row as JSON, only what is changed, or facts about the table, such as its size.
+
+## Change values
+
+Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON. In a text of
+several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
+time now or a new UUID.
 
 ## Look at whole values
 
