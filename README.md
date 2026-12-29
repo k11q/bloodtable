@@ -75,7 +75,7 @@ into the app instead.
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
 | Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
-| Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write. In a structure, only undo |
+| Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write. It works in a structure too |
 | Shift-Command-P | See every change of the rows and all SQL that a save will run |
 | Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
 | Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
@@ -261,8 +261,15 @@ from each other, in the order of the rows.
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
 it. Change them like rows: double-click a cell or type into it, press **Add** or **Remove** below the list, and save. Types,
 tables, columns and what happens on delete are offered in a list, which gets shorter while you type, and anything else can
-be typed too. Yes and no turn around at once. Command-Z takes back the last change. Under **More** are the
-parts of a column that have no place of their own, such as `auto_increment` or `collate`.
+be typed too. Yes and no turn around at once. Under **More** are the parts of a column that have no place of their own.
+
+Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
+to go to the table of a foreign key. MySQL and SQLite can also move columns up and down. **Review** shows every change and
+all SQL before anything runs, and says what gets lost. If something is missing, it says what, and a click goes there.
+SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
+
+**Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
+about it, such as its size.
 
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
 the list, and that of the table is above it.
@@ -525,7 +532,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/alltables.blood` | The window with all tables |
 | `app/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
 | `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
-| `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
+| `app/design.blood`, `app/designmenu.blood`, `app/about.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/chart.blood` | A chart of the loaded rows |

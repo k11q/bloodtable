@@ -1,0 +1,115 @@
+/// What a table is set to as a whole, and what the server knows about it.
+namespace bloodtable
+
+pub enum AboutMsg {
+    Show
+    /// What was typed for an option. Nothing leaves it to the server.
+    Set { option: structure.TableOption, text: str }
+    Flip(structure.TableOption)
+    Ask(structure.TableOption)
+    Pick(u64)
+}
+
+/// Whether there is anything to show about the table.
+pub fn Workspace.has_about(w: Workspace, d: Design) -> bool { !w.is_view() && (d.comments || !structure.table_options(d.dialect).is_empty() || !d.is_fresh() && facts_sql(bloodtable.session.Table { name: "" }, w.dialect(), w.connection.engine) != "") }
+
+/// Reads one row, whose columns are the names of the facts. Those that begin with `Size` are in bytes.
+pub fn facts_sql(t: bloodtable.session.Table, dialect: sqltext.Dialect, engine: connections.Engine) -> str {
+    let (schema, name) = (sqltext.literal(t.schema, dialect), sqltext.literal(t.name, dialect))
+    let whole = bloodtable.look.table_name(t, dialect)
+    let rel = sqltext.literal(whole, dialect)
+    match dialect {
+        // Counting is quick there only for what fits into a file. The size needs a part of SQLite that servers do not have.
+        .Sqlite => "select (select count(*) from ${whole}) as \"Rows\"${if engine == .Sqlite { ", (select sum(pgsize) from dbstat where name = ${name}) as \"Size\", (select sum(pgsize) from dbstat where name in (select name from sqlite_schema where type = 'index' and tbl_name = ${name})) as \"Size, indexes\"" } else { "" }}"
+        .Postgres if engine != .Cockroach => "select case when c.reltuples >= 0 then c.reltuples::bigint end as \"Rows, about\", pg_table_size(c.oid) as \"Size\", pg_indexes_size(c.oid) as \"Size, indexes\", pg_get_userbyid(c.relowner) as \"Owner\", coalesce(s.spcname, 'pg_default') as \"Tablespace\", case when c.relrowsecurity then 'On' else 'Off' end as \"Row security\", date_trunc('second', greatest(u.last_vacuum, u.last_autovacuum)) as \"Last vacuum\", date_trunc('second', greatest(u.last_analyze, u.last_autoanalyze)) as \"Last analyze\" from pg_class c left join pg_tablespace s on s.oid = c.reltablespace left join pg_stat_all_tables u on u.relid = c.oid where c.oid = ${rel}::regclass"
+        .Mysql => "select table_rows as `Rows, about`, data_length as `Size`, index_length as `Size, indexes`, row_format as `Row format`, create_time as `Created`, update_time as `Last change` from information_schema.tables where table_schema = ${if t.schema == "" { "database()" } else { schema }} and table_name = ${name}"
+        .Mssql => "select (select sum(row_count) from sys.dm_db_partition_stats where object_id = t.object_id and index_id < 2) as [Rows], (select sum(reserved_page_count) * 8192 from sys.dm_db_partition_stats where object_id = t.object_id and index_id < 2) as [Size], (select coalesce(sum(reserved_page_count), 0) * 8192 from sys.dm_db_partition_stats where object_id = t.object_id and index_id > 1) as [Size, indexes], convert(varchar(19), t.create_date, 120) as [Created], convert(varchar(19), t.modify_date, 120) as [Altered] from sys.tables t where t.object_id = object_id(${rel})"
+        .Clickhouse => "select total_rows as \"Rows\", total_bytes as \"Size\", engine as \"Engine\", sorting_key as \"Order\", partition_key as \"Partitions\", metadata_modification_time as \"Altered\" from system.tables where database = ${if t.schema == "" { "currentDatabase()" } else { schema }} and name = ${name}"
+        .DuckDb => "select estimated_size as \"Rows, about\", index_count as \"Indexes\" from duckdb_tables() where table_name = ${name}${if t.schema == "" { "" } else { " and schema_name = ${schema}" }}"
+        _ => ""
+    }
+}
+
+/// 1000 bytes are a KB, as in the Finder.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return count(bytes, "byte") }
+    let (n, unit): (f64, u64) = (bytes.to_f64() / 1000.0, 0)
+    let units = ["KB", "MB", "GB", "TB"]
+    while n >= 999.5 && unit < 3 { n = n / 1000.0; unit += 1 }
+    let tenths = (n * 10.0 + 0.5).to_u64()
+    "${tenths / 10}${if tenths < 100 && tenths % 10 != 0 { ".${tenths % 10}" } else { "" }} ${units[unit]}"
+}
+
+fn Workspace.on_about(mut w: Workspace, msg: AboutMsg, ask: Option<DesignAsk>) {
+    let .Some(d) = w.tab.design.clone() else { return }
+    match msg {
+        .Show => {
+            d.section = .None
+            d.about = true
+            w.tab.design = .Some(d.clone())
+            w.load_facts(d)
+        }
+        .Set { option, text } => w.set_option(d, option, text)
+        .Flip(option) => w.set_option(d, option, if d.new.option(option) == "" { "Yes" } else { "" })
+        .Ask(option) => w.design_ask = .Some(.Choose(option))
+        .Pick(i) => if ask is .Some(.Choose(option)) && i < option.choices().len() { w.set_option(d, option, option.choices()[i]) }
+    }
+}
+
+/// What is typed in one go is one change.
+priv fn Workspace.set_option(mut w: Workspace, d: Design, option: structure.TableOption, text: str) {
+    if !w.can_design() { return }
+    let now = d.clone()
+    if !now.is_going(false) { now.note() }
+    now.new.set_option(option, text)
+    w.tab.design = .Some(now)
+}
+
+/// Asks once, when someone looks. That can take a while in a large file.
+fn Workspace.load_facts(mut w: Workspace, d: Design) {
+    if !d.about || !d.facts.is_empty() || d.is_fresh() || w.busy { return }
+    let sql = facts_sql(bloodtable.session.Table { schema: d.old.schema.clone(), name: d.old.name.clone() }, w.dialect(), w.connection.engine)
+    if sql != "" && w.can_ask() { w.send(.Values { column: "", sql }, "Loading…") }
+}
+
+fn Workspace.take_facts(mut w: Workspace, found: bloodtable.session.Rows) {
+    w.tab.status = ""
+    let .Some(d) = w.tab.design.clone() else { return }
+    d.facts = []
+    if !found.rows.is_empty() {
+        for i in 0..found.columns.len() {
+            let name = found.columns[i].clone()
+            let text = if found.rows[0][i] is .Text(text) { text.clone() } else { "" }
+            let number: Option<u64> = try std.num.parse_u64(text)
+            if number is .Some(n) { if name.starts_with("Size") { text = size_text(n) } else if name.starts_with("Rows") { text = grouped(n) } }
+            d.facts.push((name, if text == "" { "Not known" } else { text }))
+        }
+    }
+    w.tab.design = .Some(d)
+}
+
+priv fn draw_about(w: Workspace, d: Design, mut v: ui.View<Msg>, size: datagrid.Size, theme: ui.Theme) {
+    let writes = w.safety != .ReadOnly && w.connection.engine.can_design()
+    v.scroll("about", ui.Box { h: .Fixed(size.h.to_f32()), pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+        // The bar has it for a table that is there.
+        if d.is_fresh() && d.comments { transfer_line(mut v, "comment", "Comment", theme) { mut v => v.field("text", "Comment on the table", d.new.comment, field_spec(mut v, theme, d.new.comment == "", false), { move text => Msg.Work(.Design(.Comment(text))) }) } }
+        for o in structure.table_options(d.dialect) {
+            transfer_line(mut v, "option ${o.label()}", o.label(), theme) { mut v =>
+                let value = d.new.option(o)
+                if !writes { v.text_box("value", if value == "" { "No" } else { value }, .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text) })) }
+                else if o.is_flag() { switch(mut v, "value", o.label(), value != "", theme, Msg.Work(.Design(.About(.Flip(o))))) }
+                else {
+                    v.row("field", ui.Box { w: .Fixed(PART_W) }) { mut v => v.field("value", "As the server decides", value, field_spec(mut v, theme, value == "", false), { move text => Msg.Work(.Design(.About(.Set { option: o, text }))) }) }
+                    if !o.choices().is_empty() {
+                        icon_button(mut v, "choose", "chevron.down", "Choose the ${std.text.lower(o.label())}", theme, Msg.Work(.Design(.About(.Ask(o)))))
+                        opens_below(mut v, Msg.Work(.Design(.About(.Ask(o)))))
+                    }
+                }
+            }
+        }
+        if d.dialect == .Mysql && !d.is_fresh() { note(mut v, "stay", "Columns that are there keep their character set and collation.", theme) }
+        if d.is_fresh() { return }
+        if d.facts.is_empty() { v.text("wait", if w.busy { "Loading…" } else if w.tab.failed { "The server did not say more." } else { "" }, v.style(ui.Style { color: .Some(theme.muted) })) }
+        for (name, text) in d.facts { transfer_line(mut v, "fact ${name}", name, theme) { mut v => v.text_box("value", text, .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text) })) } }
+    }
+}

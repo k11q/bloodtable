@@ -1,0 +1,127 @@
+/// The menu of a part of a table, such as a column or an index.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum DesignAction { Copy, CopyName, CopyDefinition, Duplicate, Paste, Up, Down, Follow, Open, Add, Remove }
+
+/// What can be done with the selected parts.
+pub fn Workspace.design_actions(w: Workspace) -> Vec<(DesignAction, MenuItem)> {
+    let .Some(d) = w.tab.design else { return [] }
+    let .Some(s) = d.section else { return [] }
+    let out: Vec<(DesignAction, MenuItem)> = []
+    let rows = d.chosen()
+    let writes = w.safety != .ReadOnly && !w.is_view() && if s == .Triggers { has_triggers(w.connection.engine) && !d.is_fresh() } else { w.connection.engine.can_design() }
+    let one = s.noun()
+    if !rows.is_empty() {
+        out.push((.Copy, MenuItem { label: "Copy", key: "⌘C" }))
+        out.push((.CopyName, MenuItem { label: if rows.len() > 1 { "Copy names" } else { "Copy the name" } }))
+        if w.dialect().has_sql() { out.push((.CopyDefinition, MenuItem { label: "Copy as SQL" })) }
+        if s == .Links && w.link_place(d, d.grid.cursor.row) is .Some(_) { out.push((.Follow, MenuItem { label: "Go to ${d.new.links[d.grid.cursor.row].table}", line: true })) }
+        if s == .Triggers && has_triggers(w.connection.engine) { out.push((.Open, MenuItem { label: "Open", line: true })) }
+    }
+    if !writes { return out }
+    out.push((.Add, MenuItem { label: "Add ${if s == .Indexes { "an" } else { "a" }} ${one}", line: !out.is_empty() }))
+    if s != .Triggers {
+        if !rows.is_empty() { out.push((.Duplicate, MenuItem { label: "Duplicate", key: w.key("Copy as New Row") })) }
+        out.push((.Paste, MenuItem { label: "Paste SQL", key: w.key("Paste into Cells") }))
+        let row = d.grid.cursor.row
+        let (up, down) = (rows.len() == 1 && d.new.can_move(s, row, false, d.dialect), rows.len() == 1 && d.new.can_move(s, row, true, d.dialect))
+        if up { out.push((.Up, MenuItem { label: "Move up", line: true })) }
+        if down { out.push((.Down, MenuItem { label: "Move down", line: !up })) }
+    }
+    if !rows.is_empty() {
+        let keep = d.new.is_gone(s, d.grid.cursor.row)
+        out.push((.Remove, MenuItem { label: "${if keep { "Keep" } else if s == .Triggers { "Drop" } else { "Remove" }} ${if rows.len() > 1 && s != .Triggers { "${rows.len()} ${several(one)}" } else { "the ${one}" }}", danger: !keep, line: true }))
+    }
+    out
+}
+
+/// The selected rows, of which there are none in an empty list.
+pub fn Design.chosen(d: Design) -> Vec<u64> {
+    let .Some(s) = d.section else { return [] }
+    let (rows, _) = d.grid.selection()
+    [row for row in rows.first..std.num.min(rows.end, d.new.count(s))]
+}
+
+/// The table in the list that a foreign key leads to.
+priv fn Workspace.link_place(w: Workspace, d: Design, row: u64) -> Option<u64> {
+    if row >= d.new.links.len() { return .None }
+    let name = d.new.links[row].table
+    for i in 0..w.tables.len() {
+        let t = w.tables[i]
+        let whole = structure.Structure { schema: t.schema.clone(), name: t.name.clone() }.named(w.dialect())
+        if name == whole || t.schema == d.new.schema && name == sqltext.name_as(t.name, w.dialect()) { return .Some(i) }
+    }
+    .None
+}
+
+fn Workspace.do_part(mut w: Workspace, action: DesignAction, view: datagrid.Size) {
+    let .Some(d) = w.tab.design.clone() else { return }
+    let .Some(s) = d.section else { return }
+    let rows = d.chosen()
+    let row = d.grid.cursor.row
+    match action {
+        .Copy => { w.copy_part(d); return }
+        .CopyName => { if !rows.is_empty() { w.copied = .Some(std.text.join([d.new.cell(s, r, 0) for r in rows], "\n")) }; return }
+        .CopyDefinition => { if !rows.is_empty() { w.copied = .Some(d.new.definitions(s, rows, d.dialect)) }; return }
+        .Follow => {
+            let .Some(i) = w.link_place(d, row) else { return }
+            if !w.can_ask() { return }
+            w.note_stay()
+            w.add_tab()
+            w.browse(Page { table: i, offset: 0 }, bloodtable.look.Look {})
+            return
+        }
+        .Open => { w.on_design(.Grid { action: .Open(d.grid.cursor), view }); return }
+        .Add => { w.on_design(.Add(view)); return }
+        .Remove => { w.on_design(.Remove); return }
+        // The text comes later, as for rows.
+        .Paste => { if s != .Triggers && w.can_design() { w.pasting = .Some(w.tab.frame); w.pastes_cells = true }; return }
+        .Duplicate => {
+            if s == .Triggers || rows.is_empty() || !w.can_design() { return }
+            d.note()
+            for r in rows { d.new.duplicate(s, r, d.dialect) }
+            d.fit()
+            d.grid.apply(.Select(datagrid.Cell { row: d.new.count(s) - rows.len(), col: 0 }), view)
+            d.grid.apply(.Extend(datagrid.Cell { row: d.new.count(s) - 1, col: 0 }), view)
+        }
+        .Up | .Down => {
+            let down = action == .Down
+            if !d.new.can_move(s, row, down, d.dialect) || !w.can_design() { return }
+            d.note()
+            d.new.move_column(row, down)
+            d.fit()
+            d.grid.apply(.Select(datagrid.Cell { row: if down { row + 1 } else { row - 1 }, ..d.grid.cursor }), view)
+        }
+    }
+    w.tab.design = .Some(d)
+}
+
+/// The cell, or whole parts as SQL.
+fn Workspace.copy_part(mut w: Workspace, d: Design) {
+    let .Some(s) = d.section else { return }
+    let rows = d.chosen()
+    if rows.is_empty() { return }
+    w.copied = .Some(if d.grid.whole_rows && w.dialect().has_sql() { d.new.definitions(s, rows, d.dialect) } else if rows.len() > 1 { std.text.join([d.cell(row, d.grid.cursor.col) for row in rows], "\n") } else { d.cell(d.grid.cursor.row, d.grid.cursor.col) })
+}
+
+fn Workspace.paste_part(mut w: Workspace, text: str) {
+    let .Some(d) = w.tab.design.clone() else { return }
+    if d.section is .None || !w.can_design() { return }
+    let before = d.clone()
+    let .Some(s) = d.new.paste(text, d.dialect) else { w.warn("There is no SQL of a column, an index, a foreign key or a check to paste."); return }
+    before.note()
+    d.before = before.before
+    d.after = []
+    let first = before.new.count(s)
+    d.section = .Some(s)
+    d.fit()
+    d.grid.apply(.Select(datagrid.Cell { row: first, col: 0 }), w.tab.view)
+    d.grid.apply(.Extend(datagrid.Cell { row: d.new.count(s) - 1, col: 0 }), w.tab.view)
+    w.tab.design = .Some(d)
+}
+
+priv fn draw_parts_menu(w: Workspace, mut v: ui.View<Msg>, pop: Pop, theme: ui.Theme) {
+    let .Some(view) = w.part_menu else { return }
+    let all = w.design_actions()
+    draw_items(mut v, "parts menu", "", [item.clone() for (_, item) in all], pop, theme, Msg.Work(.Design(.CloseMenu)), { i => Msg.Work(.Design(.Do { action: all[i].0, view })) })
+}

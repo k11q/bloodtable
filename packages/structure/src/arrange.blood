@@ -1,0 +1,97 @@
+/// Moves, copies and pastes parts of a table.
+namespace structure
+
+/// Whether a column can go one up or `down`. Only some databases can move one that is there already.
+pub fn Structure.can_move(t: Structure, s: Section, row: u64, down: bool, dialect: sqltext.Dialect) -> bool {
+    if s != .Columns || row >= t.columns.len() || if down { row + 1 >= t.columns.len() } else { row == 0 } { return false }
+    let other = if down { row + 1 } else { row - 1 }
+    dialect == .Mysql || dialect == .Sqlite || t.is_new(s, row) && t.is_new(s, other)
+}
+
+/// Puts a column one up or `down`.
+pub fn Structure.move_column(mut t: Structure, row: u64, down: bool) {
+    let other = if down { row + 1 } else { row - 1 }
+    let one = t.columns[row].clone()
+    t.columns[row] = t.columns[other].clone()
+    t.columns[other] = one
+}
+
+/// The rows of columns that were there and must move, as few as possible.
+pub fn Structure.moved(t: Structure) -> Vec<u64> {
+    let (left, out): (Vec<u64>, Vec<u64>) = ([row for row in 0..t.columns.len() if t.columns[row].was is .Some(_) && !t.columns[row].gone], [])
+    while true {
+        let (worst, most): (u64, u64) = (0, 0)
+        for i in 0..left.len() {
+            let wrong = [true for j in 0..left.len() if j < i && t.place(left[j]) > t.place(left[i]) || j > i && t.place(left[j]) < t.place(left[i])].len()
+            if wrong > most { worst = left[i]; most = wrong }
+        }
+        if most == 0 { return out }
+        left = [row for row in left if row != worst]
+        out.push(worst)
+    }
+    out
+}
+
+/// Where a column was.
+priv fn Structure.place(t: Structure, row: u64) -> u64 { t.columns[row].was ?? 0 }
+
+/// The rows of new columns with one below them that was there already.
+fn Structure.squeezed(t: Structure) -> Vec<u64> {
+    let last: u64 = 0
+    for row in 0..t.columns.len() { if t.columns[row].was is .Some(_) && !t.columns[row].gone { last = row } }
+    [row for row in 0..last if t.columns[row].was is .None]
+}
+
+/// Adds a copy of a part at the end, with another name.
+pub fn Structure.duplicate(mut t: Structure, s: Section, row: u64, dialect: sqltext.Dialect) {
+    let name = t.free_name(s, t.cell(s, row, 0))
+    match s {
+        .Columns => {
+            let more = clauses(t.columns[row].more, dialect)
+            if std.text.lower(more.rest).starts_with("primary key") { more.rest = "" }
+            // There is one key, and one column that counts up.
+            t.columns.push(Column { name, key: false, more: Clauses { auto: "", ..more }.text(), said: "", said_after: "", was: .None, gone: false, ..t.columns[row].clone() })
+        }
+        .Indexes => t.indexes.push(Index { name, sql: "", was: .None, gone: false, ..t.indexes[row].clone() })
+        .Links => t.links.push(Link { name, was: .None, gone: false, ..t.links[row].clone() })
+        .Checks => t.checks.push(Check { name, was: .None, gone: false, ..t.checks[row].clone() })
+        .Triggers => {}
+    }
+}
+
+/// `name`, or a similar one that no part has yet. No name stays none.
+priv fn Structure.free_name(t: Structure, s: Section, name: str) -> str {
+    let used = [std.text.lower(t.cell(s, row, 0)) for row in 0..t.count(s)]
+    if name == "" || !used.contains(std.text.lower(name)) { return name.clone() }
+    let i: u64 = 1
+    while used.contains(std.text.lower("${name}_copy${if i == 1 { "" } else { "${i}" }}")) { i += 1 }
+    "${name}_copy${if i == 1 { "" } else { "${i}" }}"
+}
+
+/// Adds the parts in `text`, which is SQL as in `definition`. Returns the section that has the first of them, if there are any.
+pub fn Structure.paste(mut t: Structure, text: str, dialect: sqltext.Dialect) -> Option<Section> {
+    let found = Structure { name: "" }
+    for one in sqltext.statements(text, dialect) {
+        let sql = text[one.start..one.end].clone()
+        if sql_flaw(sql, dialect) is .Some(_) { return .None }
+        if parse_index(sql, dialect) is .Some(index) { found.indexes.push(index.clone()); continue }
+        let whole = if parse(sql, dialect) is .Some(_) { sql } else { "create table t (${sql})" }
+        let .Some(more) = parse(whole, dialect) else { return .None }
+        for c in more.columns { found.columns.push(c.clone()) }
+        for i in more.indexes { found.indexes.push(i.clone()) }
+        for l in more.links { found.links.push(l.clone()) }
+        for c in more.checks { found.checks.push(c.clone()) }
+    }
+    for c in found.columns { t.columns.push(Column { name: t.free_name(.Columns, c.name), said: "", said_after: "", ..c.clone() }) }
+    for i in found.indexes { t.indexes.push(Index { name: t.free_name(.Indexes, i.name), sql: "", ..i.clone() }) }
+    for l in found.links { t.links.push(Link { name: t.free_name(.Links, l.name), ..l.clone() }) }
+    for c in found.checks { t.checks.push(Check { name: t.free_name(.Checks, c.name), ..c.clone() }) }
+    for s in sections() { if found.count(s) > 0 { return .Some(s) } }
+    .None
+}
+
+/// The selected parts as SQL that `paste` reads.
+pub fn Structure.definitions(t: Structure, s: Section, rows: [u64], dialect: sqltext.Dialect) -> str {
+    let whole = s == .Triggers || s == .Indexes && dialect != .Mysql && !rows.is_empty() && !t.indexes[rows[0]].inline
+    std.text.join([t.definition(s, row, dialect) for row in rows], if whole { ";\n" } else { ",\n" })
+}

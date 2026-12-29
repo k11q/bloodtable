@@ -8,17 +8,22 @@ pub struct Design {
     /// The SQL that makes it. Nobody can change it here.
     pub sql: codeedit.Editor
     pub section: Option<structure.Section> = .Some(.Columns)
+    /// Shows the table as a whole instead of the SQL.
+    pub about: bool = false
+    /// What the server knows about the table, once that was asked.
+    pub facts: Vec<(str, str)> = []
     pub grid: datagrid.Grid
     /// What is being typed into a cell.
     pub typing: Option<Typing> = .None
     /// How it was before each change, and where that change was made.
     pub before: Vec<(Option<structure.Section>, structure.Structure)> = []
+    /// What was taken back, to do it again.
+    pub after: Vec<(Option<structure.Section>, structure.Structure)> = []
     /// Part of the name to look for.
     pub find: str = ""
+    pub dialect: sqltext.Dialect = .Sqlite
     /// Whether the database has comments.
     pub comments: bool = false
-    /// Only names and types are known.
-    pub brief: bool = false
 }
 
 /// `typed` is false until the text changes, so that all choices are there at first. `at` is the choice that the arrow
@@ -27,7 +32,7 @@ pub struct Typing { pub cell: datagrid.Cell, pub editor: codeedit.Editor, pub ty
 
 /// `old` without any changes yet.
 pub fn Design.new(old: structure.Structure, sql: str, dialect: sqltext.Dialect = .Sqlite) -> Design {
-    let d = Design { brief: dialect == .Elastic, comments: structure.has_comments(dialect), new: old.draft(), old: old.clone(), sql: codeedit.Editor.new(sql), grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
+    let d = Design { dialect, comments: structure.has_comments(dialect), new: old.draft(), old: old.clone(), sql: codeedit.Editor.new(sql), grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
     d.fit()
     d
 }
@@ -58,26 +63,46 @@ pub enum DesignMsg {
     Add(datagrid.Size)
     /// Removes the selected parts, or keeps them after all.
     Remove
-    /// Takes back the last change.
-    Undo
+    /// Takes back the last change, or does it again.
+    Undo, Redo
+    Do { action: DesignAction, view: datagrid.Size }
+    /// Opens the menu of the selected parts.
+    More(datagrid.Size)
+    CloseMenu
     /// Goes to the first part with this in its name.
     Find { text: str, view: datagrid.Size }
     FindNext(datagrid.Size)
+    About(AboutMsg)
+    /// All of the SQL, to copy it, for a file, or as a query.
+    CopySql, ExportSql, OpenSql
+    /// Closes the question or the list of what is missing.
+    CloseAsk
+    /// Goes to the cell where something is missing.
+    Mend(u64)
+    /// Forgets a table that was never saved.
+    Forget
 }
+
+/// What is in the way of a structure: what is still missing before it can be saved, or that a new table would be gone. Or the
+/// choices for an option of the table.
+pub enum DesignAsk { Flaws(Vec<structure.Flaw>), Forget, Choose(structure.TableOption) }
 
 /// Whether the table is not there yet.
 pub fn Design.is_fresh(d: Design) -> bool { d.old.columns.is_empty() }
 
 pub fn Design.is_saved(d: Design) -> bool { d.typing is .None && !d.new.is_changed(d.old) }
 
-pub fn Design.header(d: Design, col: u64) -> str { if d.section is .Some(s) { structure.headers(s)[col].clone() } else { "" } }
+/// What a column of the grid has, as a place in `structure.headers`.
+pub fn Design.field(d: Design, col: u64) -> u64 { if d.section is .Some(s) { structure.fields(s, d.dialect)[col] } else { col } }
 
-pub fn Design.cell(d: Design, row: u64, col: u64) -> str { if d.section is .Some(s) { d.new.cell(s, row, col) } else { "" } }
+pub fn Design.header(d: Design, col: u64) -> str { if d.section is .Some(s) { structure.headers(s)[d.field(col)].clone() } else { "" } }
+
+pub fn Design.cell(d: Design, row: u64, col: u64) -> str { if d.section is .Some(s) { d.new.cell(s, row, d.field(col), d.dialect) } else { "" } }
 
 priv fn Design.trigger(d: Design, name: str) -> bloodtable.session.Thing { bloodtable.session.Thing { kind: .Trigger, schema: d.old.schema.clone(), name: name.clone(), table: d.old.name.clone() } }
 
 /// Remembers how it is now, right before a change.
-priv fn Design.note(mut d: Design) { d.before.push((d.section, d.new.clone())) }
+fn Design.note(mut d: Design) { d.before.push((d.section, d.new.clone())); d.after = [] }
 
 /// Whether a part has what is being looked for in its name.
 fn Design.is_found(d: Design, row: u64) -> bool { std.text.lower(d.cell(row, 0)).contains(std.text.lower(d.find)) }
@@ -95,7 +120,7 @@ priv fn Design.go_find(mut d: Design, from: u64, view: datagrid.Size) {
 /// Gives the grid the rows of the shown section. Columns are as wide as they need to be, or wider if the user wants that.
 fn Design.fit(mut d: Design) {
     let .Some(s) = d.section else { return }
-    let (rows, cols) = (d.new.count(s), if d.brief { 2 } else if s == .Columns && !d.comments { structure.COMMENT } else { structure.headers(s).len() })
+    let (rows, cols) = (d.new.count(s), structure.fields(s, d.dialect).len())
     let widths: Vec<f64> = []
     for col in 0..cols {
         let texts = [d.cell(row, col) for row in 0..std.num.min(rows, FIRST_ROWS)]
@@ -111,20 +136,25 @@ fn Design.fit(mut d: Design) {
 }
 
 fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
+    let ask = std.mem.replace(mut w.design_ask, .None)
+    w.part_menu = .None
     if msg is .Go { parts } { w.keep_part(); if parts != (w.tab.design is .Some(_)) { w.toggle_design() }; return }
     // Whatever else is done keeps what was typed.
     if !(msg is .Type(_) || msg is .Look { .. } || msg is .Pick(_) || msg is .Keep { .. } || msg is .Drop || msg is .Grid { action: .Scroll { .. } | .Hover(_) | .Drag(_) | .Drop, .. }) { w.keep_part() }
     let .Some(d) = w.tab.design.clone() else { return }
+    let undoes = msg is .Undo
     match move msg {
         .Go { .. } => {}
         .Show(section) => {
             d.section = section
+            d.about = false
             d.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H))
             d.fit()
         }
         .Grid { action, view } => {
             d.grid.apply(action, view)
-            if action is .Copy { w.copied = .Some(d.cell(d.grid.cursor.row, d.grid.cursor.col)) }
+            if action is .Copy { w.copy_part(d) }
+            if action is .Menu { on, .. } && !(on is .Head(_)) { w.part_menu = .Some(view) }
             w.tab.design = .Some(d.clone())
             if action is .Delete { w.on_design(.Remove); return }
             if action is .Open(cell) { w.open_part(cell, .None) }
@@ -152,7 +182,7 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             if w.tab.design.clone() is .Some(now) && now.typing is .None && then is .Some(step) {
                 now.grid.apply(.Move(step), view)
                 w.tab.design = .Some(now.clone())
-                if now.section is .Some(s) && !structure.is_switch(s, now.grid.cursor.col) { w.open_part(now.grid.cursor, .None) }
+                if now.section is .Some(s) && !structure.is_switch(s, now.field(now.grid.cursor.col)) { w.open_part(now.grid.cursor, .None) }
             }
             return
         }
@@ -160,23 +190,44 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             d.typing = .None
             w.focus = .Some(.Grid)
         }
-        .Undo => {
+        .Do { action, view } => { w.do_part(action, view); return }
+        .More(view) => { w.part_menu = .Some(view); return }
+        .CloseMenu => return
+        .Undo | .Redo => {
             if w.busy { return }
-            let .Ok(last) = try d.before.pop() else { return }
+            let .Ok(last) = try { if undoes { d.before.pop()? } else { d.after.pop()? } } else { return }
             let (section, old) = last
+            if undoes { d.after.push((section, d.new.clone())) } else { d.before.push((section, d.new.clone())) }
             // The name of a new table is no part of these changes.
             d.new = structure.Structure { name: d.new.name.clone(), ..old }
             // The user should see what changes.
+            d.about = section is .None
             if section != d.section { d.section = section; d.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
             d.fit()
         }
         .Name(name) => if d.is_fresh() { d.new.name = std.text.trim_start(name).clone() }
         .Comment(text) => if w.can_design(true) {
             // All that is typed in one go is one change.
-            let same = if d.before.is_empty() { false } else { structure.Structure { comment: d.new.comment.clone(), ..d.before[d.before.len() - 1].1.clone() } == d.new }
-            if !same { d.note() }
+            if !d.is_going(true) { d.note() }
             d.new.comment = text
         } else { return }
+        .About(m) => { w.on_about(m, ask); return }
+        .CopySql => { w.copied = .Some("${d.sql.text()}"); return }
+        .ExportSql => { w.file_wish = .Some(.Text { name: "${if d.new.name == "" { "table" } else { d.new.name.replace("/", "-") }}.${if w.dialect().has_sql() { "sql" } else { "json" }}", text: "${d.sql.text()}\n" }); return }
+        .OpenSql => { w.open_query(Kept { name: d.new.name.clone(), sql: "${d.sql.text()}" }); return }
+        .CloseAsk => return
+        .Forget => { w.tab.design = .None; w.tab.status = "New table discarded"; return }
+        .Mend(i) => {
+            let all: Vec<structure.Flaw> = if ask is .Some(.Flaws(all)) { all } else { structure.flaws(d.new, d.dialect) }
+            if i >= all.len() { return }
+            let .Some((s, row, col)) = all[i].at else { if d.is_fresh() { w.focus = .Some(.NewName) }; return }
+            w.on_design(.Show(.Some(s)))
+            let shown = structure.fields(s, d.dialect)
+            for i in 0..shown.len() { if shown[i] == col { col = i; break } }
+            w.on_design(.Grid { action: .Select(datagrid.Cell { row, col }), view: w.tab.view })
+            w.open_part(datagrid.Cell { row, col }, .None)
+            return
+        }
         .Find { text, view } => { d.find = text; d.go_find(0, view) }
         .FindNext(view) => d.go_find(d.grid.cursor.row + 1, view)
         .Add(view) => {
@@ -210,7 +261,24 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             d.fit()
         }
     }
+    d.renew_sql()
     w.tab.design = .Some(d)
+}
+
+/// The SQL of a new table follows what is typed.
+fn Design.renew_sql(mut d: Design) {
+    if !d.is_fresh() || d.section is .Some(_) { return }
+    let text = std.text.join(structure.changes(d.old, d.new, d.dialect) ?? [], ";\n\n")
+    if text != "" { text.push(";") }
+    if text != "${d.sql.text()}" { d.sql = codeedit.Editor.new(text) }
+}
+
+/// Whether the last change that can be taken back is still being typed, in the `comment` of the table or in one of its options.
+fn Design.is_going(d: Design, comment: bool) -> bool {
+    if d.before.is_empty() || !d.after.is_empty() { return false }
+    let last = d.before[d.before.len() - 1].1.clone()
+    if comment { last.comment = d.new.comment.clone() } else { last.more = d.new.more.clone() }
+    last == d.new
 }
 
 priv fn Workspace.toggle_design(mut w: Workspace) {
@@ -261,15 +329,15 @@ priv fn Workspace.open_part(mut w: Workspace, cell: datagrid.Cell, text: Option<
         }
         return
     }
-    if cell.row >= d.new.count(s) || !w.can_design(is_comment(s, cell.col)) { return }
-    if structure.is_switch(s, cell.col) {
+    if cell.row >= d.new.count(s) || !w.can_design(is_comment(s, d.field(cell.col))) { return }
+    if structure.is_switch(s, d.field(cell.col)) {
         if text is .Some(typed) && typed != " " { return }
         d.note()
-        d.new.toggle(s, cell.row, cell.col)
+        d.new.toggle(s, cell.row, d.field(cell.col), d.dialect)
         w.tab.design = .Some(d)
         return
     }
-    let shown = text ?? d.new.cell(s, cell.row, cell.col)
+    let shown = text ?? d.cell(cell.row, cell.col)
     let t = Typing { cell, editor: codeedit.Editor.new(shown), typed: text is .Some(_) }
     t.editor.select(if text is .None { 0 } else { shown.len() }, shown.len())
     d.typing = .Some(t)
@@ -283,8 +351,8 @@ fn Workspace.keep_part(mut w: Workspace) {
     let .Some(s) = d.section else { return }
     let .Some(t) = std.mem.replace(mut d.typing, .None) else { return }
     // A comment can have several lines, which must stay.
-    let text = if is_comment(s, t.cell.col) { t.text() } else { std.text.trim(t.text().replace("\n", " ")).clone() }
-    if text != d.new.cell(s, t.cell.row, t.cell.col) { d.note(); d.new.set(s, t.cell.row, t.cell.col, text) }
+    let text = if is_comment(s, d.field(t.cell.col)) { t.text() } else { std.text.trim(t.text().replace("\n", " ")).clone() }
+    if text != d.cell(t.cell.row, t.cell.col) { d.note(); d.new.set(s, t.cell.row, d.field(t.cell.col), text, d.dialect) }
     d.fit()
     w.tab.design = .Some(d)
     w.focus = .Some(.Grid)
@@ -295,10 +363,12 @@ pub fn Workspace.part_choices(w: Workspace, d: Design) -> Vec<str> {
     let .Some(t) = d.typing else { return [] }
     let .Some(s) = d.section else { return [] }
     let columns = [c.name.clone() for c in d.new.columns if !c.gone && c.name != ""]
-    let all: Vec<str> = match (s, t.cell.col) {
+    let all: Vec<str> = match (s, d.field(t.cell.col)) {
         (.Columns, 1) => w.known_types()
         (.Columns, 3) => structure.defaults(w.dialect())
-        (.Indexes, 2) | (.Links, 1) => columns
+        (.Columns, 9) => structure.collations(w.dialect())
+        (.Indexes, 2) => { for name in columns.clone() { columns.push("${name} desc") }; columns }
+        (.Indexes, 6) | (.Links, 1) => columns
         (.Indexes, 4) => structure.index_kinds(w.dialect())
         (.Links, 2) => [structure.Structure { schema: if table.schema == d.new.schema { "" } else { table.schema.clone() }, name: table.name.clone() }.named(w.dialect()) for table in w.tables if !table.is_view]
         (.Links, 3) => w.columns_of(d, d.new.cell(.Links, t.cell.row, 2))
@@ -306,7 +376,7 @@ pub fn Workspace.part_choices(w: Workspace, d: Design) -> Vec<str> {
         _ => []
     }
     if !t.typed { return all }
-    let part = std.text.lower(std.text.trim(t.text()[t.last_part(s)..t.text().len()]))
+    let part = std.text.lower(std.text.trim(t.text()[t.last_part(s, d.field(t.cell.col))..t.text().len()]))
     [c.clone() for c in all if std.text.lower(c).contains(part)]
 }
 
@@ -329,12 +399,18 @@ priv fn Workspace.columns_of(w: Workspace, d: Design, name: str) -> Vec<str> {
 priv fn is_comment(s: structure.Section, col: u64) -> bool { s == .Columns && col == structure.COMMENT }
 
 /// Whether a cell has several columns, with commas between them.
-priv fn is_list(s: structure.Section, col: u64) -> bool { s == .Indexes && col == 2 || s == .Links && (col == 1 || col == 3) }
+priv fn is_list(s: structure.Section, col: u64) -> bool { s == .Indexes && (col == 2 || col == 6) || s == .Links && (col == 1 || col == 3) }
 
 pub fn Typing.text(t: Typing) -> str { "${t.editor.text()}" }
 
 /// Where the last column of a list starts, or 0 if it is no list.
-priv fn Typing.last_part(t: Typing, s: structure.Section) -> u64 { if !is_list(s, t.cell.col) { return 0 }; let at: Option<u64> = try t.text().rfind(","); if at is .Some(n) { n + 1 } else { 0 } }
+priv fn Typing.last_part(t: Typing, s: structure.Section, field: u64) -> u64 { if !is_list(s, field) { return 0 }; let at: Option<u64> = try t.text().rfind(","); if at is .Some(n) { n + 1 } else { 0 } }
+
+/// A choice for a list as SQL. An index can go down in a column.
+priv fn Design.as_column(d: Design, choice: str) -> str {
+    let down = choice.ends_with(" desc") && ![c.name == choice for c in d.new.columns].contains(true)
+    if down { "${sqltext.name_as(choice[0..choice.len() - 5].clone(), d.dialect)} desc" } else { sqltext.name_as(choice, d.dialect) }
+}
 
 /// Puts a choice into the cell. A list stays open for another one.
 priv fn Workspace.pick_part(mut w: Workspace, d: Design, i: u64) {
@@ -342,9 +418,9 @@ priv fn Workspace.pick_part(mut w: Workspace, d: Design, i: u64) {
     let .Some(s) = d.section else { return }
     let .Some(t) = d.typing.clone() else { return }
     if i >= all.len() { return }
-    let list = is_list(s, t.cell.col)
-    let start = if t.typed { t.last_part(s) } else { 0 }
-    let text = "${t.text()[0..start]}${if start > 0 { " " } else { "" }}${if list { sqltext.name_as(all[i], w.dialect()) } else { all[i].clone() }}"
+    let list = is_list(s, d.field(t.cell.col))
+    let start = if t.typed { t.last_part(s, d.field(t.cell.col)) } else { 0 }
+    let text = "${t.text()[0..start]}${if start > 0 { " " } else { "" }}${if list { d.as_column(all[i]) } else { all[i].clone() }}"
     t.editor = codeedit.Editor.new(text)
     t.editor.select(text.len(), text.len())
     t.typed = true
@@ -355,17 +431,64 @@ priv fn Workspace.pick_part(mut w: Workspace, d: Design, i: u64) {
     if list { w.focus = .Some(.InCell) } else { w.keep_part() }
 }
 
-fn Workspace.save_design(mut w: Workspace, d: Design) {
+/// Saves the structure, or asks first if something can be lost, or with `ask`.
+fn Workspace.save_design(mut w: Workspace, d: Design, ask: bool = false) {
     if d.is_saved() || !w.can_ask() || !w.is_settled_for(.Do(.Save)) { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
     let new = structure.Structure { name: std.text.trim(d.new.name).clone(), ..d.new.clone() }
-    let sql = try { structure.changes(d.old, new, w.dialect())? } catch { structure.Problem { message } => { w.warn(message); return } }
+    let sql = try { structure.changes(d.old, new, w.dialect())? } catch {
+        structure.Problem { message } => {
+            let flaws = structure.flaws(new, w.dialect())
+            w.design_ask = .Some(.Flaws(if flaws.is_empty() { [structure.Flaw { message: message.clone() }] } else { flaws }))
+            w.warn(message)
+            return
+        }
+    }
     if sql.is_empty() { w.discard_design(d); return }
     let kind: bloodtable.session.Altering = if d.is_fresh() { .Create(bloodtable.session.Table { schema: new.schema.clone(), name: new.name.clone() }) } else { .Design }
-    w.send_warned(.Alter { statements: sql.clone(), kind }, "Saving…", sql, structure.losses(d.old, new))
+    w.send_warned(.Alter { statements: sql.clone(), kind }, "Saving…", sql.clone(), structure.losses(d.old, new), ask)
+    let .Some(c) = w.confirm.clone() else { return }
+    let name = table_label(bloodtable.session.Table { schema: new.schema.clone(), name: new.name.clone() })
+    let review = Review.new(d.review_lines(), c.sql.clone(), ["", "Part", "Field", "Before", "After"])
+    if structure.rebuilds(sql) { review.script = structure.script(sql) }
+    w.confirm = .Some(Confirm { title: if d.is_fresh() { "Create ${name}?" } else { "Change the structure of ${name}?" }, review: .Some(review), ..c })
+}
+
+/// Such as "2 columns changed, 1 index added".
+pub fn Design.changes_text(d: Design) -> str {
+    if d.is_fresh() { return "New table with ${count([true for c in d.new.columns if !c.gone].len(), "column")}" }
+    let parts: Vec<str> = []
+    for s in structure.sections() {
+        let (changed, added, gone) = d.new.counts(d.old, s)
+        for (n, did) in [(changed, "changed"), (added, "added"), (gone, "deleted")] { if n > 0 { parts.push("${count(n, s.noun())} ${did}") } }
+    }
+    if d.new.has_new_options(d.old) { parts.push("options of the table changed") }
+    if parts.is_empty() { "Nothing to save" } else { std.text.join(parts, ", ") }
+}
+
+/// Each change, with what was there before.
+pub fn Design.review_lines(d: Design) -> Vec<ReviewLine> {
+    let out: Vec<ReviewLine> = []
+    if d.new.comment != d.old.comment { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Comment", old: d.old.comment.clone(), new: d.new.comment.clone() }) }
+    let options = [o for o in structure.table_options(d.dialect) if d.new.option(o) != d.old.option(o)]
+    for o in options { out.push(ReviewLine { did: if d.old.option(o) == "" { .Added } else if d.new.option(o) == "" { .Deleted } else { .Changed }, part: "table", column: o.label(), old: d.old.option(o), new: d.new.option(o) }) }
+    if d.new.more != d.old.more && options.is_empty() { out.push(ReviewLine { did: if d.is_fresh() { .Added } else { .Changed }, part: "table", column: "Options", old: d.old.more.clone(), new: d.new.more.clone() }) }
+    for s in structure.sections() {
+        for row in 0..d.new.count(s) {
+            let name = d.new.cell(s, row, 0)
+            let part = "${s.noun()}${if name == "" { "" } else { " ${name}" }}"
+            if d.new.is_new(s, row) { out.push(ReviewLine { did: .Added, part, new: d.new.definition(s, row, d.dialect) }); continue }
+            if d.new.is_gone(s, row) { out.push(ReviewLine { did: .Deleted, part, old: d.new.definition(s, row, d.dialect) }); continue }
+            if s == .Columns && d.new.moved().contains(row) { out.push(ReviewLine { did: .Changed, part: part.clone(), column: "Position", old: "${(d.new.columns[row].was ?? 0) + 1}", new: "${row + 1}" }) }
+            for col in 0..structure.headers(s).len() { if d.new.differs(d.old, s, row, col, d.dialect) { out.push(ReviewLine { did: .Changed, part: part.clone(), column: structure.headers(s)[col].clone(), old: d.new.before(d.old, s, row, col, d.dialect), new: d.new.cell(s, row, col, d.dialect) }) } }
+        }
+    }
+    out
 }
 
 fn Workspace.discard_design(mut w: Workspace, d: Design) {
-    if d.is_fresh() { w.tab.design = .None; return }
+    // Undo cannot bring it back.
+    if d.is_fresh() { if d.before.is_empty() { w.tab.design = .None } else { w.design_ask = .Some(.Forget) }; return }
     let kept = d.clone()
     kept.typing = .None
     kept.note()
@@ -382,10 +505,11 @@ fn Workspace.take_structure(mut w: Workspace, found: structure.Structure, sql: s
     if shows == .Query { w.open_query(Kept { name: table.name.clone(), sql: edit_sql(table, sql, w.dialect()) }); return }
     if shows == .Copy { w.copied = .Some(sql.clone()); w.tab.status = "The SQL of ${table_label(table)} is copied"; return }
     let d = Design.new(found, sql, w.dialect())
-    if w.tab.design is .Some(before) { d.section = before.section; d.grid.cursor = before.grid.cursor }
-    if shows == .Text { d.section = .None }
+    if w.tab.design is .Some(before) { d.section = before.section; d.about = before.about; d.grid.cursor = before.grid.cursor }
+    if shows == .Text { d.section = .None; d.about = false }
     d.fit()
-    w.tab.design = .Some(d)
+    w.tab.design = .Some(d.clone())
+    w.load_facts(d)
     if shows != .Changed { return }
     w.tab.status = "Saved"
     w.expire()

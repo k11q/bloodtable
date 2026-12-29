@@ -56,9 +56,10 @@ priv fn mysql_text(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'
 pub fn changes(old: Structure, new: Structure, dialect: sqltext.Dialect) -> Vec<str> fails { Problem } {
     // Nothing else can be changed there.
     if dialect == .Clickhouse { return comments(old, new, dialect) }
-    check(new, dialect)?
+    let wrong = flaws(new, dialect)
+    if !wrong.is_empty() { fail problem(wrong[0].message) }
     if old.columns.is_empty() { return create(new, dialect) }
-    match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new), .Mssql => server(old, new)?, .Redis | .Clickhouse | .Mongo | .DuckDb | .Elastic => [] }
+    match dialect { .Sqlite => sqlite(old, new)?, .Postgres => postgres(old, new)?, .Mysql => mysql(old, new)?, .Mssql => server(old, new)?, .Redis | .Clickhouse | .Mongo | .DuckDb | .Elastic => [] }
 }
 
 /// What can be lost with these changes, as sentences.
@@ -76,6 +77,12 @@ pub fn losses(old: Structure, new: Structure) -> Vec<str> {
 /// Whether `statements` put another table in the place of an old one.
 pub fn rebuilds(statements: [str]) -> bool { [sql.starts_with("create table ${NEW}") || sql.starts_with("create table \"${NEW}") for sql in statements].contains(true) }
 
+/// The statements of a table that is made again, for someone who runs them by hand. With foreign keys on, SQLite would remove
+/// the rows that lead to the old table together with that.
+pub fn script(statements: Vec<str>) -> str {
+    "-- If you use foreign keys, turn them on again afterwards: pragma foreign_keys = on;\npragma foreign_keys = off;\npragma legacy_alter_table = on;\nbegin;\n${std.text.join(statements, ";\n")};\ncommit;\npragma legacy_alter_table = off;\n"
+}
+
 pub fn Structure.named(s: Structure, dialect: sqltext.Dialect) -> str { table_name(s, dialect) }
 
 priv fn table_name(s: Structure, dialect: sqltext.Dialect) -> str {
@@ -85,47 +92,68 @@ priv fn table_name(s: Structure, dialect: sqltext.Dialect) -> str {
 
 priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
 
+/// Something that is missing or wrong, and in which cell that is.
+@derive(Eq, Show) pub struct Flaw { pub message: str, pub at: Option<(Section, u64, u64)> = .None }
+
 /// Finds what no database would take, and text that would end the statement.
-priv fn check(s: Structure, dialect: sqltext.Dialect) fails { Problem } {
-    if s.name == "" { fail problem("The table has no name.") }
+pub fn flaws(s: Structure, dialect: sqltext.Dialect) -> Vec<Flaw> {
+    let out: Vec<Flaw> = []
+    if s.name == "" { out.push(Flaw { message: "The table has no name." }) }
     let names: Set<str> = Set.new()
-    for c in s.columns {
+    for row in 0..s.columns.len() {
+        let c = s.columns[row]
         if c.gone { continue }
-        if c.name == "" { fail problem("A column has no name.") }
         let low = std.text.lower(c.name)
-        if names.contains(low) { fail problem("The column ${c.name} is there twice.") }
+        if c.name == "" { out.push(Flaw { message: "A column has no name.", at: .Some((.Columns, row, 0)) }) }
+        else if names.contains(low) { out.push(Flaw { message: "The column ${c.name} is there twice.", at: .Some((.Columns, row, 0)) }) }
         let _ = names.insert(low)
-        for sql in [c.kind.clone(), c.default.clone(), c.more.clone()] { check_sql(sql, dialect)? }
+        if c.name != "" && c.kind == "" && dialect != .Sqlite && !is_calculated(c, dialect) { out.push(Flaw { message: "The column ${c.name} needs a type.", at: .Some((.Columns, row, 1)) }) }
+        for (col, sql) in [(1u64, c.kind.clone()), (3, c.default.clone()), (5, c.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Columns, row, col)) }) } }
     }
-    if names.len() == 0 { fail problem("A table needs at least one column.") }
-    for i in s.indexes {
+    if names.len() == 0 { out.push(Flaw { message: "A table needs at least one column." }) }
+    for row in 0..s.indexes.len() {
+        let i = s.indexes[row]
         if i.gone { continue }
-        if i.name == "" && !i.inline { fail problem("An index has no name.") }
-        if i.columns == "" { fail problem("The index ${i.name} has no columns.") }
-        for sql in [i.columns.clone(), i.condition.clone(), i.kind.clone(), i.more.clone()] { check_sql(sql, dialect)? }
+        if i.name == "" && !i.inline { out.push(Flaw { message: "An index has no name.", at: .Some((.Indexes, row, 0)) }) }
+        if dialect == .Sqlite && !i.inline && s.leaving(i.columns, dialect) is .Some(name) { out.push(Flaw { message: "The index ${i.name} needs the column ${name}, which goes away. Remove both.", at: .Some((.Indexes, row, 2)) }) }
+        if i.columns == "" { out.push(Flaw { message: "The index ${i.name} has no columns.", at: .Some((.Indexes, row, 2)) }) }
+        for (col, sql) in [(2u64, i.columns.clone()), (3, i.condition.clone()), (4, i.kind.clone()), (5, i.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Indexes, row, col)) }) } }
     }
-    for l in s.links {
+    for row in 0..s.links.len() {
+        let l = s.links[row]
         if l.gone { continue }
-        if l.columns == "" || l.table == "" { fail problem("A foreign key needs its columns, and the table that it leads to.") }
-        for sql in [l.columns.clone(), l.table.clone(), l.to.clone(), l.on_delete.clone(), l.on_update.clone(), l.more.clone()] { check_sql(sql, dialect)? }
+        if l.columns == "" { out.push(Flaw { message: "A foreign key needs its columns.", at: .Some((.Links, row, 1)) }) }
+        // PostgreSQL removes it by itself.
+        if dialect != .Postgres && s.leaving(l.columns, dialect) is .Some(name) { out.push(Flaw { message: "The foreign key ${l.name} needs the column ${name}, which goes away. Remove both.", at: .Some((.Links, row, 1)) }) }
+        if l.table == "" { out.push(Flaw { message: "A foreign key needs the table that it leads to.", at: .Some((.Links, row, 2)) }) }
+        for (col, sql) in [(1u64, l.columns.clone()), (2, l.table.clone()), (3, l.to.clone()), (4, l.on_delete.clone()), (5, l.on_update.clone()), (6, l.more.clone())] { if sql_flaw(sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Links, row, col)) }) } }
     }
-    for c in s.checks {
+    for row in 0..s.checks.len() {
+        let c = s.checks[row]
         if c.gone { continue }
-        if c.sql == "" { fail problem("A check has no condition.") }
-        check_sql(c.sql, dialect)?
+        if c.sql == "" { out.push(Flaw { message: "A check has no condition.", at: .Some((.Checks, row, 1)) }) }
+        if sql_flaw(c.sql, dialect) is .Some(message) { out.push(Flaw { message, at: .Some((.Checks, row, 1)) }) }
     }
+    out
+}
+
+/// The first of these columns that will be gone.
+priv fn Structure.leaving(s: Structure, columns: str, dialect: sqltext.Dialect) -> Option<str> {
+    let names = [std.text.trim(name.replace(" desc", "")).clone() for name in columns.split(",")]
+    for c in s.columns { if c.gone && names.contains(sqltext.name_as(c.name, dialect)) { return .Some(c.name.clone()) } }
+    .None
 }
 
 /// A part of a statement must not end it, or hide what follows.
-priv fn check_sql(sql: str, dialect: sqltext.Dialect) fails { Problem } {
+fn sql_flaw(sql: str, dialect: sqltext.Dialect) -> Option<str> {
     let open: i64 = 0
     for t in sqltext.tokens(sql, dialect) {
         let text = sql[t.start..t.end]
         if text == "(" { open += 1 }
         if text == ")" { open -= 1 }
-        if t.kind == .Comment || t.kind == .Symbol && text == ";" || open < 0 { fail problem("This cannot be a part of a statement: ${sql}") }
+        if t.kind == .Comment || t.kind == .Symbol && text == ";" || open < 0 { return .Some("This cannot be a part of a statement: ${sql}") }
     }
-    if open != 0 { fail problem("This cannot be a part of a statement, because a bracket is missing: ${sql}") }
+    if open != 0 { .Some("This cannot be a part of a statement, because a bracket is missing: ${sql}") } else { .None }
 }
 
 /// Everything in the brackets, and what comes after them.
@@ -158,39 +186,18 @@ priv fn key_of(s: Structure, dialect: sqltext.Dialect) -> str {
 
 priv fn has_key(c: Column) -> bool { std.text.lower(c.more).contains("primary key") }
 
-/// A calculated column has its formula before everything else.
-priv fn is_calculated(c: Column) -> bool {
-    let more = std.text.lower(c.more)
-    more.starts_with("generated always as (") || more.starts_with("as (") || more.starts_with("as(") || more.starts_with("generated always as(")
-}
+priv fn is_calculated(c: Column, dialect: sqltext.Dialect) -> bool { clauses(c.more, dialect).formula != "" }
 
 priv fn column_sql(c: Column, dialect: sqltext.Dialect) -> str {
-    let out = "${sqltext.name_as(c.name, dialect)}${after(c.kind)}"
-    let more = c.more.clone()
-    if is_calculated(c) {
-        let end = formula_end(more, dialect)
-        out.push(" ${more[0..end]}")
-        more = std.text.trim(more[end..more.len()]).clone()
-    }
-    if !c.nullable && !std.text.lower(more).contains("not null") { out.push(" not null") }
-    // Without it, MySQL gives some times a value of their own.
-    if c.nullable && dialect == .Mysql && !c.key { out.push(" null") }
+    let more = clauses(c.more, dialect)
+    // These must come right after the type.
+    let out = "${sqltext.name_as(c.name, dialect)}${after(c.kind)}${after(Clauses { auto: "", rest: "", ..more.clone() }.text())}"
+    if !c.nullable && !std.text.lower(more.rest).contains("not null") { out.push(" not null") }
+    // Without it, MySQL gives some times a value of their own. MariaDB does not take it beside a formula.
+    if c.nullable && dialect == .Mysql && !c.key && more.formula == "" { out.push(" null") }
     if c.default != "" { out.push(" default ${c.default}") }
     if dialect == .Mysql && c.comment != "" { out.push(" comment ${mysql_text(c.comment)}") }
-    "${out}${after(more)}"
-}
-
-/// The end of `generated always as (…) stored`.
-priv fn formula_end(more: str, dialect: sqltext.Dialect) -> u64 {
-    let depth: u64 = 0
-    let end: u64 = 0
-    for t in sqltext.tokens(more, dialect) {
-        let text = std.text.lower(more[t.start..t.end])
-        if text == "(" { depth += 1 }
-        if text == ")" { depth = depth.saturating_sub(1); if depth == 0 && end == 0 { end = t.end } }
-        else if end > 0 && t.kind != .Space { return if text == "stored" || text == "virtual" || text == "persistent" || text == "persisted" { t.end } else { end } }
-    }
-    if end == 0 { more.len() } else { end }
+    "${out}${after(more.auto)}${after(more.rest)}"
 }
 
 priv fn inline_index(i: Index, dialect: sqltext.Dialect) -> str {
@@ -202,7 +209,18 @@ priv fn inline_index(i: Index, dialect: sqltext.Dialect) -> str {
 priv fn index_sql(i: Index, table: str, dialect: sqltext.Dialect) -> str {
     let end = if i.condition == "" { "" } else { " where ${i.condition}" }
     if dialect == .Mssql { return "create ${if i.unique { "unique " } else { "" }}${if i.kind == "" { "" } else { "${i.kind} " }}index ${sqltext.name_as(i.name, dialect)} on ${table} (${i.columns})${after(i.more)}${end}" }
-    "create ${if i.unique { "unique " } else { "" }}index ${sqltext.name_as(i.name, dialect)} on ${table}${after(i.more)} (${i.columns})${end}"
+    "create ${if i.unique { "unique " } else { "" }}index ${sqltext.name_as(i.name, dialect)} on ${table}${if i.kind == "" { "" } else { " using ${i.kind}" }} (${i.columns})${after(i.more)}${end}"
+}
+
+/// A part as it is in a statement, or the statement that makes it.
+pub fn Structure.definition(t: Structure, s: Section, row: u64, dialect: sqltext.Dialect) -> str {
+    match s {
+        .Columns => column_sql(t.columns[row], dialect)
+        .Indexes => { let i = t.indexes[row]; if i.inline || dialect == .Mysql { inline_index(i, dialect) } else { index_sql(i, table_name(t, dialect), dialect) } }
+        .Links => link_part(t.links[row], dialect)
+        .Checks => check_part(t.checks[row], dialect)
+        .Triggers => t.triggers[row].sql.clone()
+    }
 }
 
 priv fn check_part(c: Check, dialect: sqltext.Dialect) -> str { "${named(c.name, dialect)}check (${c.sql})" }
@@ -273,15 +291,24 @@ priv fn postgres(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
         if c.gone { continue }
         let o = old.columns[i]
         let name = sqltext.name_as(c.name, d)
-        if c.more != o.more { fail problem("PostgreSQL cannot change this part of ${o.name}: ${if c.more == "" { o.more } else { c.more }}") }
+        let (was, more) = (clauses(o.more, d), clauses(c.more, d))
+        if more.rest != was.rest || more.formula != was.formula && more.formula != "" { fail problem("PostgreSQL cannot change this part of ${o.name}: ${if c.more == "" { o.more } else { c.more }}. Add a new column instead.") }
         if c.name != o.name { out.push("alter table ${table} rename column ${sqltext.name_as(o.name, d)} to ${name}") }
         let column = "alter table ${table} alter column ${name}"
         // The old value may not fit the new type.
         if c.kind != o.kind && o.default != "" && c.default != o.default { out.push("${column} drop default") }
-        if c.kind != o.kind { out.push("${column} type ${c.kind} using ${name}::${c.kind}") }
+        if was.formula != more.formula { out.push("${column} drop expression") }
+        if was.auto != more.auto && was.auto != "" { out.push("${column} drop identity") }
+        let collated = if more.collation == was.collation { "" } else { " collate ${if more.collation == "" { "\"default\"" } else { more.collation }}" }
+        if c.kind != o.kind || collated != "" { out.push("${column} type ${c.kind}${if collated == "" && more.collation != "" { " collate ${more.collation}" } else { collated }} using ${name}::${c.kind}") }
         if c.default != o.default { if c.default != "" { out.push("${column} set default ${c.default}") } else if c.kind == o.kind { out.push("${column} drop default") } }
         // A primary key does this by itself.
         if c.nullable != o.nullable && !(c.key && !o.key) { out.push("${column} ${if c.nullable { "drop" } else { "set" }} not null") }
+        if was.auto != more.auto && more.auto != "" {
+            out.push("${column} add ${more.auto}")
+            // It would start at 1, where there are rows already.
+            out.push("select setval(pg_get_serial_sequence(${sqltext.literal(table, d)}, ${sqltext.literal(c.name, d)}), coalesce(max(${name}), 0) + 1, false) from ${table}")
+        }
     }
     for c in new.columns { if !c.gone && c.was is .None { out.push("alter table ${table} add column ${column_sql(c, d)}") } }
     let key = key_of(new, d)
@@ -294,7 +321,8 @@ priv fn postgres(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
 }
 
 /// One statement, because MySQL cannot undo several.
-priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
+priv fn mysql(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
+    for o in [TableOption.Engine, .Charset, .Next] { if new.option(o) == "" && old.option(o) != "" { fail problem("The table needs a value here: ${o.label()}. It was ${old.option(o)}.") } }
     let d = sqltext.Dialect.Mysql
     let diff = difference(old, new)
     let (first, parts): (Vec<str>, Vec<str>) = ([], [])
@@ -305,26 +333,32 @@ priv fn mysql(old: Structure, new: Structure) -> Vec<str> {
     for i in diff.indexes.0 { parts.push("drop key ${sqltext.name_as(i.name, d)}") }
     let new_key = has_new_key(old, new)
     if new_key && !old.key.is_empty() { parts.push("drop primary key") }
-    for c in new.columns {
-        let .Some(i) = c.was else { continue }
+    let (moved, squeezed) = (new.moved(), new.squeezed())
+    let place = "first"
+    for row in 0..new.columns.len() {
+        let c = new.columns[row]
+        let at = if moved.contains(row) || squeezed.contains(row) { " ${place}" } else { "" }
+        if !c.gone { place = "after ${sqltext.name_as(c.name, d)}" }
+        let .Some(i) = c.was else { if !c.gone { parts.push("add column ${if c.said != "" { said_sql(c) } else { column_sql(c, d) }}${at}") }; continue }
         let o = old.columns[i]
         if c.gone { parts.push("drop column ${sqltext.name_as(o.name, d)}") }
         // In its own words nothing gets lost, such as a setting that has no field here.
         else if c.comment != o.comment && o.said != "" && (Column { was: .None, key: o.key, comment: o.comment.clone(), ..c.clone() }) == o {
             let name = sqltext.name_as(o.name, d)
-            parts.push("change column ${name} ${name}${after(o.said)} comment ${mysql_text(c.comment)}${after(o.said_after)}")
+            parts.push("change column ${name} ${name}${after(o.said)} comment ${mysql_text(c.comment)}${after(o.said_after)}${at}")
         }
         // Only `like` changes that.
-        else if c.said != o.said || c.said_after != o.said_after { parts.push("change column ${sqltext.name_as(o.name, d)} ${said_sql(c)}") }
-        else if (Column { was: .None, key: o.key, ..c.clone() }) != o { parts.push("change column ${sqltext.name_as(o.name, d)} ${column_sql(c, d)}") }
+        else if c.said != o.said || c.said_after != o.said_after { parts.push("change column ${sqltext.name_as(o.name, d)} ${said_sql(c)}${at}") }
+        else if (Column { was: .None, key: o.key, ..c.clone() }) != o { parts.push("change column ${sqltext.name_as(o.name, d)} ${column_sql(c, d)}${at}") }
+        else if at != "" { parts.push("change column ${sqltext.name_as(o.name, d)} ${if o.said == "" { column_sql(c, d) } else { said_sql(c) }}${at}") }
     }
-    for c in new.columns { if !c.gone && c.was is .None { parts.push("add column ${if c.said != "" { said_sql(c) } else { column_sql(c, d) }}") } }
     let key = key_of(new, d)
     if new_key && key != "" { parts.push("add primary key (${key})") }
     for i in diff.indexes.1 { parts.push("add ${inline_index(i, d)}") }
     for c in diff.checks.1 { parts.push("add ${check_part(c, d)}") }
     for l in diff.links.1 { parts.push("add ${link_part(l, d)}") }
     if new.comment != old.comment { parts.push("comment = ${mysql_text(new.comment)}") }
+    for sql in option_changes(old, new) { parts.push(sql.clone()) }
     let table = table_name(old, d)
     ["alter table ${table}\n  ${std.text.join(p, ",\n  ")}" for p in [first, parts] if !p.is_empty()]
 }
@@ -409,8 +443,8 @@ priv fn sqlite(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
     let table = table_name(old, d)
     let diff = difference(old, new)
     let (renames, drops, adds): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
-    let again = has_new_key(old, new) || !diff.links.0.is_empty() || !diff.links.1.is_empty() || !diff.checks.0.is_empty() || !diff.checks.1.is_empty()
-        || [i.inline for i in diff.indexes.0].contains(true) || [i.inline for i in diff.indexes.1].contains(true)
+    let again = old.more != new.more || has_new_key(old, new) || !diff.links.0.is_empty() || !diff.links.1.is_empty() || !diff.checks.0.is_empty() || !diff.checks.1.is_empty()
+        || [i.inline for i in diff.indexes.0].contains(true) || [i.inline for i in diff.indexes.1].contains(true) || !new.moved().is_empty() || !new.squeezed().is_empty()
     for c in new.columns {
         if c.was is .Some(i) {
             let o = old.columns[i]
@@ -435,7 +469,7 @@ priv fn sqlite(old: Structure, new: Structure) -> Vec<str> fails { Problem } {
     let fresh = Structure { name: "${NEW}${old.name}", ..new.clone() }
     let place = table_name(fresh, d)
     out.push("create table ${place} ${body(fresh, d)}")
-    let kept = std.text.join([sqltext.name_as(c.name, d) for c in new.columns if !c.gone && c.was is .Some(_) && !is_calculated(c)], ", ")
+    let kept = std.text.join([sqltext.name_as(c.name, d) for c in new.columns if !c.gone && c.was is .Some(_) && !is_calculated(c, d)], ", ")
     out.push("insert into ${place} (${kept}) select ${kept} from ${table}")
     out.push("drop table ${table}")
     out.push("alter table ${place} rename to ${sqltext.name_as(old.name, d)}")
