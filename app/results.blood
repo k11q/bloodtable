@@ -14,6 +14,10 @@ pub struct Result {
     pub reads: bool = false
     /// How long it took, if that is known.
     pub time: str = ""
+    /// The place of a column in `rows`, and whether its largest values are first.
+    pub sort: Option<(u64, bool)> = .None
+    /// How its columns are shown.
+    pub columns: Columns = Columns {}
 }
 
 @derive(Copy)
@@ -54,26 +58,36 @@ fn Tab.on_results(mut t: Tab, msg: ResultMsg) {
             t.result = place
         }
         .Close(i) => if i < count {
-            t.results[t.result].grid = t.grid.clone()
+            t.put_down()
             let _ = (try t.results.remove(i)) is .Ok(_)
             if t.results.is_empty() { t.show(bloodtable.session.Rows {}); t.status = "" } else { t.bring_up(if t.result > i || t.result == count - 1 { t.result.saturating_sub(1) } else { t.result }) }
         }
     }
 }
 
-priv fn Tab.show_result(mut t: Tab, i: u64) {
+/// Keeps how the shown result looks now.
+priv fn Tab.put_down(mut t: Tab) {
+    if t.result >= t.results.len() { return }
     t.results[t.result].grid = t.grid.clone()
+    t.results[t.result].columns = t.columns.clone()
+}
+
+priv fn Tab.show_result(mut t: Tab, i: u64) {
+    t.put_down()
     t.bring_up(i)
 }
 
 priv fn Tab.bring_up(mut t: Tab, i: u64) {
     t.result = i
-    t.rows = t.results[i].rows.clone()
+    t.columns = t.results[i].columns.clone()
+    let rows = if t.results[i].sort is .Some((col, down)) { sorted_rows(t.results[i].rows, col, down) } else { t.results[i].rows.clone() }
+    t.rows = if has_twins(rows.columns) { rows } else { t.arrange(rows) }
     t.grid = t.results[i].grid.clone()
     t.forget()
     t.failed = false
     if t.problem.clone() is .Some(p) { t.problem = .Some(Problem { shown: false, ..p }) }
     t.status = "${rows_status(t.rows)}${t.results[i].time}"
+    if t.results[i].sort is .Some(_) && t.rows.more { t.status = "${t.status}. Only these are sorted" }
 }
 
 /// Adds the result of the statement at place `at` of the running ones, and shows it.
@@ -82,7 +96,7 @@ fn Tab.add_result(mut t: Tab, at: u64, reads: bool, move rows: bloodtable.sessio
         t.fetching = .None
         t.began = true
         if i < t.results.len() && t.results[i].sql == t.running[at] {
-            if t.result != i { t.results[t.result].grid = t.grid.clone() }
+            if t.result != i { t.put_down() }
             t.results[i] = Result { time: time.clone(), grid: grid_for(rows), rows: move rows, ..t.results[i].clone() }
             t.bring_up(i)
             return
@@ -90,15 +104,73 @@ fn Tab.add_result(mut t: Tab, at: u64, reads: bool, move rows: bloodtable.sessio
     }
     t.begin_results()
     let label = if at < t.names.len() && t.names[at] != "" { shortened(t.names[at], 40) } else { "Result ${at + 1}" }
-    t.results.push(Result { label, sql: if t.explains { "" } else { t.running[at].clone() }, reads, time: time.clone(), grid: grid_for(rows), rows: move rows })
+    t.results.push(Result { label, sql: if t.explains { "" } else { t.running[at].clone() }, reads, time: time.clone(), columns: t.columns.clone(), grid: grid_for(if has_twins(rows.columns) { rows.clone() } else { t.arrange(rows) }, t.columns), rows: move rows })
     if t.results.len() == 1 { t.bring_up(0) } else { t.show_result(t.results.len() - 1) }
+}
+
+/// Sorts the rows that are here, without asking the server. NULL is always last.
+fn sorted_rows(rows: bloodtable.session.Rows, col: u64, down: bool) -> bloodtable.session.Rows {
+    let is_number = col < rows.kinds.len() && rows.kinds[col] == .Number
+    let keys: Vec<(u64, Option<str>, Option<Decimal>)> = [match rows.rows[i][col] {
+        .Text(text) | .Partial(text) => (i, Option.Some(text.clone()), if is_number { decimal(text) } else { .None })
+        .Blob { start, .. } => (i, .Some(std.enc.hex_str(start)), .None)
+        _ => (i, .None, .None)
+    } for i in 0..rows.rows.len()]
+    keys.sort_by({ a, b =>
+        let order: std.Ordering = match (a.1, b.1) {
+            (.None, .None) => std.Ordering.Equal
+            (.None, _) => return .Greater
+            (_, .None) => return .Less
+            (.Some(x), .Some(y)) => match (a.2, b.2) {
+                (.Some(m), .Some(n)) => m.order(n)
+                (.Some(_), .None) => .Less
+                (.None, .Some(_)) => .Greater
+                (.None, .None) => x.cmp(y)
+            }
+        }
+        let turned: std.Ordering = if !down { order } else if order == .Less { .Greater } else if order == .Greater { .Less } else { order }
+        // What is equal stays as it came.
+        if turned == .Equal { a.0.cmp(b.0) } else { turned }
+    })
+    bloodtable.session.Rows { rows: [rows.rows[k.0].clone() for k in keys], docs: if rows.docs.len() == rows.rows.len() { [rows.docs[k.0].clone() for k in keys] } else { rows.docs.clone() }, ..rows.clone() }
+}
+
+/// Whether two columns have the same name, so that a name does not say which one is meant.
+pub fn has_twins(names: [str]) -> bool {
+    let seen: Set<str> = Set.new()
+    for n in names { if !seen.insert(n.clone()) { return true } }
+    false
+}
+
+/// Which column of the result is at this place of the grid.
+priv fn Tab.source_of(t: Tab, col: u64) -> u64 {
+    let names = t.results[t.result].rows.columns
+    if has_twins(names) { return col }
+    for i in 0..names.len() { if names[i] == t.rows.columns[col] { return i } }
+    col
+}
+
+/// How the shown result is sorted by this column: its largest first, or not. `None` if it is not.
+pub fn Tab.sorted_result(t: Tab, col: u64) -> Option<bool> {
+    if t.query() is .None { return .None }
+    if t.results[t.result].sort is .Some((at, down)) && at == t.source_of(col) { .Some(down) } else { .None }
+}
+
+fn Workspace.sort_result(mut w: Workspace, col: u64, down: Option<bool>) {
+    if w.busy || w.tab.query() is .None { return }
+    let at = w.tab.source_of(col)
+    w.tab.put_down()
+    w.tab.results[w.tab.result].sort = if down is .Some(d) { .Some((at, d)) } else { .None }
+    let i = w.tab.result
+    w.tab.bring_up(i)
 }
 
 /// Lets go of what was shown before, once the first statement of a run succeeded.
 fn Tab.begin_results(mut t: Tab) {
     if t.began { return }
     t.began = true
-    if !t.results.is_empty() { t.results[t.result].grid = t.grid.clone() }
+    if t.page is .Some(_) { t.columns = Columns {} }
+    if !t.results.is_empty() { t.put_down() }
     t.results = [r.clone() for r in t.results if r.pinned]
     t.result = 0
     t.page = .None
