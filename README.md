@@ -69,6 +69,8 @@ into the app instead.
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
 | Option-Command-Return | Run without the limit of 10,000 rows |
+| Control-Command-Return | Run the statement at the cursor, and go to the next |
+| Control-Command-Left and Right | Go to the statement before or after |
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
 | Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
