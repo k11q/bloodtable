@@ -11,6 +11,10 @@ pub struct Design {
     pub grid: datagrid.Grid
     /// What is being typed into a cell.
     pub typing: Option<Typing> = .None
+    /// How it was before each change, and where that change was made.
+    pub before: Vec<(Option<structure.Section>, structure.Structure)> = []
+    /// Part of the name to look for.
+    pub find: str = ""
 }
 
 /// `typed` is false until the text changes, so that all choices are there at first. `at` is the choice that the arrow
@@ -43,9 +47,14 @@ pub enum DesignMsg {
     Keep { then: Option<datagrid.Step>, view: datagrid.Size }
     /// Forgets what was typed.
     Drop
-    Add
-    /// Removes the selected part, or keeps it after all.
+    Add(datagrid.Size)
+    /// Removes the selected parts, or keeps them after all.
     Remove
+    /// Takes back the last change.
+    Undo
+    /// Goes to the first part with this in its name.
+    Find { text: str, view: datagrid.Size }
+    FindNext(datagrid.Size)
 }
 
 /// Whether the table is not there yet.
@@ -57,7 +66,23 @@ pub fn Design.header(d: Design, col: u64) -> str { if d.section is .Some(s) { st
 
 pub fn Design.cell(d: Design, row: u64, col: u64) -> str { if d.section is .Some(s) { d.new.cell(s, row, col) } else { "" } }
 
-/// Gives the grid the rows of the shown section. Columns are as wide as they need to be.
+/// Remembers how it is now, right before a change.
+priv fn Design.note(mut d: Design) { d.before.push((d.section, d.new.clone())) }
+
+/// Whether a part has what is being looked for in its name.
+fn Design.is_found(d: Design, row: u64) -> bool { std.text.lower(d.cell(row, 0)).contains(std.text.lower(d.find)) }
+
+/// Goes to the next part that is looked for, from `from` on.
+priv fn Design.go_find(mut d: Design, from: u64, view: datagrid.Size) {
+    let rows = d.grid.layout.rows()
+    if d.find == "" || d.section is .None { return }
+    for i in 0..rows {
+        let row = (from + i) % rows
+        if d.is_found(row) { d.grid.apply(.Select(datagrid.Cell { row, col: 0 }), view); return }
+    }
+}
+
+/// Gives the grid the rows of the shown section. Columns are as wide as they need to be, or wider if the user wants that.
 fn Design.fit(mut d: Design) {
     let .Some(s) = d.section else { return }
     let (rows, cols) = (d.new.count(s), structure.headers(s).len())
@@ -65,13 +90,14 @@ fn Design.fit(mut d: Design) {
     for col in 0..cols {
         let texts = [d.cell(row, col) for row in 0..std.num.min(rows, FIRST_ROWS)]
         texts.push("${d.header(col)}  ")
-        widths.push(std.f64.max(datagrid.fit_width(texts), COL_W))
+        widths.push(std.f64.max(datagrid.fit_width(texts), if d.grid.layout.cols() == cols { d.grid.layout.col_w(col) } else { COL_W }))
     }
-    let cursor = d.grid.cursor
+    let (cursor, scroll) = (d.grid.cursor, d.grid.scroll)
     d.grid = datagrid.Grid { numbers: .Some(1), ..datagrid.Grid.new(datagrid.Layout.new(widths, rows, ROW_H)) }
     let at = datagrid.Cell { row: std.num.min(cursor.row, rows.saturating_sub(1)), col: std.num.min(cursor.col, cols - 1) }
     d.grid.cursor = at
     d.grid.anchor = at
+    d.grid.scroll = scroll
 }
 
 fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
@@ -90,6 +116,7 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             d.grid.apply(action, view)
             if action is .Copy { w.copied = .Some(d.cell(d.grid.cursor.row, d.grid.cursor.col)) }
             w.tab.design = .Some(d.clone())
+            if action is .Delete { w.on_design(.Remove); return }
             if action is .Open(cell) { w.open_part(cell, .None) }
             if action is .Type(text) { w.open_part(d.grid.cursor, .Some(text)) }
             return
@@ -120,13 +147,25 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             d.typing = .None
             w.focus = .Some(.Grid)
         }
-        .Add => {
+        .Undo => {
+            if w.busy { return }
+            let .Ok(last) = try d.before.pop() else { return }
+            let (section, old) = last
+            d.new = old
+            // The user should see what changes.
+            if section != d.section { d.section = section; d.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
+            d.fit()
+        }
+        .Find { text, view } => { d.find = text; d.go_find(0, view) }
+        .FindNext(view) => d.go_find(d.grid.cursor.row + 1, view)
+        .Add(view) => {
             let .Some(s) = d.section else { return }
             if s == .Triggers { w.warn("Write a new trigger in a query."); return }
             if !w.can_design() { return }
+            d.note()
             d.new.add(s)
-            d.grid.cursor = datagrid.Cell { row: d.new.count(s) - 1, col: 0 }
             d.fit()
+            d.grid.apply(.Select(datagrid.Cell { row: d.new.count(s) - 1, col: 0 }), view)
             let cell = d.grid.cursor
             w.tab.design = .Some(d)
             w.open_part(cell, .None)
@@ -135,7 +174,11 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
         .Remove => {
             let .Some(s) = d.section else { return }
             if s == .Triggers || d.new.count(s) == 0 || !w.can_design() { return }
-            d.new.remove(s, d.grid.cursor.row)
+            let (rows, _) = d.grid.selection()
+            let gone = d.new.is_gone(s, d.grid.cursor.row)
+            d.note()
+            // New ones leave at once, so the last goes first.
+            for i in rows.first..rows.end { let row = rows.end - 1 - (i - rows.first); if d.new.is_gone(s, row) == gone { d.new.remove(s, row) } }
             d.fit()
         }
     }
@@ -180,6 +223,7 @@ priv fn Workspace.open_part(mut w: Workspace, cell: datagrid.Cell, text: Option<
     if s == .Triggers || cell.row >= d.new.count(s) || !w.can_design() { return }
     if structure.is_switch(s, cell.col) {
         if text is .Some(typed) && typed != " " { return }
+        d.note()
         d.new.toggle(s, cell.row, cell.col)
         w.tab.design = .Some(d)
         return
@@ -197,7 +241,8 @@ fn Workspace.keep_part(mut w: Workspace) {
     let .Some(d) = w.tab.design.clone() else { return }
     let .Some(s) = d.section else { return }
     let .Some(t) = std.mem.replace(mut d.typing, .None) else { return }
-    d.new.set(s, t.cell.row, t.cell.col, std.text.trim(t.field.value).clone())
+    let text = std.text.trim(t.field.value).clone()
+    if text != d.new.cell(s, t.cell.row, t.cell.col) { d.note(); d.new.set(s, t.cell.row, t.cell.col, text) }
     d.fit()
     w.tab.design = .Some(d)
     w.focus = .Some(.Grid)
@@ -274,6 +319,7 @@ fn Workspace.discard_design(mut w: Workspace, d: Design) {
     if d.is_fresh() { w.tab.design = .None; return }
     let kept = d.clone()
     kept.typing = .None
+    kept.note()
     kept.new = d.old.draft()
     kept.fit()
     w.tab.design = .Some(kept)
