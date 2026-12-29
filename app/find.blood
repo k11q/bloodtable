@@ -30,7 +30,24 @@ pub struct Find {
 @derive(Eq, Show) pub enum FindQuestion { Query(queries.Saved), History { connection: str, title: str, count: u64 } }
 
 /// What the menu of one of the found offers.
-@derive(Copy, Eq, Show) pub enum FindAction { Open, OpenTab, Structure, CopyName, CopySql, Save, Change, Forget, Delete }
+@derive(Copy, Eq, Show) pub enum FindAction {
+    Open
+    OpenTab
+    Structure
+    /// After what is in the editor.
+    Insert
+    /// In a tab of its own, as if the user had written it there.
+    Run
+    CopyName
+    CopySql
+    Save
+    Change
+    /// To the folder at this place in `App.folders`, or out of its folder.
+    Move(u64)
+    MoveOut
+    Forget
+    Delete
+}
 
 /// A place in the list with such things. A schema is the place of its first table, `Open` that of an open connection,
 /// and `Connection` that of a saved one.
@@ -71,9 +88,21 @@ pub enum FindMsg {
 }
 
 /// A query that is getting a name. `id` is empty for a new one. `sql` is set if it is not the one of the shown tab.
-pub struct Saving { pub id: str, pub name: str, pub keyword: str = "", pub everywhere: bool, pub problem: str = "", pub sql: Option<str> = .None }
+pub struct Saving { pub id: str, pub name: str, pub keyword: str = "", pub folder: str = "", pub everywhere: bool, pub problem: str = "", pub sql: Option<str> = .None }
 
-pub enum SaveMsg { Open, Close, Name(str), Keyword(str), Everywhere(bool), Keep }
+pub enum SaveMsg {
+    Open
+    /// Writes to the saved query of the tab. The window only opens if that is not possible at once.
+    Update
+    Close
+    Name(str)
+    Keyword(str)
+    Folder(str)
+    Everywhere(bool)
+    Keep
+    /// Leaves the saved query as it is, and makes another one.
+    KeepNew
+}
 
 pub fn Scope.label(s: Scope) -> str { match s { .Everything => "Everything", .Tables => "Tables", .Queries => "Queries", .History => "History", .Databases => "Databases", .Connections => "Connections" } }
 
@@ -107,22 +136,28 @@ fn App.on_find(mut app: App, move msg: FindMsg) {
         .CloseMenu => { f.menu = .None; app.focus = .Some(.Find) }
         .Do(action) => if std.mem.replace(mut f.menu, .None) is .Some((what, _)) {
             app.focus = .Some(.Find)
-            if action == .Open || action == .OpenTab { app.open_found(what, action == .OpenTab); return }
-            if action == .Structure { app.show_structure(what); return }
-            app.do_found(mut f, what, action)
+            if action.leaves() { app.leave_with(what, action); return }
+            app.do_found(mut f.question, what, action)
         }
         .ClearHistory => {
-            let c = app.works[app.current].connection.clone()
-            f.question = .Some(.History { connection: c.id.clone(), title: c.title(), count: [true for p in app.papers.history if p.connection == c.id].len() })
+            f.question = app.clear_question()
         }
         .Agree => if std.mem.replace(mut f.question, .None) is .Some(q) {
-            app.wishes.push(match q { .Query(q) => .RemoveQuery(q.id.clone()), .History { connection, .. } => .ClearHistory(connection.clone()) })
+            app.agree(q)
             app.focus = .Some(.Find)
         }
         .Refuse => { f.question = .None; app.focus = .Some(.Find) }
     }
     app.find = .Some(f)
 }
+
+fn App.clear_question(app: App) -> Option<FindQuestion> {
+    let c = app.works[app.current].connection
+    .Some(.History { connection: c.id.clone(), title: c.title(), count: [true for p in app.papers.history if p.connection == c.id].len() })
+}
+
+/// Deletes what the question was about.
+fn App.agree(mut app: App, q: FindQuestion) { app.wishes.push(match q { .Query(q) => .RemoveQuery(q.id.clone()), .History { connection, .. } => .ClearHistory(connection.clone()) }) }
 
 /// How far the list is scrolled. It may have become shorter since.
 pub fn Find.top(f: Find, room: f32) -> f32 { std.f32.max(std.f32.min(f.scroll, f.rows.len().to_f32() * FIND_STEP - room), 0.0) }
@@ -142,18 +177,50 @@ priv fn Find.move_to(mut f: Find, i: u64, room: f32) {
 pub fn App.find_actions(app: App, what: What) -> Vec<FindAction> {
     match what {
         .Table(_) => if !app.works[app.current].dialect().has_structure() { [.Open, .OpenTab, .CopyName] } else { [.Open, .OpenTab, .Structure, .CopyName] }
-        .Saved(_) => [.Open, .CopyName, .CopySql, .Change, .Delete]
-        .Past(_) => [.Open, .CopySql, .Save, .Forget]
+        .Saved(i) => {
+            let q = app.papers.queries[i]
+            let out: Vec<FindAction> = [.Open, .Insert]
+            // Its fields must be filled in first.
+            if queries.snippet(q.sql).fields.is_empty() { out.push(.Run) }
+            for action in [FindAction.CopyName, .CopySql, .Change] { out.push(action) }
+            let folders = app.folders()
+            for k in 0..folders.len() { if folders[k] != q.folder { out.push(.Move(k)) } }
+            if q.folder != "" { out.push(.MoveOut) }
+            out.push(.Delete)
+            out
+        }
+        .Past(i) => if app.ran_here(app.papers.history[i]) { [.Open, .Run, .CopySql, .Save, .Forget] } else { [.Open, .CopySql, .Save, .Forget] }
         _ => [.Open, .CopyName]
     }
 }
 
+/// Whether it ran on this connection, and in the database that is open. One that is not saved has no `id` to be sure of.
+priv fn App.ran_here(app: App, p: queries.Past) -> bool { let c = app.works[app.current].connection; c.id != "" && p.connection == c.id && p.database == c.database }
+
+/// Whether the user goes on in a tab.
+fn FindAction.leaves(a: FindAction) -> bool { match a { .Open | .OpenTab | .Structure | .Insert | .Run => true, _ => false } }
+
+pub fn App.action_label(app: App, a: FindAction) -> str { if a is .Move(i) { "Move to ${app.folders()[i]}" } else { a.label() } }
+
+/// The menu for `actions`. `run_key` is the key that runs one where the menu is, if there is one.
+fn App.found_items(app: App, actions: [FindAction], run_key: str) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    let moves = false
+    for a in actions {
+        let deletes = a == .Delete || a == .Forget
+        let moving = a is .Move(_) || a == .MoveOut
+        out.push(MenuItem { label: app.action_label(a), key: match a { .Open => "↩", .OpenTab => "⌘↩", .Run => run_key.clone(), _ => "" }, danger: deletes, line: deletes || moving && !moves })
+        moves = moves || moving
+    }
+    out
+}
+
 pub fn FindAction.label(a: FindAction) -> str {
-    match a { .Open => "Open", .OpenTab => "Open in a new tab", .Structure => "Show structure", .CopyName => "Copy name", .CopySql => "Copy SQL", .Save => "Save…", .Change => "Rename or change…", .Forget => "Delete from the history", .Delete => "Delete…" }
+    match a { .Open => "Open", .OpenTab => "Open in a new tab", .Insert => "Insert in the editor", .Run => "Open and run", .Move(_) => "Move", .MoveOut => "Take out of its folder", .Structure => "Show structure", .CopyName => "Copy name", .CopySql => "Copy SQL", .Save => "Save…", .Change => "Rename or change…", .Forget => "Delete from the history", .Delete => "Delete…" }
 }
 
 /// Everything after which the window stays open.
-priv fn App.do_found(mut app: App, mut f: Find, what: What, action: FindAction) {
+fn App.do_found(mut app: App, mut question: Option<FindQuestion>, what: What, action: FindAction) {
     let c = app.works[app.current].connection.id.clone()
     match (what, action) {
         (_, .CopyName) => app.copied = .Some(app.item(what).name)
@@ -161,8 +228,10 @@ priv fn App.do_found(mut app: App, mut f: Find, what: What, action: FindAction) 
             let q = app.papers.queries[i].clone()
             match action {
                 .CopySql => app.copied = .Some(q.sql.clone())
-                .Change => { app.saving = .Some(Saving { id: q.id.clone(), name: q.name.clone(), keyword: q.keyword.clone(), everywhere: q.connection == "", sql: .Some(q.sql.clone()) }); app.focus = .Some(.QueryName) }
-                .Delete => f.question = .Some(.Query(q))
+                .Change => { app.saving = .Some(Saving { id: q.id.clone(), name: q.name.clone(), keyword: q.keyword.clone(), folder: q.folder.clone(), everywhere: q.connection == "", sql: .Some(q.sql.clone()) }); app.focus = .Some(.QueryName) }
+                .Delete => question = .Some(.Query(q))
+                .Move(k) => app.wishes.push(.SaveQuery(queries.Saved { folder: app.folders()[k].clone(), ..q }))
+                .MoveOut => app.wishes.push(.SaveQuery(queries.Saved { folder: "", ..q }))
                 _ => {}
             }
         }
@@ -179,6 +248,16 @@ priv fn App.do_found(mut app: App, mut f: Find, what: What, action: FindAction) 
     }
 }
 
+/// Goes on in a tab with one of the found.
+fn App.leave_with(mut app: App, what: What, action: FindAction) {
+    match (what, action) {
+        (_, .Structure) => app.show_structure(what)
+        (.Saved(i), .Insert) => app.insert_query(app.papers.queries[i].sql.clone())
+        (_, .Run) => { app.open_found(what, false); app.on(.Work(.RunAll)) }
+        _ => app.open_found(what, action == .OpenTab)
+    }
+}
+
 priv fn App.show_structure(mut app: App, what: What) {
     let .Table(i) = what else { return }
     app.works[app.current].side.let_go()
@@ -190,7 +269,7 @@ priv fn App.show_structure(mut app: App, what: What) {
 priv fn App.open_found(mut app: App, what: What, tab: bool) {
     match what {
         .Table(table) => if tab { app.works[app.current].open_beside(table) } else { app.on(.Work(.PickTable(table))) }
-        .Saved(i) => { let q = app.papers.queries[i].clone(); app.works[app.current].open_query(Kept { sql: q.sql.clone(), name: q.name.clone(), query: q.id.clone() }) }
+        .Saved(i) => { let q = app.papers.queries[i].clone(); app.works[app.current].open_query(Kept { sql: q.sql.clone(), name: q.name.clone(), query: q.id.clone(), base: q.sql.clone() }) }
         .Past(i) => app.works[app.current].open_query(Kept { sql: app.papers.history[i].sql.clone() })
         .Thing(i) => app.on(.Work(.Thing(.Open(i))))
         .Database(i) => app.on(.OpenDatabase(app.works[app.current].databases[i].clone()))
@@ -348,7 +427,7 @@ pub fn App.item(app: App, what: What) -> Item {
             let p = app.papers.history[i]
             let c = app.works[app.current].connection
             let place = if p.connection != c.id { if app.find(p.connection) is .Some(other) { shortened(other.title(), PLACE_BYTES) } else { "Not saved" } } else if p.database != c.database { p.database.clone() } else { "" }
-            Item { name: shortened(one_line(p.sql), ITEM_BYTES), detail: joined([place, if p.failed { "Failed" } else { "" }, "${queries.ago(p.at, app.now)}${time_text(p.ms, 1)}"]), symbol: if p.failed { "exclamationmark.circle" } else { "clock" }, failed: p.failed }
+            Item { name: shortened(one_line(p.sql), ITEM_BYTES), detail: joined([place, if p.failed { "Failed" } else if p.rows is .Some(n) { count(n, "row") } else { "" }, "${queries.ago(p.at, app.now)}${time_text(p.ms, 1)}"]), symbol: if p.failed { "exclamationmark.circle" } else { "clock" }, failed: p.failed }
         }
         .Database(i) => { let w = app.works[app.current]; Item { name: w.databases[i].clone(), detail: if w.databases[i] == w.connection.database { "Current" } else { "" }, symbol: "cylinder" } }
         .Schema(i) => Item { name: app.works[app.current].tables[i].schema.clone(), detail: "Show its tables", symbol: "folder" }
@@ -380,40 +459,56 @@ fn App.on_save(mut app: App, move msg: SaveMsg) {
     if !app.is_open() || app.home.shown { return }
     let w = app.works[app.current].clone()
     let .Some(s) = app.saving.clone() else {
-        if !(msg is .Open) { return }
+        if !(msg is .Open) && !(msg is .Update) { return }
         if std.text.trim(w.tab.editor.text()) == "" { app.works[app.current].warn("Write a query first, to save it."); return }
         // It may have been removed since.
         let old = [q.clone() for q in app.papers.queries if q.id == w.tab.query && q.id != ""]
-        app.saving = .Some(if old.is_empty() { Saving { id: "", name: w.tab.title.clone(), everywhere: w.connection.id == "" } } else { Saving { id: old[0].id.clone(), name: old[0].name.clone(), keyword: old[0].keyword.clone(), everywhere: old[0].connection == "" } })
+        app.saving = .Some(if old.is_empty() { Saving { id: "", name: w.tab.title.clone(), everywhere: w.connection.id == "" } } else { Saving { id: old[0].id.clone(), name: old[0].name.clone(), keyword: old[0].keyword.clone(), folder: old[0].folder.clone(), everywhere: old[0].connection == "", problem: if old[0].sql == w.tab.base || old[0].sql == w.tab.editor.text() { "" } else { "This saved query was changed since you opened it here. Saving replaces that." } } })
         app.focus = .Some(.QueryName)
+        // A problem while writing it is shown in the window.
+        if msg is .Update && app.saving is .Some(s) && s.id != "" && s.problem == "" { app.on_save(.Keep) }
         return
     }
     match move msg {
-        .Open => {}
-        .Close => { app.saving = .None; app.focus = .Some(if app.find is .Some(_) { .Find } else { .Editor }); app.works[app.current].named_closing(false); return }
+        .Open | .Update => {}
+        .Close => { app.saving = .None; app.focus = .Some(if app.find is .Some(_) { .Find } else if s.sql is .Some(_) { .SideFilter } else { .Editor }); app.works[app.current].named_closing(false); return }
         .Name(text) => s.name = text
         .Keyword(text) => s.keyword = text
+        .Folder(text) => s.folder = text
         // Without an `id`, there is nothing it could belong to.
         .Everywhere(yes) => s.everywhere = yes || w.connection.id == ""
+        .KeepNew => {
+            if [std.text.trim(s.name) == q.name for q in app.papers.queries if q.id == s.id].contains(true) { s.problem = "Give the new one another name." }
+            else { app.saving = .Some(Saving { id: "", ..s }); app.on_save(.Keep); return }
+        }
         .Keep => {
             let name = std.text.trim(s.name)
             let keyword = std.text.trim(s.keyword)
             s.problem = if name == "" { "Give it a name." } else if keyword != "" && !sqltext.is_word(keyword) { "A keyword is one word of letters, digits and _." } else { "" }
-            if s.problem == "" { app.wishes.push(.SaveQuery(queries.Saved { id: s.id.clone(), name, keyword, sql: if s.sql is .Some(sql) { sql.clone() } else { w.tab.editor.text().to_owned() }, connection: if s.everywhere { "" } else { w.connection.id.clone() } })) }
+            if s.problem == "" { app.wishes.push(.SaveQuery(queries.Saved { id: s.id.clone(), name, keyword, folder: std.text.trim(s.folder).clone(), sql: if s.sql is .Some(sql) { sql.clone() } else { w.tab.editor.text().to_owned() }, connection: if s.everywhere { "" } else { w.connection.id.clone() } })) }
         }
     }
     app.saving = .Some(s)
 }
 
+/// What to know about the keyword before saving. It can be used all the same.
+pub fn App.keyword_doubt(app: App, s: Saving) -> str {
+    let word = std.text.trim(s.keyword)
+    if word == "" || !sqltext.is_word(word) { return "" }
+    let w = app.works[app.current]
+    for q in app.papers.usable(w.connection.id) { if q.id != s.id && q.keyword == word { return "${q.name} has this keyword too, so both are offered." } }
+    if w.dialect().has_sql() && sqltext.tokens(word, w.dialect())[0].kind == .Keyword { "This is a word of SQL too, so both are offered." } else { "" }
+}
+
 /// `q` is in its file now, with the others in `all`.
 pub fn App.saved_query(mut app: App, q: queries.Saved, all: Vec<queries.Saved>) {
     app.papers.queries = all.clone()
-    let listed = app.saving is .Some(s) && s.sql is .Some(_)
+    // It was changed in a list, and has nothing to do with the shown tab.
+    let listed = !(app.saving is .Some(s) && s.sql is .None)
     app.saving = .None
     for i in 0..app.works.len() { app.works[i].rename_query(q) }
     if !app.is_open() { return }
-    // It was changed in the list, and has nothing to do with the shown tab.
-    if listed { app.focus = .Some(.Find); return }
+    if listed { app.focus = .Some(if app.find is .Some(_) { .Find } else { .SideFilter }); return }
     app.focus = .Some(.Editor)
     app.works[app.current].tab.query = q.id.clone()
     app.works[app.current].tab.name = q.name.clone()
@@ -421,15 +516,19 @@ pub fn App.saved_query(mut app: App, q: queries.Saved, all: Vec<queries.Saved>) 
     app.works[app.current].tab.status = "Saved as ${q.name}"
     app.works[app.current].tab.failed = false
     app.works[app.current].tab.known = q.sql.clone()
+    app.works[app.current].tab.base = q.sql.clone()
     app.works[app.current].named_closing(true)
     app.close_done()
 }
 
+/// How much of a message the history keeps.
+const ERROR_BYTES: u64 = 1_000
+
 /// Adds what a workspace ran to the history.
 fn App.note_run(mut app: App, i: u64, run: Ran) {
-    if queries.is_secret(run.sql) { return }
+    if app.settings.no_history || queries.is_secret(run.sql) { return }
     let c = app.works[i].connection
-    let past = queries.Past { at: app.now, connection: c.id.clone(), database: c.database.clone(), sql: run.sql.clone(), failed: run.failed, ms: run.ms }
+    let past = queries.Past { at: app.now, connection: c.id.clone(), database: c.database.clone(), sql: run.sql.clone(), failed: run.failed, ms: run.ms, rows: run.rows, error: if queries.is_secret(run.error) { "" } else { shortened(run.error, ERROR_BYTES) } }
     app.papers.history.push(past.clone())
     app.wishes.push(.Record(past))
 }

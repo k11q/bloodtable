@@ -101,7 +101,8 @@ into the app instead.
 | Option-Up and Down | Move the selected lines up or down |
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
-| Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
+| Command-S | Save changed rows, a changed structure, or the `.sql` file or the saved query of the tab. Marked tables come after those |
+| Shift-Command-S | Save the SQL of the tab as a `.sql` file, and stay with that file |
 | Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
 | Option-Command-I | Show the whole row beside the grid |
 | Option-Shift-Command-D | Show who is connected to the server |
@@ -122,6 +123,7 @@ into the app instead.
 | Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
 | Command-Return, in the search window | Open the table in a new tab |
 | Control-Command-4 | Search a text in all tables |
+| Control-Command-1 to 3 | Show the tables, the saved queries or the history in the sidebar |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -158,7 +160,15 @@ If a query fails, what the server said takes the place of the rows. **Show in Ed
 is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
 there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
 
-A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
+A `.sql` file has a • before its name while it has unsaved changes. If another app changed or deleted the file, saving asks first.
+When you come back to the window, a changed file loads again if you wrote nothing in the meantime.
+The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
+makes another one.
+
+The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
+click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved.
+The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
+connections, and pauses the history or clears it.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query

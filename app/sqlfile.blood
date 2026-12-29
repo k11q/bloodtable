@@ -16,6 +16,10 @@ pub enum SqlStep {
     Overwrite
     /// Takes what the file has now.
     Load
+    /// Writes to another file, and stays with that. `main` asks for its place.
+    Copy
+    /// Looks whether someone else changed the file.
+    Look
     Cancel
 }
 
@@ -35,8 +39,11 @@ pub fn SqlFile.encoded(f: SqlFile, text: str) -> str {
     if f.disk.starts_with(BOM) { "${BOM}${lines}" } else { lines }
 }
 
-/// Whether the file does not have what was written.
-pub fn Tab.is_ahead(t: Tab) -> bool { if t.file is .Some(f) { f.text() != t.editor.text() } else { false } }
+/// Whether the file or the saved query of the tab does not have what was written.
+pub fn Tab.is_ahead(t: Tab) -> bool { if t.file is .Some(f) { f.text() != t.editor.text() } else { t.query != "" && t.editor.text() != t.base } }
+
+/// Whether Save is about the saved query, because nothing else of the tab waits.
+fn Tab.saves_query(t: Tab) -> bool { t.file is .None && t.is_saved() && t.is_ahead() }
 
 pub fn read_sql(path: str) -> SqlFile needs { std.sys.Fs } fails { bloodtable.store.Error } {
     let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
@@ -48,7 +55,7 @@ pub fn read_sql(path: str) -> SqlFile needs { std.sys.Fs } fails { bloodtable.st
 
 /// Opens a file in a tab of the shown connection, or goes to the tab that has it.
 pub fn App.open_sql(mut app: App, path: str) needs { std.sys.Fs } fails { bloodtable.store.Error } {
-    if !app.is_open() { app.warn("Connect to a database first. The file opens in a tab there."); return }
+    if !app.is_open() { app.warn("Connect to a database first. ${SqlFile { path: path.clone(), disk: "" }.name()} then opens in a tab there."); app.next_file = .Some(path.clone()); return }
     app.home.shown = false
     let real = std.sys.Fs.resolve(path) ?? path
     let there = app.works[app.current].each({ tab => tab.file is .Some(f) && f.path == real })
@@ -62,44 +69,87 @@ pub fn App.open_sql(mut app: App, path: str) needs { std.sys.Fs } fails { bloodt
 pub fn App.step_sql(mut app: App, step: SqlStep) needs { std.sys.Fs } fails { bloodtable.store.Error } {
     if !app.is_open() { return }
     let .Some(f) = app.works[app.current].tab.file.clone() else { return }
+    if step == .Look { app.works[app.current].look_at_file(f); return }
     if step == .Load {
-        let now = read_sql(f.path)?
-        // As one change, so that Undo brings back what was there.
-        app.works[app.current].tab.editor.select(0, app.works[app.current].tab.editor.text().len())
-        app.works[app.current].change_text(.Insert(now.text()))
-        app.works[app.current].tab.file = .Some(now)
+        app.works[app.current].load_sql(read_sql(f.path)?)
         app.works[app.current].closing = .None
         return
     }
-    let mode: u32 = 0o644
-    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f.path))) is .Ok(stat) {
-        mode = stat.mode.to_u32() & 0o777
+    if step == .Save {
         // One that cannot be read as text is not what it was either.
-        if step == .Save && !((try read_sql(f.path)) is .Ok(now) && now.disk == f.disk) { app.works[app.current].tab.clash = true; return }
+        let same = (try read_sql(f.path)) is .Ok(now) && now.disk == f.disk
+        if !same { app.works[app.current].tab.clash = true; app.works[app.current].tab.gone = is_gone(f.path); return }
     }
+    app.write_sql(f)?
+}
+
+/// Whether the file is certainly not there.
+priv fn is_gone(path: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists(path) ?? true) }
+
+/// Writes the SQL of the shown tab to a file that the user chose, which the tab has from now on.
+pub fn App.save_sql_as(mut app: App, path: str) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    if !app.is_open() { return }
+    app.write_sql(SqlFile { path: std.sys.Fs.resolve(path) ?? path, disk: if app.works[app.current].tab.file is .Some(f) { f.disk.clone() } else { "" } })?
+}
+
+/// Writes the SQL of the shown tab into `f`, with the line breaks that it has.
+priv fn App.write_sql(mut app: App, f: SqlFile) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let mode: u32 = 0o644
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f.path))) is .Ok(stat) { mode = stat.mode.to_u32() & 0o777 }
     let disk = f.encoded(app.works[app.current].tab.editor.text().to_owned())
     try {
         let out = std.sys.AtomicFile.create(f.path, mode)?
         if (try out.write_all(std.bytes.of_str(disk))) is .Err(e) { (move out).abort(); fail e }
         (move out).commit()?
     } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not write ${f.path}. Is there enough room, and may you write there?" } }
-    app.works[app.current].tab.file = .Some(SqlFile { path: f.path.clone(), disk })
-    app.works[app.current].tab.failed = false
-    app.works[app.current].tab.status = "Saved ${f.name()}"
-    app.works[app.current].settle_closing()
+    let w = app.works[app.current].clone()
+    w.tab.file = .Some(SqlFile { path: f.path.clone(), disk })
+    if w.tab.name != f.name() { w.tab.name = f.name(); w.tab.title = "" }
+    w.tab.query = ""
+    w.tab.failed = false
+    w.tab.status = "Saved ${f.name()}"
+    w.settle_closing()
+    app.works[app.current] = w
     app.collect(app.current)
     app.close_done()
 }
 
-/// Asks what to do with a file that someone else changed.
+/// What a file for the shown SQL is called at first.
+pub fn Workspace.file_name(w: Workspace) -> str { let name = w.name_of(w.tab); if is_sql_path(name) { name } else { "${name.replace("/", "-")}.sql" } }
+
+/// Shows what the file has now. As one change, so that Undo brings back what was there.
+priv fn Workspace.load_sql(mut w: Workspace, now: SqlFile) {
+    w.tab.editor.select(0, w.tab.editor.text().len())
+    w.change_text(.Insert(now.text()))
+    w.tab.file = .Some(now.clone())
+}
+
+/// Loads a file that someone else changed, unless something was written here.
+priv fn Workspace.look_at_file(mut w: Workspace, f: SqlFile) needs { std.sys.Fs } {
+    if is_gone(f.path) { w.warn("${f.name()} is not there any more. Saving asks where to put it."); return }
+    let .Ok(now) = try read_sql(f.path) else { return }
+    if now.disk == f.disk { return }
+    if w.tab.is_ahead() { w.warn("${f.name()} was changed outside this app. Saving asks which one to keep."); return }
+    w.load_sql(now)
+    w.tab.failed = false
+    w.tab.status = "Loaded ${f.name()} again, because it was changed outside this app"
+}
+
+/// Asks what to do with a file that someone else changed or deleted.
 priv fn draw_clash(w: Workspace, mut v: ui.View<Msg>, theme: ui.Theme) {
     if !w.tab.clash { return }
     let .Some(f) = w.tab.file else { return }
-    dialog(mut v, "clash", "${f.name()} was changed outside this app", DIALOG_W, theme, Msg.Work(.Sql(.Cancel))) { mut v =>
-        note(mut v, "text", "Saving would remove those changes. Loading the file replaces what is in the editor, and ⌘Z brings that back.", theme)
+    let gone = w.tab.gone
+    dialog(mut v, "clash", if gone { "${f.name()} is not there any more" } else { "${f.name()} was changed outside this app" }, DIALOG_W, theme, Msg.Work(.Sql(.Cancel))) { mut v =>
+        note(mut v, "text", if gone { "It was deleted or moved. Your SQL is still in the editor." } else { "Saving would remove those changes. Loading the file replaces what is in the editor, and ⌘Z brings that back." }, theme)
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
             v.spacer("space", .Fill, .Hug)
             button(mut v, "cancel", "Cancel ⎋", .Quiet, true, theme, Msg.Work(.Sql(.Cancel)))
+            if gone {
+                button(mut v, "overwrite", "Save it there again", .Normal, true, theme, Msg.Work(.Sql(.Overwrite)))
+                button(mut v, "as", "Save as File…", .Normal, true, theme, Msg.Work(.Sql(.Copy)))
+                return
+            }
             button(mut v, "load", "Load the file", .Normal, true, theme, Msg.Work(.Sql(.Load)))
             button(mut v, "overwrite", "Save anyway", .Danger, true, theme, Msg.Work(.Sql(.Overwrite)))
         }
