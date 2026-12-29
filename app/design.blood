@@ -9,7 +9,13 @@ pub struct Design {
     pub sql: codeedit.Editor
     pub section: Option<structure.Section> = .Some(.Columns)
     pub grid: datagrid.Grid
+    /// What is being typed into a cell.
+    pub typing: Option<Typing> = .None
 }
+
+/// `typed` is false until the text changes, so that all choices are there at first. `at` is the choice that the arrow
+/// keys are on.
+pub struct Typing { pub cell: datagrid.Cell, pub field: ui.TextField, pub typed: bool = false, pub at: Option<u64> = .None }
 
 /// `old` without any changes yet.
 pub fn Design.new(old: structure.Structure, sql: str) -> Design {
@@ -29,6 +35,14 @@ pub enum DesignMsg {
     Grid { action: datagrid.Action, view: datagrid.Size }
     /// Scrolling, selecting and copying in the SQL.
     Read(codeedit.Event)
+    Type(ui.FieldChange)
+    /// Goes to the next choice for the cell, or the one before.
+    Look { down: bool }
+    Pick(u64)
+    /// Takes over what was typed, or the choice that the arrow keys are on. Then goes on to another cell.
+    Keep { then: Option<datagrid.Step>, view: datagrid.Size }
+    /// Forgets what was typed.
+    Drop
     Add
     /// Removes the selected part, or keeps it after all.
     Remove
@@ -37,7 +51,7 @@ pub enum DesignMsg {
 /// Whether the table is not there yet.
 pub fn Design.is_fresh(d: Design) -> bool { d.old.columns.is_empty() }
 
-pub fn Design.is_saved(d: Design) -> bool { !d.new.is_changed(d.old) }
+pub fn Design.is_saved(d: Design) -> bool { d.typing is .None && !d.new.is_changed(d.old) }
 
 pub fn Design.header(d: Design, col: u64) -> str { if d.section is .Some(s) { structure.headers(s)[col].clone() } else { "" } }
 
@@ -61,24 +75,51 @@ fn Design.fit(mut d: Design) {
 }
 
 fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
-    if msg is .Go { parts } { if parts != (w.tab.design is .Some(_)) { w.toggle_design() }; return }
+    if msg is .Go { parts } { w.keep_part(); if parts != (w.tab.design is .Some(_)) { w.toggle_design() }; return }
+    // Whatever else is done keeps what was typed.
+    if !(msg is .Type(_) || msg is .Look { .. } || msg is .Pick(_) || msg is .Keep { .. } || msg is .Drop || msg is .Grid { action: .Scroll { .. } | .Hover(_) | .Drag(_) | .Drop, .. }) { w.keep_part() }
     let .Some(d) = w.tab.design.clone() else { return }
     match move msg {
         .Go { .. } => {}
         .Show(section) => {
-            if w.tab.cell is .Some(_) { return }
             d.section = section
-            d.grid.cursor = datagrid.Cell { row: 0, col: 0 }
+            d.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H))
             d.fit()
         }
         .Grid { action, view } => {
             d.grid.apply(action, view)
             if action is .Copy { w.copied = .Some(d.cell(d.grid.cursor.row, d.grid.cursor.col)) }
-            w.tab.design = .Some(d)
-            if action is .Open(cell) { w.open_part(cell) }
+            w.tab.design = .Some(d.clone())
+            if action is .Open(cell) { w.open_part(cell, .None) }
+            if action is .Type(text) { w.open_part(d.grid.cursor, .Some(text)) }
             return
         }
         .Read(event) => if w.may_read(event, d.sql.selected()) { d.sql.apply(event.action, event.frame) }
+        .Type(change) => if d.typing.clone() is .Some(t) {
+            if t.field.apply_change(change) is .Changed { t.typed = true; t.at = .None }
+            d.typing = .Some(t)
+        }
+        .Look { down } => if d.typing.clone() is .Some(t) {
+            let count = w.part_choices(d).len()
+            if count == 0 { return }
+            t.at = .Some(if t.at is .Some(i) { (i + if down { 1 } else { count - 1 }) % count } else if down { 0 } else { count - 1 })
+            d.typing = .Some(t)
+        }
+        .Pick(i) => { w.pick_part(d, i); return }
+        .Keep { then, view } => {
+            if d.typing is .Some(t) && t.at is .Some(i) { w.pick_part(d, i) } else { w.keep_part() }
+            // A list of columns goes on after a choice.
+            if w.tab.design.clone() is .Some(now) && now.typing is .None && then is .Some(step) {
+                now.grid.apply(.Move(step), view)
+                w.tab.design = .Some(now.clone())
+                if now.section is .Some(s) && !structure.is_switch(s, now.grid.cursor.col) { w.open_part(now.grid.cursor, .None) }
+            }
+            return
+        }
+        .Drop => {
+            d.typing = .None
+            w.focus = .Some(.Grid)
+        }
         .Add => {
             let .Some(s) = d.section else { return }
             if s == .Triggers { w.warn("Write a new trigger in a query."); return }
@@ -88,7 +129,7 @@ fn Workspace.on_design(mut w: Workspace, move msg: DesignMsg) {
             d.fit()
             let cell = d.grid.cursor
             w.tab.design = .Some(d)
-            w.open_part(cell)
+            w.open_part(cell, .None)
             return
         }
         .Remove => {
@@ -132,29 +173,93 @@ fn Workspace.can_design(mut w: Workspace) -> bool {
     true
 }
 
-priv fn Workspace.open_part(mut w: Workspace, cell: datagrid.Cell) {
-    w.keep_part()
+/// Lets the user type into a cell, starting with `text` instead of what is there. A switch turns around.
+priv fn Workspace.open_part(mut w: Workspace, cell: datagrid.Cell, text: Option<str>) {
     let .Some(d) = w.tab.design.clone() else { return }
     let .Some(s) = d.section else { return }
     if s == .Triggers || cell.row >= d.new.count(s) || !w.can_design() { return }
     if structure.is_switch(s, cell.col) {
+        if text is .Some(typed) && typed != " " { return }
         d.new.toggle(s, cell.row, cell.col)
         w.tab.design = .Some(d)
         return
     }
-    w.tab.cell = .Some(CellEditor { cell, editor: codeedit.Editor.new(d.new.cell(s, cell.row, cell.col)) })
-    w.focus = .Some(.Cell)
+    let t = Typing { cell, field: ui.TextField {}, typed: text is .Some(_) }
+    t.field.set(text ?? d.new.cell(s, cell.row, cell.col))
+    if text is .None { t.field.select_all() }
+    d.typing = .Some(t)
+    w.tab.design = .Some(d)
+    w.focus = .Some(.Part)
 }
 
 /// Takes over what was typed.
 fn Workspace.keep_part(mut w: Workspace) {
     let .Some(d) = w.tab.design.clone() else { return }
     let .Some(s) = d.section else { return }
-    if w.tab.cell.clone() is .Some(c) { d.new.set(s, c.cell.row, c.cell.col, c.editor.text().to_owned()) }
-    w.tab.cell = .None
-    w.focus = .Some(.Grid)
+    let .Some(t) = std.mem.replace(mut d.typing, .None) else { return }
+    d.new.set(s, t.cell.row, t.cell.col, std.text.trim(t.field.value).clone())
     d.fit()
     w.tab.design = .Some(d)
+    w.focus = .Some(.Grid)
+}
+
+/// What fits into the cell that is being changed, and has what was typed in it.
+pub fn Workspace.part_choices(w: Workspace, d: Design) -> Vec<str> {
+    let .Some(t) = d.typing else { return [] }
+    let .Some(s) = d.section else { return [] }
+    let columns = [c.name.clone() for c in d.new.columns if !c.gone && c.name != ""]
+    let all: Vec<str> = match (s, t.cell.col) {
+        (.Columns, 1) => w.known_types()
+        (.Columns, 3) => structure.defaults(w.dialect())
+        (.Indexes, 2) | (.Links, 1) => columns
+        (.Indexes, 4) => structure.index_kinds(w.dialect())
+        (.Links, 2) => [structure.Structure { schema: if table.schema == d.new.schema { "" } else { table.schema.clone() }, name: table.name.clone() }.named(w.dialect()) for table in w.tables if !table.is_view]
+        (.Links, 3) => w.columns_of(d, d.new.cell(.Links, t.cell.row, 2))
+        (.Links, 4) | (.Links, 5) => structure.link_actions(w.dialect())
+        _ => []
+    }
+    if !t.typed { return all }
+    let part = std.text.lower(std.text.trim(t.field.value[t.last_part(s)..t.field.value.len()]))
+    [c.clone() for c in all if std.text.lower(c).contains(part)]
+}
+
+/// The usual types, and others that some table here has.
+priv fn Workspace.known_types(w: Workspace) -> Vec<str> {
+    let out = structure.types(w.dialect())
+    for table in w.catalog.tables { for c in table.columns { if c.kind != "" && !out.contains(c.kind) { out.push(c.kind.clone()) } } }
+    out
+}
+
+/// `name` is written as in SQL.
+priv fn Workspace.columns_of(w: Workspace, d: Design, name: str) -> Vec<str> {
+    for t in w.catalog.tables {
+        let whole = structure.Structure { schema: t.schema.clone(), name: t.name.clone() }.named(w.dialect())
+        if name == whole || t.schema == d.new.schema && name == sqltext.name_as(t.name, w.dialect()) { return [c.name.clone() for c in t.columns] }
+    }
+    []
+}
+
+/// Whether a cell has several columns, with commas between them.
+priv fn is_list(s: structure.Section, col: u64) -> bool { s == .Indexes && col == 2 || s == .Links && (col == 1 || col == 3) }
+
+/// Where the last column of a list starts, or 0 if it is no list.
+priv fn Typing.last_part(t: Typing, s: structure.Section) -> u64 { if !is_list(s, t.cell.col) { return 0 }; let at: Option<u64> = try t.field.value.rfind(","); if at is .Some(n) { n + 1 } else { 0 } }
+
+/// Puts a choice into the cell. A list stays open for another one.
+priv fn Workspace.pick_part(mut w: Workspace, d: Design, i: u64) {
+    let all = w.part_choices(d)
+    let .Some(s) = d.section else { return }
+    let .Some(t) = d.typing.clone() else { return }
+    if i >= all.len() { return }
+    let list = is_list(s, t.cell.col)
+    let start = if t.typed { t.last_part(s) } else { 0 }
+    t.field.set("${t.field.value[0..start]}${if start > 0 { " " } else { "" }}${if list { sqltext.name_as(all[i], w.dialect()) } else { all[i].clone() }}")
+    t.typed = true
+    t.at = .None
+    let now = d.clone()
+    now.typing = .Some(t)
+    w.tab.design = .Some(now)
+    if list { w.focus = .Some(.Part) } else { w.keep_part() }
 }
 
 fn Workspace.save_design(mut w: Workspace, d: Design) {
@@ -168,6 +273,7 @@ fn Workspace.save_design(mut w: Workspace, d: Design) {
 fn Workspace.discard_design(mut w: Workspace, d: Design) {
     if d.is_fresh() { w.tab.design = .None; return }
     let kept = d.clone()
+    kept.typing = .None
     kept.new = d.old.draft()
     kept.fit()
     w.tab.design = .Some(kept)
