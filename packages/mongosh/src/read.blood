@@ -1,0 +1,118 @@
+/// Turns a statement into the command that the server gets.
+namespace mongosh
+
+pub enum Statement {
+    /// Later statements are about this database. Nothing is sent.
+    Use(str)
+    Send(Request)
+}
+
+pub struct Request {
+    pub database: str
+    pub command: mongo.Doc
+    pub answer: Answer
+    pub effect: Effect
+    /// How many documents the user wants at most, from `limit`. An `aggregate` says nothing here, whatever its stages do.
+    pub limit: Option<u64>
+}
+
+/// What to show of the server's answer.
+@derive(Eq, Show)
+pub enum Answer {
+    /// The documents of a cursor.
+    Rows
+    /// The only document of a cursor, or null without one.
+    First
+    /// The field `n` in the only document of a cursor, or 0 without one.
+    Count
+    /// This field of the answer.
+    Field(str)
+    /// The whole answer.
+    Reply
+    /// How many documents were changed.
+    Changes
+}
+
+/// A command that is not complete yet.
+struct Draft {
+    database: str
+    command: mongo.Doc
+    answer: Answer
+    /// Whether methods such as `limit` can follow.
+    chains: bool = false
+}
+
+/// Reads one statement, as `statements` finds them. `database` is the one that `db` stands for. Nothing is ever left out:
+/// what is not known is a `Problem`, because the command could change more than it should without it.
+pub fn read(text: str, database: str) -> Statement fails { Problem } {
+    let at: u64 = 0
+    if at_end(text, mut at)? { fail Problem { at, message: "There is no statement here." } }
+    let start = at
+    at = run(text, at, { b => is_letter(b) })
+    let request = match text[start..at] {
+        "use" => return .Use(read_use(text, mut at)?)
+        "show" => read_show(text, mut at, database)?
+        "db" => {
+            check_words(text)?
+            let path = read_path(text, mut at, database)?
+            finish(path, at)?
+        }
+        _ => fail Problem { at: start, message: "A statement starts with db, use or show here. ${NO_SCRIPT}" }
+    }
+    let Draft { database, command, answer, .. } = request
+    .Send(Request { effect: effect(command), limit: limit_of(command), database, command, answer })
+}
+
+/// `use name`, or `use("name")` as in other editors.
+priv fn read_use(text: str, mut at: u64) -> str fails { Problem } {
+    skip(text, mut at)?
+    let start = at
+    let name = if peek(text, at) == '(' {
+        check_words(text)?
+        only_text(Call { name: "use", at: start, args: read_args(text, mut at)? })?
+    } else if peek(text, at) == '"' || peek(text, at) == '\'' { fail Problem { at, message: "This name is written without quotes." } }
+    else { word(text, mut at) }
+    expect_end(text, mut at)?
+    database_name(name, start)?
+}
+
+priv fn read_show(text: str, mut at: u64, database: str) -> Draft fails { Problem } {
+    skip(text, mut at)?
+    let start = at
+    let draft = match word(text, mut at) {
+        "dbs" | "databases" => Draft { database: "admin", command: named("listDatabases", .Int(1)), answer: .Field("databases") }
+        "collections" | "tables" => list_collections(database)
+        _ => fail Problem { at: start, message: "Only show dbs and show collections work here." }
+    }
+    expect_end(text, mut at)?
+    draft
+}
+
+/// What comes before a space or semicolon.
+priv fn word(text: str, mut at: u64) -> str {
+    let start = at
+    at = run(text, at, { b => !std.bytes.is_space(b) && b != ';' })
+    text[start..at].clone()
+}
+
+priv fn expect_end(text: str, mut at: u64) fails { Problem } { if !at_end(text, mut at)? { fail Problem { at, message: "Nothing more is expected here." } } }
+
+/// `end` is where a method could still be added.
+priv fn finish(path: Path, end: u64) -> Draft fails { Problem } {
+    let first: u64 = 0
+    let verbosity: Option<mongo.Value> = .None
+    if path.collection != "" && path.calls.len() > 0 && path.calls[0].name == "explain" { verbosity = .Some(verbosity_of(path.calls[0])?); first = 1 }
+    if path.calls.len() == first { fail Problem { at: end, message: "A method such as .find() is missing here." } }
+    let draft = if path.collection == "" { database_call(path, path.calls[first])? } else { collection_call(path, path.calls[first])? }
+    for i in first + 1..path.calls.len() { chain(mut draft, path.calls[i])? }
+    if verbosity is .Some(v) { explain(mut draft, v, path.calls[0].at)? }
+    draft
+}
+
+priv fn limit_of(command: mongo.Doc) -> Option<u64> {
+    if command.fields.is_empty() || command.fields[0].0 != "find" { return .None }
+    if command.get_view("limit") is .Some(v) && v.as_i64() is .Some(n) && n > 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// A command with only its name and the value of that.
+fn named(name: str, value: mongo.Value) -> mongo.Doc { mongo.Doc { fields: [(name.clone(), value.clone())] } }

@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse and Microsoft SQL Server databases,
+It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Microsoft SQL Server and MongoDB databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey and SQL Server cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server and MongoDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -263,6 +263,12 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   that you trust with **Encryption: Off**. You log in with a user and password, not with Windows or Microsoft Entra. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
   What `print` writes is not shown.
+- MongoDB: a collection has a column for each field of the documents on the page. **No field** is something else than NULL, but a
+  filter for NULL finds both. A typed value finds every type that it can be: `42` finds the number and the text. Queries are written
+  as in `mongosh`, but there is no JavaScript: no variables, functions or `forEach`. Documents can be changed with queries, and not in
+  the grid yet. Files, indexes and new collections are not there yet either. If the user is not in the database of the connection,
+  write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
+  finds the primary by itself, but not through SSH or a proxy.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.

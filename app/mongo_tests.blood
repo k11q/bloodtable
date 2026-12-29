@@ -1,0 +1,162 @@
+/// Tests against a real MongoDB. `check.sh` starts it; without it these are skipped. Each has a database of its own.
+namespace bloodtable.mongo_tests
+
+/// The address of a database on the test server.
+priv fn url(database: str) -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_MONGO") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found.replace("/?", "/${database}?authSource=admin&")
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Mongo(bloodtable.session.Address { url: url.clone() }) }
+
+/// The replies to `requests`, without the first list of tables.
+priv fn ask(url: str, writable: bool, requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable }, requests.clone())?
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    [all[i].clone() for i in 1..all.len()]
+}
+
+priv fn found(reply: bloodtable.session.Reply) -> bloodtable.session.Rows needs { std.r#test.Asserts } {
+    if reply is .Rows(rows) { return rows.clone() }
+    std.r#test.fail_msg("${reply}")
+    bloodtable.session.Rows {}
+}
+
+priv fn people() -> bloodtable.session.Table { bloodtable.session.Table { name: "people", key: ["_id"] } }
+
+priv fn browse(look: bloodtable.look.Look) -> bloodtable.session.Request { .Browse { table: people(), look: look.clone(), offset: 0 } }
+
+priv fn only(column: str, compare: bloodtable.look.Compare, value: str) -> bloodtable.look.Look { bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), compare, value: value.clone(), second: value.clone() }] } }
+
+priv fn page(offset: u64) -> bloodtable.session.Request { .Browse { table: people(), look: bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "_id", descending: true }] }, offset, rows: 2 } }
+
+priv fn count(look: bloodtable.look.Look, exact: bool) -> bloodtable.session.Request { .Count { table: people(), look: look.clone(), exact } }
+
+priv fn one(text: str) -> bloodtable.session.Request { .Run([text.clone()]) }
+
+priv fn whole(column: str) -> bloodtable.session.Request { .Whole(bloodtable.look.value_sql(people(), column, [bloodtable.look.Condition { column: "_id", value: "1" }], .Mongo)) }
+
+const ID: str = "65a1b2c3d4e5f60718293a4b"
+const FILL: str = "db.people.insertMany([{_id: 1, name: 'Ann', age: 42, at: ISODate('2024-01-02T03:04:05Z')}, {_id: 2, name: null, age: '42', tags: ['a', {b: 1}]}, {_id: ObjectId('65a1b2c3d4e5f60718293a4b'), name: 'B.b', price: NumberDecimal('1.10'), raw: BinData(0, 'AAE='), ok: true}])"
+
+test "a server says what it is, or why not" {
+    provide { bloodtable.session.Machine } {
+        let at = url("shop")
+        assert bloodtable.session_tests.ask(.Test(target(at)), [])?[0] is .Tested { server, .. } && server.starts_with("MongoDB 8.")
+        let safe = "${at.replace("tls=false", "tls=true").replace("127.0.0.1", "localhost")}&tlsCAFile=app%2Ftestdata%2Fca.pem"
+        assert bloodtable.session_tests.ask(.Test(target(safe)), [])?[0] is .Tested { .. }
+        // Its certificate is not one that the Mac trusts, so nothing is sent.
+        assert bloodtable.session_tests.ask(.Test(target(at.replace("tls=false", "tls=true").replace("127.0.0.1", "localhost"))), [])?[0] is .Failed(_)
+        assert bloodtable.session_tests.ask(.Test(target(at.replace("root:", "root:s3cret"))), [])?[0] is .Failed(why) && why.contains("authSource") && !why.contains("s3cret")
+        assert bloodtable.session_tests.ask(.Test(target("mongodb://127.0.0.1:1/?tls=false")), [])?[0] is .Lost(_)
+    }
+}
+
+test "collections and views are listed, and documents become rows" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_rows")
+        let all = bloodtable.session_tests.ask(.Open { target: target(at), writable: true }, [
+            .Run(["db.dropDatabase()", FILL, "db.createCollection('adults', {viewOn: 'people', pipeline: []})", "db.createCollection('z.odd name')"])
+            .Tables, browse(bloodtable.look.Look {}), .Databases, .Ping
+        ])?
+        let at = all.len() - 4
+        assert all[at] == .Tables([bloodtable.session.Table { name: "adults", is_view: true }, people(), bloodtable.session.Table { name: "z.odd name", key: ["_id"] }])
+        let rows = found(all[at + 1])
+        assert rows.columns == ["_id", "name", "age", "at", "tags", "price", "raw", "ok"] && !rows.more
+        assert rows.kinds == [.Text, .Text, .Text, .Exact, .Text, .Number, .Text, .Bool]
+        assert rows.rows[0] == [.Text("1"), .Text("Ann"), .Text("42"), .Text("2024-01-02T03:04:05Z"), .Missing, .Missing, .Missing, .Missing]
+        assert rows.rows[1] == [.Text("2"), .Null, .Text("42"), .Missing, .Text("[\"a\", {\"b\": 1}]"), .Missing, .Missing, .Missing]
+        assert rows.rows[2] == [.Text(ID), .Text("B.b"), .Missing, .Missing, .Missing, .Text("1.10"), .Partial("2 bytes"), .Text("true")]
+        assert all[at + 2] is .Databases(names) && names.contains("bt_rows") && names.contains("admin")
+        assert all[at + 3] == .Alive
+    }
+}
+
+test "filters find a value of any type, and pages go on" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_filter")
+        let _ = ask(at, true, [.Run(["db.dropDatabase()", FILL])])?
+        for (look, ids) in [
+            (only("age", .Equals, "42"), "1 2"), (only("age", .Greater, "41"), "1 2"), (only("_id", .Equals, ID), ID), (only("price", .Equals, "1.1"), ID)
+            (only("at", .AtLeast, "2024-01-01"), "1"), (only("name", .Contains, "b.B"), ID), (only("name", .Contains, "."), ID), (only("name", .IsNull, ""), "2")
+            (only("age", .IsNull, ""), ID), (only("tags", .Equals, "[\"a\", {\"b\": 1}]"), "2"), (only("ok", .Equals, "true"), ID), (only("age", .Between, "42"), "1 2")
+            (only("name", .NotContains, "ann"), "2 ${ID}"), (only("_id", .InList, "1, 2"), "1 2"), (bloodtable.look.Look { sql: .Some("{age: {$$type: 'string'}}") }, "2")
+        ] {
+            let rows = found(ask(at, false, [browse(look)])?[0])
+            let shown = std.text.join([if row[0] is .Text(id) { id.clone() } else { "" } for row in rows.rows], " ")
+            if shown != ids { std.r#test.fail_msg("${look.conditions}: ${shown}") }
+        }
+        let replies = ask(at, false, [page(0), page(2)])?
+        assert found(replies[0]).more && found(replies[0]).rows.len() == 2 && found(replies[0]).rows[0][0] == .Text(ID)
+        assert !found(replies[1]).more && found(replies[1]).rows.len() == 1
+        assert ask(at, false, [browse(bloodtable.look.Look { sql: .Some("{a: ") })])?[0] is .Failed(_)
+    }
+}
+
+test "documents are counted, and the values of a field listed" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_count")
+        let _ = ask(at, true, [.Run(["db.dropDatabase()", FILL])])?
+        let look = only("age", .Equals, "42")
+        let replies = ask(at, false, [count(bloodtable.look.Look {}, false), count(look, true), count(look, false), .Values { column: "age", sql: bloodtable.look.values_sql(people(), "age", bloodtable.look.Look {}, .Mongo, 10) }])?
+        for (i, n) in [(0u64, 3u64), (1, 2), (2, 2)] { assert replies[i] is .Counted { total: .Some(.Exact(m)), .. } && m == n }
+        assert replies[3] is .Values { rows, .. } && rows.rows.len() == 3 && rows.rows[0] == [.Null, .Text("1")]
+    }
+}
+
+test "statements show their answer, and use changes the database" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_run")
+        let r = ask(at, true, [
+            .Run(["db.dropDatabase()", FILL]), one("db.people.updateMany({}, {$$set: {x: 1}})"), one("db.people.updateMany({}, {$$set: {x: 1}})"), one("db.people.countDocuments({x: 1})")
+            one("db.people.distinct('x')"), one("db.people.findOne({_id: 1}, {name: 1})"), one("db.people.find({}, {_id: 1})"), one("db.runCommand({ping: 1})"), one("db.people.find({\n  a: b})"), one("db.people.insertOne({_id: 1})")
+            one("use bt_run2"), one("db.dropDatabase()"), one("db.near.insertOne({_id: 1})"), .Tables, .Browse { table: bloodtable.session.Table { schema: "bt_run2", name: "near", key: ["_id"] }, look: bloodtable.look.Look {}, offset: 0 }, browse(bloodtable.look.Look {})
+        ])?
+        let r = [x.clone() for x in r if !(x is .Part { .. })]
+        assert r[0] == .Done(3) && r[1] == .Done(3) && r[2] == .Done(0)
+        assert found(r[3]).rows == [[.Text("3")]] && found(r[4]).columns == ["values"] && found(r[4]).rows == [[.Text("1")]]
+        assert found(r[5]).columns == ["_id", "name"] && found(r[6]).rows.len() == 3 && found(r[7]).columns == ["ok"]
+        assert r[8] is .Failed(why) && why.contains("\nLine 2, column ")
+        assert r[9] is .Failed(why) && why.contains("duplicate key")
+        assert r[10] == .Done(0) && r[12] == .Done(1)
+        assert r[13] == .Tables([bloodtable.session.Table { schema: "bt_run2", name: "near", key: ["_id"] }])
+        assert found(r[14]).rows == [[.Text("1")]] && found(r[15]).rows.len() == 3
+    }
+}
+
+test "a long value can be loaded whole, and a plan is shown" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_whole")
+        let long = "é".repeat(2000)
+        let r = ask(at, true, [.Run(["db.dropDatabase()", "db.people.insertOne({_id: 1, t: '${long}', b: BinData(0, 'AAE=')})"]), browse(bloodtable.look.Look {}), whole("t"), whole("b"), whole("none")
+            .Explain { sql: "db.people.find({_id: 1, t: 'x'})", measure: false }, .Explain { sql: "db.people.aggregate([{$$group: {_id: '$$t'}}])", measure: false }, .Explain { sql: "db.people.deleteMany({})", measure: false }, browse(bloodtable.look.Look {})])?
+        let r = [x.clone() for x in r if !(x is .Part { .. })]
+        assert found(r[1]).rows[0][1] is .Partial(_) && r[2] == .Whole(.Some(long)) && r[3] == .Whole(.None) && r[4] is .Failed(_)
+        assert found(r[5]).columns[0] == "Step" && found(r[6]).columns[0] == "Step"
+        assert found(r[7]).columns[0] == "Step" && found(r[8]).rows.len() == 1
+    }
+}
+
+test "a read-only connection changes nothing" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_read")
+        let _ = ask(at, true, [.Run(["db.dropDatabase()", FILL])])?
+        let r = ask(at, false, [.Run(["db.people.deleteMany({})"]), .Run(["db.people.aggregate([{$$out: 'other'}])"]), .Run(["db.runCommand({drop: 'people'})"]), .Save([]), browse(bloodtable.look.Look {})])?
+        for i in 0u64..4 { assert r[i] is .Failed(why) && why.contains("read-only") }
+        assert found(r[4]).rows.len() == 3
+    }
+}
+
+test "a statement is stopped, and one that takes too long stops by itself" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_stop")
+        let _ = ask(at, true, [.Run(["db.dropDatabase()", FILL])])?
+        let slow = "db.people.find({$$where: 'sleep(20000) || true'})"
+        assert bloodtable.route_tests.stopped(target(at), slow, "db.aggregate([{$$documents: [{a: 5}]}])")?
+        let start = bloodtable.session.Start { limit: 1 }
+        let all = bloodtable.session_tests.ask(.Open { target: target(at), writable: false, start }, [.Run([slow])])?
+        assert all[1] is .Failed(why) && why.contains("time limit")
+    }
+}

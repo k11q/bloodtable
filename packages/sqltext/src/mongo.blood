@@ -1,0 +1,88 @@
+/// What people write in `mongosh`, seen as SQL is: tokens, statements, what they do, and what can come next.
+namespace sqltext
+
+fn mongo_tokens(text: str) -> Vec<Token> {
+    [Token { start: t.start, end: t.end, kind: match t.kind { .Space => .Space, .Comment => .Comment, .Keyword | .Method => .Keyword, .Name => .Name, .Text | .Regex => .Text, .Number => .Number, .Symbol => .Symbol } } for t in mongosh.tokens(text)]
+}
+
+fn mongo_statements(text: str) -> Vec<Span> { [Span { start: s.start, end: s.end } for s in mongosh.statements(text)] }
+
+/// Whoever runs it reads it the same way, so what cannot be read is never sent, and changes nothing. The name of the
+/// database only matters because it must not be too long, so this has the shortest.
+fn mongo_effect(text: str) -> Effect {
+    match try mongosh.read(text, "a") { .Ok(.Send(r)) => match r.effect { .Reads => .Reads, .Changes => .Changes, .Destroys => .Destroys }, .Ok(.Use(_)) | .Err(_) => .Reads }
+}
+
+const OF_DATABASE: str = "getCollection getSiblingDB runCommand adminCommand createCollection getCollectionNames dropDatabase stats version serverStatus currentOp aggregate"
+const OF_COLLECTION: str = "find findOne aggregate countDocuments estimatedDocumentCount distinct insertOne insertMany updateOne updateMany replaceOne deleteOne deleteMany bulkWrite findOneAndUpdate findOneAndReplace findOneAndDelete createIndex dropIndex dropIndexes getIndexes renameCollection drop stats explain"
+const OF_CURSOR: str = "sort limit skip project count explain hint collation maxTimeMS allowDiskUse toArray"
+const OPERATORS: str = "$$eq $$ne $$gt $$gte $$lt $$lte $$in $$nin $$and $$or $$nor $$not $$exists $$type $$regex $$expr $$elemMatch $$all $$size $$set $$unset $$inc $$push $$pull $$addToSet $$match $$group $$sort $$limit $$skip $$project $$lookup $$unwind $$count $$addFields $$sum $$avg $$min $$max $$first $$last"
+const STARTS: str = "db.|show collections|show dbs|use "
+
+fn mongo_complete(text: str, at: u64, catalog: Catalog) -> Found {
+    let none = Found { start: at }
+    let start = at
+    // The tokens of the statement before the typed word, and how many brackets are open.
+    let (before, depth): (Vec<str>, u64) = ([], 0)
+    let from = at
+    for s in mongosh.statements(text) { if s.start <= at { from = if at <= s.end || depth_at(text, s.start, at) > 0 { s.start } else { at } } }
+    for t in mongosh.tokens(text) {
+        if t.start < from { if t.end >= at && t.kind == .Comment { return none }; continue }
+        if t.start >= at { break }
+        let word = text[t.start..t.end].clone()
+        let named = t.kind == .Name || t.kind == .Method || t.kind == .Keyword
+        if t.end >= at {
+            if named { start = t.start; break }
+            if t.kind != .Space && t.kind != .Symbol { return none }
+        }
+        if t.kind == .Space || t.kind == .Comment { continue }
+        if word == "(" || word == "[" || word == "{" { depth += 1 }
+        if (word == ")" || word == "]" || word == "}") && depth > 0 { depth -= 1 }
+        before.push(word)
+    }
+    let typed = text[start..at].clone()
+    let n = before.len()
+    let last = if n == 0 { "" } else { before[n - 1].clone() }
+    let items: Vec<Item> = []
+    if n == 0 { items = [Item { label: std.text.trim(w), insert: w.clone() } for w in STARTS.split("|")] }
+    else if depth > 0 && (last == "{" || last == "," || last == "(") {
+        // A name that is given to `sort` or `find` is in brackets of its own.
+        if last == "(" { return none }
+        if catalog.find("", collection_in(before)) is .Some(shape) { items = [Item { label: c.name.clone(), detail: c.kind.clone(), insert: if is_plain(c.name) { c.name.clone() } else { "'${c.name.replace("\\", "\\\\").replace("'", "\\'")}'" } } for c in shape.columns] }
+        if typed != "" { add_words(mut items, OPERATORS, "") }
+    }
+    else if depth == 0 && last == "." && n == 2 && before[0] == "db" {
+        for t in catalog.tables { if t.schema == "" { let place = mongosh.place_of(t.name); items.push(Item { label: t.name.clone(), insert: place[1..place.len()].clone() }) } }
+        add_words(mut items, OF_DATABASE, "()")
+    }
+    else if depth == 0 && last == "." && before[0] == "db" { add_words(mut items, if before[n - 2] == ")" && !is_one(before[2], ["getCollection", "getSiblingDB"]) { OF_CURSOR } else { OF_COLLECTION }, "()") }
+    else { return none }
+    let best = fitting(items, typed)
+    if !best.is_empty() && best[0].insert == typed { best = [] }
+    Found { start, eager: last == ".", items: best }
+}
+
+/// How many brackets between the two places are still open.
+priv fn depth_at(text: str, from: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    for t in mongosh.tokens(text) {
+        if t.start < from || t.start >= to || t.kind != .Symbol { continue }
+        match text.byte(t.start) { '(' | '[' | '{' => depth += 1, ')' | ']' | '}' => depth = depth.saturating_sub(1), _ => {} }
+    }
+    depth
+}
+
+priv fn add_words(mut items: Vec<Item>, words: str, detail: str) { for w in words.split(" ") { items.push(Item { label: w.clone(), detail: detail.clone(), insert: w.clone() }) } }
+
+/// The collection that a statement is about: `db.name.find(` or `db.getCollection("name").find(`.
+priv fn collection_in(words: [str]) -> str {
+    if words.len < 4 || words[0] != "db" { return "" }
+    if words[2] == "getCollection" && words.len > 4 { return words[4][1..std.num.max(words[4].len(), 2) - 1].clone() }
+    let out = words[2].clone()
+    let i: u64 = 3
+    // The last name is the method.
+    while i + 2 < words.len && words[i] == "." && words[i + 2] != "(" { out.push(".${words[i + 1]}"); i += 2 }
+    out
+}
+
+priv fn is_plain(name: str) -> bool { name != "" && !is_digit(name.byte(0)) && ![is_name(b) && b < 128 for b in std.bytes.of_str(name)].contains(false) }

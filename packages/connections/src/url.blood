@@ -13,16 +13,19 @@ pub fn read_url(text: str) -> Found fails { BadUrl } {
     if url.starts_with("jdbc:") { url = url["jdbc:".len()..url.len()].clone() }
     let mark = url.find(":") ?? 0
     let scheme = std.text.lower(url[0..mark])
+    if scheme == "mongodb+srv" { fail BadUrl { message: NO_SRV } }
     let engine = Engine.Sqlite
     let known = false
     for e in engines() { if e.info().schemes.contains(scheme) { engine = e; known = true } }
     if !known {
         if is_path(url) { return Found { connection: at_file(url) } }
-        fail BadUrl { message: "Start the address with postgres://, mysql://, mariadb:// or sqlite://." }
+        fail BadUrl { message: "Start the address with postgres://, mysql://, mariadb://, mongodb:// or sqlite://." }
     }
     if engine == .Sqlite { return Found { connection: at_file(decode(after_scheme(url, mark))?) } }
     read_server(url, engine)?
 }
+
+const NO_SRV: str = "Addresses with mongodb+srv:// do not work yet. Paste the longer one that starts with mongodb://, with only one of its hosts."
 
 priv fn is_path(text: str) -> bool { text.starts_with("/") || text.starts_with("~/") }
 
@@ -35,11 +38,20 @@ priv fn after_scheme(url: str, mark: u64) -> str {
     if rest.starts_with("//") { rest[2..rest.len()].clone() } else { rest.clone() }
 }
 
+/// What comes after the login, up to the database or the options.
+priv fn hosts_in(url: str) -> str {
+    let rest = after_scheme(url, url.find(":") ?? 0)
+    let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
+    let sign: Option<u64> = try rest[0..end].rfind("@")
+    rest[(if sign is .Some(at) { at + 1 } else { 0 })..end].clone()
+}
+
 priv fn read_server(url: str, engine: Engine) -> Found fails { BadUrl } {
+    // Each host can have a port, which is no valid address any more.
+    if hosts_in(url).contains(",") { fail BadUrl { message: "Addresses with several hosts are not supported. Use one of them." } }
     let parsed = try { std.url.parse_view(url)? } catch { std.Malformed { .. } => fail BadUrl { message: "This address is not valid. It should look like postgres://user:password@host/database, with %40 for an @ in the password." } }
     let host = parsed.host.clone()
     if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
-    if host.contains(",") { fail BadUrl { message: "Addresses with several hosts are not supported. Use one of them." } }
     let colon = parsed.userinfo.find(":") ?? parsed.userinfo.len()
     let out = Found {
         connection: Connection {
@@ -64,6 +76,7 @@ priv fn read_option(mut out: Found, option: str) fails { BadUrl } {
     let value = decode(if equals < option.len() { option[equals + 1..option.len()].clone() } else { "" })?
     let number: Option<u64> = try std.text.parse_u64(value)
     if option[0..equals] == "connect_timeout" && number is .Some(seconds) { out.connection.connect_limit = seconds; return }
+    if out.connection.engine == .Mongo && out.read_mongo_option(std.text.lower(option[0..equals]), value) { return }
     match option[0..equals] {
         // JDBC writes the login this way.
         "user" => out.connection.user = value
@@ -79,6 +92,17 @@ priv fn read_option(mut out: Found, option: str) fails { BadUrl } {
             out.connection.options.push(option)
         }
     }
+}
+
+/// The names that MongoDB has for what others have too. False for any other option.
+priv fn Found.read_mongo_option(mut out: Found, name: str, value: str) -> bool {
+    match name {
+        "tls" | "ssl" => out.connection.tls = if value == "false" { .Off } else { .Required }
+        "tlscafile" => out.connection.ca_file = value.clone()
+        "connecttimeoutms" => { let ms: Option<u64> = try std.text.parse_u64(value); let .Some(ms) = ms else { return false }; out.connection.connect_limit = (std.num.min(ms, 86400000) + 999) / 1000 }
+        _ => return false
+    }
+    true
 }
 
 priv fn decode(text: str) -> str fails { BadUrl } {
@@ -107,14 +131,16 @@ pub fn write_url(c: Connection, password: str) -> str {
         std.url.encode_component(mut out, c.database)
     }
     let options: Vec<str> = []
-    if c.tls != .Automatic { options.push(if c.tls == .Off { "sslmode=disable" } else { "sslmode=require" }) }
+    let mongo = c.engine == .Mongo
+    if c.tls != .Automatic { options.push(if mongo { "tls=${c.tls == .Required}" } else if c.tls == .Off { "sslmode=disable" } else { "sslmode=require" }) }
     if c.ca_file != "" {
-        let file = "sslrootcert="
+        let file = if mongo { "tlsCAFile=" } else { "sslrootcert=" }
         std.url.encode_component(mut file, c.ca_file)
         options.push(file)
     }
-    if c.connect_limit > 0 { options.push("connect_timeout=${c.connect_limit}") }
+    if c.connect_limit > 0 { options.push(if mongo { "connectTimeoutMS=${c.connect_limit}000" } else { "connect_timeout=${c.connect_limit}" }) }
     if c.options != "" { options.push(c.options.clone()) }
+    if mongo && c.database == "" && !options.is_empty() { out.push("/") }
     for i in 0..options.len() { out.push("${if i == 0 { "?" } else { "&" }}${options[i]}") }
     out
 }

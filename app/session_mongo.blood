@@ -1,0 +1,389 @@
+/// Answers requests from MongoDB. Every request comes as text for `mongosh`, which `packages/mongosh` turns into a command.
+namespace bloodtable.session
+
+/// How long to wait for the server before looking whether the user wants to stop.
+const MONGO_LOOK_MS: u64 = 100
+/// Documents can have any number of fields. Those after this many columns are together in one.
+const MONGO_FIELDS: u64 = 500
+const MONGO_REST: str = "(more fields)"
+const MONGO_NOT_YET: str = "This does not work with MongoDB yet. Write a query for it."
+const MONGO_STOPPED: i32 = 11601
+
+/// What the worker knows apart from the connection.
+struct MongoWork {
+    url: str
+    door: bloodtable.route.Door
+    /// The database of the connection, and the one that `use` chose.
+    home: str
+    database: str
+    writable: bool
+    /// In seconds, or 0.
+    limit: u64
+    stop: sqlite.Stopper
+}
+
+fn mongo_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let (conn, home) = mongo_connect(url, door)?
+        defer conn.close()
+        match errand {
+            .Serve { talk, writable, start, .. } => {
+                let m = MongoWork { url: url.clone(), door: door.clone(), database: home.clone(), home, writable, limit: start.limit, stop: talk.stop.sqlite }
+                for text in start.sql { if (try mongo_run(mut conn, mut m, talk, 0, text, 1)) is .Err(e) { return start_failure(mongo_failure(e, true)) } }
+                let tables = mongo_tables(mut conn, m)?
+                reply(talk, .Tables(tables.clone()))
+                reply(talk, .Catalog(mongo_catalog(tables)))
+                // It has no sessions that only read, so this app looks at the command.
+                serve(talk) { request => (if !writable && may_change(request, .Mongo) { Reply.Failed(READ_ONLY) } else { mongo_do(mut conn, mut m, talk, request) }, Transaction.None) }
+            }
+            .Version => {
+                let info = conn.command("admin", mongo_one("buildInfo", .Int(1)))?
+                .Some(.Tested { server: "MongoDB ${if info.get("version") is .Some(.Text(v)) { v } else { "" }}", ms: 0 })
+            }
+            // The worker itself stops.
+            .Halt(_) => .None
+        }
+    } catch { e => .Some(mongo_failure(e, false)) }
+}
+
+/// A connection, and the name of its database.
+priv fn mongo_connect(url: str, door: bloodtable.route.Door) -> (mongo.Conn, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let server = bloodtable.server.server(url, door)
+    let config = mongo.Config { app_name: "bloodtable", ..mongo.Config.from_url(server.url)? }
+    // The certificates come first, because nothing may fail while a socket is open.
+    let roots = if server.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail mongo.Error.Config("${e}") } }
+        else if config.tls { try { tls.TrustStore.system()? } catch { e => fail mongo.Error.Tls("${e}") } }
+        else { tls.TrustStore.new() }
+    let home = if config.database == "" { "test" } else { config.database.clone() }
+    let socket = try { bloodtable.route.open(door)? } catch { e => fail mongo.Error.Io("${e}") }
+    match move socket {
+        .Some(fd) => (mongo.connect_over(config, move fd, move roots)?, home)
+        .None => (mongo.connect_with_roots(config, move roots)?, home)
+    }
+}
+
+/// Stops what `session` does, over a connection of its own. If that does not work, it goes on.
+priv fn mongo_halt(m: MongoWork, session: mongo.Doc) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Ok((other, _)) = try mongo_connect(m.url, m.door) else { return }
+    let _ = (try other.stop(session)) is .Ok(_)
+    other.close()
+}
+
+priv fn mongo_do(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        match request {
+            .Tables => {
+                let tables = mongo_tables(mut conn, m)?
+                reply(talk, .Tables(tables.clone()))
+                .Catalog(mongo_catalog(tables))
+            }
+            .Databases => {
+                let found = conn.command("admin", mongo.Doc { fields: [("listDatabases", .Int(1)), ("nameOnly", .Bool(true)), ("authorizedDatabases", .Bool(true))] })?
+                let names = if found.get("databases") is .Some(.List(all)) { [mongo_text(d, "name") for d in all] } else { [] }
+                names.sort()
+                .Databases(names)
+            }
+            .Browse { table, look, offset, rows } => mongo_look(mut conn, m, bloodtable.look.page_sql(table, look, .Mongo, rows + 1, offset), rows)?
+            .Values { column, sql } => values_of(column, mongo_look(mut conn, m, sql, bloodtable.MOST_VALUES)?)
+            .Count { table, look, exact } => count_rows(table, look, exact, .Mongo) { sql => try { mongo_look(mut conn, m, sql, 1)? } catch { e => mongo_failure(e, true) } }
+            .Whole(sql) => mongo_whole(mut conn, m, sql)?
+            .Explain { sql, .. } => mongo_explain(mut conn, m, sql)?
+            .Run(statements) | .RunTogether(statements) => mongo_run_all(mut conn, mut m, talk, statements, QUERY_ROWS)?
+            .RunFully(statements) => mongo_run_all(mut conn, mut m, talk, statements, ALL_ROWS)?
+            .Ping => { let _ = conn.command("admin", mongo_one("ping", .Int(1)))?; .Alive }
+            .EndTransaction { commit } => .Ended { commit }
+            .Save(_) | .Alter { .. } | .Structure(_) | .Export(_) | .Import(_) => .Failed(MONGO_NOT_YET)
+        }
+    } catch {
+        // Through a tunnel, it is not possible to go to another server.
+        e => if e is .Server { code: 10107 | 13435, .. } && !conn.is_writable() { .Failed("This server only has a copy, which cannot be changed. The one that can is ${conn.primary()}.") } else { mongo_failure(e, true) }
+    }
+}
+
+/// Runs a command and gives `on` everything that comes, until that says no or the user stops it. Returns whether all came.
+@inline
+priv fn mongo_read(mut conn: mongo.Conn, m: MongoWork, database: str, command: mongo.Doc, on: |mongo.Event| -> bool) -> bool
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let limited = command.clone()
+    if m.limit > 0 && limited.get_view("maxTimeMS") is .None && mongo_is_timed(command) { limited.fields.push(("maxTimeMS", .Long((m.limit * 1000).to_i64()))) }
+    conn.start(database, limited)?
+    let stopped = mongo.Error.Server { code: MONGO_STOPPED, name: "", message: STOPPED, changed: 0 }
+    let asked = false
+    loop {
+        while !conn.ready(MONGO_LOOK_MS)? { if !asked && m.stop.is_stopped() { asked = true; mongo_halt(m, conn.session()) } }
+        let event = try { conn.event()? } catch {
+            mongo.Error.Server { .. } if asked => fail stopped
+            e => fail e
+        }
+        if event is .End { return true }
+        // A command that gives no documents has done all of its work.
+        if event is .Docs(docs) && !docs.is_empty() && m.stop.is_stopped() { conn.finish()?; fail stopped }
+        if !on(event) { conn.finish()?; return false }
+    }
+}
+
+priv fn mongo_is_timed(command: mongo.Doc) -> bool { match command.fields[0].0 { "find" | "aggregate" | "count" | "distinct" | "insert" | "update" | "delete" | "findAndModify" | "explain" => true, _ => false } }
+
+/// Runs what this app wrote itself, which is about the database of the connection.
+priv fn mongo_look(mut conn: mongo.Conn, m: MongoWork, text: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    match try mongosh.read(text, m.home) {
+        .Ok(.Send(r)) => mongo_send(mut conn, m, r, limit)?
+        .Ok(.Use(_)) => .Done(0)
+        // Only a written filter can be wrong.
+        .Err(e) => .Failed(e.message)
+    }
+}
+
+priv fn mongo_run_all(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, statements: [str], limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let last = Reply.Done(0)
+    for i in 0..statements.len {
+        send_part(talk, i, last)
+        last = mongo_run(mut conn, mut m, talk, i, statements[i], limit)?
+        if last is .Failed(_) { return last }
+    }
+    last
+}
+
+/// Runs a statement of the user.
+priv fn mongo_run(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, at: u64, text: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    match try mongosh.read(text, m.database) {
+        .Ok(.Use(name)) => { m.database = name; .Done(0) }
+        .Ok(.Send(r)) => if !m.writable && r.effect != .Reads { .Failed(READ_ONLY) } else { mongo_send(mut conn, m, r, limit)? }
+        .Err(e) => fail mongo.Error.Config(mongo_problem(e, text))
+    }
+}
+
+/// With the place, as other servers write it.
+priv fn mongo_problem(p: mongosh.Problem, text: str) -> str {
+    let before = text[0..std.num.min(p.at, text.len())]
+    let start: Option<u64> = try before.rfind("\n")
+    let line = before[(if start is .Some(at) { at + 1 } else { 0 })..before.len()]
+    let (column, at): (u64, u64) = (1, 0)
+    while at < line.len() { at = line.next_grapheme(at); column += 1 }
+    "${p.message}\nLine ${std.bytes.count_byte(before, '\n') + 1}, column ${column}"
+}
+
+/// Sends a command, and shows its answer. Without a limit of its own, a `find` ends after `limit` documents.
+priv fn mongo_send(mut conn: mongo.Conn, m: MongoWork, r: mongosh.Request, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let command = r.command.clone()
+    // The server would begin with 101, and wait to be asked for the others.
+    if command.fields[0].0 == "find" && command.get_view("batchSize") is .None { command.fields.push(("batchSize", .Long(std.num.min(limit + 1, 1001).to_i64()))) }
+    let found = MongoRows {}
+    let whole = mongo.Doc {}
+    let _ = mongo_read(mut conn, m, r.database, command) { event =>
+        match event {
+            .Docs(docs) => for d in docs { if found.rows.len() < limit { found.add(d) } else { found.more = true } }
+            .Reply(d) => whole = d.clone()
+            .End => {}
+        }
+        !found.more
+    }?
+    match r.answer {
+        .Rows | .First => .Rows(found.done())
+        .Count => .Rows(mongo_value("count", if found.rows.is_empty() { .Int(0) } else { .Text(found.cell("n")) }, .Number))
+        .Changes => .Done(mongo_changed(whole))
+        .Field(name) => {
+            let v: mongo.Value = whole.get(name) ?? .Null
+            let .List(all) = v else { if v is .Doc(d) { found.add(d); return .Rows(found.done()) }; return .Rows(mongo_value(name, v, mongo_cell(v).1)) }
+            for item in all {
+                if found.rows.len() == limit { found.more = true; break }
+                if item is .Doc(d) { found.add(d) } else { found.add(mongo_one(name, item)) }
+            }
+            .Rows(found.done())
+        }
+        .Reply => {
+            // Only drivers need these.
+            found.add(mongo.Doc { fields: [(name.clone(), v.clone()) for (name, v) in whole.fields if name != "$$clusterTime" && name != "operationTime"] })
+            .Rows(found.done())
+        }
+    }
+}
+
+/// What a command of the kind `insert`, `update` or `delete` did. One that changed nothing in a document it found does not count that.
+priv fn mongo_changed(d: mongo.Doc) -> i64 {
+    if d.get_view("nModified") is .None { return mongo_number(d, "n") }
+    mongo_number(d, "nModified") + (if d.get("upserted") is .Some(.List(all)) { all.len().to_i64() } else { 0 })
+}
+
+priv fn mongo_number(d: mongo.Doc, name: str) -> i64 { if d.get_view(name) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+priv fn mongo_value(name: str, v: mongo.Value, kind: Kind) -> Rows { Rows { columns: [name.clone()], kinds: [kind], rows: [[mongo_cell(v).0]] } }
+
+/// Documents as rows: a column for each field that any of them has.
+struct MongoRows {
+    columns: Vec<str> = []
+    places: Map<str, u64> = Map.new()
+    /// `None` while a column has only nulls.
+    kinds: Vec<Option<Kind>> = []
+    rows: Vec<Vec<Cell>> = []
+    more: bool = false
+}
+
+priv fn MongoRows.add(mut r: MongoRows, d: mongo.Doc) {
+    let row: Vec<Cell> = [.Missing for _ in r.columns]
+    let rest = mongo.Doc {}
+    for (name, v) in d.fields {
+        let place: Option<u64> = try r.places.get(name)
+        if place is .None && r.columns.len() >= MONGO_FIELDS { rest.fields.push((name.clone(), v.clone())); continue }
+        let (cell, kind) = mongo_cell(v)
+        r.put(mut row, name, cell, kind)
+    }
+    if !rest.fields.is_empty() { r.put(mut row, MONGO_REST, .Partial(bloodtable.shortened(rest.to_text(.Relaxed), MAX_VALUE_BYTES)), .Text) }
+    r.rows.push(row)
+}
+
+priv fn MongoRows.put(mut r: MongoRows, mut row: Vec<Cell>, name: str, cell: Cell, kind: Kind) {
+    let known: Option<u64> = try r.places.get(name)
+    let col = known ?? r.columns.len()
+    if known is .None {
+        let _ = r.places.insert(name.clone(), col)
+        r.columns.push(name.clone())
+        r.kinds.push(.None)
+        row.push(.Missing)
+    }
+    row[col] = cell.clone()
+    if cell == .Null { return }
+    // Values of several types are only text together.
+    r.kinds[col] = .Some(if r.kinds[col] is .Some(old) && old != kind { .Text } else { kind })
+}
+
+/// The first cell of a column in the first row, as text.
+priv fn MongoRows.cell(r: MongoRows, name: str) -> str { if (try r.places.get(name)) is .Ok(col) && r.rows[0][col] is .Text(text) { text.clone() } else { "" } }
+
+/// Every row gets as many cells as there are columns, and `_id` comes first.
+priv fn MongoRows.done(r: MongoRows) -> Rows {
+    let order = [i for i in 0..r.columns.len()]
+    if (try r.places.get("_id")) is .Ok(id) && id > 0 { order = [id]; for i in 0..r.columns.len() { if i != id { order.push(i) } } }
+    Rows {
+        columns: [r.columns[i].clone() for i in order]
+        kinds: [r.kinds[i] ?? .Text for i in order]
+        rows: [[if i < row.len() { row[i].clone() } else { .Missing } for i in order] for row in r.rows]
+        more: r.more
+    }
+}
+
+/// What the grid shows of a value. Texts and dates are as they are, and documents and lists as JSON.
+priv fn mongo_cell(v: mongo.Value) -> (Cell, Kind) {
+    match v {
+        .Null => (.Null, .Text)
+        .Text(text) => (text_cell(text), .Text)
+        .Int(n) => (.Text("${n}"), .Number)
+        .Long(n) => (.Text("${n}"), .Number)
+        .Double(_) | .Decimal(_) => (.Text(mongo_bare(v)), .Number)
+        .Bool(yes) => (.Text("${yes}"), .Bool)
+        .Doc(_) | .List(_) => (text_cell(v.to_text(.Relaxed)), .Text)
+        .Id(_) | .Date(_) => (.Text(mongo_bare(v)), .Exact)
+        .Binary { kind, bytes } => if kind == 4 && bytes.len() == 16 { (.Text(mongo_bare(v)), .Exact) } else { (.Partial("${bytes.len()} bytes"), .Text) }
+        _ => (text_cell(v.to_text(.Shell)), .Exact)
+    }
+}
+
+/// Without the name of its type: `ObjectId("65…")` is only `65…`.
+priv fn mongo_bare(v: mongo.Value) -> str {
+    let text = v.to_text(.Shell)
+    let (start, end): (Option<u64>, Option<u64>) = (try text.find("(\""), try text.rfind("\")"))
+    if start is .Some(from) && end is .Some(to) { text[from + 2..to].clone() } else { text }
+}
+
+priv fn mongo_whole(mut conn: mongo.Conn, m: MongoWork, text: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let .Ok(.Send(r)) = try mongosh.read(text, m.home) else { return .Failed(NO_ROW) }
+    let value: Option<mongo.Value> = .None
+    let _ = mongo_read(mut conn, m, r.database, r.command) { event =>
+        if event is .Docs(docs) && docs.len() > 0 && docs[0].fields.len() > 0 { value = .Some(docs[0].fields[0].1.clone()) }
+        true
+    }?
+    match value {
+        .None => .Failed(NO_ROW)
+        .Some(.Text(text)) => whole(text)
+        .Some(.Binary { .. }) => .Whole(.None)
+        .Some(v) => whole(v.to_text(.Relaxed))
+    }
+}
+
+/// How the server would run a statement. Nothing in it runs.
+priv fn mongo_explain(mut conn: mongo.Conn, m: MongoWork, text: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let r = match try mongosh.read(text, m.database) {
+        .Ok(.Send(r)) => r
+        .Ok(.Use(_)) => return .Failed("There is no plan for this.")
+        .Err(e) => fail mongo.Error.Config(mongo_problem(e, text))
+    }
+    let command = if r.command.fields[0].0 == "explain" { r.command.clone() } else { mongo.Doc { fields: [("explain", .Doc(r.command.clone())), ("verbosity", .Text("queryPlanner"))] } }
+    let found = mongo.Doc {}
+    let _ = mongo_read(mut conn, m, r.database, command) { event => if event is .Reply(d) { found = d.clone() }; true }?
+    let steps: Vec<plans.Step> = []
+    if found.get("stages") is .Some(.List(all)) {
+        // The last stage is what the user gets, and each one works with what the one before it gives.
+        for i in 0..all.len() {
+            let .Doc(stage) = all[all.len() - 1 - i] else { continue }
+            if stage.fields.is_empty() { continue }
+            let (name, about) = stage.fields[0]
+            if name == "$$cursor" && about is .Doc(d) { mongo_steps(d, i, mut steps) } else { steps.push(plans.Step { depth: i, name: name.clone(), details: about.to_text(.Shell) }) }
+        }
+    } else { mongo_steps(found, 0, mut steps) }
+    plan_rows(steps, found.to_text(.Relaxed, true))
+}
+
+/// The steps of the plan that won.
+priv fn mongo_steps(d: mongo.Doc, depth: u64, mut out: Vec<plans.Step>) {
+    let .Some(.Doc(planner)) = d.get("queryPlanner") else { return }
+    let .Some(.Doc(plan)) = planner.get("winningPlan") else { return }
+    mongo_step(if plan.get("queryPlan") is .Some(.Doc(inner)) { inner } else { plan }, depth, mut out)
+}
+
+priv fn mongo_step(stage: mongo.Doc, depth: u64, mut out: Vec<plans.Step>) {
+    let name = mongo_text(.Doc(stage.clone()), "stage")
+    if name == "" { return }
+    let index = mongo_text(.Doc(stage.clone()), "indexName")
+    let details: Vec<str> = []
+    for key in ["filter", "indexBounds", "sortPattern", "limitAmount", "skipAmount"] { if stage.get(key) is .Some(v) { details.push("${key}: ${v.to_text(.Shell)}") } }
+    out.push(plans.Step { depth, name: if index == "" { name } else { "${name} using ${index}" }, details: std.text.join(details, "; ") })
+    if stage.get("inputStage") is .Some(.Doc(below)) { mongo_step(below, depth + 1, mut out) }
+    if stage.get("inputStages") is .Some(.List(all)) { for v in all { if v is .Doc(below) { mongo_step(below, depth + 1, mut out) } } }
+}
+
+priv fn mongo_one(name: str, v: mongo.Value) -> mongo.Doc { mongo.Doc { fields: [(name.clone(), v.clone())] } }
+
+/// The text in a field of a document, or nothing.
+priv fn mongo_text(v: mongo.Value, name: str) -> str { if v is .Doc(d) && d.get(name) is .Some(.Text(text)) { text } else { "" } }
+
+/// The collections and views of the chosen database. Those of another one than that of the connection say so in `schema`.
+priv fn mongo_tables(mut conn: mongo.Conn, m: MongoWork) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mongo.Error } {
+    let out: Vec<Table> = []
+    let command = mongo.Doc { fields: [("listCollections", .Int(1)), ("nameOnly", .Bool(true)), ("authorizedCollections", .Bool(true))] }
+    for d in conn.query(m.database, command, std.u64.MAX)?.docs {
+        let (name, kind) = (mongo_text(.Doc(d.clone()), "name"), mongo_text(.Doc(d.clone()), "type"))
+        if name.starts_with("system.") { continue }
+        // Measurements over time have no index on `_id`, and it can repeat.
+        out.push(Table { schema: if m.database == m.home { "" } else { m.database.clone() }, name, is_view: kind == "view", key: if kind == "collection" || kind == "" { ["_id"] } else { [] } })
+    }
+    out.sort_by_key { t => t.name.clone() }
+    out
+}
+
+/// The fields are only known once documents are loaded. See `Workspace.learn_fields`.
+priv fn mongo_catalog(tables: [Table]) -> sqltext.Catalog { sqltext.Catalog { tables: [sqltext.Shape { schema: t.schema.clone(), name: t.name.clone() } for t in tables] } }
+
+/// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
+priv fn mongo_failure(e: mongo.Error, connected: bool) -> Reply {
+    match e {
+        .Server { code: MONGO_STOPPED, .. } => .Failed(STOPPED)
+        .Server { code: 50, .. } => .Failed(TOO_LONG)
+        // It is going away, or another one takes its place.
+        .Server { code: 91 | 189 | 10107 | 11600 | 11602 | 13435, message, .. } => .Lost(message.clone())
+        .Server { code: 18, message, .. } if !connected => .Failed("${message}\nMongoDB looks for the user in the database of this connection. If the user is in another one, write authSource=admin into the options, with its name.")
+        .Server { message, changed, .. } => .Failed(if changed == 0 { message.clone() } else { "${message}\nBefore that, ${bloodtable.count(changed, "document")} changed." })
+        .Closed => .Lost("The server closed the connection.")
+        .Io(text) => .Lost(text.clone())
+        .Tls(text) | .Protocol(text) => if connected { .Lost(text.clone()) } else { .Failed(text.clone()) }
+        .Config(text) | .Syntax { message: text, .. } => .Failed(text.clone())
+    }
+}
