@@ -12,10 +12,13 @@ fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opt
             .Serve { talk, writable, manual, start } => {
                 postgres_settings(mut conn, start, writable)?
                 if (try postgres_start(mut conn, start.sql, writable)) is .Err(e) { return start_failure(postgres_failure(e, true)) }
-                reply(talk, .Tables(postgres_tables(mut conn)?))
-                reply(talk, .Catalog(postgres_catalog(mut conn)))
+                if start.quiet { reply(talk, .Alive) } else {
+                    reply(talk, .Tables(postgres_tables(mut conn)?))
+                    reply(talk, .Catalog(postgres_catalog(mut conn)))
+                }
                 serve(talk) { request =>
-                    let r = postgres_answer(mut conn, talk, manual, request)
+                    // A session that only reads could still end others.
+                    let r = if !writable && (request is .EndSession { .. } || request is .ChangeRole { .. }) { Reply.Failed(READ_ONLY) } else { postgres_answer(mut conn, talk, manual, request) }
                     // It has reset all settings. If this does not work, the connection is lost, which the next request reports.
                     if request is .Import(i) && i.into is .None && conn.tx_status() == .Idle { let _ = (try { postgres_settings(mut conn, start, writable)?; postgres_start(mut conn, [sql.clone() for sql in start.sql if is_setting(sql)], writable)? }) is .Ok(_) }
                     (r, postgres_transaction(conn))
@@ -84,7 +87,7 @@ priv fn app_name(stop: Stop) -> str { "bloodtable ${stop.token}" }
 
 priv fn postgres_transaction(conn: pg.Conn) -> Transaction { match conn.tx_status() { .Idle => .None, .Failed => .Failed, _ => .Open } }
 
-priv fn postgres_answer(mut conn: pg.Conn, talk: Talk, manual: bool, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn postgres_answer(mut conn: pg.Conn, talk: Talk, manual: bool, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     within(postgres_transaction(conn), manual, request, .Postgres) { sql =>
         if sql is .Some(text) { try { let _ = conn.simple_query(text)?; .Done(0) } catch { e => postgres_failure(e, true) } } else { postgres_do(mut conn, talk, request) }
     }
@@ -104,7 +107,7 @@ priv fn postgres_back(mut conn: pg.Conn, inside: bool, r: Reply) needs { std.sys
     let _ = conn.simple_query("release savepoint bloodtable_aside")?
 }
 
-priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     try {
         match request {
             .Tables => {
@@ -146,6 +149,11 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
             .Import(i) => postgres_import(mut conn, talk, i)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.simple_query(DATABASES_SQL)?[0].rows])
             .Ping => { let _ = conn.simple_query("select 1")?; .Alive }
+            .Sessions => postgres_sessions(mut conn, talk)?
+            .EndSession { session, whole } => postgres_end(mut conn, session, whole)?
+            .Roles => postgres_roles(mut conn)?
+            .Grants(role) => .Grants(grants_of(texts_of(conn.simple_query(postgres_grants_sql(role))?[0].rows)))
+            .ChangeRole { role, change, password } => postgres_change(mut conn, role, change, password.text)?
             .Structure(table) => postgres_structure(mut conn, table)?
             .Alter { statements, .. } => { for sql in statements { let _ = conn.simple_query(sql)? }; .Altered }
             .Whole(sql) => {

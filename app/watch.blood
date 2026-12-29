@@ -1,0 +1,257 @@
+/// A tab with everyone who is connected to the server: what they run, what they wait for, and how to stop that.
+namespace bloodtable
+
+/// How many seconds can be between two looks. 0 means that only the user asks.
+pub const PAUSES: [u64; 5] = [0, 2, 5, 10, 30]
+
+/// So much of a statement is in its row. All of it is below the list.
+const CELL_SQL: u64 = 200
+
+pub struct Watch {
+    pub found: bloodtable.session.Activity = bloodtable.session.Activity {}
+    /// There was an answer.
+    pub loaded: bool = false
+    pub grid: datagrid.Grid
+    /// The chosen session, by its `id` and `start`. It is not the row, because another one can be there after the next look.
+    pub chosen: Option<(str, str)> = .None
+    /// Its statement. Nobody can change it here.
+    pub sql: codeedit.Editor
+    pub every: u64 = 5
+    /// Seconds since the last look.
+    pub since: u64 = 0
+    /// Something went wrong, so it does not look by itself until the user does.
+    pub paused: bool = false
+    pub ending: Option<Ending> = .None
+    pub menu: Option<WatchMenu> = .None
+}
+
+/// What to stop, exactly as it was shown when the user asked for it.
+pub struct Ending { pub session: bloodtable.session.Session, pub whole: bool, pub sql: codeedit.Editor }
+
+@derive(Copy, Eq, Show) pub enum WatchMenu { Pauses, Session }
+@derive(Copy, Eq, Show) pub enum SessionAction { Copy, Blocker, Stop, End }
+
+pub enum WatchMsg {
+    Open
+    Refresh
+    ShowPauses
+    Pause(u64)
+    CloseMenu
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    /// Scrolling, selecting and copying in the statement, here or in the question.
+    Read(codeedit.Event)
+    ReadEnding(codeedit.Event)
+    Pick(SessionAction)
+    /// Does what is in `ending`.
+    Confirm
+    Cancel
+}
+
+/// Whether others can be connected to it, and this app knows how to ask for them.
+pub fn has_sessions(e: connections.Engine) -> bool { !e.is_file() && e != .Libsql && e != .Pglite }
+
+/// What the server can do to a session.
+pub fn stops(dialect: sqltext.Dialect) -> bool { dialect != .Mssql }
+pub fn ends(dialect: sqltext.Dialect) -> bool { dialect != .Clickhouse && dialect != .Mongo }
+
+pub fn Watch.new() -> Watch { Watch { grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)), sql: codeedit.Editor.new("") } }
+
+/// Where the chosen session is.
+pub fn Watch.place(x: Watch) -> Option<u64> {
+    let (id, start) = x.chosen.clone()?
+    for i in 0..x.found.sessions.len() { if x.found.sessions[i].id == id && x.found.sessions[i].start == start { return .Some(i) } }
+    .None
+}
+
+pub fn Watch.session(x: Watch) -> Option<bloodtable.session.Session> { .Some(x.found.sessions[x.place()?].clone()) }
+
+pub fn watch_columns(dialect: sqltext.Dialect) -> Vec<str> {
+    let out: Vec<str> = [if dialect == .Clickhouse { "Statement ID" } else { "Session" }, "User", "State", "Time"]
+    if dialect != .Clickhouse && dialect != .Redis && dialect != .Mongo { out.push("Waits for") }
+    out.push(if dialect == .Redis { "Last command" } else { "Statement" })
+    for more in ["From", "App", "Database"] { out.push(more.clone()) }
+    out
+}
+
+pub fn watch_cell(s: bloodtable.session.Session, column: str) -> str {
+    match column {
+        "User" => s.user.clone(), "From" => s.client.clone(), "App" => s.app.clone(), "Database" => s.database.clone(), "State" => doing_label(s.doing)
+        "Time" => span_text(s.ms), "Waits for" => std.text.join(s.blockers, ", "), "Statement" | "Last command" => bloodtable.shortened(s.sql, CELL_SQL).replace("\n", " "), _ => s.id.clone()
+    }
+}
+
+pub fn doing_label(d: bloodtable.session.Doing) -> str { match d { .Running => "Running", .Waiting => "Waiting", .Open => "Open transaction", .Idle => "Idle", .Hidden => "Not shown" } }
+
+/// Such as "4.2 s", "3 min 5 s" or "2 days". Nothing if it is not known.
+pub fn span_text(ms: u64) -> str {
+    let s = ms / 1000
+    if ms == 0 { "" } else if ms < 1000 { "${ms} ms" } else if s < 60 { "${s}.${ms % 1000 / 100} s" } else if s < 3600 { "${s / 60} min ${s % 60} s" } else if s < 86400 { "${s / 3600} h ${s % 3600 / 60} min" } else { count(s / 86400, "day") }
+}
+
+/// Such as "12 sessions, 3 running, 1 waiting".
+pub fn watch_summary(sessions: [bloodtable.session.Session], dialect: sqltext.Dialect) -> str {
+    let out = count(sessions.len, if dialect == .Clickhouse { "statement" } else { "session" })
+    if dialect == .Clickhouse { return "${out} running" }
+    for (d, label) in [(bloodtable.session.Doing.Running, "running"), (.Waiting, "waiting"), (.Open, "in a transaction")] {
+        let n = [true for s in sessions if s.doing == d].len()
+        if n > 0 { out.push(", ${n} ${label}") }
+    }
+    out
+}
+
+/// Those that do something first, the longest at the top.
+fn in_order(sessions: Vec<bloodtable.session.Session>) -> Vec<bloodtable.session.Session> {
+    let out = sessions.clone()
+    out.sort_by({ a, b => if rank(a.doing) != rank(b.doing) { rank(a.doing).cmp(rank(b.doing)) } else if a.ms != b.ms { b.ms.cmp(a.ms) } else { a.id.cmp(b.id) } })
+    out
+}
+
+priv fn rank(d: bloodtable.session.Doing) -> u64 { match d { .Running | .Waiting => 0, .Open => 1, .Hidden => 2, .Idle => 3 } }
+
+fn Workspace.on_watch(mut w: Workspace, move msg: WatchMsg) {
+    if msg is .Open { w.open_watch(); return }
+    let .Some(x) = w.tab.watch.clone() else { return }
+    match move msg {
+        .Open => {}
+        .Refresh => { x.paused = false; w.tab.watch = .Some(x); w.look_at_sessions(); return }
+        .ShowPauses => x.menu = .Some(.Pauses)
+        .Pause(seconds) => { x.every = seconds; x.since = 0; x.paused = false; x.menu = .None }
+        .CloseMenu => x.menu = .None
+        .Grid { action, view } => {
+            w.tab.view = view
+            x.grid.apply(action, view)
+            if action is .Press { .. } | .PressRow { .. } | .Select(_) | .Open(_) | .Move(_) | .Extend(_) | .ExtendBy(_) | .Menu { on: .Cell(_) | .Row(_), .. } { x.choose(x.grid.cursor.row) }
+            x.grid.whole_rows = true
+            x.grid.anchor = x.grid.cursor
+            if action is .Menu { on: .Cell(_) | .Row(_), .. } && x.chosen is .Some(_) { x.menu = .Some(.Session) }
+            if action is .Copy && x.session() is .Some(s) { w.copied = .Some(watch_cell(s, watch_columns(w.dialect())[x.grid.cursor.col])) }
+        }
+        .Read(event) => if w.may_read(event, x.sql.selected()) { x.sql.apply(event.action, event.frame) }
+        .ReadEnding(event) => if x.ending.clone() is .Some(e) && w.may_read(event, e.sql.selected()) { e.sql.apply(event.action, event.frame); x.ending = .Some(e) }
+        .Pick(action) => {
+            x.menu = .None
+            if x.session() is .Some(s) {
+                match action {
+                    .Copy => w.copied = .Some(s.sql.clone())
+                    .Blocker => for i in 0..x.found.sessions.len() { if s.blockers.contains(x.found.sessions[i].id) { x.choose(i); x.grid.apply(.Select(datagrid.Cell { row: i, col: x.grid.cursor.col }), w.tab.view); x.grid.whole_rows = true; break } }
+                    .Stop | .End => if w.session_actions(s).contains(action) { x.ending = .Some(Ending { session: s.clone(), whole: action == .End, sql: codeedit.Editor.new(s.sql) }) }
+                }
+            }
+        }
+        .Cancel => x.ending = .None
+        .Confirm => {
+            let ending = std.mem.replace(mut x.ending, .None)
+            w.tab.watch = .Some(x)
+            // The connection can have become read-only since the question.
+            if ending is .Some(e) && w.safety != .ReadOnly && !e.session.own {
+                w.tab.failed = false
+                w.tab.status = if e.whole { "Ending the session…" } else { "Stopping the statement…" }
+                w.ask_aside(.End { whole: e.whole, user: e.session.user.clone() }, .EndSession { session: e.session.clone(), whole: e.whole })
+            }
+            return
+        }
+    }
+    w.tab.watch = .Some(x)
+}
+
+/// What can be done with a session. Those of this app are left alone.
+pub fn Workspace.session_actions(w: Workspace, s: bloodtable.session.Session) -> Vec<SessionAction> {
+    let out: Vec<SessionAction> = []
+    if s.sql != "" { out.push(.Copy) }
+    if !s.blockers.is_empty() && w.tab.watch is .Some(x) && [true for other in x.found.sessions if s.blockers.contains(other.id)].contains(true) { out.push(.Blocker) }
+    if w.safety == .ReadOnly || s.own { return out }
+    if s.can_stop { out.push(.Stop) }
+    if s.can_end { out.push(.End) }
+    out
+}
+
+pub fn SessionAction.label(a: SessionAction) -> str { match a { .Copy => "Copy statement", .Blocker => "Go to what it waits for", .Stop => "Stop statement…", .End => "End session…" } }
+
+pub fn pause_label(seconds: u64) -> str { if seconds == 0 { "Only by hand" } else { "Every ${seconds} seconds" } }
+
+/// Such as "ann from 10.0.0.1:5000, psql".
+pub fn session_title(s: bloodtable.session.Session) -> str { "${if s.user == "" { "Session ${s.id}" } else { s.user }}${if s.client == "" { "" } else { " from ${s.client}" }}${if s.app == "" { "" } else { ", ${s.app}" }}${if s.own { " (this app)" } else { "" }}" }
+
+/// Marks the session in this row. Without one there, none is.
+priv fn Watch.choose(mut x: Watch, row: u64) {
+    x.chosen = if row < x.found.sessions.len() { .Some((x.found.sessions[row].id.clone(), x.found.sessions[row].start.clone())) } else { .None }
+    x.show_sql()
+}
+
+/// Keeps the editor as it is while the statement is the same, so that a selection in it stays.
+priv fn Watch.show_sql(mut x: Watch) {
+    let sql = if x.session() is .Some(s) { s.sql.clone() } else { "" }
+    if x.sql.text() != sql { x.sql = codeedit.Editor.new(sql) }
+}
+
+/// Goes to the tab with the sessions, or opens one.
+priv fn Workspace.open_watch(mut w: Workspace) {
+    if !has_sessions(w.connection.engine) { return }
+    let there = w.each({ tab => tab.watch is .Some(_) })
+    if there.contains(true) { for i in 0..there.len() { if there[i] { w.go(i) } } }
+    else {
+        if !w.tab.is_blank() { w.add_tab() }
+        w.tab.watch = .Some(Watch.new())
+        w.tab.status = "Loading…"
+    }
+    w.focus = .Some(.Grid)
+    w.look_at_sessions()
+}
+
+/// Asks who is there, unless an answer is still to come.
+fn Workspace.look_at_sessions(mut w: Workspace) {
+    let .Some(x) = w.tab.watch.clone() else { return }
+    if w.state == .Connecting || !w.aside.asked.is_empty() { return }
+    x.since = 0
+    w.tab.watch = .Some(x)
+    w.ask_aside(.Sessions, .Sessions)
+}
+
+fn Workspace.watch_beat(mut w: Workspace) {
+    let .Some(x) = w.tab.watch.clone() else { return }
+    if x.every == 0 || x.paused { return }
+    x.since += 1
+    w.tab.watch = .Some(x.clone())
+    if x.since >= x.every { w.look_at_sessions() }
+}
+
+fn Workspace.take_sessions(mut w: Workspace, found: bloodtable.session.Activity) {
+    let .Some(x) = w.tab.watch.clone() else { return }
+    // A message about something else stays.
+    if !x.loaded || x.paused { w.tab.status = ""; w.tab.failed = false }
+    x.loaded = true
+    x.paused = false
+    x.found = bloodtable.session.Activity { sessions: in_order(found.sessions), missing: found.missing.clone() }
+    let columns = watch_columns(w.dialect())
+    let old = x.grid.clone()
+    let widths: Vec<f64> = []
+    for col in 0..columns.len() {
+        let texts = ["${columns[col]}  "].to_vec()
+        for s in x.found.sessions { if texts.len() <= FIRST_ROWS { texts.push(watch_cell(s, columns[col])) } }
+        // A long ID says little. Columns only grow, so that nothing jumps with each look.
+        let fit = std.f64.max(std.f64.min(datagrid.fit_width(texts), if col == 0 { 120.0 } else { 360.0 }), COL_W)
+        widths.push(if old.layout.cols() == columns.len() { std.f64.max(old.layout.col_w(col), fit) } else { fit })
+    }
+    x.grid = datagrid.Grid.new(datagrid.Layout.new(widths, x.found.sessions.len(), ROW_H))
+    x.grid.whole_rows = true
+    // A row after the last one is no row.
+    let at = datagrid.Cell { row: x.place() ?? x.found.sessions.len(), col: std.num.min(old.cursor.col, columns.len() - 1) }
+    if x.place() is .None { x.chosen = .None }
+    x.grid.cursor = at
+    x.grid.anchor = at
+    x.grid.scroll = old.scroll
+    x.grid.drag = old.drag
+    x.grid.hover = old.hover
+    x.grid.apply(.Scroll { dx: 0.0, dy: 0.0 }, w.tab.view)
+    x.show_sql()
+    w.tab.watch = .Some(x)
+}
+
+/// Says what became of a statement or a session, and looks again.
+fn Workspace.take_end(mut w: Workspace, whole: bool, user: str, done: bool) {
+    let whose = if user == "" { "" } else { " of ${user}" }
+    w.tab.failed = false
+    w.tab.status = if !done { if whole { "That session was gone already. Nothing was ended." } else { "That statement had finished already. Nothing was stopped." } }
+        else if whole { "Ended the session${whose}." } else { "Asked the server to stop the statement${whose}." }
+    w.look_at_sessions()
+}

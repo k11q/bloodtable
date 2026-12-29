@@ -1,0 +1,96 @@
+/// Users of real servers. `check.sh` starts those; without them these are skipped.
+namespace bloodtable.session_roles_tests
+
+priv fn user(name: str, host: str = "") -> bloodtable.session.Role { bloodtable.session.Role { name: name.clone(), host: host.clone() } }
+
+priv fn change(role: bloodtable.session.Role, c: bloodtable.session.RoleChange, password: str = "") -> bloodtable.session.Request { .ChangeRole { role: role.clone(), change: c.clone(), password: bloodtable.session.Secret { text: password.clone() } } }
+
+priv fn at(name: str, url: str) -> bloodtable.session.Target { let a = bloodtable.session.Address { url: url.clone() }; if name == "POSTGRES" { .Postgres(a) } else { .Mysql(a) } }
+
+/// The answers of a new connection to `requests`.
+priv fn ask(target: bloodtable.session.Target, writable: bool, requests: Vec<bloodtable.session.Request>, start: Vec<str> = []) -> Vec<bloodtable.session.Reply>
+    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    bloodtable.session_tests.ask(.Open { target: target.clone(), writable, start: bloodtable.session.Start { quiet: true, sql: start.clone() } }, requests.clone())?
+}
+
+/// Creates a user, signs in as it, gives and takes rights, changes its password, and drops it.
+priv fn live(name: str)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { std.r#test.skip("no test server"); return }
+    let pg = name == "POSTGRES"
+    let target = at(name, url)
+    let odd = "bt o'r\"d`\\_%"
+    let who = user(odd, if pg { "" } else { "%" })
+    let quoted = bloodtable.session.role_sql(who, .Drop, target_dialect(pg), "")
+    let _ = ask(target, true, [.Run([quoted.clone()])])?
+    let passwords: Vec<str> = ["it's \\ a \"test\" \\", "pl'ain\\'; drop"]
+    let settings: Vec<Vec<str>> = if pg { [[], ["set standard_conforming_strings = off"]] } else { [[], ["set sql_mode = 'NO_BACKSLASH_ESCAPES'"]] }
+    for i in 0..2 {
+        // Whatever a backslash means to the server, this is the password.
+        let made = ask(target, true, [change(who, if i == 0 { .Create { login: true } } else { .Password }, passwords[i])], settings[i])?
+        if made[1] != .Changed { std.r#test.fail_msg("${made}"); return }
+        assert signs_in(name, url, odd, passwords[i])? && !signs_in(name, url, odd, "wrong")?
+    }
+    let table = bloodtable.session.Place { level: .Table, schema: if pg { "public" } else { "test" }, name: "bt_r'ig\"ht`s" }
+    let whole = bloodtable.session.Place { level: .Database, name: if pg { "postgres" } else { "te\\_t" } }
+    let t = "${sqltext.quote(table.schema, target_dialect(pg))}.${sqltext.quote(table.name, target_dialect(pg))}"
+    let places = [(table.clone(), ["SELECT", "UPDATE"].to_vec()), (whole.clone(), [if pg { "CONNECT" } else { "SELECT" }].to_vec())].to_vec()
+    if pg { places.push((bloodtable.session.Place { level: .Schema, name: "public" }, ["USAGE"].to_vec())) }
+    let requests: Vec<bloodtable.session.Request> = [.Run(["drop table if exists ${t}".clone(), "create table ${t}(id int)"]), .Roles]
+    for (place, rights) in places { requests.push(change(who, .Grant { place: place.clone(), rights: rights.clone() })) }
+    requests.push(.Grants(who.clone()))
+    requests.push(change(who, .Revoke { place: table.clone(), rights: ["UPDATE"] }))
+    requests.push(.Grants(who.clone()))
+    for (place, rights) in places { requests.push(change(who, .Revoke { place: place.clone(), rights: if place.level == .Table { ["SELECT"] } else { rights.clone() } })) }
+    requests.push(.Grants(who.clone()))
+    requests.push(change(who, .Drop))
+    requests.push(.Roles)
+    requests.push(.Run(["drop table ${t}"]))
+    let r = ask(target, true, requests)?
+    let n = places.len()
+    if r.len() != requests.len() + 1 || [true for x in r if x is .Failed(_)].contains(true) { std.r#test.fail_msg("${r}"); return }
+    assert r[2] is .Roles(all) && [x.login && !x.own for x in all.all if x.name == odd] == [true] && [true for x in all.all if x.own].len() == 1 && all.missing == ""
+    assert r[3 + n] is .Grants(given) && given.len() == n
+    for (place, rights) in places { assert r[3 + n] is .Grants(given) && given.contains(bloodtable.session.Grant { place: place.clone(), rights: rights.clone() }) }
+    assert r[5 + n] is .Grants(less) && less.contains(bloodtable.session.Grant { place: table.clone(), rights: ["SELECT"] })
+    assert r[6 + 2 * n] is .Grants(none) && none.is_empty()
+    assert r[8 + 2 * n] is .Roles(left) && [true for x in left.all if x.name == odd].is_empty()
+    // A connection that only reads changes nobody.
+    assert ask(target, false, [change(who, .Create { login: false })])?[1] is .Failed(why) && why.contains("read-only")
+}
+
+/// Each byte as `%xx`.
+priv fn encoded(text: str) -> str { let hex = std.enc.hex_str(std.bytes.of_str(text)); std.text.join(["%${hex[2 * i..2 * i + 2]}" for i in 0..text.len()], "") }
+
+priv fn target_dialect(pg: bool) -> sqltext.Dialect { if pg { .Postgres } else { .Mysql } }
+
+priv fn signs_in(name: str, url: str, who: str, password: str) -> bool
+    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let from = url.find("//") ?? 0
+    let to = url.find("@") ?? 0
+    let base = "${url[0..from + 2]}${encoded(who)}:${encoded(password)}${url[to..url.len()]}"
+    let replies = ask(at(name, base.replace("/test?", "/?")), true, [.Ping])?
+    replies.len() == 2 && replies[1] == .Alive
+}
+
+test "PostgreSQL: a user is made, may do things, and goes" { provide { bloodtable.session.Machine } { live("POSTGRES")? } }
+test "MySQL: a user is made, may do things, and goes" { provide { bloodtable.session.Machine } { live("MYSQL")? } }
+test "MariaDB: a user is made, may do things, and goes" { provide { bloodtable.session.Machine } { live("MARIADB")? } }
+
+test "the password is scrambled as PostgreSQL does it" {
+    // From `create role x password 'pencil'` with the salt of RFC 7677.
+    let salt = [0x5bu8, 0x6d, 0x99, 0x68, 0x9d, 0x12, 0x35, 0x8e, 0xec, 0xa0, 0x4b, 0x14, 0x12, 0x36, 0xfa, 0x81]
+    assert bloodtable.session.scram_verifier("pencil", salt) is .Some(v) && v.starts_with("SCRAM-SHA-256$$4096:W22ZaJ0SNY7soEsUEjb6gQ==$$") && v.ends_with(":wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=")
+    assert bloodtable.session.scram_verifier("pässword", salt) is .None && bloodtable.session.scram_verifier("", salt) is .None
+}
+
+test "names are quoted, and a password is never written out" {
+    let place = bloodtable.session.Place { level: .Table, schema: "s", name: "a\"b" }
+    assert bloodtable.session.role_sql(user("o\"x"), .Grant { place, rights: ["SELECT", "x; drop"] }, .Postgres, "") == "grant select on table \"s\".\"a\"\"b\" to \"o\"\"x\""
+    assert bloodtable.session.role_sql(user("a`b", "%"), .Create { login: true }, .Mysql, "'${bloodtable.session.DOTS}'") == "create user `a``b`@`%` identified by '••••••••'"
+    assert bloodtable.session.role_sql(user("a", "%"), .Create { login: false }, .Mysql, "") == "create role `a`"
+    let request = change(user("a"), .Password, "s3cret")
+    assert !"${request}".contains("s3cret")
+    assert bloodtable.session.mysql_quoted("a'\\", false) == "'a''\\\\'" && bloodtable.session.mysql_quoted("a'\\", true) == "'a''\\'"
+    assert !bloodtable.session.without_secret("near 's3cret' at line 1", "s3cret").contains("s3cret")
+}

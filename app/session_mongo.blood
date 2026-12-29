@@ -27,16 +27,18 @@ struct MongoWork {
 fn mongo_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
-        let (conn, home) = mongo_connect(url, door)?
+        let (conn, home) = mongo_connect(url, door, if errand is .Serve { talk, .. } { app_name(talk.stop) } else { "bloodtable" })?
         defer conn.close()
         match errand {
             .Serve { talk, writable, start, .. } => {
                 let m = MongoWork { url: url.clone(), door: door.clone(), database: home.clone(), home, writable, limit: start.limit, stop: talk.stop.sqlite }
                 for text in start.sql { if (try mongo_run(mut conn, mut m, talk, 0, text, 1)) is .Err(e) { return start_failure(mongo_failure(e, true)) } }
-                let tables = mongo_tables(mut conn, m)?
-                reply(talk, .Tables(tables.clone()))
-                reply(talk, .Catalog(mongo_catalog(tables)))
-                if writable && !conn.has_transactions() { reply(talk, .Apart) }
+                if start.quiet { reply(talk, .Alive) } else {
+                    let tables = mongo_tables(mut conn, m)?
+                    reply(talk, .Tables(tables.clone()))
+                    reply(talk, .Catalog(mongo_catalog(tables)))
+                }
+                if writable && !start.quiet && !conn.has_transactions() { reply(talk, .Apart) }
                 // It has no sessions that only read, so this app looks at the command.
                 serve(talk) { request => (if !writable && may_change(request, .Mongo) { Reply.Failed(READ_ONLY) } else { mongo_do(mut conn, mut m, talk, request) }, Transaction.None) }
             }
@@ -51,10 +53,10 @@ fn mongo_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
 }
 
 /// A connection, and the name of its database.
-priv fn mongo_connect(url: str, door: bloodtable.route.Door) -> (mongo.Conn, str)
+priv fn mongo_connect(url: str, door: bloodtable.route.Door, name: str) -> (mongo.Conn, str)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
     let server = bloodtable.server.server(url, door)
-    let config = mongo.Config { app_name: "bloodtable", ..mongo.Config.from_url(server.url)? }
+    let config = mongo.Config { app_name: name.clone(), ..mongo.Config.from_url(server.url)? }
     // The certificates come first, because nothing may fail while a socket is open.
     let roots = if server.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail mongo.Error.Config("${e}") } }
         else if config.tls { try { tls.TrustStore.system()? } catch { e => fail mongo.Error.Tls("${e}") } }
@@ -69,7 +71,7 @@ priv fn mongo_connect(url: str, door: bloodtable.route.Door) -> (mongo.Conn, str
 
 /// Stops what `session` does, over a connection of its own. If that does not work, it goes on.
 priv fn mongo_halt(m: MongoWork, session: mongo.Doc) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let .Ok((other, _)) = try mongo_connect(m.url, m.door) else { return }
+    let .Ok((other, _)) = try mongo_connect(m.url, m.door, "bloodtable") else { return }
     let _ = (try other.stop(session)) is .Ok(_)
     other.close()
 }
@@ -97,6 +99,9 @@ priv fn mongo_do(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, request: Re
             .Run(statements) | .RunTogether(statements) => mongo_run_all(mut conn, mut m, talk, statements, QUERY_ROWS)?
             .RunFully(statements) => mongo_run_all(mut conn, mut m, talk, statements, ALL_ROWS)?
             .Ping => { let _ = conn.command("admin", mongo_one("ping", .Int(1)))?; .Alive }
+            .Sessions => mongo_sessions(mut conn, talk)?
+            .EndSession { session, .. } => mongo_end(mut conn, session)?
+            .Roles | .Grants(_) | .ChangeRole { .. } => .Failed(NO_ROLES)
             .EndTransaction { commit } => .Ended { commit }
             .Save(changes) => mongo_save(mut conn, m, changes)?
             .Structure(table) => mongo_indexes(mut conn, m, table)?

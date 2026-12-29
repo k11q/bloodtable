@@ -92,6 +92,8 @@ into the app instead.
 | Option-Command-1 and 2 | Show the data of a table, or its structure |
 | Option-Command-3 | Show the tables and their foreign keys as a diagram |
 | Option-Command-I | Show the whole row beside the grid |
+| Option-Shift-Command-D | Show who is connected to the server |
+| Option-Shift-Command-U | Show its users and roles |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
 | Control-Tab | Go back to the tab you used last |
@@ -150,6 +152,17 @@ that you pick opens in a tab and does not run by itself. Right-click a result fo
 rename or delete a saved query. The history keeps the last 10,000 runs. Your queries, history and tabs are in
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
+
+## Look after a server
+
+**Server Activity**, in the View menu, shows who is connected, what they run and what waits for what. It looks again
+every five seconds while you see it, over a connection of its own, and leaves nothing in the history. You can stop a
+statement or end a session, except those of this app. SQL Server can only end sessions, and ClickHouse and MongoDB can
+only stop statements.
+
+**Users and Roles** is for PostgreSQL, MySQL and MariaDB. It creates and drops users, changes passwords, and gives and
+takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
+gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
 ## Write SQL
 
