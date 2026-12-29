@@ -81,7 +81,7 @@ into the app instead.
 | Click a value in the panel with the whole row | Change it there for all selected rows |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
-| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
+| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
 | Command-] and [ | Move the selected lines right or left |
@@ -96,6 +96,7 @@ into the app instead.
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
+| Command-[ and ] | Show the page of a table before or after, in a tab without SQL |
 | Command-R | Load the list of tables and the shown table again. Unsaved changes stay, and no query runs again |
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |
@@ -164,7 +165,15 @@ Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. Combine conditions, or
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
-Safe Mode.
+Safe Mode. **Turn off** keeps the filter for later.
+
+Right-click a cell to copy it, to filter by its value, or to follow its foreign key. Right-click the name of a
+column to sort, freeze or hide it, or to choose among its values. bloodtable remembers this for each table of a saved
+connection.
+
+At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
+count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
+100,000". For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average.
 
 ## Follow rows
 
