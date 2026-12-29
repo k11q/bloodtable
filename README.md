@@ -245,7 +245,8 @@ parts of a column that have no place of their own, such as `auto_increment` or `
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
 the list, and that of the table is above it.
 
-Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
+Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
+It also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
 tables selected, this is for all of them. The **+** below the list makes a table, which starts with a number and a name for each row, a view, or
 what else the database can have. The **⋯** beside it loads the list again, and hides schemas that you do not need. **Find** still looks in those.
 
