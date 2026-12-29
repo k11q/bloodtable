@@ -1,0 +1,37 @@
+/// Saves changes of documents in Elasticsearch. It has no transactions, so all of them are looked at before the first one.
+namespace bloodtable.session
+
+priv fn elastic_save(mut e: Elastic, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    if !elastic_fits(mut e, [c.hit.clone() for c in changes if c.hit != ""])? { return .Failed("${ELASTIC_GONE}\nNothing was saved.") }
+    for i in 0..changes.len {
+        let .Ok(.Send(r)) = try elastic.read(changes[i].sql) else { return .Failed("This change cannot be sent.") }
+        // The server compares again, because someone can have been faster.
+        let problem: Option<ElasticError> = try { let _ = elastic_send(mut e, r)?; .None } catch { p => .Some(p) }
+        let .Some(p) = problem else { continue }
+        let .Said { message, kind } = p else { fail p }
+        let why = if kind != "version_conflict_engine_exception" { message.clone() } else if changes[i].hit == "" { "There is a document with this _id already." } else { ELASTIC_GONE }
+        return .Failed(if i == 0 { "${why}\nNothing was saved." } else { "${why}\nThe first ${bloodtable.count(i, "change")} did happen, and cannot be undone." })
+    }
+    .Saved
+}
+
+/// Whether these documents still are as they were loaded.
+priv fn elastic_fits(mut e: Elastic, hits: Vec<str>) -> bool
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    if hits.is_empty() { return true }
+    let all: Vec<std.json.Value> = [std.json.Value.parse(h) ?? .Null for h in hits]
+    let docs: Vec<str> = []
+    for h in all {
+        let routing = if h.get_view("_routing") is .Some(v) { ",\"routing\":${v.encode()}" } else { "" }
+        docs.push("{\"_index\":${std.json.encode(elastic_text(h, "_index"))},\"_id\":${std.json.encode(elastic_text(h, "_id"))}${routing},\"_source\":false}")
+    }
+    let found = elastic_send(mut e, elastic.Request { method: "POST", path: "/_mget", body: "{\"docs\":[${std.text.join(docs, ",")}]}" })?.value ?? .Null
+    let .Some(.List { items }) = found.get_view("docs") else { return false }
+    if items.len() != all.len() { return false }
+    for i in 0..items.len() {
+        if !(items[i].get_view("found") is .Some(.Bool { value: true })) { return false }
+        for name in ["_seq_no", "_primary_term"] { if bloodtable.sources.part_of(items[i], name) != bloodtable.sources.part_of(all[i], name) { return false } }
+    }
+    true
+}

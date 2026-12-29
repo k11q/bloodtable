@@ -1,0 +1,75 @@
+/// Reads documents for Elasticsearch from a file: JSON as it is, or CSV.
+namespace bloodtable.sourcefile
+
+/// Gives `on` each document of a file, until that says no. Returns the columns that CSV has.
+pub fn each(format: rowtext.Format, data: [u8], on: |bloodtable.sources.Doc| -> bool) -> Vec<str> fails { bloodtable.store.Error } {
+    if format != .Json && format != .JsonLines { return each_row(format, data, { d => on(d) })? }
+    let bom: [u8; 3] = [0xef, 0xbb, 0xbf]
+    let inner = if data.len >= 3 && data[0..3] == bom[0..3] { data[3..data.len] } else { data }
+    if (try std.text.from_utf8_slice(inner)) is .Err(_) { fail wrong("The file has bytes that are not text. Save it as UTF-8.") }
+    let start: u64 = 0
+    while start < inner.len && std.bytes.is_space(inner[start]) { start += 1 }
+    if start == inner.len { return [] }
+    let count: u64 = 0
+    let c = std.json.Cursor.new(inner)
+    try {
+        if inner[start] == '[' {
+            while c.next_elem()? is .Some(item) { count += 1; if !on(doc(item.decode<std.json.Value>()?, count)?) { return [] } }
+            // Only spaces may come after the list.
+            let all = std.json.Cursor.new(inner)
+            let _ = all.next_doc()?
+            if all.next_doc()? is .Some(_) { fail wrong("There is something after the list in the file.") }
+        } else { while c.next_doc()? is .Some(item) { count += 1; if !on(doc(item.decode<std.json.Value>()?, count)?) { return [] } } }
+    } catch {
+        std.json.Bad { at, .. } => fail wrong("Document ${count + 1}, line ${std.bytes.count_byte(std.text.from_utf8_lossy(inner[0..std.num.min(at, inner.len)]), '\n') + 1}: This is not valid JSON.")
+        bloodtable.store.Error { message } => fail wrong(message)
+    }
+    []
+}
+
+priv fn doc(v: std.json.Value, at: u64) -> bloodtable.sources.Doc fails { bloodtable.store.Error } {
+    let .Object { keys, values } = v else { fail wrong("Document ${at} is not a document, such as {\"name\": \"Ann\"}.") }
+    let out = bloodtable.sources.Doc {}
+    let names = std.Set.new<str>()
+    for i in 0..keys.len() {
+        if !names.insert(keys[i].clone()) { fail wrong("Document ${at} has the field ${keys[i]} twice.") }
+        out.fields.push((keys[i].clone(), values[i].clone()))
+    }
+    out
+}
+
+/// A value of CSV is what it looks like, and an empty one is no field.
+priv fn each_row(format: rowtext.Format, data: [u8], on: |bloodtable.sources.Doc| -> bool) -> Vec<str> fails { bloodtable.store.Error } {
+    let rows = try { rowtext.Reader.new(format, data)? } catch { e => fail wrong(e.message) }
+    let names = std.Set.new<str>()
+    for name in rows.columns { if !names.insert(name.clone()) { fail wrong("The file has the column ${name} twice.") } }
+    loop {
+        let .Some(values) = try { rows.next()? } catch { e => fail wrong(e.message) } else { return rows.columns.clone() }
+        let out = bloodtable.sources.Doc {}
+        for i in 0..values.len() { if values[i] is .Text(text) { out.fields.push((rows.columns[i].clone(), if rows.columns[i] == "_id" { .Str { value: text.clone() } } else { bloodtable.sources.natural(text) })) } }
+        if !on(out) { return rows.columns.clone() }
+    }
+}
+
+priv fn wrong(message: str) -> bloodtable.store.Error { bloodtable.store.Error { message: message.clone() } }
+
+/// Reads all of a file without doing anything with it.
+pub fn peek(path: str, format: Option<rowtext.Format>) -> bloodtable.session.Reply needs { std.sys.Fs } {
+    let data = try { bloodtable.files.read(path)? } catch { e => return .Failed(e.message) }
+    let p = bloodtable.session.Peek { mark: std.crypto.sha256(data).to_vec() }
+    let places: Map<str, u64> = Map.new()
+    let read = try each(format ?? .Json, data) { d =>
+        p.count += 1
+        for (name, v) in d.fields {
+            let known: Option<u64> = try places.get(name)
+            if known is .None { let _ = places.insert(name.clone(), p.columns.len()); p.columns.push(bloodtable.session.FileColumn { name: name.clone() }) }
+            if p.count <= bloodtable.files.SAMPLES { p.columns[known ?? p.columns.len() - 1].samples.push(bloodtable.shortened(bloodtable.sources.shown(v) ?? "null", bloodtable.files.SAMPLE_BYTES)) }
+        }
+        true
+    }
+    match move read {
+        .Ok(columns) => for name in columns { if (try places.get(name)) is .Err(_) { p.columns.push(bloodtable.session.FileColumn { name: name.clone() }) } }
+        .Err(e) => p.problem = e.message.clone()
+    }
+    .Peeked(p)
+}

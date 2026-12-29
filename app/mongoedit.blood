@@ -4,16 +4,16 @@ namespace bloodtable
 /// Gives cells new values, and adds empty documents first, as one step. Either all of them fit, or nothing changes and
 /// it says why.
 fn Workspace.set_fields(mut w: Workspace, wanted: Vec<bloodtable.edits.Edit>, added: u64 = 0, orders: Vec<bloodtable.edits.Order> = []) -> bool {
-    let page = bloodtable.documents.Page.new(w.tab.rows)
+    let page = bloodtable.docvalues.Page.new(w.tab.rows, w.dialect())
     let found: Vec<(bloodtable.edits.Edit, bool)> = []
     for edit in wanted {
         let (name, x) = (w.tab.rows.columns[edit.col].clone(), edit.clone())
         if edit.value is .Some(text) && edit.exact == "" {
             let value = try { page.typed(x.row, name, text)? } catch { e => { w.warn(e.message); return false } }
-            x.exact = value.to_text(.Relaxed)
-            x.value = .Some(bloodtable.documents.shown(value) ?? text.clone())
+            x.exact = value.exact()
+            x.value = .Some(value.shown() ?? text.clone())
         }
-        let same = match (page.loaded(x.row, name), bloodtable.documents.edited(x)) {
+        let same = match (page.loaded(x.row, name), bloodtable.docvalues.edited(x, w.dialect())) {
             (.None, .None) => true
             (.Some(a), .Some(b)) => a.is_same(b)
             _ => false
@@ -30,12 +30,12 @@ fn Workspace.set_fields(mut w: Workspace, wanted: Vec<bloodtable.edits.Edit>, ad
 
 /// Adds copies of these documents, with the types of all values. The server gives each a new `_id`.
 fn Workspace.repeat_documents(mut w: Workspace, rows: datagrid.Span) {
-    let page = bloodtable.documents.Page.new(w.tab.rows)
+    let page = bloodtable.docvalues.Page.new(w.tab.rows, w.dialect())
     let from = w.tab.grid.layout.rows()
     let edits: Vec<bloodtable.edits.Edit> = []
     let orders: Vec<bloodtable.edits.Order> = []
     for row in rows.first..rows.end {
-        if row < page.docs.len() && page.docs[row] is .None { w.warn(bloodtable.edits.NOT_HERE); return }
+        if !page.has(row) { w.warn(bloodtable.edits.NOT_HERE); return }
         let names: Vec<str> = []
         for (name, v) in page.now(w.tab.edits, w.tab.rows.columns, row).fields {
             if name == "_id" { continue }
@@ -50,13 +50,13 @@ fn Workspace.repeat_documents(mut w: Workspace, rows: datagrid.Span) {
 }
 
 /// An edit that gives a cell just this value.
-priv fn field_edit(row: u64, col: u64, v: mongo.Value) -> bloodtable.edits.Edit {
-    if v is .Null { return bloodtable.edits.Edit { row, col, value: .None } }
-    bloodtable.edits.Edit { row, col, value: .Some(bloodtable.documents.shown(v) ?? "bytes"), exact: v.to_text(.Relaxed) }
+priv fn field_edit(row: u64, col: u64, v: bloodtable.docvalues.Value) -> bloodtable.edits.Edit {
+    if v.is_null() { return bloodtable.edits.Edit { row, col, value: .None } }
+    bloodtable.edits.Edit { row, col, value: .Some(v.shown() ?? "bytes"), exact: v.exact() }
 }
 
 /// Whether none of these documents can ever be changed here, because it is a view or `_id` can repeat.
-fn Workspace.is_fixed(w: Workspace) -> bool { w.dialect() == .Mongo && w.tab.page is .Some(p) && bloodtable.edits.nameless(w.tables[p.table], w.tab.rows, w.tab.rows.rows.len(), .Mongo) is .Some(_) }
+fn Workspace.is_fixed(w: Workspace) -> bool { w.dialect().has_documents() && w.tab.page is .Some(p) && bloodtable.edits.nameless(w.tables[p.table], w.tab.rows, w.tab.rows.rows.len(), w.dialect()) is .Some(_) }
 
 /// Longer documents are too much for the editor.
 const LONG_DOCUMENT: u64 = 1000000
@@ -65,32 +65,29 @@ const LONG_DOCUMENT: u64 = 1000000
 fn Workspace.open_document(mut w: Workspace) {
     w.apply_cell()
     let row = w.tab.grid.cursor.row
-    if w.dialect() != .Mongo || w.tab.grid.layout.rows() == 0 || !w.can_change(row) { return }
+    if !w.dialect().has_documents() || w.tab.grid.layout.rows() == 0 || !w.can_change(row) { return }
     if w.tab.edits.is_deleted(row) { w.warn("This row will be deleted. Keep it to change it."); return }
-    let doc = bloodtable.documents.Page.new(w.tab.rows).now(w.tab.edits, w.tab.rows.columns, row)
-    let text = doc.to_text(.Relaxed, true)
-    let again: Option<mongo.Doc> = try mongo.Doc.from_text(text)
-    if text.len() > LONG_DOCUMENT || !(again is .Some(d) && mongo.Value.Doc(d.clone()).is_same(.Doc(doc))) { w.warn("This document is too large to change here. Write a query for it."); return }
+    let doc = bloodtable.docvalues.Page.new(w.tab.rows, w.dialect()).now(w.tab.edits, w.tab.rows.columns, row)
+    let text = doc.to_text(true)
+    let again: Option<bloodtable.docvalues.Doc> = try bloodtable.docvalues.read(text, w.dialect())
+    if text.len() > LONG_DOCUMENT || !(again is .Some(d) && d.is_same(doc)) { w.warn("This document is too large to change here. Write a query for it."); return }
     w.focus = .Some(.Cell)
     w.tab.cell = .Some(CellEditor { cell: datagrid.Cell { row, col: w.tab.grid.cursor.col }, editor: codeedit.Editor.new(text), place: .Large, was: text, document: true })
 }
 
 /// Makes `text` the document of a row, as changes of its fields. If that does not work, it says why.
 fn Workspace.set_document(mut w: Workspace, row: u64, text: str) -> bool {
-    let page = bloodtable.documents.Page.new(w.tab.rows)
-    let doc = try { mongo.Doc.from_text(text)? } catch {
-        mongo.Error.Syntax { at, message } => { w.warn(bloodtable.session.mongo_problem(mongosh.Problem { at, message }, text)); return false }
-        e => { w.warn(e.message()); return false }
-    }
+    let page = bloodtable.docvalues.Page.new(w.tab.rows, w.dialect())
+    let doc = try { bloodtable.docvalues.read(text, w.dialect())? } catch { e => { w.warn(e.message); return false } }
     let names: Vec<str> = []
     for (name, _) in doc.fields {
         if names.contains(name) { w.warn("The field ${name} is there twice."); return false }
-        if name.starts_with("$$") { w.warn("The name of a field cannot start with a dollar sign."); return false }
+        if name.starts_with("$$") && w.dialect() == .Mongo { w.warn("The name of a field cannot start with a dollar sign."); return false }
         names.push(name.clone())
     }
     if page.loaded(row, "_id") is .Some(id) && !(doc.get("_id") is .Some(now) && now.is_same(id)) { w.warn(bloodtable.documents.locked("_id", false) ?? ""); return false }
     let old = page.now(w.tab.edits, w.tab.rows.columns, row)
-    let changed: Vec<(str, Option<mongo.Value>)> = []
+    let changed: Vec<(str, Option<bloodtable.docvalues.Value>)> = []
     for (name, v) in doc.fields { if !(old.get(name) is .Some(before) && before.is_same(v)) { changed.push((name.clone(), .Some(v.clone()))) } }
     for (name, _) in old.fields { if !names.contains(name) { changed.push((name.clone(), .None)) } }
     if changed.is_empty() {
@@ -107,14 +104,14 @@ fn Workspace.set_document(mut w: Workspace, row: u64, text: str) -> bool {
 }
 
 /// The place of the column for a field. If there is none yet, it comes behind those that are shown.
-priv fn Workspace.column_for(mut w: Workspace, page: bloodtable.documents.Page, name: str, value: Option<mongo.Value>) -> u64 {
+priv fn Workspace.column_for(mut w: Workspace, page: bloodtable.docvalues.Page, name: str, value: Option<bloodtable.docvalues.Value>) -> u64 {
     for i in 0..w.tab.rows.columns.len() { if w.tab.rows.columns[i] == name { return i } }
     let at = w.tab.grid.layout.cols()
-    let kind = bloodtable.session.mongo_cell(value ?? .Null).1
+    let kind: bloodtable.session.Kind = if value is .Some(v) { v.cell().1 } else { .Text }
     let _ = (try w.tab.rows.columns.insert(at, name.clone())) is .Ok(_)
     let _ = (try w.tab.rows.kinds.insert(at, kind)) is .Ok(_)
     for row in 0..w.tab.rows.rows.len() {
-        let cell = if page.loaded(row, name) is .Some(v) { bloodtable.session.mongo_cell(v).0 } else { bloodtable.session.Cell.Missing }
+        let cell = if page.loaded(row, name) is .Some(v) { v.cell().0 } else { bloodtable.session.Cell.Missing }
         let _ = (try w.tab.rows.rows[row].insert(at, cell)) is .Ok(_)
     }
     w.tab.order.push(name.clone())
@@ -123,24 +120,24 @@ priv fn Workspace.column_for(mut w: Workspace, page: bloodtable.documents.Page, 
     for i in 0..w.tab.undo.len() { w.tab.undo[i].make_room(at) }
     for i in 0..w.tab.redo.len() { w.tab.redo[i].make_room(at) }
     let widths = [w.tab.grid.layout.col_w(col) for col in 0..at]
-    widths.push(datagrid.fit_width([name.clone(), if value is .Some(v) { bloodtable.shortened(bloodtable.documents.shown(v) ?? "", 40) } else { "No field" }], w.tab.grid.font))
+    widths.push(datagrid.fit_width([name.clone(), if value is .Some(v) { bloodtable.shortened(v.shown() ?? "", 40) } else { "No field" }], w.tab.grid.font))
     w.tab.grid.layout = datagrid.Layout.new(widths, w.tab.grid.layout.rows(), w.settings.row_h())
     at
 }
 
 /// Whether rows are written as the documents that they are.
-fn Workspace.keeps_types(w: Workspace, format: rowtext.Format) -> bool { (format == .Json || format == .JsonLines) && w.dialect() == .Mongo && w.tab.rows.docs.len() == w.tab.rows.rows.len() }
+fn Workspace.keeps_types(w: Workspace, format: rowtext.Format) -> bool { (format == .Json || format == .JsonLines) && w.dialect().has_documents() && w.tab.rows.docs.len() == w.tab.rows.rows.len() }
 
 /// Rows as the documents that they are, with their unsaved changes. Fields that a document does not have are not there.
 fn Workspace.documents_text(w: Workspace, rows: [u64], cols: [u64], lines: bool) -> str fails { bloodtable.store.Error } {
-    let page = bloodtable.documents.Page.new(w.tab.rows)
+    let page = bloodtable.docvalues.Page.new(w.tab.rows, w.dialect())
     let names = [w.tab.rows.columns[col].clone() for col in cols]
     let parts: Vec<str> = []
     for row in rows {
-        if row < page.docs.len() && page.docs[row] is .None { fail bloodtable.store.Error { message: "Nothing was copied: a document is too large to be here as a whole." } }
+        if !page.has(row) { fail bloodtable.store.Error { message: "Nothing was copied: a document is too large to be here as a whole." } }
         let doc = page.now(w.tab.edits, w.tab.rows.columns, row)
-        let shown = mongo.Doc { fields: [(name.clone(), v.clone()) for (name, v) in doc.fields if names.contains(name) || names.contains(bloodtable.session.MONGO_REST) && !w.tab.rows.columns.contains(name)] }
-        parts.push(shown.to_text(.Relaxed))
+        let shown = bloodtable.docvalues.Doc { fields: [(name.clone(), v.clone()) for (name, v) in doc.fields if names.contains(name) || names.contains(bloodtable.session.MONGO_REST) && !w.tab.rows.columns.contains(name)] }
+        parts.push(shown.to_text())
     }
     if lines { "${std.text.join(parts, "\n")}\n" } else { "[\n  ${std.text.join(parts, ",\n  ")}\n]\n" }
 }

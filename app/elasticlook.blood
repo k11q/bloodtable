@@ -1,0 +1,151 @@
+/// Which documents of an index to show, as Elasticsearch wants to be asked. `look.blood` has the same for SQL.
+namespace bloodtable.elasticlook
+
+/// A field, as `_field_caps` tells about it. It has several types if the indexes behind an alias do not agree.
+@derive(Eq, Show) pub struct Field { pub name: str, pub kinds: Vec<str>, pub searchable: bool = true, pub aggregatable: bool = true }
+
+/// What this app wants to know. Only the worker knows the fields, so it writes the request.
+@derive(Eq, Show, std.Json) pub struct Wish { pub table: bloodtable.session.Table, pub look: bloodtable.look.Look, pub column: str = "" }
+
+pub fn wish(table: bloodtable.session.Table, look: bloodtable.look.Look, column: str = "") -> str { std.json.encode(Wish { table: table.clone(), look: look.clone(), column: column.clone() }) }
+
+/// Why something cannot be asked.
+@derive(Eq, Show) pub struct Refusal { pub message: str }
+
+/// The request of a page as a person would write it, for a written filter.
+pub fn page(table: bloodtable.session.Table, look: bloodtable.look.Look, limit: u64, offset: u64) -> str {
+    "GET /${elastic.part(table.name)}/_search\n{\"from\": ${offset}, \"size\": ${limit}, \"query\": ${written(look.sql ?? "")}}"
+}
+
+/// Why `text` is no filter, if it is none.
+pub fn problem(text: str) -> Option<str> {
+    let all = std.text.trim(text)
+    if all == "" { return .Some("Write a filter, such as price:>10 or {\"term\": {\"sku\": \"A1\"}}.") }
+    if !all.starts_with("{") { return .None }
+    if (try std.json.Value.parse(all)) is .Ok(_) { .None } else { .Some("This is not valid JSON. It should look like {\"term\": {\"sku\": \"A1\"}}.") }
+}
+
+/// JSON is a query as it is, and other text is in the words of Lucene.
+priv fn written(text: str) -> str { let all = std.text.trim(text); if all.starts_with("{") { all.clone() } else { "{\"query_string\": {\"query\": ${std.json.encode(all.clone())}}}" } }
+
+priv const ALL: str = "{\"match_all\":{}}"
+
+pub fn query(look: bloodtable.look.Look, fields: [Field]) -> str fails { Refusal } {
+    if look.off { return ALL }
+    if look.sql is .Some(text) { return written(text) }
+    let parts: Vec<str> = []
+    for c in look.conditions { if c.on { parts.push(condition(c, fields)?) } }
+    if parts.is_empty() { ALL } else if parts.len() == 1 { parts[0].clone() } else if look.any { any_of(parts) } else { "{\"bool\":{\"filter\":[${std.text.join(parts, ",")}]}}" }
+}
+
+/// The list for `sort`. The last one makes the order of all documents certain.
+pub fn sort(look: bloodtable.look.Look, fields: [Field]) -> str fails { Refusal } {
+    let parts: Vec<str> = []
+    for s in look.sort { parts.push("{${quoted(sorted(s.column, fields)?)}:{\"order\":\"${if s.descending { "desc" } else { "asc" }}\"}}") }
+    parts.push("{\"_shard_doc\":\"asc\"}")
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// The field that has the values of `column` as a whole, to sort and count them.
+pub fn sorted(column: str, fields: [Field]) -> str fails { Refusal } {
+    if column == "_index" { return column.clone() }
+    if column == "_id" { fail Refusal { message: "Elasticsearch cannot sort or count by _id." } }
+    let f = find(column, fields)?
+    let g = f.whole(fields)
+    let odd = g.has(["geo_point", "geo_shape", "nested", "object", "dense_vector", "sparse_vector", "completion", "percolator", "search_as_you_type"])
+    if g.is_text() || !g.aggregatable || odd { fail Refusal { message: "Elasticsearch cannot sort or count by ${column}. ${if g.is_text() { "It is text that is only kept as single words, without a field of the type keyword." } else { "Its type is ${f.kind()}, and it is not kept in a way that allows it." }}" } }
+    g.name.clone()
+}
+
+pub fn Field.kind(f: Field) -> str { std.text.join(f.kinds, " or ") }
+
+priv fn Field.has(f: Field, kinds: [str]) -> bool { [[k == wanted for wanted in kinds].contains(true) for k in f.kinds].contains(true) }
+
+priv fn Field.is_text(f: Field) -> bool { f.has(["text", "match_only_text", "annotated_text", "search_as_you_type"]) }
+
+/// The keyword below a text, or the field itself.
+priv fn Field.whole(f: Field, fields: [Field]) -> Field {
+    if !f.is_text() { return f.clone() }
+    for g in fields { if g.name.starts_with("${f.name}.") && g.kinds == ["keyword"] && g.searchable && g.aggregatable { return g.clone() } }
+    f.clone()
+}
+
+priv fn find(column: str, fields: [Field]) -> Field fails { Refusal } {
+    for f in fields { if f.name == column { if !f.has(["object", "nested"]) { return f.clone() } } }
+    for f in fields { if f.name.starts_with("${column}.") { fail Refusal { message: "${column} has other fields in it. Write a filter with one of them, such as ${f.name}." } } }
+    fail Refusal { message: "Elasticsearch did not index ${column}, so it cannot look for it." }
+}
+
+priv fn condition(c: bloodtable.look.Condition, fields: [Field]) -> str fails { Refusal } {
+    if c.column == "_id" { return id_condition(c)? }
+    let f = if c.column == "_index" { Field { name: "_index", kinds: ["keyword"] } } else { find(c.column, fields)? }
+    if !f.searchable { fail Refusal { message: "The index does not keep ${c.column} in a way that can be looked for." } }
+    let exists = "{\"exists\":{\"field\":${quoted(f.name)}}}"
+    let g = f.whole(fields)
+    let name = quoted(g.name)
+    match c.compare {
+        .IsNull => return but(exists)
+        .NotNull => return exists
+        .Contains if g.is_text() => return phrase(f, c.value)
+        .NotContains if g.is_text() => return but(phrase(f, c.value))
+        _ => if g.is_text() { fail Refusal { message: "${c.column} is text that is only kept as single words, so only “${bloodtable.look.Compare.Contains.label()}” works for it." } }
+    }
+    let texts = g.has(["keyword", "constant_keyword", "wildcard", "version", "flattened"])
+    if !texts && (c.compare is .Contains || c.compare is .NotContains || c.compare is .StartsWith || c.compare is .EndsWith || c.compare is .Matches) { fail Refusal { message: "${c.column} has the type ${f.kind()}, so “${c.compare.label()}” does not work for it." } }
+    let empty = "{\"term\":{${name}:\"\"}}"
+    match c.compare {
+        .Equals => equals(name, c.value)
+        .NotEquals => but(equals(name, c.value))
+        .InList => terms(name, c.value)
+        .NotInList => but(terms(name, c.value))
+        .InListOrNull => any_of([terms(name, c.value), but(exists)])
+        .Greater => "{\"range\":{${name}:{\"gt\":${quoted(c.value)}}}}"
+        .Less => "{\"range\":{${name}:{\"lt\":${quoted(c.value)}}}}"
+        .AtLeast => "{\"range\":{${name}:{\"gte\":${quoted(c.value)}}}}"
+        .AtMost => "{\"range\":{${name}:{\"lte\":${quoted(c.value)}}}}"
+        .Between => "{\"range\":{${name}:{\"gte\":${quoted(c.value)},\"lte\":${quoted(c.second)}}}}"
+        .Contains => wildcard(name, "*${escaped(c.value)}*")
+        .NotContains => but(wildcard(name, "*${escaped(c.value)}*"))
+        .StartsWith => wildcard(name, "${escaped(c.value)}*")
+        .EndsWith => wildcard(name, "*${escaped(c.value)}")
+        .Matches => "{\"regexp\":{${name}:{\"value\":${quoted(c.value)}}}}"
+        .IsEmpty => if texts { any_of([empty, but(exists)]) } else { but(exists) }
+        .NotEmpty => if texts { "{\"bool\":{\"filter\":[${exists}],\"must_not\":[${empty}]}}" } else { exists }
+        .IsNull | .NotNull => exists
+    }
+}
+
+/// The server only knows an `_id` as a whole.
+priv fn id_condition(c: bloodtable.look.Condition) -> str fails { Refusal } {
+    let all: Vec<str> = match c.compare {
+        .Equals | .NotEquals => [c.value.clone()]
+        .InList | .NotInList => bloodtable.look.split_list(c.value)
+        _ => fail Refusal { message: "Elasticsearch only knows an _id as a whole, so “${c.compare.label()}” does not work for it." }
+    }
+    let q = "{\"ids\":{\"values\":${std.json.encode(all)}}}"
+    if c.compare is .NotEquals || c.compare is .NotInList { but(q) } else { q }
+}
+
+/// A list in the grid is JSON, and a document has to have all of its values.
+priv fn equals(name: str, value: str) -> str {
+    if value.starts_with("[") && (try std.json.Value.parse(value)) is .Ok(.List { items }) && items.len() > 0 {
+        let parts: Vec<str> = []
+        for i in 0..items.len() { if items[i] is .Str { .. } || items[i] is .Number { .. } || items[i] is .Bool { .. } { parts.push("{\"term\":{${name}:${items[i].encode()}}}") } }
+        if parts.len() == items.len() { return "{\"bool\":{\"filter\":[${std.text.join(parts, ",")}]}}" }
+    }
+    "{\"term\":{${name}:${quoted(value)}}}"
+}
+
+priv fn terms(name: str, list: str) -> str { "{\"terms\":{${name}:${std.json.encode(bloodtable.look.split_list(list))}}}" }
+
+priv fn wildcard(name: str, pattern: str) -> str { "{\"wildcard\":{${name}:{\"value\":${quoted(pattern)},\"case_insensitive\":true}}}" }
+
+priv fn phrase(f: Field, value: str) -> str { "{\"match_phrase\":{${quoted(f.name)}:${quoted(value)}}}" }
+
+priv fn but(query: str) -> str { "{\"bool\":{\"must_not\":[${query}]}}" }
+
+priv fn any_of(parts: Vec<str>) -> str { "{\"bool\":{\"should\":[${std.text.join(parts, ",")}],\"minimum_should_match\":1}}" }
+
+priv fn quoted(text: str) -> str { std.json.encode(text.clone()) }
+
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?") }

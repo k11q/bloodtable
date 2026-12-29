@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server and MongoDB databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server, MongoDB and Elasticsearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
-written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
+written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, libSQL and MongoDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB and Elasticsearch cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -207,7 +207,7 @@ at once.
 **⌥↩** shows the selected value above the rows. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
 longer, the bar says so. PNG, JPEG, GIF, WebP and BMP are shown as pictures, up to 32 megapixels; an animation shows only its first
 picture. TIFF, HEIC and AVIF are recognised, but only shown as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
-is saved like every other change. ClickHouse, MongoDB and Redis cannot take files.
+is saved like every other change. ClickHouse, MongoDB, Elasticsearch and Redis cannot take files.
 
 JSON is shown as a tree. Return or a click on an arrow opens and closes a part, the search leaves only what fits and where it is, and
 a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
@@ -247,7 +247,7 @@ table and those it is linked with, right-click it and choose **Show links in a d
 keeps that, and the arrow in the bar arranges them automatically again. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
 see what it is linked with, double-click it for its rows, and right-click it for its structure. **⋯** exports an SVG file or copies the diagram as Mermaid.
 
-Views are not shown. Redis, MongoDB and ClickHouse have no foreign keys, so they have no diagram.
+Views are not shown. Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -351,6 +351,15 @@ cannot undo anything.
   JSON), CSV files do not: an empty value is no field there. Up to 10000 documents of a file are added all or none. If the user is not in the database of the connection,
   write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
   finds the primary by itself, but not through SSH or a proxy.
+- Elasticsearch: version 7.12 or later, and not OpenSearch. Log in with a user and password, or with an API key. Indexes, aliases and data
+  streams are lists of documents. Pages, counts and exports of an index see it as it was at one moment. Requests are written as in Kibana,
+  `GET /products/_search` with JSON in the lines below it, several after another; SQL runs too, if the server has it. What was found and
+  what was counted become rows, and everything else is shown as JSON. **Stop** only ends requests of this app. A connection that may not
+  change anything only sends requests that are known to read, so an unknown one is refused. A save sends whole documents, always shows the
+  requests first, and writes nothing if someone else changed one of the documents since it was loaded. It has no transactions: if a later
+  request of a save or a file fails, the earlier ones stay, and the app says how many. An import never replaces a document that has the same
+  `_id`, and goes into an index, not an alias or a stream. Documents of an index that does not keep all of its `_source` can only be changed with a request.
+  Answers over 32 MB are refused. Indexes are made, changed and deleted with a request. There is no list of activity or users.
 - DuckDB: see below.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - libSQL and Turso: type the host and the token, or paste an address such as `libsql://shop-me.turso.io`. `http://` means **Encryption:

@@ -26,7 +26,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -75,6 +75,13 @@ if docker info >/dev/null 2>&1; then
     wait_for "$libsql" curl -sf "http://$(docker port "$libsql" 8080/tcp)/health"
     wait_for "$libsql" curl -sf "http://$(docker port "$libsql" 8081/tcp)/health"
     export BLOODTABLE_TEST_LIBSQL="libsql://:$libsql_token@$(docker port "$libsql" 8080/tcp)" BLOODTABLE_TEST_LIBSQL_ALONE="libsql://:$libsql_token@$(docker port "$libsql" 8081/tcp)"
+
+    # Without a limit it takes half of the memory, and it stops writing if the disk of the Mac is nearly full.
+    elastic=$(docker run -d --rm -m 1400m -p 127.0.0.1::9200 -e discovery.type=single-node -e ELASTIC_PASSWORD=test -e "ES_JAVA_OPTS=-Xms512m -Xmx512m" \
+        -e xpack.security.http.ssl.enabled=false -e xpack.security.transport.ssl.enabled=false -e xpack.ml.enabled=false \
+        -e ingest.geoip.downloader.enabled=false -e cluster.routing.allocation.disk.threshold_enabled=false docker.elastic.co/elasticsearch/elasticsearch:8.19.0)
+    wait_for "$elastic" curl -sf -u elastic:test "http://$(docker port "$elastic" 9200/tcp)/_cluster/health?wait_for_status=yellow"
+    export BLOODTABLE_TEST_ELASTIC="elasticsearch://elastic:test@$(docker port "$elastic" 9200/tcp)/?sslmode=disable"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '

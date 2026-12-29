@@ -1,0 +1,97 @@
+/// Tests of changing documents of Elasticsearch, without a server.
+namespace bloodtable.sources_tests
+
+const VIEW: datagrid.Size = datagrid.Size { w: 800.0, h: 400.0 }
+const FIRST: str = "{\"_index\":\"orders-1\",\"_id\":\"a/1\",\"_seq_no\":7,\"_primary_term\":2,\"_routing\":\"r 1\",\"_source\":{\"note\":null,\"age\":42,\"price\":1.10,\"o\":{\"x\":1,\"y\":18446744073709551615}}}"
+const SECOND: str = "{\"_index\":\"orders-1\",\"_id\":\"b\",\"_seq_no\":8,\"_primary_term\":2,\"_source\":{\"age\":1.5,\"tags\":[\"x\"]}}"
+
+fn orders() -> bloodtable.session.Table { bloodtable.session.Table { name: "orders", is_view: true, key: ["_id"] } }
+
+/// A workspace that shows two documents behind an alias.
+fn shown() -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { id: "e", engine: .Elastic, place: .Host { host: "db.example", port: 9200 } })
+    w.receive(.Tables([orders()]))
+    w.receive(.Catalog(sqltext.Catalog { tables: [sqltext.Shape { name: "orders" }] }))
+    w.on(.PickTable(0))
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["_id", "_index", "note", "age", "price", "o", "tags"], kinds: [.Text, .Text, .Text, .Number, .Number, .Text, .Text], docs: [FIRST, SECOND], rows: [
+        [.Text("a/1"), .Text("orders-1"), .Null, .Text("42"), .Text("1.10"), .Text("{\"x\":1,\"y\":18446744073709551615}"), .Missing]
+        [.Text("b"), .Text("orders-1"), .Missing, .Text("1.5"), .Missing, .Missing, .Text("[\"x\"]")]
+    ] }))
+    w
+}
+
+priv fn saved(w: bloodtable.Workspace) -> Vec<str> { [c.sql.clone() for c in w.tab.edits.changes(w.tables[0], w.tab.rows, .Elastic)] }
+
+priv fn typed(name: str, text: str) -> str { try { bloodtable.sources.Page.new(bloodtable.session.Rows { docs: [FIRST, SECOND] }).typed(0, name, text)?.encode() } catch { e => if e.message.contains("does not fit") { "refused" } else { e.message } } }
+
+test "a new value keeps the type of the old one, or is refused" {
+    for (name, text, exact) in [
+        ("age", "43", "43"), ("age", "1.50", "1.50"), ("age", "18446744073709551616", "18446744073709551616"), ("age", "abc", "refused"), ("age", "", "refused"), ("age", "007", "refused")
+        ("o", "{\"b\": 1.0}", "{\"b\":1.0}"), ("o", "[1]", "refused"), ("_id", "5", "\"5\"")
+        // What was null or not there takes the type of the others, or what it looks like.
+        ("tags", "[1]", "[1]"), ("tags", "x", "\"x\""), ("note", "true", "true"), ("note", "007", "\"007\""), ("note", "null", "\"null\""), ("note", " 1", "\" 1\""), ("new", "\"a\"", "\"\\\"a\\\"\"")
+    ] { assert typed(name, text) == exact }
+}
+
+test "a changed document is sent as a whole, for just the version that was loaded" {
+    let w = shown()
+    assert bloodtable.documents_tests.put(mut w, 0, 0, "9").contains("_id") && bloodtable.documents_tests.put(mut w, 0, 1, "9").contains("index") && w.tab.is_saved()
+    assert bloodtable.documents_tests.put(mut w, 0, 3, "43") == "" && bloodtable.documents_tests.put(mut w, 0, 2, "yes") == ""
+    w.tab.grid.apply(.Select(datagrid.Cell { row: 1, col: 0 }), VIEW)
+    w.on(.DeleteRow)
+    assert saved(w) == [
+        "DELETE /orders-1/_doc/b?if_seq_no=8&if_primary_term=2&refresh=true"
+        "PUT /orders-1/_doc/a%2F1?if_seq_no=7&if_primary_term=2&routing=r%201&refresh=true\n{\n  \"note\": \"yes\",\n  \"age\": 43,\n  \"price\": 1.10,\n  \"o\": {\n    \"x\": 1,\n    \"y\": 18446744073709551615\n  }\n}"
+    ]
+    assert !w.tab.edits.changes(w.tables[0], w.tab.rows, .Elastic)[0].hit.contains("_source")
+    // The requests are shown before they run, even where nothing else asks.
+    w.safety = .Off
+    w.on(.Save)
+    assert w.confirm is .Some(c) && c.review is .Some(r) && r.sql.text().contains("if_seq_no=7") && [l.new.clone() for l in r.lines].contains("43 (number)")
+    w.on(.CancelConfirm)
+    // The old value again is no change.
+    w.on(.Discard)
+    assert bloodtable.documents_tests.put(mut w, 0, 4, "1.10") == "" && w.tab.is_saved() && bloodtable.documents_tests.put(mut w, 0, 4, "1.1") == "" && !w.tab.is_saved()
+}
+
+test "documents are added, copied, and lose fields" {
+    let w = shown()
+    w.on(.AddRow(VIEW))
+    assert saved(w) == ["POST /orders/_doc?refresh=true\n{}"]
+    assert bloodtable.documents_tests.put(mut w, 2, 0, "é 1") == "" && saved(w) == ["PUT /orders/_create/%C3%A9%201?refresh=true\n{}"]
+    w.on(.Discard)
+    w.tab.grid.apply(.Select(datagrid.Cell { row: 1, col: 0 }), VIEW)
+    w.on(.Cells(.CopyRows))
+    assert saved(w) == ["POST /orders/_doc?refresh=true\n{\n  \"age\": 1.5,\n  \"tags\": [\n    \"x\"\n  ]\n}"]
+    w.on(.Discard)
+    w.tab.grid.apply(.Select(datagrid.Cell { row: 1, col: 6 }), VIEW)
+    w.on(.Cells(.Set(.Default)))
+    assert w.review_lines()[0].new == "No field" && saved(w)[0].ends_with("\n{\n  \"age\": 1.5\n}")
+}
+
+test "a document is changed as JSON" {
+    let w = shown()
+    w.tab.grid.apply(.Select(datagrid.Cell { row: 0, col: 0 }), VIEW)
+    w.on(.Cells(.Document))
+    let .Some(c) = w.tab.cell.clone() else { std.r#test.fail_msg(w.tab.status); return }
+    let text = c.editor.text().to_owned()
+    assert text.contains("\"y\": 18446744073709551615")
+    for (now, ok) in [(text.replace("1.10", "1.10,"), false), (text.replace("a/1", "a/2"), false), (text.replace("\"x\": 1,", "").replace("42", "\"many\""), true)] {
+        w.on(.EditCell(codeedit.Event { action: .SelectAll, frame: w.tab.frame }))
+        w.on(.EditCell(codeedit.Event { action: .Insert(now.clone()), frame: w.tab.frame }))
+        w.on(.ApplyCell)
+        assert (w.tab.cell is .None) == ok
+    }
+    assert saved(w).len() == 1 && saved(w)[0].contains("\"age\": \"many\"") && !saved(w)[0].contains("\"x\"")
+}
+
+test "only what Elasticsearch can do is offered" {
+    let w = shown()
+    assert bloodtable.table_actions([orders()], .Elastic, true) == [.Open, .OpenTab, .Structure, .CopyName, .Export]
+    assert !w.actions().contains(.Import) && !w.actions().contains(.Copy(.Sql)) && !w.is_fixed()
+    w.on(.Menu(.New))
+    assert !w.menu_actions().contains(.NewTable)
+    w.tab.rows.docs[0] = ""
+    assert bloodtable.documents_tests.put(mut w, 0, 3, "43") == bloodtable.edits.NOT_HERE
+    assert !connections.Engine.Elastic.can_design() && !connections.Engine.Elastic.has_databases() && connections.Engine.Elastic.can_stop() && connections.Engine.Elastic.can_limit()
+}

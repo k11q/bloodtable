@@ -1,0 +1,49 @@
+namespace elastic.elastic_tests
+
+priv fn parts(text: str) -> Vec<str> { [text[s.start..s.end].clone() for s in elastic.statements(text)] }
+
+priv fn sent(text: str) -> elastic.Request fails { elastic.Problem } { if elastic.read(text)? is .Send(r) { r } else { elastic.Request { method: "", path: "" } } }
+
+priv fn why(text: str) -> str { match try elastic.read(text) { .Ok(_) => "", .Err(p) => p.message } }
+
+test "requests follow each other as in Kibana" {
+    let text = "# all\nGET /a/_search\n{\n  \"query\": {}\n}\n\nPOST b/_bulk\n{\"index\":{}}\n{\"n\":1} // one\n{\"delete\":{\"_id\":\"2\"}}\n;\nselect 'GET /x; '\nfrom a; select 2\nget /_cat/indices"
+    assert parts(text) == ["GET /a/_search\n{\n  \"query\": {}\n}", "POST b/_bulk\n{\"index\":{}}\n{\"n\":1} // one\n{\"delete\":{\"_id\":\"2\"}}", "select 'GET /x; '\nfrom a", "select 2", "get /_cat/indices"]
+    // A body that comes after an empty line still belongs to its request, and so does one that is not closed.
+    assert parts("POST /a/_delete_by_query\n\n{\"query\":{}}") == ["POST /a/_delete_by_query\n\n{\"query\":{}}"]
+    assert parts("GET /a\n{\"x\": [\nDELETE /a").len() == 1
+    assert parts("PUT /a/_doc/1\n{\"s\": \"\"\"\nDELETE /a\n\"\"\"}\nGET /a").len() == 2
+    assert parts(" ; # nothing\n-- here") == []
+    assert parts("select 1 -- a; b\n, 2") == ["select 1 -- a; b\n, 2"]
+}
+
+test "every byte has a token" {
+    for text in ["GET /a é {\"x\": \"y", "\"\"\"", "GET", "{ select ' ", "POST /a\n{\"é\": -1.5e+3, true} /* x", "GET /a\n\"\"\"é", ";;", "é", "GET\t/x\\"] {
+        let at: u64 = 0
+        for t in elastic.tokens(text) { assert t.start == at && t.end > at && text.is_char_boundary(t.end); at = t.end }
+        assert at == text.len()
+    }
+}
+
+test "a request is read, and its numbers stay as they are" {
+    assert sent("get _cat/indices?v")? == elastic.Request { method: "GET", path: "/_cat/indices?v" }
+    assert sent("PUT /a/_doc/1\n{ // é\n\"n\": 1.10, \"s\": \"\"\"a \"b\"\nc\"\"\" }")?.body == "{      \n\"n\": 1.10, \"s\": \"a \\\"b\\\"\\nc\" }"
+    let r = sent("POST /_bulk?refresh\n{ \"index\": {} }\n{\n  \"n\": 9007199254740993\n}")?
+    assert r.lines && r.body == "{\"index\":{}}\n{\"n\":9007199254740993}\n"
+    assert elastic.read("select 1")? == .Sql("select 1")
+}
+
+test "what cannot be sent says why" {
+    assert why("GET /a\n{} {}").contains("_bulk") && why("GET /a\n{\"a\": }").contains("JSON") && why("GET /a\n{") .contains("not closed") && why("GET /a\n}").contains("closes nothing")
+    assert why("GET http://b/a").contains("only the path") && why("GET /a b").contains("%20") && why("GET /é").contains("%") && why(" ") != ""
+    // Too deep for the stack.
+    assert why("GET /a\n${std.text.join(["[" for _ in 0..5000], "")}${std.text.join(["]" for _ in 0..5000], "")}") != ""
+}
+
+test "a request that is not known to only read is a change" {
+    for text in ["GET /", "HEAD /a", "GET a/_search", "POST /a,b/_search?size=1", "POST /a/_count", "POST /_sql?format=txt", "GET /_cat/indices/a*", "GET /a/_doc/_x", "POST /a/_explain/1", "select 1", "SHOW TABLES", "GET /a/", "POST /_all/_search"] { assert elastic.effect(text) == .Reads }
+    for text in ["GET /_refresh", "GET /a/_flush", "GET /_new_thing", "POST /a/_doc", "PUT /a", "POST /a/_bulk", "DELETE /a/_doc/1", "POST /_reindex", "PATCH /a", "POST /_search/point", "POST /a/b/_search", "GET /a/../_refresh", "POST /_aliases", "POST //_search", "GET /%5Frefresh", "POST /a%2f_search", "GET /a/_cache/clear", "delete from a"] { if elastic.effect(text) == .Reads { std.r#test.fail_msg(text) } }
+    for text in ["DELETE /a", "DELETE /_data_stream/x", "POST /a/_delete_by_query", "POST /a/_update_by_query?x", "DELETE /a/b/_doc", "POST /_aliases\n{\"actions\":[{\"remove_index\":{\"index\":\"a\"}}]}", "DELETE /*"] { assert elastic.effect(text) == .Destroys }
+}
+
+test "a name cannot lead to another place" { assert elastic.part("a/b c?") == "a%2Fb%20c%3F" && elastic.part("..") == "%2E%2E" }
