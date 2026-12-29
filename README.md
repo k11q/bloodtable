@@ -73,6 +73,7 @@ into the app instead.
 | Command-Period | Stop the running statement |
 | Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it |
 | Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write |
+| Shift-Command-P | See every change of the rows and all SQL that a save will run |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
@@ -308,6 +309,7 @@ Encrypted files are not supported yet.
 | `app/notices.blood` | When to send a notification |
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
