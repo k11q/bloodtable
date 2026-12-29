@@ -1,0 +1,165 @@
+/// Several tables on their way to files.
+namespace bloodtable.batch_tests
+
+priv fn on(mut w: bloodtable.Workspace, move msg: bloodtable.BatchMsg) { w.on(.Batch(move msg)) }
+
+priv fn exports(w: bloodtable.Workspace) -> Vec<bloodtable.session.Export> {
+    let out: Vec<bloodtable.session.Export> = []
+    for r in bloodtable.workspace_tests.asked(w) { if r is .Export(e) { out.push(e.clone()) } }
+    out
+}
+
+/// The window with all tables chosen.
+fn choosing() -> bloodtable.Workspace {
+    let w = bloodtable.follow_tests.opened()
+    on(mut w, .Open)
+    on(mut w, .ToggleAll)
+    w
+}
+
+fn step(w: bloodtable.Workspace) -> Option<bloodtable.BatchStep> { if w.batch is .Some(b) { .Some(b.step) } else { .None } }
+
+test "each table gets a file of its own, one after the other" {
+    let w = choosing()
+    on(mut w, .Start)
+    assert w.file_wish == .Some(.Folder(["customers.csv", "orders.csv"])) && w.calls.is_empty()
+    w.batch_into("/x", [])
+    assert exports(w) == [bloodtable.session.Export { sql: "select * from \"public\".\"customers\" order by \"id\"", format: .Csv, table: "\"public\".\"customers\"", path: "/x/customers.csv", fresh: true }] && w.is_batching()
+    w.receive(.Moved(7))
+    w.receive(.Exported(10))
+    assert exports(w).len() == 2 && exports(w)[1].path == "/x/orders.csv" && w.busy
+    w.receive(.Exported(1))
+    assert !w.busy && step(w) == .Some(.Done) && w.tab.status == "2 tables exported, with 11 rows" && !w.tab.failed && w.tab.page is .Some(_)
+    on(mut w, .Show)
+    assert w.file_wish == .Some(.Show("/x"))
+    on(mut w, .Close)
+    assert w.batch is .None
+}
+
+test "files that are there are only replaced after a yes" {
+    let w = choosing()
+    w.batch_into("/x", ["orders.csv"])
+    assert w.calls.is_empty() && step(w) == .Some(.Ask)
+    on(mut w, .Close)
+    assert w.calls.is_empty() && step(w) == .Some(.Choose)
+    w.batch_into("/x", ["orders.csv"])
+    on(mut w, .Replace)
+    w.receive(.Exported(1))
+    assert [e.fresh for e in exports(w)] == [true, false]
+}
+
+test "a table that fails does not stop the others, and is named" {
+    let w = choosing()
+    w.batch_into("/x", [])
+    on(mut w, .Close)
+    assert w.batch is .Some(b) && b.hidden
+    w.receive(.Failed("permission denied"))
+    assert w.busy && exports(w).len() == 2
+    w.receive(.Exported(3))
+    // Bad news opens the window again.
+    assert w.batch is .Some(b) && !b.hidden && b.failed == [("customers", "permission denied")] && w.tab.failed && w.tab.status == "1 of 2 tables exported, with 3 rows"
+}
+
+test "stop ends all of it, also between two tables" {
+    for reply in [bloodtable.session.Reply.Failed(bloodtable.session.STOPPED), .Exported(1)] {
+        let w = choosing()
+        w.batch_into("/x", [])
+        w.on(.Stop)
+        assert w.stopping
+        w.receive(reply.clone())
+        assert !w.busy && exports(w).len() == 1 && step(w) == .Some(.Done) && w.tab.status.starts_with("Stopped. ") && !w.tab.failed
+    }
+}
+
+test "a lost connection ends it, and nothing runs again" {
+    let w = choosing()
+    w.batch_into("/x", [])
+    w.receive(.Lost("gone"))
+    assert step(w) == .Some(.Done) && w.batch is .Some(b) && b.failed == [("customers", "The connection was lost.")]
+    w.receive(.Tables(w.tables.clone()))
+    assert exports(w).is_empty()
+}
+
+test "a transaction that failed answers no other table" {
+    let w = choosing()
+    w.batch_into("/x", [])
+    w.transaction = .Failed
+    w.receive(.Failed("no"))
+    assert !w.busy && step(w) == .Some(.Done)
+}
+
+test "SQL is one file, where tables come after those that they lead to" {
+    let w = bloodtable.follow_tests.opened()
+    w.tables = [w.tables[1].clone(), bloodtable.session.Table { schema: "public", name: "v", is_view: true }, w.tables[0].clone()]
+    on(mut w, .Open)
+    on(mut w, .ToggleAll)
+    on(mut w, .Format(.Sql))
+    assert w.batch is .Some(b) && b.listed() == [0, 2] && b.wanted().len() == 2 && !b.circle
+    on(mut w, .Start)
+    assert w.file_wish == .Some(.Export("tables.sql"))
+    w.batch_to("/x/tables.sql")
+    let all = exports(w)
+    assert all.len() == 1 && all[0].table.contains("customers") && [p.table.clone() for p in all[0].more] == ["\"public\".\"orders\""] && all[0].path == "/x/tables.sql" && !all[0].fresh
+    w.receive(.Reached(1))
+    w.receive(.Failed("permission denied"))
+    assert w.batch is .Some(b) && b.failed == [("orders", "permission denied")] && w.tab.status == "Nothing was exported, and there is no file"
+}
+
+test "a circle of foreign keys is told" {
+    let w = bloodtable.follow_tests.opened()
+    w.catalog.tables[0].links = [sqltext.Link { columns: ["id"], schema: "public", table: "orders", to: ["id"] }]
+    on(mut w, .Open)
+    on(mut w, .Format(.Sql))
+    assert w.batch is .Some(b) && b.wanted().len() == 1 && !b.circle
+    on(mut w, .ToggleAll)
+    assert w.batch is .Some(b) && b.circle
+}
+
+test "no two tables share a file" {
+    let tables = [bloodtable.session.Table { schema: s.clone(), name: n.clone() } for (s, n) in [("public", "Orders"), ("public", "orders"), ("shop", "orders"), ("", "a/b"), ("", "ORDERS 2")]]
+    assert bloodtable.file_names(tables, "csv") == ["Orders.csv", "orders 2.csv", "shop.orders.csv", "a-b.csv", "ORDERS 2 2.csv"]
+}
+
+test "unsaved rows, Redis and nothing chosen export nothing" {
+    let w = bloodtable.follow_tests.opened()
+    w.on(.DeleteRow)
+    on(mut w, .Open)
+    assert w.batch is .None && w.tab.failed
+    let w = choosing()
+    on(mut w, .ToggleAll)
+    on(mut w, .Start)
+    assert w.file_wish is .None
+    on(mut w, .Find("cust"))
+    on(mut w, .ToggleAll)
+    assert w.batch is .Some(b) && [t.name.clone() for t in b.wanted()] == ["customers"]
+}
+
+test "tables are exported with the mouse" {
+    let app = bloodtable.app_tests.showing(bloodtable.follow_tests.opened())
+    app.works[0].on(.Menu(.Open(0)))
+    app.on(.Work(.Menu(.Pick(.Export))))
+    assert app.has_dialog()
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let window = bloodtable.dialog_id("batch")
+    bloodtable.draw_tests.click(mut scene, mut app, window.child("frame").child("list").child("1").child("take"))
+    bloodtable.draw_tests.click(mut scene, mut app, window.child("format").child("pick").child("2"))
+    bloodtable.draw_tests.click(mut scene, mut app, window.child("buttons").child("start"))
+    assert app.wishes == [.WorkFile(.Folder(["customers.json", "orders.json"]))]
+    app.chose_folder("/x", ["orders.json"])
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, window.child("buttons").child("replace"))
+    assert app.works[0].is_batching() && scene.rect_of(window.child("progress")) is .Some(_)
+    bloodtable.draw_tests.click(mut scene, mut app, window.child("buttons").child("stop"))
+    assert app.works[0].stopping
+}
+
+test "a long export tells once that it is done, if the user went away" {
+    let app = bloodtable.app_tests.showing(choosing())
+    app.chose_folder("/x", [])
+    app.front = false
+    let link = app.works[0].link
+    app.receive(bloodtable.session.Answer { link, reply: .Exported(1), ms: 15_000 })
+    assert app.wishes.is_empty()
+    app.receive(bloodtable.session.Answer { link, reply: .Exported(1), ms: 15_000 })
+    assert app.wishes.len() == 1 && app.wishes[0] is .Notify { text, .. } && text == "2 tables exported, with 2 rows"
+}

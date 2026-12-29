@@ -174,9 +174,9 @@ Hold Option to sort by several columns.
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode. **Turn off** keeps the filter for later.
 
-Right-click a cell to copy it, to filter by its value, or to follow its foreign key. Right-click the name of a
-column to sort, freeze or hide it, or to choose among its values. bloodtable remembers this for each table of a saved
-connection.
+Right-click a cell to copy it, to filter by its value, or to follow its foreign key. An arrow in a cell with a foreign
+key also opens the row that it means. Right-click the name of a column to sort, freeze or hide it, or to choose among
+its values. bloodtable remembers this for each table of a saved connection.
 
 At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
 count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
@@ -195,6 +195,9 @@ it. Change them like rows: double-click a cell or type into it, press **Add** or
 tables, columns and what happens on delete are offered in a list, which gets shorter while you type, and anything else can
 be typed too. Yes and no turn around at once. Command-Z takes back the last change. Under **More** are the
 parts of a column that have no place of their own, such as `auto_increment` or `collate`.
+
+PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
+the list, and that of the table is above it.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
 tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
@@ -231,6 +234,11 @@ updates or a list for `in`. A single selected cell stands for its whole row.
 runs again for that, the rows on screen, or the selected ones), the format and the name of the file, and see how it will
 begin. It shows how far it is, can be stopped, and shows the file in Finder at the end. The new file replaces an old one
 only once it is complete.
+
+**Export Tables…** in the File menu, or in the menu of the tables that are selected in the list, exports several whole
+tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. The other
+formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
+table that fails does not stop the others.
 
 **Import** first reads the whole CSV, TSV or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
@@ -383,6 +391,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/actions.blood` | Copying, and the menu for that, exports and imports |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/exporting.blood` | The window for exports |
+| `app/batch.blood` | Exports several tables |
 | `app/intake.blood` | The window for imports |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |

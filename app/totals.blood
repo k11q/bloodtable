@@ -1,12 +1,27 @@
 /// How many rows a table has, and going through its pages.
 namespace bloodtable
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum PageMsg {
     First, Last
     /// Counts exactly, however long that takes.
     Count
+    /// The menu of the page, with how many rows it has.
+    Menu
+    /// Asks for the number of a page.
+    Ask
+    Close
+    Type(str)
+    Go
+    /// Loads the page again after its size changed, from the row that was the first.
+    Resize
 }
+
+/// The menu of the page is open, or its number is being typed.
+pub struct Paging { pub typed: Option<str> = .None, pub problem: str = "" }
+
+/// No table has more pages. More digits could be too large for the server.
+const MOST_PAGES: u64 = 1_000_000_000_000
 
 /// `n` as it is read easily, such as `1,234,567`.
 pub fn grouped(n: u64) -> str { commas("${n}") }
@@ -39,6 +54,34 @@ pub fn Tab.range_text(t: Tab) -> Option<str> {
     let len = t.rows.rows.len()
     if len == 0 || p.offset == 0 && !t.rows.more { return .None }
     .Some("${grouped(p.offset + 1)} to ${grouped(p.offset + len)}${if t.total is .Some(n) { " of ${total_text(n)}" } else if t.rows.more { " of more" } else { "" }}")
+}
+
+/// The page that is shown, counted from 1.
+pub fn Workspace.page_number(w: Workspace) -> u64 { if w.tab.page is .Some(p) { p.offset / w.settings.page_rows + 1 } else { 1 } }
+
+/// Whether the table has more rows than this page.
+pub fn Workspace.has_pages(w: Workspace) -> bool { w.tab.rows.more || w.tab.page is .Some(p) && p.offset > 0 }
+
+/// How many pages there are, if that is certain.
+pub fn Workspace.pages(w: Workspace) -> Option<u64> {
+    if w.tab.total is .Some(.Exact(n)) { .Some(n.saturating_sub(1) / w.settings.page_rows + 1) } else { .None }
+}
+
+/// Where the page after this one starts, or the one before. The rows on screen can be from before the setting changed.
+fn Workspace.next_offset(w: Workspace, p: Page) -> u64 { w.whole_page(p.offset + w.tab.rows.rows.len()) }
+fn Workspace.prev_offset(w: Workspace, p: Page) -> u64 { w.whole_page(p.offset.saturating_sub(1)) }
+priv fn Workspace.whole_page(w: Workspace, row: u64) -> u64 { row / w.settings.page_rows * w.settings.page_rows }
+
+/// Changes how many rows a page has, for all tables, and loads the shown one again.
+fn App.set_page_rows(mut app: App, choice: u64) {
+    if !app.is_open() { return }
+    app.works[app.current].paging = .None
+    let now = Setting.PageRows.pick(app.settings, choice)
+    // With unsaved rows, it says so and nothing changes.
+    if now == app.settings || !app.works[app.current].is_free() { app.collect(app.current); return }
+    app.use_settings(now)
+    app.wishes.push(.SaveSettings(now))
+    app.on(.Work(.Page(.Resize)))
 }
 
 fn Tab.forget_total(mut t: Tab) { t.total = .None; t.counted = false }
@@ -87,12 +130,43 @@ fn Workspace.take_total(mut w: Workspace, table: bloodtable.session.Table, look:
 /// The answer to `count_all`.
 fn Workspace.take_count(mut w: Workspace, total: Option<bloodtable.session.Total>) {
     w.tab.status = if total is .Some(n) { "${total_text(n)} rows in all${time_text(w.took, 1)}" } else { "The rows could not be counted" }
-    if std.mem.replace(mut w.tab.to_last, false) { w.go_last() }
+    let missing = std.mem.replace(mut w.tab.jumped, .None)
+    if std.mem.replace(mut w.tab.to_last, false) {
+        w.go_last()
+        if missing is .Some(n) && w.busy { w.tab.note = "There is no page ${grouped(n)}, so this is the last. " }
+    }
 }
 
-fn Workspace.on_page(mut w: Workspace, msg: PageMsg) {
+/// After a jump to a page that is not there, goes to the last one.
+fn Workspace.check_jump(mut w: Workspace) {
+    if w.tab.jumped is .Some(_) && w.tab.rows.rows.is_empty() { w.count_all(true) } else { w.tab.jumped = .None }
+}
+
+priv fn Workspace.go_to(mut w: Workspace, p: Page, typed: str) {
+    let number: Option<u64> = try std.num.parse_u64(std.text.trim(typed).replace(",", ""))
+    let n = number ?? 0
+    let most = w.pages() ?? MOST_PAGES
+    if n == 0 || n > most {
+        let problem = if n == 0 { "Type the number of a page, from 1 on." } else if w.pages() is .Some(1) { "There is only one page." } else if w.pages() is .Some(_) { "There are only ${grouped(most)} pages." } else { "No table has so many pages." }
+        w.paging = .Some(Paging { typed: .Some(typed.clone()), problem })
+        return
+    }
+    w.paging = .None
+    let offset = (n - 1) * w.settings.page_rows
+    if offset == p.offset { return }
+    w.browse(Page { offset, ..p }, w.tab.look.clone())
+    if w.busy { w.tab.jumped = .Some(n) }
+}
+
+fn Workspace.on_page(mut w: Workspace, move msg: PageMsg) {
     let .Some(p) = w.tab.page else { return }
-    match msg {
+    match move msg {
+        .Menu => w.paging = .Some(Paging {})
+        .Ask => { w.paging = .Some(Paging { typed: .Some("") }); w.focus = .Some(.PageNumber) }
+        .Close => w.paging = .None
+        .Type(text) => w.paging = .Some(Paging { typed: .Some(text) })
+        .Go => if w.paging.clone() is .Some(Paging { typed: .Some(text), .. }) { w.go_to(p, text) }
+        .Resize => w.browse(Page { offset: w.whole_page(p.offset), ..p }, w.tab.look.clone())
         .Count => w.count_all(false)
         .First => if p.offset > 0 { w.browse(Page { offset: 0, ..p }, w.tab.look.clone()) }
         .Last => if w.tab.rows.more { if w.tab.total is .Some(.Exact(_)) { w.go_last() } else { w.count_all(true) } }
@@ -102,6 +176,6 @@ fn Workspace.on_page(mut w: Workspace, msg: PageMsg) {
 /// Of Redis, not all keys can be reached.
 priv fn Workspace.go_last(mut w: Workspace) {
     let (.Some(p), .Some(.Exact(n) | .Over(n))) = (w.tab.page, w.tab.total) else { return }
-    let offset = n.saturating_sub(1) / w.settings.page_rows * w.settings.page_rows
+    let offset = w.whole_page(n.saturating_sub(1))
     if offset != p.offset { w.browse(Page { offset, ..p }, w.tab.look.clone()) }
 }

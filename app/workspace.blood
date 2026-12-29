@@ -89,6 +89,8 @@ pub struct Tab {
     pub counted: bool = false
     /// Once they are counted, the last page is wanted.
     pub to_last: bool = false
+    /// The number of the page that was asked for, until it is clear that it is there.
+    pub jumped: Option<u64> = .None
     /// What the last run gave, and which one is shown. Empty for a table.
     pub results: Vec<Result> = []
     pub result: u64 = 0
@@ -222,10 +224,15 @@ pub struct Workspace {
     pub closed: Vec<Kept> = []
     /// What the menu in the rows is about, while it is open.
     pub row_menu: Option<RowMenu> = .None
+    pub paging: Option<Paging> = .None
     /// What can be done with the rows is shown, to choose one.
     pub choosing_action: bool = false
     pub file_wish: Option<FileWish> = .None
     pub exporting: Option<Exporting> = .None
+    /// Several tables on their way to files.
+    pub batch: Option<Batch> = .None
+    /// How long that took, or the last one.
+    pub batch_ms: u64 = 0
     pub intake: Option<Intake> = .None
     /// How many rows or statements of a file are done.
     pub moved: u64 = 0
@@ -305,6 +312,7 @@ pub enum WorkMsg {
     HideActions
     Act(Action)
     Exporting(ExportMsg)
+    Batch(BatchMsg)
     Intake(IntakeMsg)
     Reconnect
     ShowDatabases
@@ -388,11 +396,12 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Grid { action, view } => {
             w.tab.view = view
             // As in a spreadsheet.
-            if action is .Press { .. } || action is .PressRow { .. } || action is .Menu { .. } || action is .Head { .. } { w.apply_cell() }
+            if action is .Press { .. } || action is .Icon(_) || action is .PressRow { .. } || action is .Menu { .. } || action is .Head { .. } { w.apply_cell() }
             let edge = w.tab.grid.drag
             w.tab.grid.apply(action, view)
             if edge is .Some(.Edge(col)) && action is .Drag(_) { w.note_width(col) }
             if action is .Open(cell) { if w.choices(cell.col).is_empty() { w.open_cell(cell, .Cell) } else { w.open_choices(cell) } }
+            if action is .Icon(cell) { w.follow(cell) }
             if action is .Type(text) { w.type_cell(text) }
             if action is .Delete { w.delete_rows() }
             if action is .Head { col, add } { w.sort(col, add) }
@@ -413,6 +422,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .HideActions => w.choosing_action = false
         .Act(action) => w.act(action)
         .Exporting(m) => w.on_export(move m)
+        .Batch(m) => w.on_batch(move m)
         .Intake(m) => w.on_intake(move m)
         .Reconnect => if w.state is .Lost(_) || w.state == .Closed { w.tries = 0; w.dial_again() }
         .ShowDatabases => if w.is_server() && w.state == .Ready && !w.busy {
@@ -440,9 +450,9 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         }
         .PickTable(table) => { w.side.let_go(); w.pick(table) }
         .Tabs(m) => w.on_tabs(move m)
-        .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + w.settings.page_rows, ..p }, w.tab.look.clone()) }
-        .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: p.offset.saturating_sub(w.settings.page_rows), ..p }, w.tab.look.clone()) }
-        .Page(m) => w.on_page(m)
+        .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: w.next_offset(p), ..p }, w.tab.look.clone()) }
+        .PrevPage => if w.tab.page is .Some(p) && p.offset > 0 { w.browse(Page { offset: w.prev_offset(p), ..p }, w.tab.look.clone()) }
+        .Page(m) => w.on_page(move m)
         .Run => w.run(false, false)
         .RunAt(at) => { w.tab.editor.select(at, at); w.run(false, false) }
         .RunAll => w.run(true, false)
@@ -557,6 +567,7 @@ priv fn Workspace.stop(mut w: Workspace) {
         w.calls.push(.Stop { link: w.link, target: w.target() })
     } else if w.connection.is_away() {
         w.interrupted = true
+        w.lose_batch()
         w.keep_rows()
         w.tries = 0
         w.dial_again()
@@ -615,6 +626,7 @@ priv fn Workspace.keep_rows(mut w: Workspace) {
 /// The server cannot be reached.
 priv fn Workspace.lose(mut w: Workspace, message: str) {
     w.export_failed("The connection was lost, so there is no file.")
+    w.lose_batch()
     w.import_failed(if w.is_importing() { "The connection was lost. Look at the table before you try again." } else { "The connection was lost." })
     w.keep_rows()
     w.interrupted = w.interrupted || w.busy && w.state == .Ready
@@ -721,7 +733,7 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
 /// Shows the answer to the last request, in the tab that sent it.
 pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Apart { w.apart = true; return }
-    if reply is .Catalog(catalog) { w.catalog = catalog.clone(); return }
+    if reply is .Catalog(catalog) { w.catalog = catalog.clone(); w.fit_links(); return }
     let shown = w.visit_asker()
     let count = w.count()
     w.take(move reply)
@@ -757,8 +769,12 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         if !w.stopping { w.tab.status = if w.doing == .Some(EXPORT) { "Exporting, ${count(n, "row")} so far" } else { "Importing, ${n} so far" } }
         return
     }
-    if reply is .Reached(at) { w.tab.reached = at; return }
+    if reply is .Reached(at) {
+        if w.batch.clone() is .Some(b) && b.step == .Run { b.at = at; w.batch = .Some(b) } else { w.tab.reached = at }
+        return
+    }
     if reply is .Part { at, rows } { w.tab.add_result(at, w.reads(at), rows.clone(), ""); return }
+    if w.is_batching() && (reply is .Exported(_) || reply is .Failed(_)) { w.take_job(move reply); return }
     w.busy = false
     w.stopping = false
     if reply is .Imported(_) || reply is .RanFile(_) { w.intake = .None }
@@ -800,10 +816,11 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
                 w.tab.rows = rows
                 w.fit_rows()
             } else if same { w.show_again(rows) } else { w.tab.show(rows) }
-            if w.tab.page is .Some(p) { w.tab.grid.numbers = .Some(p.offset + 1); w.learn_fields(w.tables[p.table].clone()) }
+            if w.tab.page is .Some(p) { w.tab.grid.numbers = .Some(p.offset + 1); w.learn_fields(w.tables[p.table].clone()); w.fit_links() }
             w.tab.learn_total()
             w.tab.saved = false
             w.tab.forget()
+            w.check_jump()
         }
         .Done(changed) => w.finish("${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.running.len())}")
         .RanFile(statements) => w.finish("${count(statements, "statement")} run")
