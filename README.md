@@ -246,8 +246,12 @@ PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those 
 the list, and that of the table is above it.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
-tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
+tables selected, this is for all of them. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
 the list again, and hides schemas that you do not need. **Find** still looks in those.
+
+**Drop** and **Remove all rows** only mark a table in the list, in red or in amber, and the same command takes the mark off. Nothing happens
+until you save: **Save** below the list, or Command-S if the tab has no changes of its own, shows all the SQL and asks, also where changes run at once.
+There PostgreSQL can take along what depends on the tables, and MySQL and MariaDB can ignore foreign keys. Marks are gone when the connection closes, so it asks first.
 
 ## Diagram
 
@@ -487,6 +491,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
+| `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |

@@ -1,0 +1,123 @@
+/// Tables that are marked in the list at the left. They are dropped or emptied with the next save, and not before.
+namespace bloodtable
+
+/// With `drops` the table goes, and otherwise only its rows.
+@derive(Eq, Show) pub struct Mark { pub table: bloodtable.session.Table, pub drops: bool }
+
+pub enum MarkMsg {
+    /// Shows all SQL, and asks whether to run it.
+    Review
+    Discard
+    /// Takes what depends on the tables along, or not.
+    Cascade
+    /// Looks away from foreign keys, or not.
+    Unlinked
+}
+
+/// Around the statements of MySQL, which counts foreign keys also where nothing leads to the table any more.
+const UNLINK: str = "set @bloodtable_links = @@foreign_key_checks, foreign_key_checks = 0"
+const RELINK: str = "set foreign_key_checks = @bloodtable_links"
+
+fn Workspace.on_mark(mut w: Workspace, msg: MarkMsg) {
+    match msg {
+        .Review => { w.review_marks(); return }
+        .Discard => { w.side.take_off([m.table.clone() for m in w.side.marks]); w.tab.failed = false; w.tab.status = "Marks taken off"; return }
+        .Cascade => w.side.cascade = !w.side.cascade
+        .Unlinked => w.side.unlinked = !w.side.unlinked
+    }
+    // The question shows other SQL now.
+    if w.confirm is .Some(c) && c.is_for_marks() { w.review_marks() }
+}
+
+/// What happens to this table with the next save: `true` if it goes, `false` if it only loses its rows.
+pub fn Side.mark_of(s: Side, table: bloodtable.session.Table) -> Option<bool> {
+    for m in s.marks { if m.table == table { return .Some(m.drops) } }
+    .None
+}
+
+/// Whether all of `tables` have this mark.
+pub fn Side.are_marked(s: Side, tables: [bloodtable.session.Table], drops: bool) -> bool { tables.len > 0 && ![s.mark_of(t) == .Some(drops) for t in tables].contains(false) }
+
+/// Marks `tables`, or takes the mark off if all of them have it.
+fn Workspace.mark(mut w: Workspace, tables: [bloodtable.session.Table], drops: bool) {
+    if w.safety == .ReadOnly { w.warn(bloodtable.session.READ_ONLY); return }
+    let on = !w.side.are_marked(tables, drops)
+    w.side.take_off(tables)
+    if on { for table in tables { w.side.marks.push(Mark { table: table.clone(), drops }) } }
+}
+
+/// Without any marks, the switches are off again, so that nobody forgets one.
+fn Side.take_off(mut s: Side, tables: [bloodtable.session.Table]) {
+    s.marks = [m.clone() for m in s.marks if !tables.to_vec().contains(m.table)]
+    if s.marks.is_empty() { s.cascade = false; s.unlinked = false }
+}
+
+/// Keeps the marks of tables that are still there. A table can have another key now.
+fn Side.renew_marks(mut s: Side, tables: [bloodtable.session.Table]) {
+    let gone: Vec<bloodtable.session.Table> = []
+    for i in 0..s.marks.len() {
+        let old = s.marks[i].table.clone()
+        let now = [t.clone() for t in tables if t.schema == old.schema && t.name == old.name && t.is_view == old.is_view]
+        if now.is_empty() { gone.push(old) } else { s.marks[i].table = now[0].clone() }
+    }
+    if !gone.is_empty() { s.take_off(gone) }
+}
+
+/// Whether Save, Review and Discard are about the marks, because the tab has nothing of its own.
+pub fn Workspace.saves_marks(w: Workspace) -> bool { !w.side.marks.is_empty() && w.tab.is_saved() && !w.tab.is_ahead() && !(w.tab.thing is .Some(x) && x.is_fresh()) }
+
+/// Such as "2 to drop, 1 to empty".
+pub fn Side.marks_text(s: Side) -> str {
+    let drops = [true for m in s.marks if m.drops].len()
+    let empties = s.marks.len() - drops
+    std.text.join([text.clone() for text in [if drops > 0 { "${drops} to drop" } else { "" }, if empties > 0 { "${empties} to empty" } else { "" }] if text != ""], ", ")
+}
+
+/// The statements for all marks. What leads to another table goes first.
+pub fn Workspace.marked_sql(w: Workspace) -> Vec<str> {
+    let (dialect, all) = (w.dialect(), w.side.cascade)
+    let tables = w.leaving([m.table.clone() for m in w.side.marks])
+    let out: Vec<str> = []
+    if dialect == .Postgres || dialect == .Mysql {
+        // One statement can do several here, also if they lead to each other.
+        let drops = [t.clone() for t in tables if w.side.mark_of(t) == .Some(true)]
+        let empties = [t.clone() for t in tables if w.side.mark_of(t) == .Some(false)]
+        if !drops.is_empty() { out = drop_all(drops, all, dialect) }
+        for sql in empty_all(empties, all, dialect) { out.push(sql.clone()) }
+    } else { for t in tables { out.push(if w.side.mark_of(t) == .Some(true) { drop_sql(t, false, dialect) } else { empty_sql(t, dialect) }) } }
+    if !w.side.unlinked { return out }
+    let around: Vec<str> = [UNLINK]
+    for sql in out { around.push(sql.clone()) }
+    around.push(RELINK.clone())
+    around
+}
+
+/// Always asks, also where other changes run at once.
+fn Workspace.review_marks(mut w: Workspace) {
+    if w.side.marks.is_empty() { return }
+    if w.safety == .ReadOnly { w.warn(bloodtable.session.READ_ONLY); return }
+    if !w.can_alter([m.table.clone() for m in w.side.marks]) { return }
+    let drops = [m.table.clone() for m in w.side.marks if m.drops]
+    let empties = [m.table.clone() for m in w.side.marks if !m.drops]
+    let empty = "remove all ${if w.dialect() == .Mongo { "documents" } else { "rows" }} of ${things(empties, w.noun())}"
+    let title = if empties.is_empty() { "Drop ${things(drops, w.noun())}?" } else if drops.is_empty() { "R${empty[1..empty.len()]}?" } else { "Drop ${things(drops, w.noun())}, and ${empty}?" }
+    let statements = w.marked_sql()
+    let sql = codeedit.Editor.new("${std.text.join(statements, ";\n")};")
+    w.confirm = .Some(Confirm { request: .Alter { statements: statements.clone(), kind: .Marked(w.side.marks.clone()) }, status: "Changing ${things([m.table.clone() for m in w.side.marks], w.noun())}…", statements, destroys: true, title, sql })
+}
+
+pub fn Confirm.is_for_marks(c: Confirm) -> bool { c.request is .Alter { kind: .Marked(_), .. } }
+
+/// Says what was done, and leaves no rows of these tables on screen.
+fn Workspace.take_marked(mut w: Workspace, marks: [Mark]) {
+    let drops = [m.table.clone() for m in marks if m.drops]
+    let empties = [m.table.clone() for m in marks if !m.drops]
+    for table in drops { w.on_page_of(table) { mut tab => tab.page = .None; tab.look = bloodtable.look.Look {}; tab.filter = .None; tab.design = .None; tab.show(bloodtable.session.Rows {}) } }
+    let said: Vec<str> = []
+    if !drops.is_empty() { said.push("${things(drops, w.noun())} dropped") }
+    if !empties.is_empty() { said.push("${things(empties, w.noun())} emptied") }
+    w.tab.status = std.text.join(said, ", ")
+    w.side.take_off([m.table.clone() for m in marks])
+    // With cascade, others can have lost rows too.
+    w.expire()
+}
