@@ -87,3 +87,100 @@ test "only tasks of this app are stopped" {
     let v = std.json.Value.parse("{\"tasks\":[{\"node\":\"n\",\"id\":1,\"headers\":{\"X-Opaque-Id\":\"m-1\"}},{\"node\":\"n\",\"id\":2,\"headers\":{\"X-Opaque-Id\":\"m-11\"}},{\"node\":\"n\",\"id\":3,\"headers\":{}},{\"node\":\"n\",\"id\":4,\"parent_task_id\":\"n:1\",\"headers\":{\"X-Opaque-Id\":\"m-1\"}}]}")?
     assert bloodtable.session.elastic_tasks(v, "m-1") == ["n:1"]
 }
+
+priv fn found(reply: bloodtable.session.Reply) -> bloodtable.session.Rows needs { std.r#test.Asserts } {
+    if reply is .Rows(rows) { return rows.clone() }
+    std.r#test.fail_msg("${reply}")
+    bloodtable.session.Rows {}
+}
+
+priv fn index(name: str) -> bloodtable.session.Table { bloodtable.session.Table { name: name.clone(), key: ["_id"] } }
+
+priv fn only(column: str, compare: bloodtable.look.Compare, value: str) -> bloodtable.look.Look { bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), compare, value: value.clone(), second: value.clone() }] } }
+
+priv fn ids(rows: bloodtable.session.Rows) -> str { std.text.join([if row[0] is .Text(id) { id.clone() } else { "" } for row in rows.rows], " ") }
+
+/// An index with documents that have something of everything.
+priv fn people(name: str) -> Vec<str> {
+    [
+        "DELETE /${name}"
+        "PUT /${name}\n{\"mappings\": {\"properties\": {\"name\": {\"type\": \"text\", \"fields\": {\"raw\": {\"type\": \"keyword\"}}}, \"note\": {\"type\": \"text\"}, \"big\": {\"type\": \"unsigned_long\"}, \"price\": {\"type\": \"double\"}, \"at\": {\"type\": \"date\"}, \"ok\": {\"type\": \"boolean\"}, \"tags\": {\"type\": \"keyword\"}, \"o\": {\"properties\": {\"x\": {\"type\": \"integer\"}}}}}}"
+        "POST /${name}/_bulk?refresh=true\n{\"index\": {\"_id\": \"1\"}}\n{\"name\": \"Ann Lee\", \"note\": \"red big box\", \"big\": 18446744073709551615, \"price\": 1.10, \"at\": \"2024-01-02\", \"ok\": true, \"tags\": [\"a\", \"b\"], \"o\": {\"x\": 1}}\n{\"index\": {\"_id\": \"2\"}}\n{\"name\": \"bob*\", \"big\": 9007199254740993, \"price\": null, \"tags\": \"\"}\n{\"index\": {\"_id\": \"c/3\", \"routing\": \"r\"}}\n{\"name\": \"Cy\", \"note\": \"box red\", \"price\": 20, \"ok\": false}"
+    ]
+}
+
+test "documents become rows, with their numbers as they are" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, people("bt_rows"))?
+        let by_name = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "name" }] }
+        let all = ask(at, false, [.Browse { table: index("bt_rows"), look: by_name, offset: 0 }, .Whole(bloodtable.look.value_sql(index("bt_rows"), "big", [bloodtable.look.Condition { column: "_id", value: "1" }], .Elastic))])?
+        let rows = found(all[0])
+        assert rows.columns == ["_id", "name", "note", "big", "price", "at", "ok", "tags", "o"] && !rows.more
+        assert rows.kinds == [.Text, .Text, .Text, .Number, .Number, .Text, .Bool, .Text, .Text]
+        assert rows.rows[0] == [.Text("1"), .Text("Ann Lee"), .Text("red big box"), .Text("18446744073709551615"), .Text("1.10"), .Text("2024-01-02"), .Text("true"), .Text("[\"a\",\"b\"]"), .Text("{\"x\":1}")]
+        assert rows.rows[2] == [.Text("2"), .Text("bob*"), .Missing, .Text("9007199254740993"), .Null, .Missing, .Missing, .Text(""), .Missing]
+        assert rows.docs[1].contains("\"_routing\":\"r\"") && rows.docs[1].contains("\"_seq_no\":2")
+        assert all[1] == .Whole(.Some("18446744073709551615"))
+    }
+}
+
+test "filters find documents, or say why they cannot" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, people("bt_filter"))?
+        for (look, wanted) in [
+            (only("name", .Equals, "Ann Lee"), "1"), (only("name", .Contains, "B*"), "2"), (only("name", .StartsWith, "c"), "c/3"), (only("note", .Contains, "big box"), "1"), (only("note", .IsNull, ""), "2")
+            (only("big", .Equals, "18446744073709551615"), "1"), (only("big", .Greater, "9007199254740993"), "1"), (only("price", .Equals, "1.1"), "1"), (only("price", .IsNull, ""), "2"), (only("at", .AtLeast, "2024-01-01"), "1")
+            (only("ok", .Equals, "false"), "c/3"), (only("tags", .Equals, "[\"a\",\"b\"]"), "1"), (only("tags", .IsEmpty, ""), "2 c/3"), (only("tags", .InListOrNull, "a, x"), "1 c/3"), (only("_id", .InList, "2, c/3"), "2 c/3")
+            (only("name", .Matches, "A.*"), "1"), (bloodtable.look.Look { sql: .Some("o.x:1 OR price:>10") }, "1 c/3"), (bloodtable.look.Look { sql: .Some("{\"range\": {\"price\": {\"lt\": 2}}}") }, "1")
+        ] {
+            let rows = found(ask(at, false, [.Browse { table: index("bt_filter"), look: look.clone(), offset: 0 }])?[0])
+            if ids(rows) != wanted { std.r#test.fail_msg("${look.conditions}: ${ids(rows)}") }
+        }
+        for look in [only("note", .Equals, "x"), only("price", .Equals, "x"), bloodtable.look.Look { sql: .Some("{\"nothing\": {}}") }, bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "note" }] }] {
+            let reply = ask(at, false, [.Browse { table: index("bt_filter"), look: look.clone(), offset: 0 }])?[0]
+            if !(reply is .Failed(_)) { std.r#test.fail_msg("${reply}") }
+        }
+    }
+}
+
+test "documents are counted, and the values of a field listed" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, people("bt_count"))?
+        let t = index("bt_count")
+        let all = ask(at, false, [.Count { table: t.clone(), look: bloodtable.look.Look {}, exact: false }, .Count { table: t.clone(), look: only("big", .NotNull, ""), exact: true }, .Values { column: "tags", sql: bloodtable.look.values_sql(t, "tags", bloodtable.look.Look {}, .Elastic, 9) }, .Values { column: "ok", sql: bloodtable.look.values_sql(t, "ok", bloodtable.look.Look {}, .Elastic, 9) }])?
+        assert all[0] is .Counted { total: .Some(.Exact(3)), .. } && all[1] is .Counted { total: .Some(.Exact(2)), .. }
+        assert all[2] is .Values { rows, .. } && rows.rows.len() == 4 && rows.rows.contains([.Text("a"), .Text("1")]) && rows.rows.contains([.Null, .Text("1")])
+        assert all[3] is .Values { rows, .. } && rows.rows.contains([.Text("true"), .Text("1")])
+    }
+}
+
+test "pages stay as they were, far beyond what the server gives at once" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        let lines: Vec<str> = []
+        for i in 0..12000 { lines.push("{\"index\":{\"_id\":\"${i}\"}}\n{\"n\":${i / 7}}") }
+        fill(at, ["DELETE /bt_pages", "PUT /bt_pages\n{\"settings\": {\"number_of_shards\": 2}}", "POST /bt_pages/_bulk?refresh=true\n${std.text.join(lines, "\n")}"])?
+        let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "n", descending: true }] }
+        // Forward, back, and to a place where nobody was.
+        let all = ask(at, false, [bloodtable.session.Request.Browse { table: index("bt_pages"), look: look.clone(), offset, rows: 1500 } for offset in [0u64, 1500, 0, 1500, 10500, 12000, 3000]])?
+        let seen = std.Set.new<str>()
+        for i in [2u64, 3, 4, 6] { for row in found(all[i]).rows { if row[0] is .Text(id) { let _ = seen.insert(id.clone()) } } }
+        assert seen.len() == 6000 && found(all[1]).rows == found(all[3]).rows
+        assert found(all[4]).rows[1499][1] == .Text("0") && !found(all[4]).more && found(all[3]).more && found(all[5]).rows.is_empty()
+    }
+}
+
+test "several indexes behind an alias say which one it is, and an empty one has its fields" {
+    provide { bloodtable.session.Machine } {
+        let at = url()
+        fill(at, ["DELETE /bt_alias_1,bt_alias_2?ignore_unavailable=true", "PUT /bt_alias_1\n{\"aliases\": {\"bt_alias\": {}}, \"mappings\": {\"_source\": {\"excludes\": [\"secret\"]}}}", "PUT /bt_alias_2\n{\"aliases\": {\"bt_alias\": {}}, \"mappings\": {\"properties\": {\"a\": {\"type\": \"text\", \"fields\": {\"k\": {\"type\": \"keyword\"}}}, \"b\": {\"type\": \"long\"}}}}", "PUT /bt_alias_1/_doc/1?refresh=true\n{\"secret\": 1, \"z\": 2}"])?
+        let alias = bloodtable.session.Table { name: "bt_alias", is_view: true, key: ["_id"] }
+        let all = ask(at, false, [.Browse { table: alias, look: bloodtable.look.Look {}, offset: 0 }, .Browse { table: index("bt_alias_2"), look: bloodtable.look.Look {}, offset: 0 }])?
+        // What is left out would be lost if this were saved.
+        assert found(all[0]).columns == ["_id", "_index", "z"] && found(all[0]).rows[0][1] == .Text("bt_alias_1") && found(all[0]).docs == [""]
+        assert found(all[1]).columns == ["_id", "a", "b"] && found(all[1]).rows.is_empty()
+    }
+}

@@ -1,0 +1,230 @@
+/// Pages of an index, all from one moment: the server keeps a point in time, and each page begins after the last document of
+/// the one before.
+namespace bloodtable.session
+
+/// The most documents that the server gives at once.
+const ELASTIC_STEP: u64 = 10000
+/// How many whole documents to ask for at once.
+const ELASTIC_BATCH: u64 = 1000
+const ELASTIC_KEEP: str = "5m"
+
+/// A table as it was when its first page was loaded.
+struct ElasticPages {
+    name: str
+    look: bloodtable.look.Look
+    fields: Vec<bloodtable.elasticlook.Field>
+    query: str
+    sort: str
+    /// Names the point in time. The server can give it a new name with each answer.
+    point: str
+    /// Whether the index keeps documents as they were sent. If not, saving one would lose something.
+    whole: bool
+    /// Places in the order, each with what the document before it is sorted by.
+    marks: Vec<(u64, str)> = []
+    /// Where the last page began.
+    at: u64 = 0
+}
+
+priv fn elastic_open(mut e: Elastic, name: str, look: bloodtable.look.Look) -> ElasticPages
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let fields = elastic_fields(mut e, Table { name: name.clone() })?
+    let (query, sort) = try { (bloodtable.elasticlook.query(look, fields)?, bloodtable.elasticlook.sort(look, fields)?) } catch { bloodtable.elasticlook.Refusal { message } => fail elastic_said(message) }
+    let kept = elastic_send(mut e, elastic.Request { method: "GET", path: "/${elastic.part(name)}/_mapping?filter_path=*.mappings._source" })?
+    let point = elastic_text(elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(name)}/_pit?keep_alive=${ELASTIC_KEEP}" })?.value ?? .Null, "id")
+    ElasticPages { name: name.clone(), look: look.clone(), fields, query, sort, point, whole: !elastic_drops(kept.text) }
+}
+
+/// Whether the settings of an index, or of one behind an alias, leave out some of each document.
+fn elastic_drops(settings: str) -> bool { [settings.contains(word) for word in ["\"enabled\":false", "\"includes\"", "\"excludes\""]].contains(true) }
+
+/// Lets the server forget the point in time. If that fails, it does so by itself later.
+priv fn elastic_forget(mut e: Elastic)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(p) = std.mem.replace(mut e.pages, .None) else { return }
+    let _ = (try elastic_send(mut e, elastic.Request { method: "DELETE", path: "/_pit", body: "{\"id\":${std.json.encode(p.point)}}" })) is .Ok(_)
+}
+
+/// The documents after `after`, which is what the last one was sorted by.
+priv fn elastic_next(mut e: Elastic, mut p: ElasticPages, after: str, size: u64, source: bool) -> Vec<std.json.Value>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let body = "{\"size\":${size},\"track_total_hits\":false,\"seq_no_primary_term\":true,\"_source\":${source},\"pit\":{\"id\":${std.json.encode(p.point.clone())},\"keep_alive\":\"${ELASTIC_KEEP}\"},\"query\":${p.query},\"sort\":${p.sort}${if after == "" { "" } else { ",\"search_after\":${after}" }}}"
+    let found = elastic_send(mut e, elastic.Request { method: "POST", path: "/_search?allow_partial_search_results=false", body })?.value ?? .Null
+    let point = elastic_text(found, "pit_id")
+    if point != "" { p.point = point }
+    // The user can have set a limit in the server, which then ends early without an error.
+    if found.get_view("timed_out") is .Some(.Bool { value: true }) { fail elastic_said(TOO_LONG) }
+    elastic_hits(found)
+}
+
+priv fn elastic_hits(v: std.json.Value) -> Vec<std.json.Value> { if v.get_view("hits") is .Some(h) && h.get_view("hits") is .Some(.List { items }) { [items[i].clone() for i in 0..items.len()] } else { [] } }
+
+priv fn elastic_order(hit: std.json.Value) -> str { if hit.get_view("sort") is .Some(v) { v.encode() } else { "" } }
+
+/// What the document before `offset` is sorted by, or `None` if there are not so many. Goes there without loading what is
+/// between.
+priv fn elastic_walk(mut e: Elastic, mut p: ElasticPages, offset: u64) -> Option<str>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let (at, after): (u64, str) = (0, "")
+    for (place, sorted) in p.marks { if place <= offset && place >= at { at = place; after = sorted.clone() } }
+    while at < offset {
+        let size = std.num.min(offset - at, ELASTIC_STEP)
+        let hits = elastic_next(mut e, mut p, after, size, false)?
+        if hits.len() < size { return .None }
+        after = elastic_order(hits[hits.len() - 1])
+        at += size
+        p.marks.push((at, after.clone()))
+    }
+    .Some(after)
+}
+
+/// Gives `on` every document from `after` on, until that says no.
+@inline
+priv fn elastic_each(mut e: Elastic, mut p: ElasticPages, after: str, most: u64, on: |std.json.Value| -> bool)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let (place, batch, left) = (after.clone(), ELASTIC_BATCH, most)
+    while left > 0 {
+        let size = std.num.min(batch, left)
+        let hits = try { elastic_next(mut e, mut p, place, size, true)? } catch {
+            // Large documents come in smaller groups.
+            ElasticError.Said { kind: "too_large", .. } if size > 1 => { batch = std.num.max(size / 8, 1); continue }
+            problem => fail problem
+        }
+        for hit in hits { if !on(hit) { return } }
+        if hits.len() < size { return }
+        left -= size
+        place = elastic_order(hits[hits.len() - 1])
+    }
+}
+
+priv fn elastic_browse(mut e: Elastic, table: Table, look: bloodtable.look.Look, offset: u64, rows: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    // Whoever loads the first page or the same one again wants to see what is new.
+    let goes_on = e.pages is .Some(p) && p.name == table.name && p.look == look && offset != 0 && offset != p.at
+    if !goes_on { elastic_forget(mut e); e.pages = .Some(elastic_open(mut e, table.name, look)?) }
+    try { elastic_page(mut e, table, offset, rows)? } catch {
+        // The server forgot it, so the page comes from now.
+        ElasticError.Said { kind: "search_context_missing_exception", .. } if goes_on => { e.pages = .Some(elastic_open(mut e, table.name, look)?); elastic_page(mut e, table, offset, rows)? }
+        problem => fail problem
+    }
+}
+
+priv fn elastic_page(mut e: Elastic, table: Table, offset: u64, rows: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let .Some(p) = std.mem.replace(mut e.pages, .None) else { return .Failed(NO_ROW) }
+    let found = MongoRows {}
+    let (last, whole) = ("", p.whole)
+    if elastic_walk(mut e, mut p, offset)? is .Some(after) {
+        elastic_each(mut e, mut p, after, rows + 1) { hit =>
+            if found.rows.len() == rows { found.more = true; return false }
+            found.add_hit(hit, table.is_view, whole)
+            last = elastic_order(hit)
+            true
+        }?
+    }
+    if found.more { p.marks.push((offset + rows, last)) }
+    p.at = offset
+    let out = found.done()
+    if out.rows.is_empty() {
+        // Without them, no document could be added.
+        out.columns = ["_id"]
+        for f in p.fields { let name = f.name[0..f.name.find(".") ?? f.name.len()].clone(); if !out.columns.contains(name) { out.columns.push(name) } }
+        out.columns.truncate(MONGO_FIELDS)
+        out.kinds = [.Text for _ in out.columns]
+    }
+    e.pages = .Some(p)
+    .Rows(out)
+}
+
+/// A document with its fields as columns. It is only kept if it is `whole`, because it is saved from that.
+priv fn MongoRows.add_hit(mut r: MongoRows, hit: std.json.Value, with_index: bool, whole: bool) {
+    let row: Vec<Cell> = [.Missing for _ in r.columns]
+    for name in ["_id", "_index"] { if name == "_id" || with_index { r.put(mut row, name, text_cell(elastic_text(hit, name)), .Text) } }
+    let (rest, twice): (Vec<str>, bool) = ([], false)
+    let there = false
+    if hit.get_view("_source") is .Some(.Object { keys, values }) {
+        there = true
+        for i in 0..keys.len() {
+            let place: Option<u64> = try r.places.get(keys[i])
+            if place is .Some(col) && row[col] != .Missing { twice = true }
+            if place is .None && r.columns.len() >= MONGO_FIELDS { rest.push("${std.json.encode(keys[i].clone())}:${values[i].encode()}"); continue }
+            let (cell, kind) = elastic_cell(values[i])
+            r.put(mut row, keys[i], cell, kind)
+        }
+    }
+    if !rest.is_empty() { r.put(mut row, MONGO_REST, .Partial(bloodtable.shortened("{${std.text.join(rest, ",")}}", MAX_VALUE_BYTES)), .Text) }
+    r.rows.push(row)
+    let text = if twice || !there || !whole || r.kept > MONGO_KEPT { "" } else { elastic_kept(hit) }
+    r.kept += text.len()
+    r.docs.push(text)
+}
+
+/// The parts of a hit that are needed to save it again.
+priv fn elastic_kept(hit: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for name in ["_index", "_id", "_seq_no", "_primary_term", "_routing", "_source"] { if hit.get_view(name) is .Some(v) { parts.push("\"${name}\":${v.encode()}") } }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// What the grid shows of a value.
+fn elastic_cell(v: std.json.Value) -> (Cell, Kind) {
+    let kind: Kind = match v { .Number { .. } => .Number, .Bool { .. } => .Bool, _ => .Text }
+    if bloodtable.sources.shown(v) is .Some(text) { (text_cell(text), kind) } else { (.Null, .Text) }
+}
+
+/// The query of a wish of this app, and the fields of its table.
+priv fn elastic_wished(mut e: Elastic, sql: str) -> (bloodtable.elasticlook.Wish, Vec<bloodtable.elasticlook.Field>, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let wish = try { std.json.decode<bloodtable.elasticlook.Wish>(sql)? } catch { _ => fail elastic_said(NO_ROW) }
+    let fields = if e.pages is .Some(p) && p.name == wish.table.name { p.fields.clone() } else { elastic_fields(mut e, wish.table)? }
+    let query = try { bloodtable.elasticlook.query(wish.look, fields)? } catch { bloodtable.elasticlook.Refusal { message } => fail elastic_said(message) }
+    (wish, fields, query)
+}
+
+/// Counting is quick there, so it is always exact.
+priv fn elastic_count(mut e: Elastic, table: Table, look: bloodtable.look.Look, exact: bool) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let (_, _, query) = elastic_wished(mut e, bloodtable.look.count_sql(table, look, .Elastic))?
+    let found = elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(table.name)}/_count", body: "{\"query\":${query}}" })?.value ?? .Null
+    if elastic_partial(found) { fail elastic_said("Some parts of the index did not answer, so the number of documents is not known.") }
+    let total: Option<Total> = if found.get_view("count") is .Some(n) && n.as_u64() is .Some(n) { .Some(.Exact(n)) } else { .None }
+    .Counted { table: table.clone(), look: look.clone(), total, exact }
+}
+
+/// Whether something is missing in an answer.
+fn elastic_partial(v: std.json.Value) -> bool {
+    v.get_view("timed_out") is .Some(.Bool { value: true }) || v.get_view("_shards") is .Some(s) && s.get_view("failed") is .Some(n) && n.as_u64() != .Some(0)
+}
+
+priv fn elastic_values(mut e: Elastic, column: str, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let (wish, fields, query) = elastic_wished(mut e, sql)?
+    let field = try { std.json.encode(bloodtable.elasticlook.sorted(column, fields)?) } catch { bloodtable.elasticlook.Refusal { message } => fail elastic_said(message) }
+    let most = bloodtable.MOST_VALUES
+    let body = "{\"size\":0,\"query\":${query},\"aggs\":{\"all\":{\"terms\":{\"field\":${field},\"size\":${most + 1}}},\"none\":{\"missing\":{\"field\":${field}}}}}"
+    let found = elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(wish.table.name)}/_search?allow_partial_search_results=false", body })?.value ?? .Null
+    .Values { column: column.clone(), rows: elastic_groups(found.get("aggregations") ?? .Null, most) }
+}
+
+/// The values with how often they are there, the most common first. No field counts as null.
+fn elastic_groups(v: std.json.Value, most: u64) -> Rows {
+    let all: Vec<(u64, Cell)> = []
+    if v.get_view("none") is .Some(none) && none.get_view("doc_count") is .Some(n) && n.as_u64() is .Some(n) && n > 0 { all.push((n, .Null)) }
+    if v.get_view("all") is .Some(a) && a.get_view("buckets") is .Some(.List { items }) {
+        for i in 0..items.len() { all.push((if items[i].get_view("doc_count") is .Some(n) { n.as_u64() ?? 0 } else { 0 }, elastic_cell(elastic_key(items[i])).0)) }
+    }
+    all.sort_by_key { one => std.u64.MAX - one.0 }
+    Rows { columns: ["value", "count"], kinds: [.Text, .Number], more: all.len() > most, rows: [[all[i].1.clone(), .Text("${all[i].0}")] for i in 0..std.num.min(all.len(), most)] }
+}
+
+/// The value of a group. A date is a number there, with its text beside it.
+priv fn elastic_key(bucket: std.json.Value) -> std.json.Value { bucket.get("key_as_string") ?? (bucket.get("key") ?? .Null) }
+
+priv fn elastic_whole(mut e: Elastic, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let (wish, _, query) = elastic_wished(mut e, sql)?
+    let hits = elastic_hits(elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(wish.table.name)}/_search?allow_partial_search_results=false", body: "{\"size\":2,\"query\":${query}}" })?.value ?? .Null)
+    if hits.is_empty() { return .Failed(NO_ROW) }
+    // Two indexes behind an alias can use the same.
+    if hits.len() > 1 { return .Failed("There are several documents with this _id. Open their index to see all of the value.") }
+    if hits[0].get_view("_source") is .Some(source) && source.get_view(wish.column) is .Some(v) { whole(bloodtable.sources.shown(v) ?? "") } else { .Failed(NO_ROW) }
+}
