@@ -253,6 +253,9 @@ what else the database can have. The **⋯** beside it loads the list again, and
 The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. The clock below the list shows only the tables
 that you opened last, and their menu removes one of those or clears them all.
 
+The **⋯** below the list also chooses what it shows: the comments of tables, about how many rows they have, and the tables of the server itself, which cannot be changed here.
+The rows are what the server last estimated, so nothing is counted. SQLite has no comments and estimates, and MongoDB, Redis and Elasticsearch have none of the three.
+
 **Drop** and **Remove all rows** only mark a table in the list, in red or in amber, and the same command takes the mark off. Nothing happens
 until you save: **Save** below the list, or Command-S if the tab has no changes of its own, shows all the SQL and asks, also where changes run at once.
 There PostgreSQL can take along what depends on the tables, and MySQL and MariaDB can ignore foreign keys. Marks are gone when the connection closes, so it asks first.
@@ -495,6 +498,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
+| `app/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
 | `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
