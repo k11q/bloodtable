@@ -1,21 +1,256 @@
-/// Putting the list of connections in order: groups, tags and names, and removing.
+/// Putting the list of connections in order: groups, tags and names, also of several connections, and removing them.
 namespace bloodtable
 
-/// What is removed together with a connection.
-pub fn App.removal_text(app: App, id: str) -> str {
-    let saved = [true for q in app.papers.queries if q.connection == id].len()
-    let ran = [true for p in app.papers.history if p.connection == id].len()
-    let parts: Vec<str> = ["The saved connection", "its password"]
-    if saved > 0 { parts.push(if saved == 1 { "its saved query" } else { "its ${grouped(saved)} saved queries" }) }
-    if ran > 0 { parts.push(if ran == 1 { "the entry of its history" } else { "the ${grouped(ran)} entries of its history" }) }
-    "${together(parts)} are removed."
+pub struct Arrange {
+    /// The selected rows besides the one that the arrow keys are on.
+    pub also: Vec<str> = []
+    pub naming: Option<NewName> = .None
+    /// The menu of groups or tags is open.
+    pub choosing: Option<ListMenu> = .None
+    /// The part of the list whose menu is open.
+    pub part: Option<Part> = .None
+    pub undo: Option<Undo> = .None
 }
 
-/// Such as `a, b and c`.
-priv fn together(parts: [str]) -> str {
+pub struct NewName { pub what: Named, pub text: str, pub problem: str = "" }
+
+/// What gets a name: the connection in a row, a group, or something new for the selected connections.
+@derive(Eq, Show) pub enum Named { Row(str), Group(str), NewGroup, NewTag }
+
+/// What is chosen for the selected connections, or the group that this one goes into.
+@derive(Eq, Show) pub enum ListMenu { Group, Tags, Parent(str) }
+
+/// How connections were before a change. It can be taken back while `text`, which says what was done, is shown.
+pub struct Undo { pub before: Vec<connections.Connection>, pub text: str }
+
+pub enum ArrangeMsg {
+    /// Selects this row too, or not any more. With `through`, all from the one that the arrow keys are on.
+    Also { key: str, through: bool }
+    Favourite(bool)
+    Choose(ListMenu)
+    /// The item at this place in `choice_items`.
+    Pick(u64)
+    ShowPart(Part)
+    /// Its connections stay, in no group.
+    Ungroup(str)
+    Name(Named)
+    Type(str)
+    Keep
+    Undo
+    Cancel
+}
+
+/// Whether a menu, a dialog or a field of it is open.
+pub fn Arrange.is_open(a: Arrange) -> bool { a.naming is .Some(_) || a.choosing is .Some(_) || a.part is .Some(_) }
+
+fn Arrange.close(mut a: Arrange) { a.naming = .None; a.choosing = .None; a.part = .None }
+
+fn App.on_arrange(mut app: App, move msg: ArrangeMsg) {
+    let Arrange { naming, choosing, .. } = app.home.arrange.clone()
+    app.home.arrange.close()
+    match move msg {
+        .Also { key, through } => app.select_also(key, through)
+        .Favourite(on) => app.change([connections.Connection { favourite: on, ..c.clone() } for c in app.chosen()], "")
+        .Choose(choice) => app.home.arrange.choosing = .Some(choice)
+        .Pick(i) => if choosing is .Some(choice) { app.pick_choice(choice, i) }
+        .ShowPart(part) => app.home.arrange.part = .Some(part)
+        .Ungroup(name) => app.change([connections.Connection { group: "", ..c.clone() } for c in app.members(name)], "Removed the group ${last_of(name)}, and kept its connections")
+        .Name(what) => {
+            let text = match what { .Row(key) => if app.find(app.id_in(key) ?? "") is .Some(c) { c.name.clone() } else { return }, .Group(name) => last_of(name), .NewGroup | .NewTag => "" }
+            app.focus = .Some(if what is .Row(_) { .Renaming } else { .Naming })
+            app.home.arrange.naming = .Some(NewName { what, text })
+        }
+        .Type(text) => if naming is .Some(n) { app.home.arrange.naming = .Some(NewName { what: n.what.clone(), text }) }
+        .Keep => if naming is .Some(n) { app.keep_name(n) }
+        .Undo => if app.home.arrange.undo.clone() is .Some(u) {
+            // Something else about them can be new by now.
+            let back: Vec<connections.Connection> = []
+            for old in u.before { if app.find(old.id) is .Some(c) { back.push(connections.Connection { group: old.group.clone(), tags: old.tags.clone(), used_at: std.num.max(old.used_at, c.used_at), ..c }) } }
+            app.change(back, "")
+            app.home.arrange.undo = .None
+            app.status = ""
+        }
+        .Cancel => {}
+    }
+}
+
+priv fn App.select_also(mut app: App, key: str, through: bool) {
+    let keys = app.listed()
+    let now = app.selected_rows()
+    app.focus = .Some(.Search)
+    let from: Option<str> = app.selected_row()
+    let (.Some(from), true) = (from, keys.contains(key)) else { app.home.at = .Some(key.clone()); return }
+    if through {
+        let ends = [i for i in 0..keys.len() if keys[i] == from || keys[i] == key]
+        app.home.at = .Some(from)
+        app.home.arrange.also = keys[ends[0]..ends[ends.len() - 1] + 1].to_vec()
+        return
+    }
+    if now.contains(key) { now = [k.clone() for k in now if k != key] } else { now.push(key.clone()) }
+    app.home.at = if now.is_empty() { .None } else { .Some(now[now.len() - 1].clone()) }
+    app.home.arrange.also = now
+}
+
+/// The `key` of each selected row, from the top.
+pub fn App.selected_rows(app: App) -> Vec<str> {
+    let first = app.selected_row()
+    [key.clone() for key in app.listed() if first == .Some(key.clone()) || first is .Some(_) && app.home.arrange.also.contains(key)]
+}
+
+/// The selected connections, each one once.
+pub fn App.chosen(app: App) -> Vec<connections.Connection> {
+    let ids: Vec<str> = []
+    for key in app.selected_rows() { if app.id_in(key) is .Some(id) && !ids.contains(id) { ids.push(id.clone()) } }
+    [c.clone() for c in app.connections if ids.contains(c.id)]
+}
+
+/// The connections of a group and those inside it.
+priv fn App.members(app: App, group: str) -> Vec<connections.Connection> { [c.clone() for c in app.connections if is_in(c, group)] }
+
+/// Saves connections with something new that has nothing to do with where they go. With a `text`, that can be taken back.
+priv fn App.change(mut app: App, changed: Vec<connections.Connection>, text: str) {
+    let before = [c.clone() for c in app.connections if [n.id == c.id for n in changed].contains(true)]
+    if before.is_empty() { return }
+    for w in 0..app.works.len() { for c in changed { if app.works[w].connection.id == c.id { app.works[w].connection.name = c.name.clone() } } }
+    app.wishes.push(.Put(changed.clone()))
+    if text == "" { return }
+    app.home.arrange.undo = .Some(Undo { before, text: text.clone() })
+    app.failed = false
+    app.status = text.clone()
+}
+
+pub fn App.can_undo(app: App) -> bool { app.home.arrange.undo is .Some(u) && u.text == app.status }
+
+/// What the menu of groups or tags shows. A tick is for what all selected connections have.
+pub fn App.choice_items(app: App) -> Vec<MenuItem> {
+    let all = app.chosen()
+    match app.home.arrange.choosing {
+        .None => []
+        .Some(.Group) => {
+            let out: Vec<MenuItem> = [MenuItem { label: "No group", on: ![c.group == "" for c in all].contains(false) }]
+            for name in app.groups() { out.push(MenuItem { label: name.clone(), on: ![c.group == name for c in all].contains(false) }) }
+            out.push(MenuItem { label: "New group…", line: true })
+            out
+        }
+        .Some(.Tags) => {
+            let out = [MenuItem { label: tag.clone(), on: ![c.tags.contains(tag) for c in all].contains(false) } for tag in app.tags()]
+            out.push(MenuItem { label: "New tag…", line: !out.is_empty() })
+            out
+        }
+        .Some(.Parent(name)) => {
+            let out: Vec<MenuItem> = [MenuItem { label: "No other group", on: parent_of(name) == "" }]
+            for other in app.parents(name) { out.push(MenuItem { label: other.clone(), on: parent_of(name) == other }) }
+            out
+        }
+    }
+}
+
+/// The groups that `group` can go into.
+priv fn App.parents(app: App, group: str) -> Vec<str> { [g.clone() for g in app.groups() if g != group && !g.starts_with("${group}/")] }
+
+/// The group that this one is in, or nothing.
+priv fn parent_of(group: str) -> str { let at: Option<u64> = try group.rfind("/"); if at is .Some(i) { group[0..i].clone() } else { "" } }
+
+priv fn inside(parent: str, name: str) -> str { if parent == "" { name.clone() } else { "${parent}/${name}" } }
+
+priv fn App.pick_choice(mut app: App, choice: ListMenu, i: u64) {
+    match choice {
+        .Group => {
+            let groups = app.groups()
+            if i == 0 { app.move_to("") } else if i <= groups.len() { app.move_to(groups[i - 1]) } else { app.on_arrange(.Name(.NewGroup)) }
+        }
+        .Tags => {
+            let tags = app.tags()
+            if i >= tags.len() { app.on_arrange(.Name(.NewTag)); return }
+            let has = ![c.tags.contains(tags[i]) for c in app.chosen()].contains(false)
+            if has { app.change([connections.Connection { tags: [t.clone() for t in c.tags if t != tags[i]], ..c.clone() } for c in app.chosen()], "Removed the tag ${tags[i]}") } else { app.add_tags([tags[i].clone()]) }
+            // There can be more to tick.
+            app.home.arrange.choosing = .Some(.Tags)
+        }
+        .Parent(name) => {
+            let groups = app.parents(name)
+            let to = inside(if i == 0 { "" } else { groups[i - 1].clone() }, last_of(name))
+            if app.regroup(name, to) is .Some(why) { app.warn(why) }
+        }
+    }
+}
+
+priv fn App.move_to(mut app: App, group: str) {
+    let all = [c.clone() for c in app.chosen() if c.group != group]
+    if all.is_empty() { return }
+    let what = if all.len() == 1 { all[0].title() } else { "${all.len()} connections" }
+    app.change([connections.Connection { group: group.clone(), ..c.clone() } for c in all], if group == "" { "Took ${what} out of the group" } else { "Moved ${what} to ${group}" })
+}
+
+priv fn App.add_tags(mut app: App, tags: Vec<str>) {
+    let all: Vec<connections.Connection> = []
+    for c in app.chosen() {
+        let own = c.tags.clone()
+        for t in tags { if !own.contains(t) { own.push(t.clone()) } }
+        all.push(connections.Connection { tags: own, ..c.clone() })
+    }
+    app.change(all, "Added the tag ${std.text.join(tags, ", ")}")
+}
+
+/// Gives a group another name or place, with all that is in it. Returns why that is not possible.
+priv fn App.regroup(mut app: App, from: str, to: str) -> Option<str> {
+    if to == from { return .None }
+    if app.groups().contains(to) { return .Some("There is a group ${to} already.") }
+    app.change([connections.Connection { group: "${to}${c.group[from.len()..c.group.len()]}", ..c.clone() } for c in app.members(from)], "${from} is ${to} now")
+    if app.home.only == .Group(from.clone()) { app.home.only = .Group(to.clone()) }
+    .None
+}
+
+priv fn App.keep_name(mut app: App, n: NewName) {
+    match n.what {
+        .Row(key) => if app.find(app.id_in(key) ?? "") is .Some(c) {
+            let name = std.text.trim(n.text).clone()
+            if name != c.name { app.change([connections.Connection { name, ..c }], "") }
+            app.focus = .Some(.Search)
+        }
+        .Group(old) => {
+            let name = connections.group_path(n.text)
+            let why: Option<str> = if name == "" { .Some("Enter a name.") } else { app.regroup(old, inside(parent_of(old), name)) }
+            if why is .Some(problem) { app.home.arrange.naming = .Some(NewName { problem: problem.clone(), ..n.clone() }) }
+        }
+        .NewGroup => app.move_to(connections.group_path(n.text))
+        .NewTag => { let tags = connections.tags_in(n.text); if !tags.is_empty() { app.add_tags(tags) } }
+    }
+}
+
+/// What can be done with several selected connections.
+fn App.several_items(app: App, all: Vec<connections.Connection>) -> Vec<(MenuItem, HomeMsg)> {
+    let starred = ![c.favourite for c in all].contains(false)
+    [
+        (MenuItem { label: if starred { "Remove from favourites" } else { "Add to favourites" } }, .Arrange(.Favourite(!starred)))
+        (MenuItem { label: "Move to group…" }, .Arrange(.Choose(.Group)))
+        (MenuItem { label: "Tags…" }, .Arrange(.Choose(.Tags)))
+        (MenuItem { label: "Remove ${all.len()} connections…", danger: true, line: true }, .AskRemove([c.id.clone() for c in all]))
+    ]
+}
+
+/// What can be done with a part of the list. Only groups have something.
+pub fn part_items(part: Part) -> Vec<(MenuItem, HomeMsg)> {
+    let .Group(name) = part else { return [] }
+    [
+        (MenuItem { label: "Rename…" }, .Arrange(.Name(.Group(name.clone()))))
+        (MenuItem { label: "Move into another group…" }, .Arrange(.Choose(.Parent(name.clone()))))
+        (MenuItem { label: "Remove the group", line: true }, .Arrange(.Ungroup(name.clone())))
+    ]
+}
+
+/// What is removed together with these connections.
+pub fn App.removal_text(app: App, ids: Vec<str>) -> str {
+    let one = ids.len() == 1
+    let own = if one { "its" } else { "their" }
+    let saved = [true for q in app.papers.queries if ids.contains(q.connection)].len()
+    let ran = [true for p in app.papers.history if ids.contains(p.connection)].len()
+    let parts: Vec<str> = if one { ["The saved connection", "its password"] } else { ["The ${ids.len()} saved connections", "their passwords"] }
+    if saved > 0 { parts.push(if saved == 1 { "${own} saved query" } else { "${own} ${grouped(saved)} saved queries" }) }
+    if ran > 0 { parts.push(if ran == 1 { "the entry of ${own} history" } else { "the ${grouped(ran)} entries of ${own} history" }) }
     let out = ""
     for i in 0..parts.len() { out.push("${if i == 0 { "" } else if i + 1 == parts.len() { " and " } else { ", " }}${parts[i]}") }
-    out
+    "${out} are removed."
 }
 
 /// An open connection stays open, but nothing is written for it any more.
