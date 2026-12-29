@@ -250,6 +250,9 @@ A new name is typed in the list: Return saves it, and Escape leaves it. The menu
 tables selected, this is for all of them. The **+** below the list makes a table, which starts with a number and a name for each row, a view, or
 what else the database can have. The **⋯** beside it loads the list again, and hides schemas that you do not need. **Find** still looks in those.
 
+The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. The clock below the list shows only the tables
+that you opened last, and their menu removes one of those or clears them all.
+
 **Drop** and **Remove all rows** only mark a table in the list, in red or in amber, and the same command takes the mark off. Nothing happens
 until you save: **Save** below the list, or Command-S if the tab has no changes of its own, shows all the SQL and asks, also where changes run at once.
 There PostgreSQL can take along what depends on the tables, and MySQL and MariaDB can ignore foreign keys. Marks are gone when the connection closes, so it asks first.
