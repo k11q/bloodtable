@@ -31,6 +31,13 @@ priv fn steps(target: bloodtable.session.Target, start: bloodtable.session.Start
     (out, .Saved)
 }
 
+/// The address of a test server. Without one, the test is skipped.
+priv fn server(name: str) -> Option<str> needs { std.r#test.Asserts, std.sys.Env } {
+    let url = std.sys.Env.var("BLOODTABLE_TEST_${name}")
+    if url is .None { std.r#test.skip("no test server") }
+    url
+}
+
 priv fn address(url: str) -> bloodtable.session.Address { bloodtable.session.Address { url: url.clone() } }
 
 test "a worker says what it does to connect, and stops where it fails" {
@@ -62,14 +69,17 @@ test "a password from elsewhere is a step of its own" {
 
 test "the steps up to the tables of real servers" {
     provide { bloodtable.session.Machine } {
+        let seen: u64 = 0
         for name in ["POSTGRES", "MYSQL", "REDIS", "CLICKHOUSE", "MONGO"] {
-            let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { std.r#test.skip("no test server"); return }
+            let .Some(url) = server(name) else { return }
             let a = address(url)
             let target: bloodtable.session.Target = match name { "POSTGRES" => .Postgres(a), "MYSQL" => .Mysql(a), "REDIS" => .Redis(a), "CLICKHOUSE" => .Clickhouse(a), _ => .Mongo(a) }
             let (all, last) = steps(target)?
             assert all == if name == "POSTGRES" || name == "MYSQL" { [.Reach { by_proxy: false }, .LogIn { encrypted: false }, .Tables] } else { [.Connect, .Tables] }
             assert last is .Tables(_)
+            seen += 1
         }
+        assert seen == 5
     }
 }
 
@@ -92,4 +102,123 @@ test "the steps are shown, and can be cancelled" {
     assert scene.rect_of(steps.child("1").child("name")) is .Some(_) && scene.rect_of(steps.child("2").child("name")) is .None
     bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("attempt").child("buttons").child("cancel"))
     assert app.attempt is .None && [true for c in app.calls if c is .Cut(_)].len() == 1
+}
+
+/// How the attempt of `c` fails.
+priv fn failed(c: connections.Connection, step: Option<bloodtable.session.Step>, cause: Option<bloodtable.session.Cause>, move reply: bloodtable.session.Reply) -> bloodtable.App {
+    let app = waiting(c)
+    if step is .Some(s) { say(mut app, .Step { step: s.clone(), at: 0 }) }
+    if cause is .Some(why) { say(mut app, .Cause(why)) }
+    say(mut app, move reply)
+    app
+}
+
+priv fn ssh(by_password: bool) -> connections.Connection { connections.Connection { route: .Ssh(connections.Ssh { host: "jump.example", user: "me", by_password }), ..shop() } }
+
+test "a failure leads to the field that can be wrong" {
+    let in_file = connections.Connection { password: .File("/pw"), ..shop() }
+    let all: Vec<(connections.Connection, Option<bloodtable.session.Step>, Option<bloodtable.session.Cause>, bloodtable.session.Reply, Option<connections.Field>, bloodtable.Pane)> = [
+        (shop(), .Some(.LogIn { encrypted: true }), .Some(.Password), .Failed("no"), .Some(.User), .General)
+        (in_file.clone(), .Some(.LogIn { encrypted: true }), .Some(.Password), .Failed("no"), .Some(.Secret), .General)
+        (in_file.clone(), .Some(.Password), .None, .Failed("no"), .Some(.Secret), .General)
+        (shop(), .Some(.LogIn { encrypted: true }), .Some(.Database), .Failed("no"), .Some(.Database), .General)
+        (shop(), .Some(.LogIn { encrypted: true }), .Some(.Encryption), .Failed("no"), .Some(.CaFile), .Network)
+        (shop(), .Some(.Reach { by_proxy: false }), .None, .Lost("no"), .Some(.Host), .General)
+        (shop(), .Some(.Reach { by_proxy: true }), .None, .Lost("no"), .Some(.Proxy), .Network)
+        (shop(), .Some(.Command), .None, .Lost("no"), .Some(.Command), .Network)
+        (shop(), .Some(.Sql), .None, .Failed("no"), .Some(.FirstSql), .Advanced)
+        (ssh(false), .Some(.Tunnel("jump.example")), .None, .Lost("no"), .Some(.SshHost), .Network)
+        (ssh(false), .Some(.Tunnel("jump.example")), .Some(.SshLogin), .Failed("no"), .Some(.SshKeyFile), .Network)
+        (ssh(true), .Some(.Tunnel("jump.example")), .Some(.SshPassword), .Failed("no"), .Some(.SshUser), .Network)
+        (shop(), .Some(.Tables), .None, .Failed("no"), .None, .General)
+    ]
+    for (c, step, cause, reply, field, pane) in all {
+        let app = failed(c, step, cause, reply.clone())
+        let .Some(f) = app.home.failure else { assert false; return }
+        assert f.message == "no" && f.obstacle.field == field && (f.obstacle.text == "") == (field is .None)
+        app.focus = .None
+        app.on(.Home(.EditFailed))
+        assert app.form is .Some(form) && form.pane == pane && app.focus == .Some(if field is .Some(where) { .InForm(where) } else { .Form })
+    }
+}
+
+test "a changed SSH key has no way around it" {
+    let app = failed(ssh(false), .Some(.Tunnel("jump.example")), .Some(.SshKey), .Failed("SHA256:new"))
+    assert app.home.failure is .Some(f) && f.obstacle.text.contains("another key") && f.obstacle.field is .None && !f.obstacle.passes
+}
+
+priv fn type_password(mut app: bloodtable.App, text: str) { app.on(.Home(.Retype(ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: text.clone() }))) }
+
+test "a wrong password is typed again right there, and saved once it worked" {
+    let app = failed(shop(), .Some(.LogIn { encrypted: true }), .Some(.Password), .Failed("password authentication failed for user \"me\""))
+    assert app.focus == .Some(.Retype)
+    type_password(mut app, "n3w")
+    let scene = bloodtable.draw_tests.open(app, 900.0, 700.0)
+    let panel = bloodtable.dialog_id("failure")
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("remember").child("pick"))
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("buttons").child("retry"))
+    assert app.attempt is .Some(w) && w.secrets.password == "n3w" && app.wishes.is_empty()
+    // Not while it is only tried.
+    say(mut app, .Cause(.Password))
+    say(mut app, .Failed("no"))
+    assert app.wishes.is_empty() && app.home.failure is .Some(f) && f.remember && f.password.value == ""
+    type_password(mut app, "right")
+    app.on(.Home(.Retry))
+    say(mut app, .Tables([]))
+    assert app.wishes.contains(.Remember { connection: shop(), part: .Login, password: "right" }) && app.works[0].secrets.remember is .None
+}
+
+test "the password of an SSH server too" {
+    let app = failed(ssh(true), .Some(.Tunnel("jump.example")), .Some(.SshPassword), .Failed("no"))
+    type_password(mut app, "s3cret")
+    app.on(.Home(.Remember(true)))
+    app.on(.Home(.Retry))
+    assert app.attempt is .Some(w) && w.secrets.ssh == "s3cret" && w.secrets.password == ""
+    say(mut app, .Tables([]))
+    assert app.wishes.contains(.Remember { connection: ssh(true), part: .Way, password: "s3cret" })
+}
+
+test "a password is not saved for a connection that leads elsewhere by now" {
+    let app = failed(shop(), .None, .Some(.Password), .Failed("no"))
+    type_password(mut app, "x")
+    app.on(.Home(.Remember(true)))
+    app.on(.Home(.Retry))
+    app.connections = [connections.Connection { place: .Host { host: "other.example", port: 5432 }, ..shop() }]
+    say(mut app, .Tables([]))
+    assert app.wishes == [.Used("shop")]
+    // The password belongs to another connection.
+    app.connections = [connections.Connection { login_from: "lender", ..shop() }]
+    assert !app.can_remember(shop(), .Login)
+}
+
+test "a failure is copied with the words of the server, and without the password" {
+    let app = waiting(shop())
+    let .Some(w) = app.attempt.clone() else { assert false; return }
+    w.secrets.password = "s3cret"
+    app.attempt = .Some(w)
+    say(mut app, .Step { step: .Reach { by_proxy: false }, at: 0 })
+    say(mut app, .Lost("Connection refused"))
+    let scene = bloodtable.draw_tests.open(app, 900.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("failure").child("buttons").child("copy"))
+    assert app.copied is .Some(text) && text.contains("Shop") && text.contains("The server cannot be reached.\nConnection refused") && !text.contains("s3cret")
+}
+
+test "real servers say why they refuse" {
+    provide { bloodtable.session.Machine } {
+        let seen: u64 = 0
+        for (name, from, to, cause) in [
+            ("POSTGRES", ":test@", ":wrong@", bloodtable.session.Cause.Password), ("POSTGRES", "/postgres?", "/nowhere?", .Database), ("POSTGRES", "sslmode=disable", "sslmode=require", .Encryption)
+            ("MYSQL", ":test@", ":wrong@", .Password), ("MYSQL", "/test?", "/nowhere?", .Database), ("REDIS", ":test@", ":wrong@", .Password)
+            ("CLICKHOUSE", ":test@", ":wrong@", .Password), ("MONGO", "root:te", "root:xe", .Password), ("ELASTIC", ":test@", ":wrong@", .Password)
+        ] {
+            let .Some(url) = server(name) else { return }
+            let a = address(url.replace(from, to))
+            assert a.url != url
+            let target: bloodtable.session.Target = match name { "POSTGRES" => .Postgres(a), "MYSQL" => .Mysql(a), "REDIS" => .Redis(a), "CLICKHOUSE" => .Clickhouse(a), "MONGO" => .Mongo(a), _ => .Elastic(a) }
+            let said = [r.reply.clone() for r in bloodtable.session_tests.all_answers(.Open { target, writable: true }, [])? if !(r.reply is .Step { .. })]
+            assert said.len() == 2 && said[0] == .Cause(cause) && said[1] is .Failed(_)
+            seen += 1
+        }
+        assert seen == 9
+    }
 }
