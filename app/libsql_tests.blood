@@ -1,0 +1,316 @@
+/// Tests against a real server. `check.sh` starts it; without it these are skipped.
+namespace bloodtable.libsql_tests
+
+priv const COUNT_FOREVER: str = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n"
+
+priv fn url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_LIBSQL_ALONE") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Libsql(bloodtable.session.Address { url: url.clone() }) }
+
+/// No other tests use this server. Lets those here that change something take turns, because they would end each other's transactions.
+fn turn() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { std.sys.Fs.lock_path("${std.sys.temp_dir()}/bloodtable-libsql")? }
+
+/// The replies to `requests`, without the first list of tables.
+priv fn ask(writable: bool, manual: bool, requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url()), writable, manual }, [r.clone() for r in requests])?
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    [all[i].clone() for i in 1..all.len()]
+}
+
+priv fn change(sql: str, values: [str]) -> bloodtable.session.Change { bloodtable.session.Change { sql: sql.clone(), values: [.Some(v.clone()) for v in values] } }
+
+priv fn message(r: bloodtable.session.Reply) -> str { match r { .Failed(m) | .Lost(m) => m.clone(), _ => "" } }
+
+priv fn config(url: str, door: bloodtable.route.Door) -> Result<bloodtable.session.Hrana, sqlite.Error> { try bloodtable.session.hrana_config(url, door, .Version) }
+
+test "a token is only sent where nobody else can read it" {
+    for url in ["libsql://:s3cret@db.example", "libsql://:s3cret@localhost:8080", "libsql://db.example:8080?sslmode=disable"] { assert config(url, .Direct) is .Ok(_) }
+    let .Err(e) = config("libsql://:s3cret@db.example:8080?sslmode=disable", .Direct) else { assert false; return }
+    assert e.message.contains("token") && !e.message.contains("s3cret")
+    assert config("libsql://:s3cret@db.example:8080?sslmode=disable", .Port(5)) is .Ok(_)
+    // For a proxy, `localhost` is another computer.
+    let proxy = bloodtable.route.Door.Proxy { proxy: connections.Socks { host: "p" }, password: "", to_host: "localhost", to_port: 8080 }
+    assert config("libsql://:s3cret@localhost:8080?sslmode=disable", proxy) is .Err(_)
+    assert config("libsql://:s3cret@db.example", .Direct) is .Ok(h) && h.home.encrypted && config("libsql://localhost:8080", .Direct) is .Ok(h) && !h.home.encrypted
+}
+
+test "a server can only move a stream to a safe place" {
+    let .Ok(h) = config("libsql://:t@db.example", .Direct) else { assert false; return }
+    h.move_to("http://db.example:443")
+    assert h.away is .None
+    h.move_to("https://two.example:8443/a/")
+    assert h.away is .Some(spot) && spot.server.host == "two.example" && spot.server.port == 8443 && spot.encrypted && spot.path == "/a"
+    let .Ok(h) = config("libsql://localhost:8080", .Direct) else { assert false; return }
+    h.move_to("http://elsewhere:8080")
+    assert h.away is .None
+    h.move_to("http://localhost:8080/b")
+    assert h.away is .Some(spot) && !spot.encrypted && spot.path == "/b"
+    let .Ok(h) = config("libsql://:t@db.example", .Port(5)) else { assert false; return }
+    h.move_to("https://two.example")
+    assert h.away is .None
+}
+
+test "a server says what it is, or why not" {
+    provide { bloodtable.session.Machine } {
+        assert bloodtable.session_tests.ask(.Test(target(url())), [])?[0] is .Tested { server, .. } && server.starts_with("libSQL with SQLite 3.")
+        let sign = url().find("@") ?? 0
+        for token in ["", ":s3cret@"] {
+            let other = "libsql://${token}${url()[sign + 1..url().len()]}"
+            assert bloodtable.session_tests.ask(.Test(target(other)), [])?[0] is .Failed(m) && m.contains("token") && !m.contains("s3cret")
+        }
+        // Nothing listens on port 1.
+        assert bloodtable.session_tests.ask(.Test(target("libsql://127.0.0.1:1")), [])?[0] is .Lost(_)
+        // With TLS wanted, nothing is sent to a server that has none.
+        assert bloodtable.session_tests.ask(.Test(target("${url().replace("127.0.0.1", "localhost")}?sslrootcert=app/testdata/ca.pem")), [])?[0] is .Failed(_)
+    }
+}
+
+test "values lose nothing on their way" {
+    provide { bloodtable.session.Machine } {
+        let replies = ask(true, false, [
+            .Run(["select null, 9007199254740993, -9223372036854775808, 0.1 + 0.2, 1e15, 'é' || char(10), x'0001', zeroblob(0), 9e999, printf('%.*c', 5000, 'x')"])
+            .Run(["select cast(x'ff41' as text)"]), .Run(["select 5"]), .Run(["select 1 as a, 2 as a where 0"])
+        ])?
+        let .Rows(found) = replies[0].clone() else { std.r#test.fail_msg("${replies[0]}"); return }
+        assert found.rows[0][0..9] == [.Null, .Text("9007199254740993"), .Text("-9223372036854775808"), .Text("0.30000000000000004"), .Text("1000000000000000.0"), .Text("é\n"), .Partial("blob, 2 bytes"), .Partial("blob, 0 bytes"), .Partial("infinite")]
+        assert found.rows[0][9] == .Partial("${"x".repeat(1000)}…") && found.kinds[1] == .Number && found.kinds[5] == .Text
+        assert replies[1] is .Failed(m) && m.contains("UTF-8") && bloodtable.session_tests.cells(replies[2]) == [.Text("5")]
+        assert replies[3] is .Rows(r) && r.columns == ["a", "a"] && r.rows.is_empty()
+    }
+}
+
+@timeout(ms: 120000)
+test "numbers with a fraction are saved, and a row that changed is not" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let table = bloodtable.session.Table { name: "floats", key: ["id"] }
+        let loaded = ask(true, false, [.Run(["drop table if exists floats", "create table floats(id integer primary key, n real, x)", "insert into floats values (1, 0.1 + 0.2, 1e15), (2, 7, 1e300)"]), .Browse { table: table.clone(), look: bloodtable.look.Look {}, offset: 0 }])?
+        let .Rows(rows) = loaded[1].clone() else { assert false; return }
+        let e = bloodtable.edits.Edits {}
+        for row in 0..2 { e.set(rows, row, 1, .Some("2.5")); e.set(rows, row, 2, .Some("a")) }
+        let changes = e.changes(table, rows, .Sqlite)
+        let replies = ask(true, false, [.Save(changes.clone()), .Run(["select n from floats where x = 'a'"]), .Save(changes), .Run(["drop table floats"])])?
+        assert replies[0] == .Saved && bloodtable.session_tests.cells(replies[1]) == [.Text("2.5"), .Text("2.5")] && replies[2] == .Failed(bloodtable.session.CONFLICT)
+    }
+}
+
+@timeout(ms: 120000)
+test "a save touches exactly one row for each change, or nothing" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let good = change("update saves set x = $$1 where id = $$2", ["b", "1"])
+        let replies = ask(true, false, [
+            .Run(["drop table if exists saves", "create table saves(id integer primary key, x)", "insert into saves values (1, 'a'), (2, 'a')"])
+            .Save([good.clone(), change("delete from saves where id = $$1", ["9"])])
+            .Save([good.clone(), change("update saves set x = $$1", ["z"])])
+            .Save([good.clone(), change("delete from missing where id = $$1", ["1"])])
+            .Run(["select x from saves"])
+            .Save([good, bloodtable.session.Change { sql: "insert into saves(x) values ($$1)", values: [.None] }])
+            .Run(["select x from saves"]), .Run(["drop table saves"])
+        ])?
+        assert replies[1] == .Failed(bloodtable.session.CONFLICT) && replies[2] == .Failed(bloodtable.session.CONFLICT) && message(replies[3]).contains("missing")
+        assert bloodtable.session_tests.cells(replies[4]) == [.Text("a"), .Text("a")]
+        assert replies[5] == .Saved && bloodtable.session_tests.cells(replies[6]) == [.Text("b"), .Text("a"), .Null]
+    }
+}
+
+@timeout(ms: 120000)
+test "changes wait for a commit, and a typing error does not end the transaction" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let _ = ask(true, false, [.Run(["drop table if exists waits", "create table waits(x)"])])?
+        let replies = ask(true, true, [
+            .Run(["insert into waits values (1)"]), .Run(["selec 1"]), .Run(["select x from missing"]), .Run(["select x from waits"]), .EndTransaction { commit: false }, .Run(["select x from waits"])
+            .Run(["insert into waits values (2)"]), .Save([change("insert into waits values ($$1)", ["3"])]), .EndTransaction { commit: true }, .Run(["select x from waits"])
+        ])?
+        assert replies[1] is .Failed(_) && replies[2] == .Failed("no such table: missing") && bloodtable.session_tests.cells(replies[3]) == [.Text("1")]
+        assert replies[4] == .Ended { commit: false } && bloodtable.session_tests.cells(replies[5]).is_empty()
+        assert replies[8] == .Ended { commit: true } && bloodtable.session_tests.cells(replies[9]) == [.Text("2"), .Text("3")]
+        let _ = ask(true, false, [.Run(["drop table waits"])])?
+    }
+}
+
+test "a read-only connection sends nothing that can change something" {
+    provide { bloodtable.session.Machine } {
+        let replies = ask(false, false, [.Run(["create table never(x)"]), .Run(["with a as (select 1) insert into never select * from a"]), .Run(["pragma foreign_keys = off"]), .Save([change("delete from never", [])]), .Alter { statements: ["create table never(x)"] }, .Run(["select count(*) from sqlite_schema where name = 'never'"])])?
+        for i in 0..5 { assert message(replies[i]).contains("read-only") }
+        assert bloodtable.session_tests.cells(replies[5]) == [.Text("0")]
+    }
+}
+
+/// The server has its own clock, so a test really has to wait.
+priv fn rest(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// A connection that a test can use step by step.
+@inline
+priv fn with_worker(manual: bool, limit: u64, body: |std.sync.Channel<bloodtable.session.Request>, std.sync.Channel<bloodtable.session.Answer>, bloodtable.session.Stop| -> ())
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let place = target(url())
+    let stop = bloodtable.session_tests.stop()?
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    defer from.release()
+    scope {
+        let worker = fork { bloodtable.session.work(bloodtable.session.Talk { link: bloodtable.session_tests.LINK, requests: to, replies: from, stop }, .Open { target: place.clone(), writable: true, manual, start: bloodtable.session.Start { sql: ["pragma foreign_keys = off"], limit } }) }
+        // The tables and the catalog.
+        for _ in 0..2 { let _ = try from.recv() }
+        body(to, from, stop)
+        to.close()
+        worker.join_ok()
+    }
+}
+
+/// The answer to `request`, without what comes before it.
+priv fn said(to: std.sync.Channel<bloodtable.session.Request>, from: std.sync.Channel<bloodtable.session.Answer>, request: bloodtable.session.Request) -> bloodtable.session.Answer {
+    let _ = to.send(request.clone())
+    loop {
+        let .Ok(a) = try from.recv() else { return bloodtable.session.Answer { link: bloodtable.session_tests.LINK, reply: .Lost("the worker is gone") } }
+        if !(a.reply is .Reached(_)) { return a.clone() }
+    }
+}
+
+@timeout(ms: 120000)
+test "a statement is stopped on the server, and its transaction goes on" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let _ = ask(true, false, [.Run(["drop table if exists stops", "create table stops(x)"])])?
+        with_worker(true, 0) { to, from, stop =>
+            assert said(to, from, .Run(["insert into stops values (1)"])).reply == .Done(1)
+            let _ = to.send(.Run([COUNT_FOREVER]))
+            rest(500)
+            stop.sqlite.stop()
+            while (try from.recv()) is .Ok(a) { if a.reply is .Reached(_) { continue }; assert a.reply == .Failed("Stopped.") && a.transaction == .Some(.Open); break }
+            stop.sqlite.reset()
+            assert bloodtable.session_tests.cells(said(to, from, .Run(["select x from stops"])).reply) == [.Text("1")]
+            assert said(to, from, .EndTransaction { commit: true }).reply == .Ended { commit: true }
+        }?
+        assert bloodtable.session_tests.cells(ask(true, false, [.Run(["select x from stops"]), .Run(["drop table stops"])])?[0]) == [.Text("1")]
+    }
+}
+
+test "a statement that takes too long is stopped" {
+    provide { bloodtable.session.Machine } {
+        with_worker(false, 1) { to, from, _ =>
+            assert said(to, from, .Run([COUNT_FOREVER])).reply == .Failed(bloodtable.session.TOO_LONG)
+            assert bloodtable.session_tests.cells(said(to, from, .Run(["select 5"])).reply) == [.Text("5")]
+        }?
+    }
+}
+
+@timeout(ms: 120000)
+test "an open transaction lives longer than the server waits, and settings come back without one" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let _ = ask(true, false, [.Run(["drop table if exists rests", "create table rests(x)"])])?
+        with_worker(true, 0) { to, from, _ =>
+            assert said(to, from, .Run(["insert into rests values (1)"])).reply == .Done(1)
+            rest(13000)
+            let ended = said(to, from, .EndTransaction { commit: true }).reply
+            if !(ended is .Ended { .. }) { std.r#test.fail_msg("${ended}") }
+            // Now nothing is open, so the server forgets the stream.
+            rest(13000)
+            assert bloodtable.session_tests.cells(said(to, from, .Run(["pragma foreign_keys"])).reply) == [.Text("0")]
+            assert said(to, from, .Ping).reply == .Alive
+        }?
+        assert bloodtable.session_tests.cells(ask(true, false, [.Run(["select x from rests"]), .Run(["drop table rests"])])?[0]) == [.Text("1")]
+    }
+}
+
+@timeout(ms: 120000)
+test "a transaction that the server took away is told, and nothing runs outside of it" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let _ = ask(true, false, [.Run(["drop table if exists taken", "create table taken(x)"])])?
+        with_worker(true, 0) { to, from, _ =>
+            for wait in [0u64, 5000] {
+                assert said(to, from, .Run(["insert into taken values ('mine')"])).reply == .Done(1)
+                // Waits five seconds for the first one.
+                assert (ask(true, false, [.Run(["insert into taken values ('other')"])]) ?? [bloodtable.session.Reply.Alive])[0] == .Done(1)
+                rest(wait)
+                let a = said(to, from, .Run(["insert into taken values ('late')"]))
+                assert message(a.reply).contains("ended the transaction") && a.transaction == .Some(.None)
+                assert said(to, from, .Ping).reply == .Alive
+            }
+        }?
+        assert bloodtable.session_tests.cells(ask(true, false, [.Run(["select x from taken"]), .Run(["drop table taken"])])?[0]) == [.Text("other"), .Text("other")]
+    }
+}
+
+@timeout(ms: 120000)
+test "many rows come in pages, and a large result in pieces" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let rows = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 15000) select i, hex(zeroblob(500)) as x from n"
+        let replies = ask(true, false, [
+            .Run([rows.clone()]), .Run(["with recursive n(i) as (select 1 union all select i + 1 from n) select i from n"]), .Run(["select 7"])
+            .Export(bloodtable.session.Export { sql: rows.clone(), format: .Csv, table: "t", path: dir.join("out.csv")? })
+            // All of it happens, also if not all of what it returns is shown.
+            .Run(["drop table if exists many", "create table many(x)", "insert into many ${rows.replace(", hex(zeroblob(500)) as x", "")} returning x"]), .Run(["select count(*) from many"]), .Run(["drop table many"])
+        ])?
+        for i in 0..2 { assert replies[i] is .Rows(r) && r.rows.len() == 10000 && r.more }
+        assert bloodtable.session_tests.cells(replies[2]) == [.Text("7")] && replies[3] == .Exported(15000)
+        assert replies[4] is .Rows(r) && r.more && bloodtable.session_tests.cells(replies[5]) == [.Text("15000")]
+    }
+}
+
+@timeout(ms: 120000)
+test "a server answers like a file here" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let place = url()
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.db")?
+        let sql = ["create table t(id integer primary key, a, b)", "insert into t values (1, 1.5, x'00ff27'), (2, null, 'ü')"]
+        bloodtable.session_tests.make(path, sql)?
+        let _ = ask(true, false, [.Run(["drop view if exists v", "drop table if exists u", "drop table if exists t", sql[0].clone(), sql[1].clone()])])?
+        let here = bloodtable.session_tests.ask(bloodtable.session_tests.open(path, true), bloodtable.route_tests.questions(dir.join("out.sql")?))?
+        let there = bloodtable.session_tests.ask(.Open { target: target(place), writable: true }, bloodtable.route_tests.questions(dir.join("out.sql")?))?
+        assert here.len() == there.len() && here.len() > 20
+        for i in 1..here.len() {
+            // Only the words of this error differ.
+            if here[i] == .Failed("near \"nonsense\": syntax error") { assert there[i] is .Failed(_); continue }
+            assert "${i} ${here[i]}".replace("2.5e+100", "2.5e100") == "${i} ${there[i]}"
+        }
+        let _ = ask(true, false, [.Run(["drop view v", "drop table u", "drop table t"])])?
+    }
+}
+
+@timeout(ms: 120000)
+test "a table is built again without losing what leads to it" {
+    provide { bloodtable.session.Machine } {
+        let turn = turn()?
+        defer turn.release()
+        let p = bloodtable.session.Table { name: "p" }
+        let made = ask(true, false, [
+            .Run(["drop view if exists pv", "drop table if exists k", "drop table if exists p", "create table p(id integer primary key autoincrement, n int)", "create table k(p int references p(id) on delete cascade)", "create index by_n on p(n)", "insert into p(n) values (1), (2)", "insert into k values (2)"])
+            .Structure(p)
+        ])?
+        let .Structure { found: old, .. } = made[1].clone() else { assert false; return }
+        let new = old.draft()
+        new.columns[1].kind = "text"
+        let sql = structure.changes(old, new, .Sqlite) ?? []
+        assert structure.rebuilds(sql)
+        // Unlike in a file, a view stops it, and then all is as before.
+        let stopped = ask(true, false, [.Run(["create view pv as select n from p"]), .Alter { statements: sql.clone() }, .Run(["select group_concat(typeof(n)) from pv"]), .Run(["drop view pv"])])?
+        assert message(stopped[1]).contains("pv") && bloodtable.session_tests.cells(stopped[2]) == [.Text("integer,integer")]
+        let replies = ask(true, false, [.Alter { statements: sql }, .Run(["select (select group_concat(typeof(n)) from p), (select count(*) from k), (select foreign_keys from pragma_foreign_keys), (select count(*) from sqlite_schema where name = 'by_n')"]), .Run(["drop table k", "drop table p"])])?
+        assert replies[0] == .Altered && replies[1] is .Rows(r) && r.rows[0] == [.Text("text,text"), .Text("1"), .Text("1"), .Text("1")]
+    }
+}

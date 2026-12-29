@@ -4,11 +4,12 @@ namespace bloodtable.session
 linear enum Lite {
     Here(sqlite.Db)
     Remote(Remote)
+    Hrana(Hrana)
 }
 
 /// `values` are for `$1` and so on, in this order, and `None` is NULL. At most `most` rows come, with `cut` bytes of each text and no
-/// blobs. Without a `cut`, all of every value comes.
-struct Query { sql: str, values: Vec<Option<str>> = [], most: Option<u64> = .None, cut: Option<u64> = .Some(MAX_WHOLE_BYTES) }
+/// blobs. Without a `cut`, all of every value comes. `sure` is for SQL of this app that can always be read.
+struct Query { sql: str, values: Vec<Option<str>> = [], most: Option<u64> = .None, cut: Option<u64> = .Some(MAX_WHOLE_BYTES), sure: bool = false }
 
 /// `size` is that of all of a text or blob.
 struct Field { kind: sqlite.Kind, text: str = "", bytes: Vec<u8> = [], size: u64 = 0 }
@@ -21,13 +22,15 @@ priv fn Found.add(mut f: Found, columns: [str], move row: Option<Vec<Field>>) ->
     true
 }
 
-fn Lite.close(move db: Lite) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } {
-    match move db { .Here(own) => own.close(), .Remote(r) => r.close() }
+fn Lite.close(move db: Lite)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match move db { .Here(own) => own.close(), .Remote(r) => r.close(), .Hrana(h) => h.close() }
 }
 
 /// Calls `on` with the names of the columns, and then with them and each row. It can say that it needs no more. Returns
 /// whether there were more.
-fn Lite.each(mut db: Lite, q: Query, on: |[str], move Option<Vec<Field>>| -> bool) -> bool needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+fn Lite.each(mut db: Lite, q: Query, on: |[str], move Option<Vec<Field>>| -> bool) -> bool
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     match db {
         .Here(own) => {
             let stmt = own.prepare(q.sql)?
@@ -44,6 +47,22 @@ fn Lite.each(mut db: Lite, q: Query, on: |[str], move Option<Vec<Field>>| -> boo
             false
         }
         .Remote(r) => { r.ask(q)?; db.answer({ columns, move row => on(columns, move row) })? }
+        .Hrana(_) => {
+            let ended = db.at_server({ mut h => try h.run([q.clone()], { _, columns, move row => on(columns, move row) }) })?
+            if !ended.failures.is_empty() { fail ended.failures[0].1.clone() }
+            ended.more
+        }
+    }
+}
+
+/// Does `what` with the server that speaks Hrana, or nothing for the others.
+priv fn Lite.at_server<T>(mut db: Lite, what: |mut Hrana| -> Result<T, sqlite.Error>) -> Result<T, sqlite.Error> {
+    let now = move db
+    match move now {
+        .Hrana(h) => {
+            let out = what(mut h); db = .Hrana(h); out }
+        .Here(own) => { db = .Here(own); .Err(sqlite.Error { code: 0, message: "" }) }
+        .Remote(r) => { db = .Remote(r); .Err(sqlite.Error { code: 0, message: "" }) }
     }
 }
 
@@ -59,10 +78,12 @@ priv fn field_at(stmt: sqlite.Stmt, col: i32, cut: Option<u64>) -> Field needs {
 }
 
 /// The answer of the server to one `Remote.ask`.
-priv fn Lite.answer(mut db: Lite, on: |[str], move Option<Vec<Field>>| -> bool) -> bool needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn Lite.answer(mut db: Lite, on: |[str], move Option<Vec<Field>>| -> bool) -> bool
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let now = move db
     match move now {
         .Here(own) => { db = .Here(own); false }
+        .Hrana(h) => { db = .Hrana(h); false }
         .Remote(r) => {
             let more = try r.answer({ columns, move row => on(columns, move row) })
             db = .Remote(r)
@@ -71,14 +92,24 @@ priv fn Lite.answer(mut db: Lite, on: |[str], move Option<Vec<Field>>| -> bool) 
     }
 }
 
-fn Lite.read(mut db: Lite, q: Query) -> Found needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+fn Lite.read(mut db: Lite, q: Query) -> Found
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let out = Found {}
     out.more = db.each(q, { columns, move row => out.add(columns, move row) })?
     out
 }
 
 /// Reads all of them, but goes to a server only once. A failure is only about its own query, unless the server is gone.
-fn Lite.read_all(mut db: Lite, all: [Query]) -> Vec<Option<Found>> needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+fn Lite.read_all(mut db: Lite, all: [Query]) -> Vec<Option<Found>>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if db is .Hrana(_) {
+        if all.is_empty() { return [] }
+        let found = [Found {} for _ in all]
+        let ended = db.at_server({ mut h => try h.run(all, { at, columns, move row => found[at].add(columns, move row) }) })?
+        let out: Vec<Option<Found>> = [.Some(f.clone()) for f in found]
+        for (at, _) in ended.failures { out[at] = .None }
+        return out
+    }
     let is_remote = db is .Remote(_)
     if db is .Remote(r) { for q in all { r.ask(q)? } }
     let out: Vec<Option<Found>> = []
@@ -90,24 +121,50 @@ fn Lite.read_all(mut db: Lite, all: [Query]) -> Vec<Option<Found>> needs { sqlit
 }
 
 /// Runs one statement to the end, ignoring any rows.
-fn Lite.run(mut db: Lite, sql: str) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } { let _ = db.each(Query { sql: sql.clone() }, { _, move _ => true })? }
+fn Lite.run(mut db: Lite, sql: str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } { let _ = db.each(Query { sql: sql.clone() }, { _, move _ => true })? }
 
 /// Rows changed by the last insert, update or delete, not counting triggers.
-fn Lite.changes(db: Lite) -> i64 needs { sqlite.Sys } { match db { .Here(own) => own.changes(), .Remote(r) => r.changes } }
+fn Lite.changes(db: Lite) -> i64 needs { sqlite.Sys } { match db { .Here(own) => own.changes(), .Remote(r) => r.changes, .Hrana(h) => h.changes } }
 
 /// Rows changed on this connection so far.
-fn Lite.total_changes(mut db: Lite) -> i64 needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+fn Lite.total_changes(mut db: Lite) -> i64
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     if db is .Remote(r) { return r.total }
+    if db is .Hrana(h) { return h.total }
     let found = db.read(Query { sql: "select total_changes()" })?
     std.num.parse_i64(found.rows[0][0].text) ?? 0
 }
 
 /// Whether no transaction is open. Only then can another one begin.
-fn Lite.is_alone(mut db: Lite) -> bool needs { sqlite.Sys, std.sys.Net, std.sys.Poll } {
+fn Lite.is_alone(mut db: Lite) -> bool
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if db is .Remote(r) { return !r.is_open }
+    if db is .Hrana(h) { return !h.is_open }
     if (try db.run("begin")) is .Err(_) { return false }
     (try db.run("rollback")) is .Ok(_)
 }
 
 /// Finds out whether a server still answers.
-fn Lite.ping(mut db: Lite) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } { if db is .Remote(_) { db.run("select 1")? } }
+fn Lite.ping(mut db: Lite)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if db is .Hrana(_) { db.at_server({ mut h => try h.check() })? }
+    if !(db is .Here(_)) { db.run("select 1")? }
+}
+
+/// Before a request. Fails if the server ended the transaction since the last one.
+fn Lite.wake(mut db: Lite)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } { if db is .Hrana(_) { db.at_server({ mut h => try h.wake() })? } }
+
+/// Waits for a request, and keeps an open transaction alive meanwhile. `None` at the end.
+fn Lite.next(mut db: Lite, talk: Talk) -> Option<Request>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        if !(db is .Hrana(h) && h.is_open) { return next_request(talk) }
+        match talk.requests.recv_timeout(KEEP_NS) {
+            .Ok(request) => return .Some(request.clone())
+            .Err(.Timeout) => { let _ = db.at_server({ mut h => try h.check() }) is .Ok(_) }
+            .Err(_) => return .None
+        }
+    }
+}

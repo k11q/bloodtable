@@ -1,7 +1,8 @@
 /// Answers requests from a SQLite file.
 namespace bloodtable.session
 
-fn sqlite_errand(path: str, errand: Errand) -> Option<Reply> needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+fn sqlite_errand(path: str, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
         match errand {
             .Serve { talk, writable, start, .. } => {
@@ -18,36 +19,50 @@ fn sqlite_errand(path: str, errand: Errand) -> Option<Reply> needs { sqlite.Sys,
 }
 
 /// Does `errand` with an open file.
-fn sqlite_serve(move db: Lite, errand: Errand) -> Option<Reply> needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+fn sqlite_serve(move db: Lite, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     defer db.close()
     try {
         match errand {
-            .Serve { talk, manual, start, .. } => {
+            .Serve { talk, writable, manual, start } => {
                 for sql in start.sql { if (try sqlite_run(mut db, sql, 1)) is .Err(e) { return start_failure(sqlite_failure(e)) } }
                 reply(talk, .Tables(sqlite_tables(mut db)?))
                 reply(talk, .Catalog(sqlite_catalog(mut db)))
-                serve(talk) { request => { let r = sqlite_answer(mut db, talk, manual, request); (r, sqlite_transaction(mut db)) } }
+                loop {
+                    let .Some(request) = db.next(talk) else { return .None }
+                    let lost = answer_one(talk, request) { request =>
+                        // A libSQL server cannot refuse changes itself.
+                        let r = if db is .Hrana(_) && !writable && may_change(request, .Sqlite) { Reply.Failed(READ_ONLY) } else { sqlite_answer(mut db, talk, manual, request) }
+                        (r, sqlite_transaction(mut db))
+                    }
+                    if lost is .Some(_) { return lost }
+                }
             }
             // Reads the file too, because SQLite opens any file without looking inside.
-            .Version => .Some(.Tested { server: "SQLite ${db.read(Query { sql: "select sqlite_version() from (select count(*) from sqlite_schema)" })?.rows[0][0].text}", ms: 0 })
+            .Version => .Some(.Tested { server: "${if db is .Hrana(_) { "libSQL with " } else { "" }}SQLite ${db.read(Query { sql: "select sqlite_version() from (select count(*) from sqlite_schema)" })?.rows[0][0].text}", ms: 0 })
             .Halt(_) => .None
         }
     } catch { e => .Some(sqlite_failure(e)) }
 }
 
-priv fn sqlite_transaction(mut db: Lite) -> Transaction needs { sqlite.Sys, std.sys.Net, std.sys.Poll } { if db.is_alone() { .None } else { .Open } }
+priv fn sqlite_transaction(mut db: Lite) -> Transaction
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } { if db.is_alone() { .None } else { .Open } }
 
-priv fn sqlite_answer(mut db: Lite, talk: Talk, manual: bool, request: Request) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn sqlite_answer(mut db: Lite, talk: Talk, manual: bool, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !(request is .Ping) && (try db.wake()) is .Err(e) { return sqlite_failure(e) }
     let links = match try unlink(mut db, request) { .Ok(links) => links, .Err(e) => return sqlite_failure(e) }
     let transaction = sqlite_transaction(mut db)
     let r = within(transaction, manual, request, .Sqlite) { sql =>
-        if sql is .Some(text) { try { db.run(text)?; .Done(0) } catch { e => sqlite_failure(e) } } else { sqlite_do(mut db, talk, request) }
+        // Building a table again reads before it writes, and by then another program may have written.
+        if sql is .Some(text) { try { db.run(if text == "begin" && links is .Some(_) { "begin immediate" } else { text })?; .Done(0) } catch { e => sqlite_failure(e) } } else { sqlite_do(mut db, talk, request) }
     }
     if links is .Some(on) && (try sqlite_settings(mut db, on, false)) is .Err(e) { return sqlite_failure(e) }
     r
 }
 
-priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
         match request {
             .Tables => {
@@ -81,14 +96,15 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply needs { s
             .Alter { statements, .. } => sqlite_alter(mut db, statements)?
             .Whole(sql) => {
                 let found = db.read(Query { sql: sql.clone(), most: .Some(1), cut: .Some(MAX_WHOLE_BYTES + 4) })?
-                if found.rows.is_empty() { .Failed(NO_ROW) } else if found.rows[0][0].kind == .Blob { .Whole(.None) } else { whole(found.rows[0][0].text) }
+                if found.rows.is_empty() { .Failed(NO_ROW) } else if found.rows[0][0].kind == .Blob || found.rows[0][0].kind == .Real && found.rows[0][0].text == "" { .Whole(.None) } else { whole(found.rows[0][0].text) }
             }
             .EndTransaction { commit } => .Ended { commit }
         }
     } catch { e => sqlite_failure(e) }
 }
 
-priv fn sqlite_tables(mut db: Lite) -> Vec<Table> needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn sqlite_tables(mut db: Lite) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let found = db.read(Query { sql: "select name, type = 'view' from sqlite_schema where type in ('table', 'view') and name not like 'sqlite\\_%' escape '\\' order by lower(name)" })?
     let names = [row[0].text.clone() for row in found.rows]
     // This fails for a view of a missing table, which must not hide the other tables.
@@ -97,13 +113,15 @@ priv fn sqlite_tables(mut db: Lite) -> Vec<Table> needs { sqlite.Sys, std.sys.Ne
 }
 
 /// The primary key of each table, or nothing if it cannot be read.
-priv fn sqlite_keys(mut db: Lite, tables: [str]) -> Vec<Vec<str>> needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn sqlite_keys(mut db: Lite, tables: [str]) -> Vec<Vec<str>>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let found = db.read_all([Query { sql: "select name from pragma_table_info($$1) where pk > 0 order by pk", values: [.Some(table.clone())] } for table in tables])?
     [if f is .Some(key) { [row[0].text.clone() for row in key.rows] } else { [] } for f in found]
 }
 
 /// A savepoint works both inside the user's own transaction and without one.
-priv fn sqlite_save(mut db: Lite, changes: [Change]) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn sqlite_save(mut db: Lite, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     db.run("savepoint bloodtable_save")?
     try {
         for change in changes { sqlite_change(mut db, change)? }
@@ -118,18 +136,21 @@ priv fn sqlite_save(mut db: Lite, changes: [Change]) -> Reply needs { sqlite.Sys
     }
 }
 
-priv fn undo_save(mut db: Lite) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn undo_save(mut db: Lite)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     db.run("rollback to bloodtable_save")?
     db.run("release bloodtable_save")?
 }
 
-priv fn sqlite_change(mut db: Lite, change: Change) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
-    let _ = db.read(Query { sql: change.sql.clone(), values: change.values.clone() })?
+priv fn sqlite_change(mut db: Lite, change: Change)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let _ = db.read(Query { sql: change.sql.clone(), values: change.values.clone(), sure: true })?
     // Unlike `total_changes`, this leaves out rows changed by triggers.
     if db.changes() != 1 { fail sqlite.Error { code: 0, message: CONFLICT } }
 }
 
-priv fn sqlite_run(mut db: Lite, sql: str, limit: u64) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn sqlite_run(mut db: Lite, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let before = db.total_changes()?
     // A little over the limit is enough for `text_cell` to notice.
     let found = db.read(Query { sql: sql.clone(), most: .Some(limit), cut: .Some(MAX_VALUE_BYTES + 4) })?
@@ -143,7 +164,8 @@ priv fn sqlite_run(mut db: Lite, sql: str, limit: u64) -> Reply needs { sqlite.S
     })
 }
 
-priv fn sqlite_export(mut db: Lite, talk: Talk, e: Export) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { sqlite.Error } {
+priv fn sqlite_export(mut db: Lite, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
@@ -158,7 +180,8 @@ priv fn sqlite_value(field: Field) -> rowtext.Value {
     match field.kind { .Null => .Null, .Text => .Text(field.text.clone()), .Blob => .Bytes(field.bytes.clone()), .Int | .Real => .Number(field.text.clone()) }
 }
 
-priv fn sqlite_import(mut db: Lite, talk: Talk, i: Import) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn sqlite_import(mut db: Lite, talk: Talk, i: Import) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Sqlite)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
@@ -166,7 +189,8 @@ priv fn sqlite_import(mut db: Lite, talk: Talk, i: Import) -> Reply needs { sqli
     file.explain(reply)
 }
 
-priv fn sqlite_run_file(mut db: Lite, mut file: bloodtable.files.In) needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { sqlite.Error } {
+priv fn sqlite_run_file(mut db: Lite, mut file: bloodtable.files.In)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let alone = db.is_alone()
     if file.together { db.run("savepoint bloodtable_save")? }
     // A file that began a transaction itself leaves it open when it fails.
@@ -180,5 +204,5 @@ priv fn sqlite_run_file(mut db: Lite, mut file: bloodtable.files.In) needs { sql
 }
 
 priv fn sqlite_cell(field: Field) -> Cell {
-    match field.kind { .Null => .Null, .Blob => .Partial("blob, ${field.size} bytes"), _ => text_cell(field.text) }
+    match field.kind { .Null => .Null, .Blob => .Partial("blob, ${field.size} bytes"), .Real if field.text == "" => .Partial("infinite"), _ => text_cell(field.text) }
 }
