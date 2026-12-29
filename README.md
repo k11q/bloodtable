@@ -109,6 +109,7 @@ into the app instead.
 | Control-Command-C | Switch to another connection, open or saved |
 | Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
 | Command-Return, in the search window | Open the table in a new tab |
+| Control-Command-4 | Search a text in all tables |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -152,6 +153,14 @@ that you pick opens in a tab and does not run by itself. Right-click a result fo
 rename or delete a saved query. The history keeps the last 10,000 runs. Your queries, history and tabs are in
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
+
+**Search All Tables**, in the Go menu, looks for a text in the values of the tables that you choose. It reads them one after
+another over a connection of its own, which cannot change anything, and shows the first five rows of each while it runs. Click one
+to open its table with this filter. Large tables are slow and keep the server busy, so each gets ten seconds, and
+**Stop** keeps what was found. Tables that could not be searched are listed with the reason. Bytes and shapes are left out.
+MongoDB looks in the fields of the first 20 documents, and Elasticsearch for whole words. A DuckDB file, or a SQLite file on a server, is
+searched over the connection that you use, so other queries wait. It is not there for Redis and PGlite, nor if the SSH server
+wants a new code for each connection.
 
 ## Look after a server
 

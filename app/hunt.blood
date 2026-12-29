@@ -1,0 +1,336 @@
+/// Searching a text in many tables, one after the other. It only reads, over a connection of its own, so the user can go on.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the connection that searches.
+const HUNT: u64 = 1 << 33
+/// How long a table may take, in seconds. Not every server keeps to it, so after a bit more the app stops the statement itself.
+const HUNT_SECONDS: u64 = 10
+const HUNT_GRACE: u64 = 2
+/// How long a statement may take to stop, or the server to let us in.
+const HUNT_PATIENCE: u64 = 20
+/// How many rows are shown of each table.
+const HUNT_ROWS: u64 = 5
+/// How many documents are read to learn which fields there are.
+const HUNT_LEARN: u64 = 20
+const SNIPPET: u64 = 70
+
+@derive(Copy, Eq, Show) pub enum HuntStep { Choose, Run, Done }
+
+/// The first rows of a table that have the text. `rows` says for each one the column, the text around it, and its key.
+pub struct Prey { pub table: bloodtable.session.Table, pub look: bloodtable.look.Look, pub rows: Vec<(str, str, str)>, pub more: bool }
+
+pub struct Hunt {
+    pub tables: Vec<bloodtable.session.Table>
+    pub picked: Vec<bool>
+    /// Part of the names of the tables to show.
+    pub find: str = ""
+    pub text: str = ""
+    pub step: HuntStep = .Choose
+    /// Uses the connection of the user, because the file can only be open once.
+    pub shares: bool = false
+    /// The server let us in.
+    pub greeted: bool = false
+    /// The tables to search, and the one that is searched now.
+    pub jobs: Vec<bloodtable.session.Table> = []
+    pub at: u64 = 0
+    /// What that one is asked. Without it, only its fields are being learned.
+    pub look: Option<bloodtable.look.Look> = .None
+    pub waited: u64 = 0
+    pub found: Vec<Prey> = []
+    /// What was not searched, and why.
+    pub skipped: Vec<(str, str)> = []
+    pub stopping: bool = false
+    /// The user wants it to end, and not only the table that takes too long.
+    pub stopped: bool = false
+    pub problem: str = ""
+    /// The user looks at what was found. The rest goes on.
+    pub hidden: bool = false
+}
+
+pub enum HuntMsg {
+    Open
+    Text(str)
+    Find(str)
+    Toggle(u64)
+    ToggleAll
+    Start
+    Stop
+    /// Back to the choice of the tables.
+    Again
+    /// Shows what was found in this table, in a new tab.
+    Go(u64)
+    Close
+}
+
+/// Redis has no tables. PGlite has only one connection, and cannot stop a statement.
+pub fn can_hunt(engine: connections.Engine) -> bool { engine != .Redis && engine != .Pglite }
+
+pub fn Hunt.listed(h: Hunt) -> Vec<u64> {
+    let wanted = std.text.lower(std.text.trim(h.find))
+    [i for i in 0..h.tables.len() if std.text.lower(table_label(h.tables[i])).contains(wanted)]
+}
+
+pub fn Hunt.all_listed(h: Hunt) -> bool { ![h.picked[i] for i in h.listed()].contains(false) }
+
+pub fn Hunt.wanted(h: Hunt) -> u64 { [true for on in h.picked if on].len() }
+
+pub fn Workspace.hunt_link(w: Workspace) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + HUNT, attempt: w.hunts } }
+
+pub fn Workspace.is_hunting(w: Workspace) -> bool { w.hunt is .Some(h) && h.step == .Run }
+
+/// Whether the next answer over the connection of the user is one for the search.
+fn Workspace.hunts_here(w: Workspace) -> bool { w.hunt is .Some(h) && h.step == .Run && h.shares }
+
+fn Workspace.on_hunt(mut w: Workspace, move msg: HuntMsg) {
+    if msg is .Open {
+        if !can_hunt(w.connection.engine) || w.tables.is_empty() { return }
+        // What was found before is still there.
+        if w.hunt.clone() is .Some(h) { h.hidden = false; w.hunt = .Some(h) }
+        else { w.hunt = .Some(Hunt { tables: w.tables.clone(), picked: [!t.is_view for t in w.tables], shares: w.connection.engine == .DuckDb || w.target() is .RemoteFile(_) }) }
+        w.focus = .Some(.Hunt)
+        return
+    }
+    let .Some(h) = w.hunt.clone() else { return }
+    h.problem = ""
+    match move msg {
+        .Text(text) => h.text = text
+        .Find(text) => h.find = text
+        .Toggle(i) => if i < h.picked.len() { h.picked[i] = !h.picked[i] }
+        .ToggleAll => { let on = !h.all_listed(); for i in h.listed() { h.picked[i] = on } }
+        .Start => { if h.step == .Choose { w.start_hunt(h) }; return }
+        .Stop => {
+            if h.step != .Run { return }
+            h.stopped = true
+            w.hunt = .Some(h.clone())
+            if h.greeted { w.stop_hunt() } else { w.end_hunt("") }
+            return
+        }
+        .Again => {
+            if h.step != .Done { return }
+            // There can be other tables now.
+            let old = h.tables.clone()
+            let was = h.picked.clone()
+            h = Hunt { tables: w.tables.clone(), picked: [if exact_spot(old, t) is .Some(i) { was[i] } else { !t.is_view } for t in w.tables], text: h.text.clone(), find: h.find.clone(), shares: h.shares }
+            w.focus = .Some(.Hunt)
+        }
+        .Go(i) => { if i < h.found.len() { w.show_prey(h, i) }; return }
+        .Close => { w.leave_hunt(); return }
+        .Open => {}
+    }
+    w.hunt = .Some(h)
+}
+
+priv fn exact_spot(tables: [bloodtable.session.Table], table: bloodtable.session.Table) -> Option<u64> {
+    for i in 0..tables.len { if tables[i].name == table.name && tables[i].schema == table.schema { return .Some(i) } }
+    .None
+}
+
+priv fn Workspace.start_hunt(mut w: Workspace, move h: Hunt) {
+    if std.text.trim(h.text) == "" { h.problem = "Type what to look for." }
+    else if h.wanted() == 0 { h.problem = "Choose at least one table." }
+    else if w.state != .Ready { h.problem = "There is no connection." }
+    else if h.shares && (w.busy || w.transaction != .None) { h.problem = "The database is busy, or has a transaction that is open. Finish that first." }
+    else if !h.shares && w.coded { h.problem = "The SSH server would want another code for a second connection, so this cannot search." }
+    if h.problem != "" { w.hunt = .Some(h); return }
+    h.jobs = [h.tables[i].clone() for i in 0..h.tables.len() if h.picked[i]]
+    h.step = .Run
+    h.greeted = h.shares
+    let limit = w.connection.statement_limit
+    w.hunts += 1
+    if !h.shares { w.calls.push(.Start { link: w.hunt_link(), job: .Open { target: w.target(), writable: false, start: bloodtable.session.Start { quiet: true, limit: if limit == 0 { HUNT_SECONDS } else { std.num.min(limit, HUNT_SECONDS) }, ..w.start() } } }) }
+    let greeted = h.greeted
+    w.hunt = .Some(h)
+    if greeted { w.next_hunt() }
+}
+
+/// Asks the table at `Hunt.at`, or the next one that can be asked.
+priv fn Workspace.next_hunt(mut w: Workspace) {
+    let .Some(h) = w.hunt.clone() else { return }
+    loop {
+        if h.stopped || h.at >= h.jobs.len() { w.hunt = .Some(h); w.end_hunt(""); return }
+        let table = h.jobs[h.at].clone()
+        match w.hunt_look(table, h.text) {
+            .Look(look) => h.look = .Some(look)
+            .Learn => h.look = .None
+            .Skip(why) => { h.skipped.push((table_label(table), why)); h.at += 1; continue }
+        }
+        h.waited = 0
+        h.stopping = false
+        // Without its key there is no order, which could take long.
+        let request = bloodtable.session.Request.Browse { table: bloodtable.session.Table { key: [], ..table }, look: h.look.clone() ?? bloodtable.look.Look {}, offset: 0, rows: if h.look is .Some(_) { HUNT_ROWS } else { HUNT_LEARN } }
+        if h.shares {
+            w.calls.push(.Ask { link: w.link, request })
+            w.busy = true
+            w.asker = w.tab.id
+        } else { w.calls.push(.Ask { link: w.hunt_link(), request }) }
+        w.hunt = .Some(h)
+        return
+    }
+}
+
+enum Aim { Look(bloodtable.look.Look), Learn, Skip(str) }
+
+/// What to ask a table: whether the text is in one of its columns.
+fn Workspace.hunt_look(w: Workspace, table: bloodtable.session.Table, text: str) -> Aim {
+    let d = w.dialect()
+    // Elasticsearch looks in all fields by itself, for whole words.
+    if d == .Elastic { return .Look(bloodtable.look.Look { sql: .Some("\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }) }
+    let columns: Vec<sqltext.Column> = []
+    for t in w.catalog.tables { if t.name == table.name && t.schema == table.schema { columns = t.columns.clone() } }
+    if columns.is_empty() { return if d == .Mongo { .Learn } else { .Skip("Its columns are not known yet.") } }
+    let conditions = [bloodtable.look.Condition { column: c.name.clone(), compare: .Contains, value: text.clone() } for c in columns if !is_unreadable(c.kind, d)]
+    // Numbers are no texts there.
+    if d == .Mongo && bloodtable.mongolook.readings(text).len() > 1 { for c in columns { conditions.push(bloodtable.look.Condition { column: c.name.clone(), value: text.clone() }) } }
+    if conditions.is_empty() { return .Skip("It has only columns that are no text.") }
+    .Look(bloodtable.look.Look { sql: .Some(bloodtable.look.as_filter(bloodtable.look.Look { conditions, any: true }, d)) })
+}
+
+/// Bytes, shapes and the like, which have no text that someone would look for, or cannot be turned into one.
+fn is_unreadable(kind: str, d: sqltext.Dialect) -> bool {
+    let low = std.text.lower(kind)
+    for part in ["blob", "bytea", "binary", "image", "geometry", "geography", "aggregatefunction"] { if low.contains(part) { return true } }
+    d == .Mssql && (low == "timestamp" || low == "rowversion" || low == "xml" || low == "sql_variant" || low == "hierarchyid") || d == .Mysql && (low.starts_with("bit") || low == "point" || low == "polygon" || low == "linestring")
+}
+
+/// An answer over the connection that searches.
+pub fn Workspace.receive_hunt(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    let .Some(h) = w.hunt.clone() else { return }
+    if h.step != .Run { return }
+    if !h.greeted {
+        match reply {
+            // Files say what tables they have, also if nobody wants to know.
+            .Alive | .Tables(_) => { h.greeted = true; w.hunt = .Some(h); w.next_hunt() }
+            .Failed(message) | .Lost(message) => w.end_hunt(message)
+            .New(_) => w.end_hunt("The way to the server is not trusted any more. Open this connection again from the list.")
+            .AsksCode { host, .. } => w.end_hunt("The SSH server ${host} wants a code for each connection, so this cannot search.")
+            _ => {}
+        }
+        return
+    }
+    let table = h.jobs[h.at].clone()
+    match move reply {
+        .Rows(rows) => {
+            let .Some(look) = h.look.clone() else {
+                w.learn_columns(table, rows.columns)
+                // Nothing is in it.
+                if rows.columns.is_empty() { h.at += 1 }
+                w.hunt = .Some(h)
+                w.next_hunt()
+                return
+            }
+            if !rows.rows.is_empty() { h.found.push(prey(table, look, rows, h.text)) }
+        }
+        .Failed(message) => h.skipped.push((table_label(table), if message != bloodtable.session.STOPPED { message.replace("\n", " ") } else if h.stopped { "Stopped." } else { "It took longer than ${HUNT_SECONDS} seconds." }))
+        .Lost(message) => { w.end_hunt(message); return }
+        _ => return
+    }
+    h.at += 1
+    w.hunt = .Some(h)
+    w.next_hunt()
+}
+
+/// Remembers the fields of a collection.
+priv fn Workspace.learn_columns(mut w: Workspace, table: bloodtable.session.Table, names: [str]) {
+    for i in 0..w.catalog.tables.len() {
+        if w.catalog.tables[i].name == table.name && w.catalog.tables[i].schema == table.schema && w.catalog.tables[i].columns.is_empty() { w.catalog.tables[i].columns = [sqltext.Column { name: n.clone() } for n in names]; return }
+    }
+    w.catalog.tables.push(sqltext.Shape { schema: table.schema.clone(), name: table.name.clone(), columns: [sqltext.Column { name: n.clone() } for n in names] })
+}
+
+fn prey(table: bloodtable.session.Table, look: bloodtable.look.Look, rows: bloodtable.session.Rows, text: str) -> Prey {
+    let wanted = std.text.lower(text)
+    let out: Vec<(str, str, str)> = []
+    for row in rows.rows {
+        // The start of a long value may not have it, and is all that is here.
+        let (column, around) = ("", "in a long value")
+        let key: Vec<str> = []
+        for i in 0..row.len() {
+            let .Text(value) | .Partial(value) = row[i] else { continue }
+            if table.key.contains(rows.columns[i]) { key.push(shortened(value, 20)) }
+            if column == "" && std.text.lower(value).contains(wanted) { column = rows.columns[i].clone(); around = snippet(value, wanted) }
+        }
+        out.push((column, around, std.text.join(key, ", ")))
+    }
+    Prey { table: table.clone(), look: look.clone(), rows: out, more: rows.more }
+}
+
+/// The part of `value` around `wanted`, which is in lower case, in one line.
+fn snippet(value: str, wanted: str) -> str {
+    let low = std.text.lower(value)
+    let from: u64 = 0
+    // Some letters have another size in lower case, and then the place would be wrong.
+    let at = low.find(wanted) ?? 0
+    if low.len() == value.len() && at > 20 {
+        from = at - 20
+        while from > 0 && value.byte(from) & 0xc0 == 0x80 { from -= 1 }
+    }
+    let text = shortened(value[from..value.len()].clone().replace("\n", " ").replace("\r", " ").replace("\t", " "), SNIPPET)
+    if from > 0 { "…${text}" } else { text }
+}
+
+/// Stops the statement that runs. Its answer still comes.
+priv fn Workspace.stop_hunt(mut w: Workspace) {
+    let .Some(h) = w.hunt.clone() else { return }
+    if h.stopping { return }
+    h.stopping = true
+    h.waited = 0
+    let link = if h.shares { w.link } else { w.hunt_link() }
+    w.hunt = .Some(h)
+    w.calls.push(.Stop { link, target: w.target() })
+}
+
+/// The search is over. With a `problem`, the tables that are left were not searched.
+fn Workspace.end_hunt(mut w: Workspace, problem: str) {
+    let .Some(h) = w.hunt.clone() else { return }
+    if h.step != .Run { return }
+    if !h.shares { w.calls.push(if h.stopping || !h.greeted { .Cut(w.hunt_link()) } else { .End(w.hunt_link()) }) }
+    h.problem = problem.clone()
+    h.step = .Done
+    w.hunt = .Some(h)
+}
+
+/// Forgets what was found, and stops what runs.
+fn Workspace.leave_hunt(mut w: Workspace) {
+    let .Some(h) = w.hunt.clone() else { return }
+    if h.step == .Run {
+        let shares = h.shares
+        h.stopped = true
+        // Its answer comes over the connection of the user, and somebody has to take it.
+        h.hidden = true
+        w.hunt = .Some(h)
+        w.stop_hunt()
+        if shares { return }
+        w.calls.push(.Cut(w.hunt_link()))
+    }
+    w.hunt = .None
+}
+
+/// A second went by.
+fn Workspace.beat_hunt(mut w: Workspace) {
+    let .Some(h) = w.hunt.clone() else { return }
+    if h.step != .Run { return }
+    h.waited += 1
+    w.hunt = .Some(h.clone())
+    if h.greeted && !h.stopping { if h.waited >= HUNT_SECONDS + HUNT_GRACE { w.stop_hunt() } }
+    // The connection of the user is not given up for this.
+    else if h.waited >= HUNT_PATIENCE && !h.shares { w.end_hunt("The server did not answer in time.") }
+}
+
+/// Opens what was found in a tab, with all rows that have the text.
+priv fn Workspace.show_prey(mut w: Workspace, move h: Hunt, i: u64) {
+    let .Some(at) = exact_spot(w.tables, h.found[i].table) else { h.problem = "The table is not in the list any more."; w.hunt = .Some(h); return }
+    if !w.can_ask() { h.problem = "The database is busy. Try again when it is done."; w.hunt = .Some(h); return }
+    let look = h.found[i].look.clone()
+    h.hidden = true
+    w.hunt = .Some(h)
+    let open = w.each({ tab => tab.page is .Some(p) && p.table == at && tab.look == look })
+    for k in 0..open.len() { if open[k] { w.on_tabs(.Go(k)); return } }
+    w.add_tab()
+    w.browse(Page { table: at, offset: 0 }, look)
+}
+
+pub fn Hunt.summary(h: Hunt, noun: str) -> str {
+    let done = h.at - std.num.min(h.at, h.skipped.len())
+    let start = if h.stopped { "Stopped. " } else { "" }
+    if h.found.is_empty() { "${start}Not found in ${count(done, noun)}" } else { "${start}Found in ${h.found.len()} of ${count(done, noun)}" }
+}
