@@ -6,12 +6,14 @@ fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opt
     // `Halt` looks for the name that `Serve` has.
     let name = match errand { .Serve { talk, .. } => app_name(talk.stop), .Version | .Halt(_) => "bloodtable" }
     try {
-        let conn = postgres_connect(url, door, name)?
+        let conn = postgres_connect(url, door, name, errand)?
         defer conn.close()
         match errand {
             .Serve { talk, writable, manual, start } => {
                 postgres_settings(mut conn, start, writable)?
+                begin(talk, start, .Sql)
                 if (try postgres_start(mut conn, start.sql, writable)) is .Err(e) { return start_failure(postgres_failure(e, true)) }
+                begin(talk, start, .Tables)
                 if start.quiet { reply(talk, .Alive) } else {
                     reply(talk, .Tables(postgres_tables(mut conn)?))
                     reply(talk, .Catalog(postgres_catalog(mut conn)))
@@ -60,23 +62,16 @@ priv fn postgres_start(mut conn: pg.Conn, statements: [str], writable: bool) nee
 /// Whether `sql` is only a setting, which can run again without harm.
 priv fn is_setting(sql: str) -> bool { let words = sqltext.tokens(sql, .Postgres); !words.is_empty() && one_of(sql[words[0].start..words[0].end], ["set"]) }
 
-priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str) -> pg.Conn
+priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str, errand: Errand) -> pg.Conn
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
     let server = bloodtable.server.server(url, door)
     let config = pg.Config { application_name: name.clone(), ..pg.Config.from_url(server.url)? }
-    let .Some(file) = server.ca_file else {
-        let socket = try { bloodtable.route.open(door)? } catch { e => fail pg.Error.Io("${e}") }
-        return match move socket {
-            .Some(fd) => pg.connect_with_stream(config, pg.TcpTransport.new(move fd))?
-            .None => pg.connect(config)?
-        }
-    }
     // The certificates come first, because nothing may fail while a socket is open.
-    let roots = try { bloodtable.server.roots(file)? } catch { e => fail pg.Error.Config("${e}") }
-    let socket = try { bloodtable.route.open(door)? } catch { e => fail pg.Error.Io("${e}") }
-    match move socket {
-        .Some(fd) => pg.connect_with_stream_roots(config, pg.TcpTransport.new(move fd), move roots)?
-        .None => pg.connect_with_roots(config, move roots)?
+    let roots: Option<tls.TrustStore> = if server.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { e => fail pg.Error.Config("${e}") }) } else { .None }
+    let socket = try { bloodtable.route.reach(door, config.host, config.port, config.connect_timeout_ms, config.sslmode != .Disable, errand)? } catch { e => fail pg.Error.Io("${e}") }
+    match move roots {
+        .Some(trusted) => pg.connect_with_stream_roots(config, pg.TcpTransport.new(move socket), move trusted)?
+        .None => pg.connect_with_stream(config, pg.TcpTransport.new(move socket))?
     }
 }
 
