@@ -202,6 +202,13 @@ If a cell has a foreign key, **→** below the editor opens the row that it mean
 with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
 at once.
 
+## Look at whole values
+
+**⌥↩** shows the selected value above the rows. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
+longer, the bar says so. A PNG picture is shown as a picture. JPEG, GIF, WebP and other pictures are recognised by their first
+bytes, but only their size and hex are shown. Save a value to a file, or load a file of up to 256 KB into the cell; it
+is saved like every other change. ClickHouse, MongoDB and Redis cannot take files.
+
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
@@ -274,7 +281,7 @@ cannot undo anything.
 
 - Tables show up to 10,000 rows at a time, as you choose in the settings, and queries their first 10,000. Without the limit it is a
   million.
-- Values over 1,000 bytes are cut until you open them. Those over 1 MB and binary values cannot be edited.
+- Values over 1,000 bytes are cut until you open them. Those over 1 MB cannot be edited, and binary values only be replaced by a file.
 - Triggers can be seen but not changed, except by a query. The same goes for sequences, types and comments on
   tables. PostgreSQL cannot change what is under **More**.
 - Binary values survive an export and import only as SQL. CSV has them as `0x…`, and JSON as Base64.
@@ -421,6 +428,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
+| `app/viewer.blood` | Whole values that no cell can show: hex and pictures |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
@@ -441,6 +449,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/tablemap/` | Places tables, and the lines between them |
+| `packages/picture/` | Tells what kind of picture some bytes are, and reads PNG |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
 

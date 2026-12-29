@@ -1,0 +1,151 @@
+/// Reads PNG files.
+namespace picture
+
+/// The most pixels that are read. Both the size in the file and the unpacked bytes are held to it before anything is made.
+pub const MAX_PIXELS: u64 = 16_000_000
+/// Larger pictures are made smaller, because no window shows more.
+pub const MAX_SIDE: u64 = 2048
+
+const DAMAGED: str = "This PNG is damaged, so it cannot be shown."
+
+/// The seven passes of an interlaced picture: the first column and row, and the steps between them.
+const PASSES: [[u64; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+/// `color` is the number that the format has for it: 0 grey, 2 colour, 3 palette, 4 grey with alpha, 6 colour with alpha.
+priv struct Form { color: u64, depth: u64, channels: u64, palette: Vec<u8>, alpha: Vec<u8> }
+
+/// The pixels of a PNG, made smaller if a side has more than `MAX_SIDE`.
+pub fn read_png(b: [u8]) -> Pixels fails { Error } {
+    if !starts(b, 0, [137, 80, 78, 71, 13, 10, 26, 10]) || b.len < 33 || !starts(b, 12, std.bytes.of_str("IHDR")) || big(b, 8, 4) != 13 { fail Error { message: DAMAGED } }
+    let (w, h, depth, color) = (big(b, 16, 4), big(b, 20, 4), b[24].to_u64(), b[25].to_u64())
+    if w == 0 || h == 0 || w >= 1 << 31 || h >= 1 << 31 { fail Error { message: DAMAGED } }
+    if w > MAX_PIXELS || h > MAX_PIXELS || w * h > MAX_PIXELS { fail Error { message: "This picture is too large to be shown here. The limit is ${MAX_PIXELS / 1_000_000} megapixels." } }
+    let channels: u64 = match color { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => fail Error { message: DAMAGED } }
+    let fits = match depth { 8 => true, 16 => color != 3, 1 | 2 | 4 => color == 0 || color == 3, _ => false }
+    if !fits || b[26] != 0 || b[27] != 0 || b[28] > 1 { fail Error { message: DAMAGED } }
+    let form = Form { color, depth, channels, palette: [], alpha: [] }
+    let packed: Vec<u8> = []
+    let at: u64 = 33
+    // A file without an end is fine if all pixels are there.
+    while at + 12 <= b.len {
+        let size = big(b, at, 4)
+        if size > b.len - at - 12 { fail Error { message: DAMAGED } }
+        let data = b[at + 8..at + 8 + size]
+        if starts(b, at + 4, std.bytes.of_str("IDAT")) { packed.push_bytes(data) }
+        else if starts(b, at + 4, std.bytes.of_str("PLTE")) { form.palette = data.to_vec() }
+        else if starts(b, at + 4, std.bytes.of_str("tRNS")) { form.alpha = data.to_vec() }
+        else if starts(b, at + 4, std.bytes.of_str("IEND")) { break }
+        at += size + 12
+    }
+    if color == 3 && form.palette.is_empty() { fail Error { message: DAMAGED } }
+    let passes: Vec<[u64; 4]> = if b[28] == 1 { [p for p in PASSES] } else { [[0, 0, 1, 1]] }
+    let expected: u64 = 0
+    for p in passes {
+        let (pw, ph) = pass_size(w, h, p)
+        if pw > 0 { expected += (line_bytes(form, pw) + 1) * ph }
+    }
+    let raw = try { std.compress.deflate.inflate_into_exact(packed, expected, expected + 1000)? } catch { _ => fail Error { message: DAMAGED } }
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let start: u64 = 0
+    for p in passes {
+        let (pw, ph) = pass_size(w, h, p)
+        if pw == 0 { continue }
+        let line = line_bytes(form, pw)
+        unfilter(mut raw, start, line, ph, std.num.max(channels * depth / 8, 1))?
+        for y in 0..ph {
+            let from = start + y * (line + 1) + 1
+            for x in 0..pw { put(form, raw[from..from + line], x, mut rgba, ((p[1] + y * p[3]) * w + p[0] + x * p[2]) * 4)? }
+        }
+        start += (line + 1) * ph
+    }
+    smaller(Pixels { w, h, rgba: move rgba })
+}
+
+priv fn pass_size(w: u64, h: u64, p: [u64; 4]) -> (u64, u64) {
+    if w <= p[0] || h <= p[1] { return (0, 0) }
+    ((w - p[0] + p[2] - 1) / p[2], (h - p[1] + p[3] - 1) / p[3])
+}
+
+priv fn line_bytes(f: Form, w: u64) -> u64 { (w * f.channels * f.depth + 7) / 8 }
+
+/// Each line begins with how its bytes depend on those to the left and above.
+priv fn unfilter(mut raw: Vec<u8>, start: u64, line: u64, count: u64, step: u64) fails { Error } {
+    for y in 0..count {
+        let from = start + y * (line + 1) + 1
+        let kind = raw[from - 1]
+        if kind == 0 { continue }
+        if kind > 4 { fail Error { message: DAMAGED } }
+        for i in 0..line {
+            let left: u64 = if i >= step { raw[from + i - step].to_u64() } else { 0 }
+            let up: u64 = if y > 0 { raw[from + i - line - 1].to_u64() } else { 0 }
+            let add = match kind {
+                1 => left
+                2 => up
+                3 => (left + up) / 2
+                _ => nearest(left, up, if i >= step && y > 0 { raw[from + i - line - 1 - step].to_u64() } else { 0 })
+            }
+            raw[from + i] = (raw[from + i].to_u64() + add & 255).to_u8()
+        }
+    }
+}
+
+/// The one of the three that is nearest to `left + up - corner`.
+priv fn nearest(left: u64, up: u64, corner: u64) -> u64 {
+    let to_left = if up > corner { up - corner } else { corner - up }
+    let to_up = if left > corner { left - corner } else { corner - left }
+    let to_corner = if left + up > 2 * corner { left + up - 2 * corner } else { 2 * corner - left - up }
+    if to_left <= to_up && to_left <= to_corner { left } else if to_up <= to_corner { up } else { corner }
+}
+
+/// Writes one pixel of a line.
+priv fn put(f: Form, line: [u8], x: u64, mut rgba: Vec<u8>, to: u64) fails { Error } {
+    if f.color == 3 {
+        let i = sample(f, line, x)
+        if i * 3 + 3 > f.palette.len() { fail Error { message: DAMAGED } }
+        for c in 0..3 { rgba[to + c] = f.palette[i * 3 + c] }
+        rgba[to + 3] = if i < f.alpha.len() { f.alpha[i] } else { 255 }
+        return
+    }
+    let colors: u64 = if f.color == 0 || f.color == 4 { 1 } else { 3 }
+    // One colour can be marked as the one that is not there.
+    let is_gone = f.channels == colors && f.alpha.len() >= colors * 2
+    for c in 0..3 {
+        let part = if colors == 1 { 0 } else { c }
+        let n = sample(f, line, x * f.channels + part)
+        if is_gone && n != big(f.alpha, part * 2, 2) { is_gone = false }
+        rgba[to + c] = (if f.depth == 16 { n >> 8 } else { n * 255 / ((1 << f.depth) - 1) }).to_u8()
+    }
+    rgba[to + 3] = if is_gone { 0 } else if f.channels > colors { line[(x * f.channels + colors) * f.depth / 8] } else { 255 }
+}
+
+priv fn sample(f: Form, line: [u8], i: u64) -> u64 {
+    if f.depth == 8 { return line[i].to_u64() }
+    if f.depth == 16 { return line[i * 2].to_u64() << 8 | line[i * 2 + 1].to_u64() }
+    line[i * f.depth / 8].to_u64() >> (8 - f.depth - i * f.depth % 8) & (1 << f.depth) - 1
+}
+
+/// Makes one pixel of each square, so that no side has more than `MAX_SIDE`. What cannot be seen adds no colour.
+priv fn smaller(move p: Pixels) -> Pixels {
+    let k = (std.num.max(p.w, p.h) + MAX_SIDE - 1) / MAX_SIDE
+    if k <= 1 { return p }
+    let (w, h) = ((p.w + k - 1) / k, (p.h + k - 1) / k)
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [u64; 4] = [0, 0, 0, 0]
+            let count: u64 = 0
+            for from_y in y * k..std.num.min(y * k + k, p.h) {
+                for from_x in x * k..std.num.min(x * k + k, p.w) {
+                    let at = (from_y * p.w + from_x) * 4
+                    let alpha = p.rgba[at + 3].to_u64()
+                    for c in 0..3 { sum[c] += p.rgba[at + c].to_u64() * alpha }
+                    sum[3] += alpha
+                    count += 1
+                }
+            }
+            for c in 0..3 { rgba.push((if sum[3] == 0 { 0 } else { sum[c] / sum[3] }).to_u8()) }
+            rgba.push((sum[3] / count).to_u8())
+        }
+    }
+    Pixels { w, h, rgba }
+}
