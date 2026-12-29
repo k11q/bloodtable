@@ -1,0 +1,138 @@
+/// Writes the SQL that makes, changes and drops functions, sequences, types and triggers.
+namespace bloodtable
+
+/// What a `create` statement makes. `head` is what it says about arguments and the result, `create` where that word ends,
+/// and `after` where its name ends.
+@derive(Eq, Show) pub struct Made { pub noun: str, pub schema: str, pub name: str, pub head: str, pub create: u64, pub after: u64, pub replaces: bool }
+
+/// The statements for a change, and what is lost with it, as sentences.
+@derive(Eq, Show) pub struct ThingChange { pub statements: Vec<str>, pub losses: Vec<str> = [] }
+
+/// Stands for the arguments of a function that was just made, because only the server knows how it writes them.
+const NEWEST: str = "?"
+
+priv fn is_noun(word: str) -> bool { match word { "function" | "procedure" | "sequence" | "trigger" | "type" | "domain" => true, _ => false } }
+
+/// Whether this comes after the arguments and the result.
+priv fn ends_head(word: str) -> bool { match word { "language" | "as" | "begin" | "return" | "window" | "immutable" | "stable" | "volatile" | "strict" | "called" | "security" | "cost" | "rows" | "set" | "support" | "parallel" | "leakproof" | "not" | "external" | "transform" => true, _ => false } }
+
+pub fn noun_of(kind: bloodtable.session.ThingKind) -> str { std.text.lower(kind_name(kind)) }
+
+pub fn made_by(sql: str, dialect: sqltext.Dialect) -> Option<Made> {
+    let tokens = [t for t in sqltext.tokens(sql, dialect) if t.kind != .Space && t.kind != .Comment]
+    let words = ["${sql[t.start..t.end]}" for t in tokens]
+    if words.is_empty() || std.text.lower(words[0]) != "create" { return .None }
+    let at: u64 = 1
+    let replaces = false
+    while at < words.len() && !is_noun(std.text.lower(words[at])) { replaces = replaces || std.text.lower(words[at]) == "replace"; at += 1 }
+    if at + 1 >= words.len() { return .None }
+    let noun = std.text.lower(words[at])
+    if at + 4 < words.len() && std.text.lower(words[at + 1]) == "if" && std.text.lower(words[at + 3]) == "exists" { at += 3 }
+    at += 1
+    let schema = ""
+    if at + 2 < words.len() && words[at + 1] == "." { schema = bare_name(words[at], dialect); at += 2 }
+    let head: Vec<str> = []
+    let depth: u64 = 0
+    for i in at + 1..words.len() {
+        if depth == 0 && ends_head(std.text.lower(words[i])) { break }
+        if words[i] == "(" { depth += 1 } else if words[i] == ")" && depth > 0 { depth -= 1 }
+        head.push(words[i].clone())
+    }
+    .Some(Made { noun, schema, name: bare_name(words[at], dialect), head: std.text.join(head, " "), create: tokens[0].end, after: tokens[at].end, replaces })
+}
+
+/// A name as the database keeps it.
+priv fn bare_name(word: str, dialect: sqltext.Dialect) -> str {
+    let quote = word[0..1]
+    if word.len() > 2 && word.is_char_boundary(1) && (quote == "\"" || quote == "`") { "${word[1..word.len() - 1]}".replace("${quote}${quote}", quote) } else if dialect == .Postgres { std.text.lower(word) } else { word.clone() }
+}
+
+pub fn thing_named(schema: str, name: str, dialect: sqltext.Dialect) -> str { structure.Structure { schema: schema.clone(), name: name.clone() }.named(dialect) }
+
+/// How a statement names it.
+pub fn thing_ref(t: bloodtable.session.Thing, dialect: sqltext.Dialect) -> str {
+    let named = thing_named(t.schema, t.name, dialect)
+    if dialect != .Postgres { return named }
+    match t.kind { .Function | .Procedure => "${named}(${t.args})", .Trigger => "${sqltext.name_as(t.name, dialect)} on ${thing_named(t.schema, t.table, dialect)}", _ => named }
+}
+
+/// Never with everything that depends on it.
+pub fn drop_thing(t: bloodtable.session.Thing, dialect: sqltext.Dialect) -> str { "drop ${noun_of(t.kind)} ${thing_ref(t, dialect)}" }
+
+/// Without the last semicolon, which some servers do not take.
+priv fn one_statement(text: str) -> str {
+    let out = std.text.trim(text).clone()
+    while out.ends_with(";") { out = std.text.trim(out[0..out.len() - 1]).clone() }
+    out
+}
+
+/// What a new one in `text` is.
+pub fn created_thing(from: bloodtable.session.Thing, text: str, dialect: sqltext.Dialect) -> bloodtable.session.Thing fails { structure.Problem } {
+    let noun = noun_of(from.kind)
+    let .Some(m) = made_by(text, dialect) else { fail structure.Problem { message: "Begin with create ${noun}." } }
+    if m.noun != noun && !(noun == "type" && m.noun == "domain") { fail structure.Problem { message: "This makes a ${m.noun}, and not a ${noun}." } }
+    if from.kind == .Trigger { return bloodtable.session.Thing { name: m.name.clone(), ..from.clone() } }
+    if dialect == .Postgres && m.schema == "" { fail structure.Problem { message: "Write the schema before its name, such as public.${sqltext.name_as(m.name, dialect)}." } }
+    bloodtable.session.Thing { schema: m.schema.clone(), name: m.name.clone(), args: if dialect == .Postgres && (from.kind == .Function || from.kind == .Procedure) { NEWEST } else { "" }, ..from.clone() }
+}
+
+/// How to turn `t`, which was made by `was`, into what `text` makes.
+pub fn change_thing(t: bloodtable.session.Thing, was: bloodtable.session.Definition, text: str, dialect: sqltext.Dialect, maria: bool) -> ThingChange fails { structure.Problem } {
+    let noun = noun_of(t.kind)
+    let sql = one_statement(text)
+    let new = made_by(sql, dialect)
+    let old = made_by(was.sql, dialect)
+    let .Some(m) = new else { fail structure.Problem { message: "Begin with create ${noun}." } }
+    if m.noun != noun || m.name != t.name || t.kind != .Trigger && m.schema != t.schema { fail structure.Problem { message: "This is about ${noun} ${thing_name(t)}, so its name and schema must stay. For another one, take New ${noun}." } }
+    if t.kind == .Sequence { return ThingChange { statements: alter_sequence(sql, was.sql, dialect) } }
+    let out = ThingChange { statements: [] }
+    // It was made with other rules for quotes and the like than this connection has.
+    if was.mode != "" { out.statements.push("set sql_mode = ${sqltext.literal(was.mode, dialect)}") }
+    let replacing = if m.replaces { sql.clone() } else { "${sql[0..m.create]} or replace${sql[m.create..sql.len()]}" }
+    if maria { out.statements.push(replacing) }
+    else if dialect == .Postgres && t.kind != .Trigger && old is .Some(o) && o.head == m.head { out.statements.push(replacing) }
+    else {
+        out.statements.push(drop_thing(t, dialect))
+        out.statements.push(if dialect == .Mysql && m.replaces { fail structure.Problem { message: "MySQL has no create or replace. Leave out or replace." } } else { sql })
+        if t.kind != .Trigger { out.losses.push(if dialect == .Mysql { "MySQL can only drop it and make it again. Rights to just this ${noun} are gone then." } else { "Its arguments or its result change, so it is dropped and made again. Rights to it and its comment are gone then. If something uses it, the server refuses." }) }
+    }
+    if t.kind == .Trigger {
+        if dialect == .Mysql { out.losses.push("Of several triggers for the same event, this one runs last then.") }
+        if was.state != "" { out.statements.push("alter table ${thing_named(t.schema, t.table, dialect)} ${was.state} trigger ${sqltext.name_as(t.name, dialect)}") }
+        if was.comment != "" { out.statements.push("comment on trigger ${thing_ref(t, dialect)} is ${sqltext.literal(was.comment, dialect)}") }
+    }
+    out
+}
+
+/// Only the statements that are new, with `alter` instead of `create`.
+priv fn alter_sequence(sql: str, was: str, dialect: sqltext.Dialect) -> Vec<str> {
+    let old = ["${was[s.start..s.end]}" for s in sqltext.statements(was, dialect)]
+    let out: Vec<str> = []
+    for s in sqltext.statements(sql, dialect) {
+        let one = "${sql[s.start..s.end]}"
+        if old.contains(one) { continue }
+        let .Some(m) = made_by(one, dialect) else { out.push(one); continue }
+        // MariaDB says where it keeps a sequence, but cannot change that.
+        let end = one.len()
+        for t in sqltext.tokens(one, dialect) { if t.start > m.after && std.text.lower(one[t.start..t.end]) == "engine" { end = t.start; break } }
+        out.push("alter${std.text.trim_end(one[m.create..end])}")
+    }
+    out
+}
+
+/// What a new one starts with.
+pub fn new_thing(t: bloodtable.session.Thing, dialect: sqltext.Dialect) -> str {
+    let named = thing_named(t.schema, "new_${noun_of(t.kind)}", dialect)
+    let table = thing_named(t.schema, t.table, dialect)
+    match (t.kind, dialect) {
+        (.Function, .Postgres) => "create function ${named}(a integer)\nreturns integer\nlanguage plpgsql\nas $$$$\nbegin\n    return a;\nend;\n$$$$"
+        (.Function, _) => "create function ${named}(a int)\nreturns int\ndeterministic\nbegin\n    return a;\nend"
+        (.Procedure, .Postgres) => "create procedure ${named}(a integer)\nlanguage plpgsql\nas $$$$\nbegin\n    raise notice 'a is %', a;\nend;\n$$$$"
+        (.Procedure, _) => "create procedure ${named}(in a int)\nbegin\n    select a;\nend"
+        (.Sequence, _) => "create sequence ${named}\n    increment by 1\n    start with 1"
+        (.Type, _) => "create type ${named} as enum (\n    'one',\n    'two'\n)"
+        (.Trigger, .Postgres) => "create trigger new_trigger\nbefore insert or update on ${table}\nfor each row\nexecute function function_name()"
+        (.Trigger, .Sqlite) => "create trigger new_trigger\nafter insert on ${table}\nbegin\n    select 1;\nend"
+        (.Trigger, _) => "create trigger new_trigger\nbefore insert on ${table}\nfor each row\nbegin\n    set new.id = new.id;\nend"
+    }
+}
