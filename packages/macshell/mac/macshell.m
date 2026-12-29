@@ -117,12 +117,21 @@ static NSEventModifierFlags key_flags(uint16_t mods) {
 
 static void keep(NSMenuItem *item) { [g_added addObject:item]; }
 
-// The toolkit's View menu runs its own keys, so it is hidden and only answers to them.
-static void replace_view(void) {
-    NSMenu *old = menu_named(@"View");
-    if (!old || [old isKindOfClass:BloodMenu.class]) return;
+// The toolkit's own menu runs its keys, so it is hidden and only answers to them.
+static NSMenu *replace(NSString *title) {
+    NSMenu *old = menu_named(title);
+    if (!old || [old isKindOfClass:BloodMenu.class]) return nil;
     for (NSMenuItem *top in NSApp.mainMenu.itemArray) if (top.submenu == old) top.hidden = YES;
-    NSMenu *menu = add_menu(@"View");
+    return add_menu(title);
+}
+
+static void replace_menus(void) {
+    NSMenu *edit = replace(@"Edit");
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSMenu *menu = replace(@"View");
     NSMenuItem *full = [menu addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     full.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
 }
@@ -131,11 +140,12 @@ static void replace_view(void) {
 void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     @autoreleasepool {
         if (!NSApp.mainMenu) return;
-        if (!g_added) { g_added = [NSMutableArray new]; replace_view(); }
+        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); }
         for (NSMenuItem *item in g_added) [item.menu removeItem:item];
         [g_added removeAllObjects];
-        NSMenu *menu = nil;
-        NSInteger at = 0;
+        // `outer` is the menu around `menu`, if that is in another one.
+        NSMenu *menu = nil, *outer = nil;
+        NSInteger at = 0, outer_at = 0;
         uint64_t i = 1;
         while (i < len) {
             uint8_t tag = wire[i++];
@@ -162,8 +172,20 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
                 memcpy(&n, wire + i, 2);
                 NSString *title = [[NSString alloc] initWithBytes:wire + i + 2 length:n encoding:NSUTF8StringEncoding];
                 i += 2u + n;
-                menu = menu_named(title) ?: add_menu(title);
+                if (menu) {
+                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title ?: @"" action:nil keyEquivalent:@""];
+                    item.submenu = [[BloodMenu alloc] initWithTitle:title ?: @""];
+                    [menu insertItem:item atIndex:at++];
+                    keep(item);
+                    outer = menu;
+                    outer_at = at;
+                    menu = item.submenu;
+                } else menu = menu_named(title) ?: add_menu(title);
                 at = 0;
+            } else if (outer) {
+                menu = outer;
+                at = outer_at;
+                outer = nil;
             } else {
                 // Away from what the menu had already.
                 if (at > 0 && at < menu.numberOfItems) { NSMenuItem *line = [NSMenuItem separatorItem]; [menu insertItem:line atIndex:at]; keep(line); }
