@@ -22,6 +22,8 @@ pub struct Form {
     /// Choosing the connection to take this from.
     pub borrowing: Option<connections.Part> = .None
     pub choosing_engine: bool = false
+    /// The other database, while the form asks whether what does not fit may go.
+    pub changing: Option<connections.Engine> = .None
     /// The menu of the groups or the tags is open.
     pub marking: Option<connections.Field> = .None
     /// A new group or tag is being typed.
@@ -79,6 +81,8 @@ pub struct Picking {
     /// The password of the address in `text`.
     pub secret: str = ""
     pub at: u64 = 0
+    /// The form that the user came back from.
+    pub kept: Option<Form> = .None
 }
 
 /// What was typed to choose a database: some of its name, or an address that is right or wrong.
@@ -104,15 +108,30 @@ fn App.on_pick(mut app: App, move msg: PickMsg) {
     let .Some(p) = app.picking.clone() else { return }
     let found = found_engines(p.text)
     match move msg {
-        .Type(text) => { let (text, secret) = hide_password(text, p.secret); app.picking = .Some(Picking { text, secret }) }
+        .Type(text) => { let (text, secret) = hide_password(text, p.secret); app.picking = .Some(Picking { text, secret, at: 0, ..p }) }
         .Move { down } => if !found.is_empty() { app.picking = .Some(Picking { at: if down { std.num.min(p.at + 1, found.len() - 1) } else { p.at.saturating_sub(1) }, ..p }) }
         .Take => match p.pasted() {
             .Name => if p.at < found.len() { app.on_pick(.Pick(found[p.at])) }
-            .Address(a) => { app.picking = .None; app.show_form(connections.Draft.from_found(a)) }
+            .Address(a) => {
+                app.picking = .None
+                let .Some(form) = p.kept.clone() else { app.show_form(connections.Draft.from_found(a)); return }
+                let engine = a.connection.engine
+                if a.connection.place is .File(path) { form.draft.file = path.clone() } else { form.take(a, form.draft.clone(), form.secret.clone()) }
+                app.form = .Some(form)
+                app.focus = .Some(.Form)
+                if engine.is_file() { app.on_form(.Engine(engine)) }
+            }
             .Wrong(_) => {}
         }
-        .Pick(engine) => { app.picking = .None; app.show_form(connections.Draft { engine }) }
-        .Cancel => app.picking = .None
+        .Pick(engine) => {
+            app.picking = .None
+            if p.kept is .None { app.show_form(connections.Draft { engine }); return }
+            app.form = p.kept
+            app.focus = .Some(.Form)
+            app.on_form(.Engine(engine))
+        }
+        // What was typed is in the form.
+        .Cancel => { app.picking = .None; if p.kept is .Some(_) { app.form = p.kept; app.focus = .Some(.Form) } }
     }
 }
 
@@ -136,6 +155,10 @@ pub enum FormMsg {
     /// Offers all databases, or stops that.
     ChooseEngine(bool)
     Engine(connections.Engine)
+    /// Answers whether what does not fit may go.
+    ChangeEngine(bool)
+    /// To the choice of the database.
+    Back
     Tls(connections.Tls)
     Safety(connections.Safety)
     Environment(connections.Environment)
@@ -160,6 +183,9 @@ pub enum FormMsg {
     /// Shows the password in this field, or hides it again.
     Reveal(connections.Field)
     Test
+    StopTest
+    /// Goes to the field that is named beside the buttons.
+    GoToProblem
     Save
     Connect
     /// Closes the form, but asks first if something was changed.
@@ -211,11 +237,15 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
         .SshByPassword(on) => { form.draft.ssh_by_password = on; form.trial = .None }
         .ChooseEngine(on) => form.choosing_engine = on
         .Engine(engine) => {
-            // A way to a server says nothing about where a file is.
-            if engine.is_file() && !form.draft.engine.is_file() { form.draft.via = .Direct; form.draft.route_from = "" }
-            form.draft.engine = engine
             form.choosing_engine = false
-            form.trial = .None
+            if form.draft.losses(engine).is_empty() { form.change_engine(engine) } else { form.changing = .Some(engine) }
+        }
+        .ChangeEngine(yes) => if std.mem.replace(mut form.changing, .None) is .Some(engine) && yes { form.change_engine(engine) }
+        .Back => {
+            app.close_form()
+            app.picking = .Some(Picking { kept: .Some(Form { trial: .None, shown: .None, ..form }) })
+            app.focus = .Some(.Engine)
+            return
         }
         .Tls(tls) => { form.draft.tls = tls; form.trial = .None }
         .Safety(safety) => form.draft.safety = safety
@@ -241,13 +271,15 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
             if form.asking == .Some(.Quit) { app.on_leave(.Ask) }
             return
         }
-        .Test => if !app.is_testing() && is_ready(mut form) { form.trial = .Running; app.wishes.push(.Test) }
+        .Test => if !app.is_testing() && app.is_ready(mut form) { form.trial = .Running; app.wishes.push(.Test) }
         .Save => {
             let quits = form.asking == .Some(.Quit)
             form.asking = .None
-            if is_ready(mut form) { form.quits = quits; app.wishes.push(.Save { connect: false }) }
+            if app.is_ready(mut form) { form.quits = quits; app.wishes.push(.Save { connect: false }) }
         }
-        .Connect => if is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
+        .StopTest => { app.cancel_trial(); form.trial = .None }
+        .GoToProblem => app.go_to_problem(mut form)
+        .Connect => if app.is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
     }
     // After any other change, undoing would take that back too.
     if form.filled is .Some(f) && form.draft != f.after { form.filled = .None }
@@ -262,6 +294,7 @@ priv fn App.close_form(mut app: App) {
 
 /// Asks before the window closes, if the form has something to lose.
 fn App.asks_to_save(mut app: App) -> bool {
+    if app.picking is .Some(p) && p.kept is .Some(_) { app.on_pick(.Cancel) }
     let .Some(form) = app.form.clone() else { return false }
     if !form.is_changed() { return false }
     form.asking = .Some(.Quit)
@@ -277,12 +310,25 @@ priv fn Form.fill(mut f: Form, before: connections.Draft, secret: str) -> bool {
     if !connections.is_address(f.draft.host) { return false }
     let found = try { connections.read_url(whole_address(f.draft.host, f.secret), .Some(f.draft.engine))? } catch { connections.BadUrl { .. } => return false }
     if found.connection.engine.is_file() { return false }
+    f.take(found, before, secret)
+    true
+}
+
+/// Fills in the form from an address. `before` and `secret` are for undoing that.
+priv fn Form.take(mut f: Form, found: connections.Found, before: connections.Draft, secret: str) {
     f.draft.fill_from(found)
     f.secret = ""
     f.shown = .None
     f.password.set(f.draft.password)
     f.filled = .Some(Refill { before: before.clone(), secret: secret.clone(), after: f.draft.clone() })
-    true
+}
+
+priv fn Form.change_engine(mut f: Form, engine: connections.Engine) {
+    f.draft = f.draft.changed_to(engine)
+    if f.draft.password != f.password.value { f.password.set(f.draft.password) }
+    if f.draft.ssh_password != f.ssh_password.value { f.ssh_password.set(f.draft.ssh_password) }
+    if !f.panes().contains(f.pane) { f.pane = .General }
+    f.trial = .None
 }
 
 /// Says what an address changed, without the password.
@@ -363,12 +409,27 @@ pub fn Form.typed_tag(f: Form) -> (str, str) {
 }
 
 /// Whether the form can be used now. From here on it shows what is wrong with it.
-priv fn is_ready(mut form: Form) -> bool {
+priv fn App.is_ready(mut app: App, mut form: Form) -> bool {
     // Look at it first.
     if form.fill(form.draft.clone(), form.secret.clone()) { form.pane = .General; return false }
     form.checked = true
-    for p in form.draft.problems() { form.pane = pane_of(p.field); break }
-    form.draft.problems().is_empty()
+    if form.draft.problems().is_empty() { return true }
+    form.trial = .None
+    app.go_to_problem(mut form)
+    false
+}
+
+priv fn App.go_to_problem(mut app: App, mut form: Form) {
+    let all = form.draft.problems()
+    if all.is_empty() { return }
+    form.pane = pane_of(all[0].field)
+    app.focus = .Some(.InForm(all[0].field))
+}
+
+/// What is said beside the buttons: how the test goes, or else what is wrong first.
+pub fn Form.news(f: Form) -> Trial {
+    if f.checked && f.trial is .None { for p in f.draft.problems() { return .Failed(p.message.clone()) } }
+    f.trial.clone()
 }
 
 /// Tests `target` for the form.
