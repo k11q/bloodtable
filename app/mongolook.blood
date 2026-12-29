@@ -1,0 +1,146 @@
+/// Which documents of a collection to show, as text for `mongosh`. `look.blood` has the same for SQL.
+namespace bloodtable.mongolook
+
+/// Such as `db.orders`. A collection of another database has that as its `schema`.
+pub fn place(table: bloodtable.session.Table) -> str { "db${if table.schema == "" { "" } else { ".getSiblingDB(${text_of(.Text(table.schema.clone()))})" }}${mongosh.place_of(table.name)}" }
+
+/// Every document, in order.
+pub fn all(table: bloodtable.session.Table, look: bloodtable.look.Look) -> str {
+    let out = "${place(table)}.find(${filter(look)})"
+    let order = mongo.Doc { fields: [(s.column.clone(), .Int(if s.descending { -1 } else { 1 })) for s in look.sort] }
+    // The key comes last, because documents that are equal could otherwise be on two pages or on none.
+    for k in table.key { if order.get_view(k) is .None { order.fields.push((k.clone(), .Int(1))) } }
+    if !order.fields.is_empty() { out.push(".sort(${text_of(.Doc(order))})") }
+    out
+}
+
+pub fn page(table: bloodtable.session.Table, look: bloodtable.look.Look, limit: u64, offset: u64) -> str { "${all(table, look)}.skip(${offset}).limit(${limit})" }
+
+pub fn count(table: bloodtable.session.Table, look: bloodtable.look.Look) -> str { "${place(table)}.countDocuments(${filter(look)})" }
+
+/// Counts not further than `most`.
+pub fn few(table: bloodtable.session.Table, most: u64) -> str { "${place(table)}.countDocuments({}, {limit: ${most}})" }
+
+/// What the server wrote down. A view has nothing, and would be counted.
+pub fn estimate(table: bloodtable.session.Table) -> Option<str> { if table.is_view { .None } else { .Some("${place(table)}.estimatedDocumentCount()") } }
+
+/// The values of a field, the most common first. No Field counts as null, as in a filter.
+pub fn values(table: bloodtable.session.Table, column: str, look: bloodtable.look.Look, most: u64) -> str {
+    let field: mongo.Value = if column.contains(".") || column.starts_with("$$") { .Doc(one("$$getField", .Doc(one("$$literal", .Text(column.clone()))))) } else { .Text("$$${column}") }
+    "${place(table)}.aggregate([{$$match: ${filter(look)}}, {$$group: {_id: ${text_of(field)}, n: {$$sum: 1}}}, {$$sort: {n: -1, _id: 1}}, {$$limit: ${most}}])"
+}
+
+/// One field of one document, and nothing else.
+pub fn value(table: bloodtable.session.Table, column: str, conditions: Vec<bloodtable.look.Condition>) -> str {
+    let only = if column == "_id" { mongo.Doc {} } else { one("_id", .Int(0)) }
+    only.fields.push((column.clone(), .Int(1)))
+    "${place(table)}.find(${filter(bloodtable.look.Look { conditions: conditions.clone() })}, ${text_of(.Doc(only))}).limit(1)"
+}
+
+/// Why `text` is no filter, if it is none.
+pub fn problem(text: str) -> Option<str> {
+    if std.text.trim(text) == "" { return .Some("Write a filter, such as {age: {$$gt: 10}}.") }
+    match try mongosh.read("db.a.find(${text})", "a") {
+        .Err(e) => .Some(e.message)
+        .Ok(.Send(r)) if r.command.fields.len() == 2 && r.command.fields[1].0 == "filter" => .None
+        .Ok(_) => .Some("A filter is one document, such as {age: {$$gt: 10}}.")
+    }
+}
+
+priv fn filter(look: bloodtable.look.Look) -> str {
+    if look.off { return "{}" }
+    if look.sql is .Some(text) { return text.clone() }
+    let parts = [condition(c) for c in look.conditions if c.on]
+    if parts.is_empty() { return "{}" }
+    text_of(.Doc(if parts.len() == 1 { parts[0].clone() } else { one(if look.any { "$$or" } else { "$$and" }, .List([.Doc(p.clone()) for p in parts])) }))
+}
+
+priv fn one(name: str, value: mongo.Value) -> mongo.Doc { mongo.Doc { fields: [(name.clone(), value.clone())] } }
+
+/// As a person writes it, unless a name in it has letters that only work in quotes.
+priv fn text_of(v: mongo.Value) -> str {
+    let text = v.to_text(.Shell)
+    if (try mongosh.read("db.a.find({a: ${text}})", "a")) is .Ok(_) { text } else { v.to_text(.Relaxed) }
+}
+
+priv fn condition(c: bloodtable.look.Condition) -> mongo.Doc {
+    let f = c.column
+    match c.compare {
+        .Equals => one(f, among("$$in", readings(c.value)))
+        .NotEquals => one(f, .Doc(one("$$nin", .List(readings(c.value)))))
+        .InList => one(f, .Doc(one("$$in", .List(listed(c.value)))))
+        .NotInList => one(f, .Doc(one("$$nin", .List(listed(c.value)))))
+        .InListOrNull => { let all = listed(c.value); all.push(.Null); one(f, .Doc(one("$$in", .List(all)))) }
+        .Greater => compared(c, "$$gt")
+        .Less => compared(c, "$$lt")
+        .AtLeast => compared(c, "$$gte")
+        .AtMost => compared(c, "$$lte")
+        .Between => {
+            let parts: Vec<mongo.Doc> = []
+            for low in readings(c.value) { for high in readings(c.second) { if family(low) == family(high) { parts.push(one(f, .Doc(mongo.Doc { fields: [("$$gte", low.clone()), ("$$lte", high.clone())] }))) } } }
+            any_of(parts)
+        }
+        .Contains => one(f, pattern(escaped(c.value)))
+        .NotContains => one(f, .Doc(one("$$not", pattern(escaped(c.value)))))
+        .StartsWith => one(f, pattern("^${escaped(c.value)}"))
+        .EndsWith => one(f, pattern("${escaped(c.value)}\\z"))
+        .Matches => one(f, .Doc(one("$$regex", .Text(c.value.clone()))))
+        .IsNull => one(f, .Null)
+        .NotNull => one(f, .Doc(one("$$ne", .Null)))
+        .IsEmpty => one(f, .Doc(one("$$in", .List([.Null, .Text("")]))))
+        .NotEmpty => one(f, .Doc(one("$$nin", .List([.Null, .Text("")]))))
+    }
+}
+
+/// The field compared with each reading of the value.
+priv fn compared(c: bloodtable.look.Condition, op: str) -> mongo.Doc { any_of([one(c.column, .Doc(one(op, v))) for v in readings(c.value)]) }
+
+priv fn among(op: str, all: Vec<mongo.Value>) -> mongo.Value { if all.len() == 1 { all[0].clone() } else { .Doc(one(op, .List(all.clone()))) } }
+
+priv fn any_of(parts: Vec<mongo.Doc>) -> mongo.Doc { if parts.len() == 1 { parts[0].clone() } else { one("$$or", .List([.Doc(p.clone()) for p in parts])) } }
+
+priv fn listed(text: str) -> Vec<mongo.Value> {
+    let out: Vec<mongo.Value> = []
+    for piece in bloodtable.look.split_list(text) { for v in readings(piece) { out.push(v.clone()) } }
+    out
+}
+
+/// Everything that a typed value, or one from the grid, can stand for: `42` is a text and a number. The server compares
+/// only values of the same type, so all of them are looked for.
+pub fn readings(text: str) -> Vec<mongo.Value> {
+    let out: Vec<mongo.Value> = [.Text(text.clone())]
+    if text == "" || std.text.trim(text) != text { return out }
+    let written: Option<mongo.Value> = try mongo.Value.from_text(text)
+    match written {
+        .None | .Some(.Null) | .Some(.Undefined) | .Some(.Regex { .. }) => {}
+        .Some(v) => {
+            out.push(v.clone())
+            // 0.1 as a decimal is not the same number as 0.1 as a double.
+            if v is .Double(_) && mongo.Decimal.from_text(text) is .Some(d) { out.push(.Decimal(d)) }
+        }
+    }
+    // The grid shows these without their type.
+    let dashed = text.len() > 9 && text.byte(4) == '-' && text.byte(7) == '-'
+    for (fits, kind) in [(text.len() == 24, "ObjectId"), (text.len() == 36, "UUID"), (dashed, "ISODate")] {
+        if fits && !text.contains("\"") && !text.contains("\\") && (try mongo.Value.from_text("${kind}(\"${text}\")")) is .Ok(v) { out.push(v) }
+    }
+    out
+}
+
+/// What the server compares with each other.
+priv fn family(v: mongo.Value) -> str { match v.kind() { "int" | "long" | "double" | "decimal" => "number", kind => kind.clone() } }
+
+priv fn pattern(text: str) -> mongo.Value { .Regex { pattern: text.clone(), options: "i" } }
+
+priv fn escaped(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if !"\\^$$.|?*+()[]{}/-#".contains(std.text.from_utf8_lossy([text.byte(i)])) { continue }
+        out.push(text[start..i])
+        out.push("\\")
+        start = i
+    }
+    out.push(text[start..text.len()])
+    out
+}
