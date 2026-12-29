@@ -14,6 +14,8 @@ pub enum CellMsg {
     /// Takes back the last change of rows, or makes it again.
     Undo
     Redo
+    /// Changes a whole document of MongoDB as JSON.
+    Document
     /// Adds a copy of each selected row.
     CopyRows
     /// Puts the clipboard into the selected cells.
@@ -69,6 +71,7 @@ fn Workspace.on_cells(mut w: Workspace, msg: CellMsg) {
     match msg {
         .Undo => w.undo(false)
         .Redo => w.undo(true)
+        .Document => w.open_document()
         .CopyRows => w.repeat_rows()
         .Set(fill) => w.set_value(fill)
         .Choose(i) => w.choose(i)
@@ -188,8 +191,8 @@ fn Workspace.type_cell(mut w: Workspace, text: str) {
 
 /// What a cell shows, with any unsaved change.
 pub fn Workspace.cell_at(w: Workspace, cell: datagrid.Cell) -> bloodtable.session.Cell {
-    if w.tab.edits.get(cell.row, cell.col) is .Some(edit) { return if edit.value is .Some(text) { .Text(text) } else { .Null } }
-    if cell.row < w.tab.rows.rows.len() { w.tab.rows.rows[cell.row][cell.col].clone() } else { .Null }
+    if w.tab.edits.get(cell.row, cell.col) is .Some(edit) { return if edit.value is .Some(text) { .Text(text) } else if edit.is_default && w.dialect() == .Mongo { .Missing } else { .Null } }
+    if cell.row < w.tab.rows.rows.len() { w.tab.rows.rows[cell.row][cell.col].clone() } else if w.dialect() == .Mongo { .Missing } else { .Null }
 }
 
 /// Takes over what was typed. If that is refused, the cell stays open.
@@ -197,6 +200,10 @@ fn Workspace.apply_cell(mut w: Workspace) {
     if w.tab.design is .Some(_) { w.keep_part(); return }
     let .Some(c) = w.tab.cell.clone() else { return }
     let text = c.editor.text().to_owned()
+    if c.document {
+        if text == c.was || w.set_document(c.cell.row, text) { w.close_cell() }
+        return
+    }
     let rows = c.rows ?? datagrid.Span { first: c.cell.row, end: c.cell.row + 1 }
     let number = c.cell.col < w.tab.rows.kinds.len() && w.tab.rows.kinds[c.cell.col] == .Number
     // Opening a value and leaving it as it was is not a change, also if it was NULL.
@@ -206,6 +213,7 @@ fn Workspace.apply_cell(mut w: Workspace) {
 /// Gives a column of these rows a value, or says why none of them can have it.
 fn Workspace.set_cells(mut w: Workspace, rows: datagrid.Span, col: u64, value: Option<str>) -> bool {
     if w.refusal(rows, col) is .Some(reason) { w.warn(reason); return false }
+    if w.dialect() == .Mongo { return w.set_fields([bloodtable.edits.Edit { row, col, value: value.clone() } for row in rows.first..rows.end]) }
     w.change { mut e, loaded => for row in rows.first..rows.end { e.set(loaded, row, col, value) } }
     true
 }
@@ -236,11 +244,17 @@ pub fn Workspace.cannot_set(w: Workspace, fill: Fill) -> Option<str> {
 }
 
 fn Workspace.set_value(mut w: Workspace, fill: Fill) {
-    if w.busy || w.tab.design is .Some(_) { return }
+    if w.busy || w.tab.design is .Some(_) || w.tab.cell is .Some(c) && c.document { return }
     if w.cannot_set(fill) is .Some(reason) { w.warn(reason); return }
     let (rows, cols) = w.targets()
     // What was typed in the cell gives way to this.
     if w.tab.cell is .Some(_) { w.close_cell() }
+    if w.dialect() == .Mongo {
+        let all: Vec<bloodtable.edits.Edit> = []
+        for row in rows.first..rows.end { for col in cols.first..cols.end { all.push(bloodtable.edits.Edit { row, col, value: if fill == .Empty { .Some("") } else { .None }, is_default: fill == .Default }) } }
+        w.tab.failed = !w.set_fields(all)
+        return
+    }
     w.change { mut e, loaded =>
         for row in rows.first..rows.end {
             for col in cols.first..cols.end {
@@ -259,6 +273,7 @@ fn Workspace.refusal(w: Workspace, rows: datagrid.Span, col: u64) -> Option<str>
         if w.tab.edits.is_deleted(row) { return .Some("This row will be deleted. Keep it to change it.") }
         if bloodtable.edits.locked(table, w.tab.rows, row, w.dialect()) is .Some(reason) { return .Some(reason) }
         if w.dialect() == .Redis && bloodtable.keys.locked(w.tab.rows, datagrid.Cell { row, col }) is .Some(reason) { return .Some(reason) }
+        if w.dialect() == .Mongo && bloodtable.documents.locked(w.tab.rows.columns[col], row >= w.tab.rows.rows.len()) is .Some(reason) { return .Some(reason) }
     }
     .None
 }
@@ -289,6 +304,7 @@ fn Workspace.delete_rows(mut w: Workspace) {
 priv fn Workspace.repeat_rows(mut w: Workspace) {
     if w.tab.grid.layout.rows() == 0 || !w.can_change(w.tab.rows.rows.len()) { return }
     let (rows, _) = w.tab.grid.selection()
+    if w.dialect() == .Mongo { w.repeat_documents(rows); return }
     let columns = w.tab.rows.columns.clone()
     let kept = [!w.is_made(rows.first, col) for col in 0..columns.len()]
     let from = w.tab.grid.layout.rows()

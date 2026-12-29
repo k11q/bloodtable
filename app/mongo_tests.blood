@@ -15,7 +15,7 @@ priv fn ask(url: str, writable: bool, requests: Vec<bloodtable.session.Request>)
     needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let all = bloodtable.session_tests.ask(.Open { target: target(url), writable }, requests.clone())?
     if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
-    [all[i].clone() for i in 1..all.len()]
+    [all[i].clone() for i in 1..all.len() if all[i] != .Apart]
 }
 
 priv fn found(reply: bloodtable.session.Reply) -> bloodtable.session.Rows needs { std.r#test.Asserts } {
@@ -158,5 +158,149 @@ test "a statement is stopped, and one that takes too long stops by itself" {
         let start = bloodtable.session.Start { limit: 1 }
         let all = bloodtable.session_tests.ask(.Open { target: target(at), writable: false, start }, [.Run([slow])])?
         assert all[1] is .Failed(why) && why.contains("time limit")
+    }
+}
+
+/// Saves the changes that `f` makes to all documents of `people`.
+priv fn save(url: str, f: |mut bloodtable.edits.Edits, bloodtable.documents.Page|, between: str = "db.version()") -> (bloodtable.session.Reply, Vec<str>)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "_id" }] }
+    let rows = found(ask(url, false, [browse(look)])?[0])
+    let e = bloodtable.edits.Edits {}
+    f(mut e, bloodtable.documents.Page.new(rows))
+    let all = ask(url, true, [one(between), .Save(e.changes(people(), rows, .Mongo)), browse(look)])?
+    (all[1].clone(), found(all[2]).docs)
+}
+
+priv fn cell(row: u64, col: u64, exact: str) -> bloodtable.edits.Edit { bloodtable.edits.Edit { row, col, value: .Some("new"), exact: exact.clone() } }
+
+test "a save changes just what was loaded, with its type" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_save")
+        // The columns are _id, n, s and d.
+        let fill: Vec<str> = ["db.dropDatabase()", "db.people.insertMany([{_id: 1, n: 1, s: 'a', d: NumberDecimal('1.10')}, {_id: 2, n: null}, {_id: 3, n: 1.5, s: 'c'}])"]
+        let _ = ask(at, true, [.Run(fill.clone())])?
+        let (reply, docs) = save(at, { mut e, _ =>
+            e.put(cell(0, 1, "7"), false)
+            e.put(cell(1, 1, "{\"$$numberLong\": \"5\"}"), false)
+            e.put(bloodtable.edits.Edit { row: 0, col: 2, value: .None, is_default: true }, false)
+            e.toggle_deleted(2)
+            e.added = 1
+            e.put(cell(3, 0, "9"), false)
+        })?
+        assert reply == .Saved
+        assert docs == ["{\"_id\": 1, \"n\": 7, \"d\": {\"$$numberDecimal\": \"1.10\"}}", "{\"_id\": 2, \"n\": {\"$$numberLong\": \"5\"}}", "{\"_id\": 9}"]
+        // The same number with another type or other zeros is not what was loaded, so nothing at all is saved.
+        for (col, change) in [(1u64, "{$$set: {n: 1.0}}"), (3, "{$$set: {d: NumberDecimal('1.1')}}"), (2, "{$$unset: {s: 1}}"), (1, "{$$set: {n: [1]}}")] {
+            let _ = ask(at, true, [.Run(fill.clone())])?
+            let (reply, docs) = save(at, { mut e, _ => e.put(cell(0, col, "8"), false); e.put(cell(1, 1, "8"), false) }, "db.people.updateOne({_id: 1}, ${change})")?
+            assert reply is .Failed(why) && why.contains("changed or deleted") && why.contains("Nothing was saved")
+            assert docs[1] == "{\"_id\": 2, \"n\": null}" && !docs[0].contains("8")
+        }
+        // Another field does not matter, but one that is deleted must be the same as a whole.
+        let _ = ask(at, true, [.Run(fill.clone())])?
+        assert save(at, { mut e, _ => e.put(cell(0, 1, "8"), false) }, "db.people.updateOne({_id: 1}, {$$set: {s: 'b'}})")?.0 == .Saved
+        assert save(at, { mut e, _ => e.toggle_deleted(0) }, "db.people.updateOne({_id: 1}, {$$set: {s: 'c'}})")?.0 is .Failed(_)
+        let (gone, left) = save(at, { mut e, _ => e.toggle_deleted(0) })?
+        assert gone == .Saved && left.len() == 2
+        // A second one with the same key undoes the first.
+        let (twice, after) = save(at, { mut e, _ => e.put(cell(0, 1, "3"), false); e.added = 1; e.put(cell(2, 0, "3"), false) })?
+        assert twice is .Failed(why) && why.contains("duplicate key") && why.contains("Nothing was saved") && after == left
+        assert ask(at, false, [.Save([])])?[0] is .Failed(_)
+    }
+}
+
+test "without transactions, changes are saved one after the other" {
+    provide { bloodtable.session.Machine } {
+        let server = std.sys.Env.var("BLOODTABLE_TEST_MONGO_ALONE") ?? ""
+        if server == "" { std.r#test.skip("no test server") }
+        let at = server.replace("/?", "/bt_alone?")
+        assert bloodtable.session_tests.ask(.Open { target: target(at), writable: true }, [.Ping])?[1] == .Apart
+        let fill: Vec<str> = ["db.people.drop()", "db.people.insertMany([{_id: 1, n: 1, s: 'a'}, {_id: 2, n: 2}, {_id: 3}])"]
+        let _ = ask(at, true, [.Run(fill)])?
+        let (reply, docs) = save(at, { mut e, _ => e.toggle_deleted(2); e.put(cell(0, 1, "7"), false); e.put(cell(1, 1, "8"), false) })?
+        assert reply == .Saved && docs == ["{\"_id\": 1, \"n\": 7, \"s\": \"a\"}", "{\"_id\": 2, \"n\": 8}"]
+        // All are looked at before the first one is saved.
+        let (late, same) = save(at, { mut e, _ => e.put(cell(0, 1, "1"), false); e.put(cell(1, 1, "1"), false) }, "db.people.updateOne({_id: 2}, {$$set: {n: 8.0}})")?
+        assert late is .Failed(why) && why.contains("Nothing was saved") && same[0].contains("7")
+        // What only the server knows comes too late.
+        let (half, kept) = save(at, { mut e, _ => e.put(cell(0, 1, "1"), false); e.added = 1; e.put(cell(2, 0, "2"), false) })?
+        assert half is .Failed(why) && why.contains("duplicate key") && why.contains("The first 1 change did happen") && kept[0].contains("\"n\": 1")
+        assert save(at, { mut e, _ => e.toggle_deleted(0) })?.0 == .Saved
+    }
+}
+
+priv fn rearrange(mut e: bloodtable.edits.Edits) { e.put(cell(0, 1, "2"), false); e.set_order(bloodtable.edits.Order { row: 0, names: ["_id", "a", "b", "c.d"] }) }
+
+test "a whole document is replaced only if nothing in it changed" {
+    provide { bloodtable.session.Machine } {
+        for (server, name) in [(url("bt_replace"), "set"), ((std.sys.Env.var("BLOODTABLE_TEST_MONGO_ALONE") ?? "").replace("/?", "/bt_replace?"), "alone")] {
+            if server == "" { continue }
+            let fill = ["db.people.drop()", "db.people.insertMany([{_id: 1, b: 1, a: {x: NumberDecimal('1.0')}, 'c.d': 5}])"].to_vec()
+            let _ = ask(server, true, [.Run(fill)])?
+            assert save(server, { mut e, _ => rearrange(mut e) }, "db.people.updateOne({_id: 1}, {$$set: {a: {x: NumberDecimal('1.00')}}})")?.0 is .Failed(why) && why.contains("Nothing was saved")
+            let (reply, docs) = save(server, { mut e, _ => rearrange(mut e) })?
+            assert reply == .Saved && docs == ["{\"_id\": 1, \"a\": {\"x\": {\"$$numberDecimal\": \"1.00\"}}, \"b\": 2, \"c.d\": 5}"]
+        }
+    }
+}
+
+priv fn alter(statements: Vec<str>) -> bloodtable.session.Request { .Alter { statements: statements.clone() } }
+
+priv fn index(d: bloodtable.IndexDraft) -> str { try { bloodtable.create_index(people(), d)? } catch { e => e.message } }
+
+test "collections and indexes are made, listed, changed and dropped" {
+    provide { bloodtable.session.Machine } {
+        let at = url("bt_index")
+        let all = ask(at, true, [
+            one("db.dropDatabase()")
+            alter(["db.createCollection('old')"]), alter([bloodtable.rename_sql(bloodtable.session.Table { name: "old" }, "people", .Mongo)])
+            alter([index(bloodtable.IndexDraft { fields: "a, -b", unique: true, sparse: true }), index(bloodtable.IndexDraft { fields: "at", name: "gone", seconds: "3600" }), index(bloodtable.IndexDraft { fields: "n", only: "{n: {$$gt: 1}}" })])
+            .Structure(people()), one("db.people.insertMany([{n: 1}, {n: 1}])")
+            alter(["db.people.dropIndex('gone')", index(bloodtable.IndexDraft { fields: "n", name: "bad", unique: true })])
+            alter([bloodtable.empty_sql(people(), .Mongo)]), count(bloodtable.look.Look {}, true), alter([bloodtable.drop_sql(people(), false, .Mongo)]), .Tables
+        ])?
+        assert all[1] == .Altered && all[2] == .Altered && all[3] == .Altered
+        assert all[4] is .Structure { found, .. } && [bloodtable.index_text(i) for i in found.indexes] == ["{_id: 1}", "{a: 1, b: -1}, unique, sparse", "{at: 1}, documents go after 3600 s", "{n: 1}, only {n: {$$gt: 1}}"] && found.indexes[2].name == "gone"
+        assert all[6] is .Failed(why) && why.contains("The first 1 change did happen")
+        assert all[7] == .Altered && all[8] is .Counted { total: .Some(.Exact(0)), .. } && all[9] == .Altered && all[10] == .Tables([])
+        assert ask(at, false, [alter(["db.createCollection('x')"])])?[0] is .Failed(_)
+    }
+}
+
+test "documents go to a file and come back with all types" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = url("bt_files")
+        let fill = "db.people.insertMany([{_id: ObjectId('${ID}'), n: NumberLong(5), d: 1.0, m: NumberDecimal('1.10'), at: ISODate('2024-01-02T03:04:05.678Z'), raw: BinData(0, 'AAE='), x: {b: 1, a: [null, /q/i]}}, {_id: 2, n: null, late: 'a,\"b'}])"
+        let all_of = bloodtable.look.all_sql(people(), bloodtable.look.Look {}, .Mongo)
+        let first = ask(at, true, [one("db.dropDatabase()"), one(fill), browse(bloodtable.look.Look {})])?
+        let docs = found(first[2]).docs
+        for format in [rowtext.Format.Json, .JsonLines] {
+            let path = dir.join("a.${format.ending()}")?
+            let into = bloodtable.session.Into { table: bloodtable.look.table_name(people(), .Mongo), columns: [], format }
+            let all = ask(at, true, [.Export(bloodtable.session.Export { sql: all_of.clone(), format, table: "", path: path.clone(), by_app: true }), .Peek { path: path.clone(), format: .Some(format) }, one("db.people.drop()"), .Import(bloodtable.session.Import { path: path.clone(), into: .Some(into.clone()) }), browse(bloodtable.look.Look {}), .Import(bloodtable.session.Import { path: path.clone(), into: .Some(into) }), browse(bloodtable.look.Look {})])?
+            assert all[0] == .Exported(2) && all[1] is .Peeked(p) && p.count == 2 && p.columns.len() == 8 && p.problem == ""
+            assert all[3] == .Imported(2) && found(all[4]).docs == docs
+            // The keys are there already.
+            assert all[5] is .Failed(why) && why.contains("duplicate key") && why.contains("Nothing was added") && found(all[6]).docs == docs
+        }
+        let csv = dir.join("a.csv")?
+        let into = bloodtable.session.Into { table: "db.people", columns: ["_id", "name"], format: .Csv, takes: [.Some(0), .None, .Some(1)] }
+        assert ask(at, false, [.Export(bloodtable.session.Export { sql: "db.people.find({_id: 2}, {raw: 0})", format: .Csv, table: "", path: csv.clone() })])?[0] == .Exported(1)
+        assert std.sys.Fs.read_text(csv)? == "_id,n,late\n2,,\"a,\"\"b\"\n"
+        let back = ask(at, true, [one("db.people.drop()"), .Import(bloodtable.session.Import { path: csv.clone(), into: .Some(into.clone()) }), browse(bloodtable.look.Look {})])?
+        assert back[1] == .Imported(1) && found(back[2]).docs == ["{\"_id\": 2, \"name\": \"a,\\\"b\"}"]
+        let refused = ask(at, false, [.Export(bloodtable.session.Export { sql: "db.people.countDocuments()", format: .Json, table: "", path: csv.clone() }), .Import(bloodtable.session.Import { path: csv.clone(), into: .Some(into) })])?
+        assert refused[0] is .Failed(_) && refused[1] is .Failed(_)
+        // Alone, what came before stays.
+        let alone = (std.sys.Env.var("BLOODTABLE_TEST_MONGO_ALONE") ?? "").replace("/?", "/bt_files?")
+        if alone != "" {
+            let path = dir.join("b.json")?
+            std.sys.Fs.write_atomic(path, "[{\"_id\": 1}, {\"_id\": 1}, {\"_id\": 2}]")?
+            let some = ask(alone, true, [one("db.people.drop()"), .Import(bloodtable.session.Import { path, into: .Some(bloodtable.session.Into { table: "db.people", columns: [], format: .Json }) })])?
+            assert some[1] is .Failed(why) && why.contains("The first 1 document of the file is there now")
+        }
     }
 }

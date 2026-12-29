@@ -5,8 +5,10 @@ namespace bloodtable.session
 const MONGO_LOOK_MS: u64 = 100
 /// Documents can have any number of fields. Those after this many columns are together in one.
 const MONGO_FIELDS: u64 = 500
-const MONGO_REST: str = "(more fields)"
-const MONGO_NOT_YET: str = "This does not work with MongoDB yet. Write a query for it."
+pub const MONGO_REST: str = "(more fields)"
+/// The most text of documents that a page keeps, so that they can be changed.
+const MONGO_KEPT: u64 = 32000000
+const MONGO_GONE: str = "A document was changed or deleted since it was loaded."
 const MONGO_STOPPED: i32 = 11601
 
 /// What the worker knows apart from the connection.
@@ -34,6 +36,7 @@ fn mongo_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
                 let tables = mongo_tables(mut conn, m)?
                 reply(talk, .Tables(tables.clone()))
                 reply(talk, .Catalog(mongo_catalog(tables)))
+                if writable && !conn.has_transactions() { reply(talk, .Apart) }
                 // It has no sessions that only read, so this app looks at the command.
                 serve(talk) { request => (if !writable && may_change(request, .Mongo) { Reply.Failed(READ_ONLY) } else { mongo_do(mut conn, mut m, talk, request) }, Transaction.None) }
             }
@@ -95,7 +98,13 @@ priv fn mongo_do(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, request: Re
             .RunFully(statements) => mongo_run_all(mut conn, mut m, talk, statements, ALL_ROWS)?
             .Ping => { let _ = conn.command("admin", mongo_one("ping", .Int(1)))?; .Alive }
             .EndTransaction { commit } => .Ended { commit }
-            .Save(_) | .Alter { .. } | .Structure(_) | .Export(_) | .Import(_) | .Write { .. } | .Peek { .. } => .Failed(MONGO_NOT_YET)
+            .Save(changes) => mongo_save(mut conn, m, changes)?
+            .Structure(table) => mongo_indexes(mut conn, m, table)?
+            .Alter { statements, .. } => mongo_alter(mut conn, m, statements)?
+            .Export(e) => mongo_export(mut conn, m, talk, e)?
+            .Import(i) => mongo_import(mut conn, m, talk, i)?
+            .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Peek { path, format } => bloodtable.docfile.peek(path, format)
         }
     } catch {
         // Through a tunnel, it is not possible to go to another server.
@@ -160,7 +169,7 @@ priv fn mongo_run(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, at: u64, t
 }
 
 /// With the place, as other servers write it.
-priv fn mongo_problem(p: mongosh.Problem, text: str) -> str {
+fn mongo_problem(p: mongosh.Problem, text: str) -> str {
     let before = text[0..std.num.min(p.at, text.len())]
     let start: Option<u64> = try before.rfind("\n")
     let line = before[(if start is .Some(at) { at + 1 } else { 0 })..before.len()]
@@ -224,19 +233,27 @@ struct MongoRows {
     kinds: Vec<Option<Kind>> = []
     rows: Vec<Vec<Cell>> = []
     more: bool = false
+    docs: Vec<str> = []
+    /// How many bytes `docs` have.
+    kept: u64 = 0
 }
 
 priv fn MongoRows.add(mut r: MongoRows, d: mongo.Doc) {
     let row: Vec<Cell> = [.Missing for _ in r.columns]
     let rest = mongo.Doc {}
+    let twice = false
     for (name, v) in d.fields {
         let place: Option<u64> = try r.places.get(name)
+        if place is .Some(i) && row[i] != .Missing { twice = true }
         if place is .None && r.columns.len() >= MONGO_FIELDS { rest.fields.push((name.clone(), v.clone())); continue }
         let (cell, kind) = mongo_cell(v)
         r.put(mut row, name, cell, kind)
     }
     if !rest.fields.is_empty() { r.put(mut row, MONGO_REST, .Partial(bloodtable.shortened(rest.to_text(.Relaxed), MAX_VALUE_BYTES)), .Text) }
     r.rows.push(row)
+    let text = if twice || r.kept > MONGO_KEPT { "" } else { d.to_text(.Relaxed) }
+    r.kept += text.len()
+    r.docs.push(text)
 }
 
 priv fn MongoRows.put(mut r: MongoRows, mut row: Vec<Cell>, name: str, cell: Cell, kind: Kind) {
@@ -266,30 +283,21 @@ priv fn MongoRows.done(r: MongoRows) -> Rows {
         kinds: [r.kinds[i] ?? .Text for i in order]
         rows: [[if i < row.len() { row[i].clone() } else { .Missing } for i in order] for row in r.rows]
         more: r.more
+        docs: r.docs.clone()
     }
 }
 
 /// What the grid shows of a value. Texts and dates are as they are, and documents and lists as JSON.
-priv fn mongo_cell(v: mongo.Value) -> (Cell, Kind) {
-    match v {
-        .Null => (.Null, .Text)
-        .Text(text) => (text_cell(text), .Text)
-        .Int(n) => (.Text("${n}"), .Number)
-        .Long(n) => (.Text("${n}"), .Number)
-        .Double(_) | .Decimal(_) => (.Text(mongo_bare(v)), .Number)
-        .Bool(yes) => (.Text("${yes}"), .Bool)
-        .Doc(_) | .List(_) => (text_cell(v.to_text(.Relaxed)), .Text)
-        .Id(_) | .Date(_) => (.Text(mongo_bare(v)), .Exact)
-        .Binary { kind, bytes } => if kind == 4 && bytes.len() == 16 { (.Text(mongo_bare(v)), .Exact) } else { (.Partial("${bytes.len()} bytes"), .Text) }
-        _ => (text_cell(v.to_text(.Shell)), .Exact)
+fn mongo_cell(v: mongo.Value) -> (Cell, Kind) {
+    let kind: Kind = match v {
+        .Null | .Text(_) | .Doc(_) | .List(_) => .Text
+        .Binary { kind, .. } => if kind == 4 { .Exact } else { .Text }
+        .Int(_) | .Long(_) | .Double(_) | .Decimal(_) => .Number
+        .Bool(_) => .Bool
+        _ => .Exact
     }
-}
-
-/// Without the name of its type: `ObjectId("65…")` is only `65…`.
-priv fn mongo_bare(v: mongo.Value) -> str {
-    let text = v.to_text(.Shell)
-    let (start, end): (Option<u64>, Option<u64>) = (try text.find("(\""), try text.rfind("\")"))
-    if start is .Some(from) && end is .Some(to) { text[from + 2..to].clone() } else { text }
+    if bloodtable.documents.shown(v) is .Some(text) { return (text_cell(text), kind) }
+    if v is .Binary { bytes, .. } { (.Partial("${bytes.len()} bytes"), .Text) } else { (.Null, .Text) }
 }
 
 priv fn mongo_whole(mut conn: mongo.Conn, m: MongoWork, text: str) -> Reply
@@ -306,6 +314,100 @@ priv fn mongo_whole(mut conn: mongo.Conn, m: MongoWork, text: str) -> Reply
         .Some(.Binary { .. }) => .Whole(.None)
         .Some(v) => whole(v.to_text(.Relaxed))
     }
+}
+
+/// Saves each change only if its document still is what was loaded. Several go into one transaction, if the server has them.
+priv fn mongo_save(mut conn: mongo.Conn, m: MongoWork, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let together = changes.len > 1 && conn.has_transactions()
+    if !together { for c in changes { if !mongo_fits(mut conn, m, c)? { return .Failed("${MONGO_GONE}\nNothing was saved.") } } }
+    if together { conn.begin()? }
+    let done: u64 = 0
+    let problem: Option<mongo.Error> = try {
+        for c in changes {
+            // Without a transaction, someone else can have been faster since the first look.
+            if !mongo_fits(mut conn, m, c)? { fail mongo.Error.Config(MONGO_GONE) }
+            let command = mongo_change(c, m.home, !together)?
+            let answer = mongo.Doc {}
+            let _ = mongo_read(mut conn, m, command.0, command.1) { event => if event is .Reply(d) { answer = d.clone() }; true }?
+            if mongo_number(answer, "n") != 1 { fail mongo.Error.Config(MONGO_GONE) }
+            done += 1
+        }
+        if together { conn.commit()? }
+        .None
+    } catch { e => .Some(e) }
+    let .Some(e) = problem else { return .Saved }
+    // If the server is gone, it does this by itself.
+    if conn.in_transaction() { let _ = (try conn.abort()) is .Ok(_) }
+    // Someone else changes the same document right now.
+    let r = if e is .Server { code: 112, .. } { Reply.Failed(MONGO_GONE) } else { mongo_failure(e, true) }
+    let .Failed(why) = r else { return r }
+    .Failed(if together || done == 0 { "${why}\nNothing was saved." } else { "${why}\nThe first ${bloodtable.count(done, "change")} did happen, and cannot be undone." })
+}
+
+/// The database and command of a change. If `alone`, the server compares the whole document once more where all of it matters.
+priv fn mongo_change(c: Change, home: str, alone: bool) -> (str, mongo.Doc) fails { mongo.Error } {
+    let r = match try mongosh.read(c.sql, home) { .Ok(.Send(r)) => r, .Ok(.Use(_)) => fail mongo.Error.Config(MONGO_GONE), .Err(e) => fail mongo.Error.Config(e.message) }
+    let .Some(check) = c.doc else { return (r.database, r.command) }
+    if !alone || !check.fields.is_empty() { return (r.database, r.command) }
+    let command = r.command.clone()
+    let same = mongo_one("$$expr", .Doc(mongo_one("$$eq", .List([.Text("$$$$ROOT"), .Doc(mongo_one("$$literal", .Doc(mongo.Doc.from_text(check.doc)?)))]))))
+    if command.fields[1].1 is .List(all) && all.len() == 1 && all[0] is .Doc(item) {
+        let guarded = [(n.clone(), if n == "q" { mongo.Value.Doc(mongo_one("$$and", .List([v.clone(), .Doc(same.clone())]))) } else { v.clone() }) for (n, v) in item.fields]
+        command.fields[1] = (command.fields[1].0.clone(), .List([.Doc(mongo.Doc { fields: guarded })]))
+    }
+    (r.database, command)
+}
+
+/// Whether the document of a change still has the values that were loaded, with the same types.
+priv fn mongo_fits(mut conn: mongo.Conn, m: MongoWork, c: Change) -> bool
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let .Some(check) = c.doc else { return true }
+    let old = mongo.Doc.from_text(check.doc)?
+    let (database, command) = mongo_change(c, m.home, false)?
+    let find = mongo.Doc { fields: [("find", command.fields[0].1.clone()), ("filter", .Doc(mongo_one("_id", old.get("_id") ?? .Null))), ("limit", .Int(1)), ("singleBatch", .Bool(true))] }
+    let now: Option<mongo.Doc> = .None
+    let _ = mongo_read(mut conn, m, database, find) { event => if event is .Docs(docs) && docs.len() > 0 { now = .Some(docs[0].clone()) }; true }?
+    let .Some(d) = now else { return false }
+    if check.fields.is_empty() { return mongo.Value.Doc(d).is_same(.Doc(old)) }
+    for name in check.fields {
+        let same = match (d.get(name), old.get(name)) { (.None, .None) => true, (.Some(a), .Some(b)) => a.is_same(b), _ => false }
+        if !same { return false }
+    }
+    true
+}
+
+/// The indexes of a collection. It has nothing else that is fixed, apart from rules that few use.
+priv fn mongo_indexes(mut conn: mongo.Conn, m: MongoWork, table: Table) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mongo.Error } {
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    for d in conn.query(if table.schema == "" { m.home } else { table.schema }, mongo_one("listIndexes", .Text(table.name.clone())), std.u64.MAX)?.docs {
+        let index = structure.Index { name: mongo_text(.Doc(d.clone()), "name") }
+        let more: Vec<str> = []
+        for (name, v) in d.fields {
+            match name {
+                "name" | "v" | "ns" => {}
+                "key" => index.columns = v.to_text(.Shell)
+                "unique" => index.unique = v is .Bool(true)
+                "partialFilterExpression" => index.condition = v.to_text(.Shell)
+                "expireAfterSeconds" => more.push("documents go after ${v.as_i64() ?? 0} s")
+                _ => more.push(if v is .Bool(true) { name.clone() } else { "${name} ${v.to_text(.Shell)}" })
+            }
+        }
+        index.more = std.text.join(more, ", ")
+        out.indexes.push(index)
+    }
+    .Structure { found: out, sql: "" }
+}
+
+/// Changes collections, one after the other.
+priv fn mongo_alter(mut conn: mongo.Conn, m: MongoWork, statements: [str]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    for i in 0..statements.len {
+        let r = try { mongo_look(mut conn, m, statements[i], 1)? } catch { e => mongo_failure(e, true) }
+        if r is .Lost(_) { return r }
+        if r is .Failed(why) { return .Failed(if i == 0 { why.clone() } else { "${why}\nThe first ${bloodtable.count(i, "change")} did happen, and cannot be undone." }) }
+    }
+    .Altered
 }
 
 /// How the server would run a statement. Nothing in it runs.

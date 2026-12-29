@@ -18,14 +18,23 @@ pub enum MenuMsg {
 }
 
 /// `tables` in a few words, such as `orders` or `3 tables`.
-pub fn things(tables: [bloodtable.session.Table]) -> str {
+pub fn things(tables: [bloodtable.session.Table], noun: str = "table") -> str {
     if tables.len == 1 { return table_label(tables[0]) }
     let views = [true for t in tables if t.is_view].len()
-    if views == 0 { count(tables.len, "table") } else if views == tables.len { count(views, "view") } else { "${tables.len} tables and views" }
+    if views == 0 { count(tables.len, noun) } else if views == tables.len { count(views, "view") } else { "${tables.len} ${noun}s and views" }
 }
 
-pub fn TableAction.label(a: TableAction, tables: [bloodtable.session.Table]) -> str {
+pub fn TableAction.label(a: TableAction, tables: [bloodtable.session.Table], dialect: sqltext.Dialect = .Sqlite) -> str {
     let many = tables.len > 1
+    if dialect == .Mongo {
+        match a {
+            .Structure => return "Show indexes"
+            .NewTable => return "New collection…"
+            .Empty => return if many { "Remove all documents of ${things(tables, "collection")}…" } else { "Remove all documents…" }
+            .Drop if many => return "Drop ${things(tables, "collection")}…"
+            _ => {}
+        }
+    }
     match a {
         .Open => "Open", .OpenTab => "Open in a new tab", .Structure => "Show structure", .Sql => "Show SQL", .Edit => "Edit view", .CopyName => if many { "Copy names" } else { "Copy name" }
         .Rename => "Rename…", .Empty => if many { "Remove all rows of ${things(tables)}…" } else { "Remove all rows…" }
@@ -51,10 +60,11 @@ pub fn table_actions(tables: [bloodtable.session.Table], dialect: sqltext.Dialec
         out.push(.Sql)
         if writable && views { out.push(.Edit) }
     }
+    if one && dialect == .Mongo && !views { out.push(.Structure) }
     out.push(.CopyName)
-    if !writable || !dialect.has_sql() { return out }
-    // SQLite has no other names for views.
-    if one && !(views && dialect == .Sqlite) { out.push(.Rename) }
+    if !writable || dialect == .Redis { return out }
+    // SQLite and MongoDB have no other names for views.
+    if one && !(views && (dialect == .Sqlite || dialect == .Mongo)) { out.push(.Rename) }
     if !views { out.push(.Empty) }
     out.push(.Drop)
     if dialect == .Postgres { out.push(.DropAll) }
@@ -63,11 +73,11 @@ pub fn table_actions(tables: [bloodtable.session.Table], dialect: sqltext.Dialec
 
 pub fn Workspace.menu_actions(w: Workspace) -> Vec<TableAction> {
     let .Some(m) = w.menu else { return [] }
-    let writable = w.safety != .ReadOnly && w.dialect().has_sql()
+    let writable = w.safety != .ReadOnly && w.dialect() != .Redis
     let out = if m.tables.is_empty() { [] } else { table_actions(m.tables, w.dialect(), writable) }
     if m.tables.len() < 2 {
-        if writable && w.connection.engine.can_design() { out.push(.NewTable) }
-        if writable && m.tables.is_empty() { out.push(.NewView) }
+        if writable && (w.connection.engine.can_design() || w.dialect() == .Mongo) { out.push(.NewTable) }
+        if writable && m.tables.is_empty() && w.dialect().has_sql() { out.push(.NewView) }
         out.push(.Reload)
         if m.tables.is_empty() && w.listing().schemas.len() > 1 { out.push(.Schemas) }
     }
@@ -92,7 +102,7 @@ fn Workspace.on_menu(mut w: Workspace, move msg: MenuMsg) {
 priv fn Workspace.pick_action(mut w: Workspace, action: TableAction) {
     let menu = std.mem.replace(mut w.menu, .None)
     match action {
-        .NewTable => { w.start_table(); return }
+        .NewTable => { if w.dialect() == .Mongo { w.ask_name(Menu { name: .Some("") }) } else { w.start_table() }; return }
         .NewView => { w.open_query(Kept { sql: "create view new_view as\nselect " }); return }
         .Reload => { w.on_side(.Reload); return }
         .Schemas => { w.side.choosing = true; return }
@@ -112,10 +122,10 @@ priv fn Workspace.pick_action(mut w: Workspace, action: TableAction) {
         .Edit => if w.can_ask() { w.want(table, .Query) }
         .CopyName => w.copied = .Some(std.text.join([table_label(t) for t in tables], "\n"))
         .Rename => if w.can_alter([table.clone()]) { w.ask_name(Menu { name: .Some(table.name.clone()), tables: [table] }) }
-        .Empty => w.alter(tables, empty_all(w.leaving(tables), w.dialect()), .Empty, "Remove all rows of ${things(tables)}?")
+        .Empty => w.alter(tables, empty_all(w.leaving(tables), w.dialect()), .Empty, "Remove all ${if w.dialect() == .Mongo { "documents" } else { "rows" }} of ${things(tables, w.noun())}?")
         .Drop | .DropAll => {
             let all = action == .DropAll
-            w.alter(tables, drop_all(w.leaving(tables), all, w.dialect()), .Drop(tables.clone()), "Drop ${things(tables)}${if all { ", with everything that depends on ${if tables.len() > 1 { "them" } else { "it" }}" } else { "" }}?")
+            w.alter(tables, drop_all(w.leaving(tables), all, w.dialect()), .Drop(tables.clone()), "Drop ${things(tables, w.noun())}${if all { ", with everything that depends on ${if tables.len() > 1 { "them" } else { "it" }}" } else { "" }}?")
         }
         .NewTable | .NewView | .Reload | .Schemas => {}
     }
@@ -168,9 +178,9 @@ priv fn Workspace.can_alter(mut w: Workspace, tables: [bloodtable.session.Table]
 }
 
 /// `title` is the question, if there has to be one.
-priv fn Workspace.alter(mut w: Workspace, tables: [bloodtable.session.Table], statements: Vec<str>, move kind: bloodtable.session.Altering, title: str) {
+fn Workspace.alter(mut w: Workspace, tables: [bloodtable.session.Table], statements: Vec<str>, move kind: bloodtable.session.Altering, title: str) {
     if !w.can_alter(tables) { return }
-    w.send_safely(.Alter { statements: statements.clone(), kind }, "Changing ${things(tables)}…", statements.clone())
+    w.send_safely(.Alter { statements: statements.clone(), kind }, if tables.len == 0 { "Creating…" } else { "Changing ${things(tables, w.noun())}…" }, statements.clone())
     if w.confirm.clone() is .Some(c) { w.confirm = .Some(Confirm { title: title.clone(), ..c }) }
 }
 
@@ -179,7 +189,7 @@ priv fn Workspace.keep_name(mut w: Workspace) {
     let name = std.text.trim(typed).clone()
     if name == "" { return }
     w.menu = .None
-    if tables.is_empty() { return }
+    if tables.is_empty() { w.create_collection(name); return }
     let old = tables[0].clone()
     if name != old.name { w.alter(tables, [rename_sql(old, name, w.dialect())], .Rename { table: old, to: name.clone() }, "Rename ${things(tables)} to ${name}?") }
 }
@@ -215,10 +225,10 @@ fn Workspace.take_altered(mut w: Workspace) {
             w.on_page_of(bloodtable.session.Table { name: to.clone(), ..table.clone() }) { mut tab => tab.design = .None }
             w.tab.status = "${table.name} is ${to} now"
         }
-        .Empty => { w.tab.status = "All rows removed"; w.expire() }
+        .Empty => { w.tab.status = if w.dialect() == .Mongo { "All documents removed" } else { "All rows removed" }; w.expire() }
         .Drop(tables) => {
             for table in tables { w.on_page_of(table) { mut tab => tab.page = .None; tab.look = bloodtable.look.Look {}; tab.filter = .None; tab.design = .None; tab.show(bloodtable.session.Rows {}) } }
-            w.tab.status = "${things(tables)} dropped"
+            w.tab.status = "${things(tables, w.noun())} dropped"
         }
     }
     w.load_tables()
@@ -237,15 +247,17 @@ priv fn Workspace.on_page_of(mut w: Workspace, table: bloodtable.session.Table, 
 priv fn short_name(table: bloodtable.session.Table, name: str, dialect: sqltext.Dialect) -> str { structure.Structure { schema: table.schema.clone(), name: name.clone() }.named(dialect) }
 
 pub fn rename_sql(table: bloodtable.session.Table, to: str, dialect: sqltext.Dialect) -> str {
+    if dialect == .Mongo { return rename_collection(table, to) }
     let from = short_name(table, table.name, dialect)
     if dialect == .Mssql { return "exec sp_rename ${sqltext.literal(from, dialect)}, ${sqltext.literal(to, dialect)}" }
     // Without its database, these would move it to the one that is open.
     if dialect == .Mysql || dialect == .Clickhouse { "rename table ${from} to ${short_name(table, to, dialect)}" } else { "alter table ${from} rename to ${sqltext.name_as(to, dialect)}" }
 }
 
-pub fn empty_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> str { "${if dialect == .Sqlite { "delete from" } else { "truncate table" }} ${short_name(table, table.name, dialect)}" }
+pub fn empty_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> str { if dialect == .Mongo { return empty_collection(table) }; "${if dialect == .Sqlite { "delete from" } else { "truncate table" }} ${short_name(table, table.name, dialect)}" }
 
 pub fn drop_sql(table: bloodtable.session.Table, all: bool, dialect: sqltext.Dialect) -> str {
+    if dialect == .Mongo { return drop_collection(table) }
     "drop ${kind_of(table)} ${short_name(table, table.name, dialect)}${if all { " cascade" } else { "" }}"
 }
 

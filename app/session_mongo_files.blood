@@ -1,0 +1,102 @@
+/// Writes documents to a file, and adds those of one.
+namespace bloodtable.session
+
+/// As many fields as a table in a file can have.
+const MONGO_WIDEST: u64 = 10000
+/// The most documents, and bytes of a file, that go to the server at once.
+const MONGO_BATCH: u64 = 1000
+const MONGO_BATCH_BYTES: u64 = 4000000
+
+priv fn mongo_export(mut conn: mongo.Conn, m: MongoWork, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let r = match try mongosh.read(e.sql, if e.by_app { m.home } else { m.database }) { .Ok(.Send(r)) => r, .Ok(.Use(_)) => return .Failed(MONGO_NO_DOCS), .Err(p) => return .Failed(p.message) }
+    if r.answer != .Rows && r.answer != .First { return .Failed(MONGO_NO_DOCS) }
+    let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
+    out.talk = .Some(talk)
+    errdefer out.abort()
+    let as_json = e.format == .Json || e.format == .JsonLines
+    let names = bloodtable.docfile.Names.new()
+    // Each document can have other fields, so a table has to know all of them first.
+    if !as_json { let _ = mongo_read(mut conn, m, r.database, r.command) { event => if event is .Docs(docs) { for d in docs { names.learn(d) } }; names.all.len() <= MONGO_WIDEST }? }
+    if names.all.len() > MONGO_WIDEST { out.abort(); return .Failed("These documents have more than ${MONGO_WIDEST} different fields. Export them as JSON.") }
+    let columns: Vec<str> = if names.all.contains("_id") { ["_id"] } else { [] }
+    for name in names.all { if name != "_id" { columns.push(name.clone()) } }
+    out.start(e, columns, .Mongo)
+    let known = std.Set.new<str>()
+    for c in columns { let _ = known.insert(c.clone()) }
+    let late = false
+    let _ = mongo_read(mut conn, m, r.database, r.command) { event =>
+        if event is .Docs(docs) {
+            for d in docs {
+                if as_json { out.document(d.to_text(.Relaxed)); continue }
+                for (name, _) in d.fields { if !known.contains(name) { late = true } }
+                out.row([if d.get_view(c) is .Some(v) { mongo_plain(v) } else { rowtext.Value.Null } for c in columns])
+            }
+        }
+        !late && !out.is_broken()
+    }?
+    if late { out.abort(); return .Failed("Someone added a new field during the export, so nothing was written. Try again.") }
+    out.finish()
+}
+
+const MONGO_NO_DOCS: str = "This query gives no documents. Export the rows that are shown instead."
+
+/// A value where there are no types. What is not text stays JSON.
+priv fn mongo_plain(v: mongo.Value) -> rowtext.Value {
+    if v is .Null { return .Null }
+    .Text(bloodtable.documents.shown(v) ?? v.to_text(.Relaxed))
+}
+
+/// Reads the whole file before anything is added.
+priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let .Some(into) = i.into else { return .Failed("Only JSON and CSV files can be imported into MongoDB.") }
+    let .Ok(.Send(place)) = try mongosh.read("${into.table}.drop()", m.home) else { return .Failed(MONGO_GONE) }
+    let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
+    if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { return .Failed(bloodtable.files.CHANGED) }
+    let (names, count) = try { mongo_names(into.format, data)? } catch { e => return .Failed(e.message) }
+    let to: Map<str, str> = Map.new()
+    for at in 0..names.len() {
+        if into.takes.is_empty() { let _ = to.insert(names[at].clone(), names[at].clone()) }
+        else if at < into.takes.len() && into.takes[at] is .Some(col) && col < into.columns.len() { let _ = to.insert(names[at].clone(), into.columns[col].clone()) }
+    }
+    let together = count <= bloodtable.docfile.TOGETHER && conn.has_transactions()
+    let done: u64 = 0
+    if together { conn.begin()? }
+    let problem: Option<mongo.Error> = try {
+        let file = try { bloodtable.docfile.Reader.new(into.format, data)? } catch { e => fail mongo.Error.Config(e.message) }
+        loop {
+            let (docs, size): (Vec<mongo.Value>, u64) = ([], 0)
+            while docs.len() < MONGO_BATCH && size < MONGO_BATCH_BYTES {
+                let .Some(d) = try { file.next()? } catch { e => fail mongo.Error.Config(e.message) } else { break }
+                let one = bloodtable.docfile.renamed(d, to)
+                size += one.to_text(.Relaxed).len()
+                docs.push(.Doc(one))
+            }
+            if docs.is_empty() { break }
+            if m.stop.is_stopped() { fail mongo.Error.Config(STOPPED) }
+            let added = docs.len()
+            let _ = mongo_read(mut conn, m, place.database, mongo.Doc { fields: [("insert", place.command.fields[0].1.clone()), ("documents", .List(docs))] }) { _ => true }?
+            done += added
+            reply(talk, .Moved(done))
+        }
+        if together { conn.commit()? }
+        .None
+    } catch { e => .Some(e) }
+    let .Some(e) = problem else { return .Imported(done) }
+    if conn.in_transaction() { let _ = (try conn.abort()) is .Ok(_) }
+    let (why, more): (str, u64) = match e { .Server { code: MONGO_STOPPED, .. } => (STOPPED, 0), .Server { message, changed, .. } => (message.clone(), changed), _ => {
+        let r = mongo_failure(e, true)
+        let .Failed(text) = r else { return r }
+        (text.clone(), 0)
+    } }
+    .Failed(if together || done + more == 0 { "${why}\nNothing was added." } else { "${why}\nThe first ${bloodtable.count(done + more, "document")} of the file ${if done + more == 1 { "is" } else { "are" }} there now, and the others are not." })
+}
+
+/// The fields that a file has, and how many documents.
+priv fn mongo_names(format: rowtext.Format, data: [u8]) -> (Vec<str>, u64) fails { bloodtable.store.Error } {
+    let file = bloodtable.docfile.Reader.new(format, data)?
+    let names = bloodtable.docfile.Names.new(file.columns())
+    while file.next()? is .Some(d) { names.learn(d) }
+    (names.all.clone(), file.count)
+}

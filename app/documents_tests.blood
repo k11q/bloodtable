@@ -1,0 +1,214 @@
+/// Tests of changing documents, without a server.
+namespace bloodtable.documents_tests
+
+const VIEW: datagrid.Size = datagrid.Size { w: 800.0, h: 400.0 }
+
+priv fn at(row: u64, col: u64) -> datagrid.Cell { datagrid.Cell { row, col } }
+
+/// Types a text into a cell, and gives the message if that is refused.
+fn put(mut w: bloodtable.Workspace, row: u64, col: u64, text: str) -> str {
+    w.tab.status = ""
+    w.tab.grid.apply(.Select(at(row, col)), VIEW)
+    w.on(.Cells(.Large))
+    if w.tab.cell is .None { return w.tab.status.clone() }
+    w.on(.EditCell(codeedit.Event { action: .SelectAll, frame: w.tab.frame }))
+    w.on(.EditCell(codeedit.Event { action: .Insert(text.clone()), frame: w.tab.frame }))
+    w.on(.ApplyCell)
+    let refused = w.tab.cell is .Some(_)
+    w.on(.CancelCell)
+    if refused { w.tab.status.clone() } else { "" }
+}
+
+fn saved(w: bloodtable.Workspace) -> Vec<str> { [c.sql.clone() for c in w.tab.edits.changes(w.tables[0], w.tab.rows, .Mongo)] }
+
+fn typed(kind: str, text: str) -> str {
+    let old = match kind { "int" => "1", "long" => "NumberLong(1)", "double" => "1.5", "decimal" => "NumberDecimal('1')", "bool" => "true", "date" => "ISODate('2024-01-01')", "objectId" => "ObjectId('65a1b2c3d4e5f60718293a4b')", "binData" => "UUID('00112233-4455-6677-8899-aabbccddeeff')", "object" => "{a: 1}", "array" => "[1]", "string" => "'x'", _ => "null" }
+    let page = bloodtable.documents.Page.new(bloodtable.session.Rows { docs: ["{_id: 1, f: ${old}}"] })
+    try { page.typed(0, "f", text)?.to_text(.Canonical) } catch { e => if e.message.contains("has the type ${kind} here") { "refused" } else { e.message } }
+}
+
+test "a new value keeps the type of the old one, or is refused" {
+    for (kind, text, exact) in [
+        ("int", "-7", "{\"$$numberInt\": \"-7\"}"), ("int", "3000000000", "refused"), ("int", "1.5", "refused"), ("int", "abc", "refused"), ("int", "", "refused")
+        ("long", "5", "{\"$$numberLong\": \"5\"}"), ("long", "9223372036854775807", "{\"$$numberLong\": \"9223372036854775807\"}"), ("long", "9223372036854775808", "refused")
+        ("double", "5", "{\"$$numberDouble\": \"5.0\"}"), ("double", "9007199254740993", "refused"), ("double", "x", "refused")
+        ("decimal", "1.100", "{\"$$numberDecimal\": \"1.100\"}"), ("decimal", "1,1", "refused")
+        ("bool", "false", "false"), ("bool", "0", "refused"), ("string", "42", "\"42\""), ("string", "", "\"\"")
+        ("date", "2024-02-03", "{\"$$date\": {\"$$numberLong\": \"1706918400000\"}}"), ("date", "soon", "refused"), ("date", "\")", "refused")
+        ("objectId", "65a1b2c3d4e5f60718293a4c", "{\"$$oid\": \"65a1b2c3d4e5f60718293a4c\"}"), ("objectId", "65a1", "refused")
+        ("binData", "00112233-4455-6677-8899-aabbccddeefa", "{\"$$binary\": {\"base64\": \"ABEiM0RVZneImaq7zN3u+g==\", \"subType\": \"04\"}}")
+        ("object", "{b: 2}", "{\"b\": {\"$$numberInt\": \"2\"}}"), ("object", "[1]", "refused"), ("array", "[]", "[]"), ("array", "[1", "refused")
+        // What was null takes the type that it looks like.
+        ("null", "42", "{\"$$numberInt\": \"42\"}"), ("null", "4.5", "{\"$$numberDouble\": \"4.5\"}"), ("null", "true", "true"), ("null", "Ann", "\"Ann\""), ("null", " 1", "\" 1\""), ("null", "null", "\"null\"")
+        ("null", "NaN", "\"NaN\""), ("null", "/a/", "\"/a/\""), ("null", "NumberDecimal('1.10')", "{\"$$numberDecimal\": \"1.10\"}"), ("null", "65a1b2c3d4e5f60718293a4c", "{\"$$oid\": \"65a1b2c3d4e5f60718293a4c\"}"), ("null", "2024-01-02T03:04:05Z", "{\"$$date\": {\"$$numberLong\": \"1704164645000\"}}")
+    ] { assert typed(kind, text) == exact }
+    // Or that of the other documents.
+    let page = bloodtable.documents.Page.new(bloodtable.session.Rows { docs: ["{_id: 1, f: '7', g: 1, h: NumberLong(1)}", "{_id: 2, f: 'x', g: 'x', h: null}"] })
+    assert page.typed(5, "f", "42")? is .Text(_) && page.typed(5, "g", "42")? is .Int(_) && page.typed(1, "h", "42")? is .Long(_) && page.typed(1, "h", "x")? is .Text(_)
+}
+
+test "a changed cell is saved by its _id, old value and type" {
+    let w = bloodtable.mongolook_tests.shown()
+    assert put(mut w, 0, 2, "abc").contains("age has the type int here, and abc does not fit that") && w.tab.is_saved()
+    assert put(mut w, 0, 0, "9").contains("_id") && w.tab.is_saved()
+    assert put(mut w, 0, 2, "43") == "" && put(mut w, 0, 1, "yes") == "" && put(mut w, 1, 1, "7") == ""
+    assert saved(w) == [
+        "db.orders.updateOne({_id: 1, note: {$$type: \"null\"}, age: {$$eq: 42, $$type: \"int\"}}, {$$set: {note: \"yes\", age: 43}})"
+        "db.orders.updateOne({_id: 2, note: {$$exists: false}}, {$$set: {note: 7}})"
+    ]
+    let c = w.tab.edits.changes(w.tables[0], w.tab.rows, .Mongo)
+    assert c[0].doc is .Some(d) && d.fields == ["note", "age"] && d.doc.contains("1.10")
+    // The review says which type it has now.
+    w.on(.Review(.Open))
+    assert w.confirm is .Some(q) && q.review is .Some(r) && [l.new.clone() for l in r.lines] == ["yes (string)", "43 (int)", "7 (int)"]
+    w.on(.CancelConfirm)
+    // The old value again is no change.
+    assert put(mut w, 0, 2, "42") == "" && w.tab.edits.get(0, 2) is .None
+    let far = bloodtable.session.Table { schema: "admin", ..w.tables[0].clone() }
+    assert w.tab.edits.changes(far, w.tab.rows, .Mongo)[0].sql.starts_with("db.getSiblingDB(\"admin\").orders.updateOne(")
+}
+
+test "a field can be null, empty or not there" {
+    let w = bloodtable.mongolook_tests.shown()
+    w.tab.grid.apply(.Select(at(0, 2)), VIEW)
+    w.on(.Cells(.Set(.Default)))
+    assert w.cell_at(at(0, 2)) == .Missing && w.review_lines()[0].new == "No field"
+    assert saved(w)[0].ends_with("{$$unset: {age: \"\"}})")
+    w.on(.Cells(.Set(.Null)))
+    assert w.cell_at(at(0, 2)) == .Null && saved(w)[0].ends_with("{$$set: {age: null}})")
+    w.on(.Cells(.Undo))
+    assert w.cell_at(at(0, 2)) == .Missing
+    w.on(.Discard)
+    // This is what they are already.
+    w.on(.Cells(.Set(.Empty)))
+    assert w.tab.is_saved()
+    w.tab.grid.apply(.Select(at(1, 1)), VIEW)
+    w.on(.Cells(.Set(.Default)))
+    assert w.tab.is_saved()
+    w.on(.Cells(.Set(.Null)))
+    assert !w.tab.is_saved()
+}
+
+test "documents are added, copied with all types, and deleted" {
+    let w = bloodtable.mongolook_tests.shown()
+    w.on(.AddRow(VIEW))
+    assert w.is_default(at(2, 0)) && !w.is_default(at(2, 1)) && w.cell_at(at(2, 1)) == .Missing
+    assert saved(w) == ["db.orders.insertOne({})"]
+    assert put(mut w, 2, 0, "abc") == "" && put(mut w, 2, 2, "5") == ""
+    assert saved(w) == ["db.orders.insertOne({_id: \"abc\", age: 5})"]
+    w.on(.Discard)
+    w.tab.grid.apply(.Select(at(1, 0)), VIEW)
+    w.on(.Cells(.CopyRows))
+    assert saved(w) == ["db.orders.insertOne({age: 1.5, at: ISODate(\"2024-01-02T03:04:05Z\"), tags: [1, {b: \"x\"}]})"]
+    w.on(.Cells(.Undo))
+    assert w.tab.is_saved()
+    w.tab.grid.apply(.Select(at(0, 0)), VIEW)
+    w.on(.DeleteRow)
+    assert saved(w) == ["db.orders.deleteOne({_id: 1})"] && w.tab.edits.changes(w.tables[0], w.tab.rows, .Mongo)[0].doc is .Some(d) && d.fields.is_empty()
+}
+
+test "pasting keeps types, or changes nothing" {
+    let w = bloodtable.mongolook_tests.shown()
+    let frame = w.tab.frame
+    w.tab.grid.apply(.Select(at(0, 2)), VIEW)
+    w.on(.Cells(.Paste))
+    w.paste("1\t2\n3\tx", frame)
+    assert !w.tab.is_saved() && w.cell_at(at(1, 3)) == .Text("x")
+    w.on(.Discard)
+    w.on(.Cells(.Paste))
+    w.paste("1\t2\nx\t3", frame)
+    assert w.tab.is_saved() && w.tab.status.contains("age has the type double here")
+    w.on(.Cells(.Paste))
+    w.paste("1\t2\n2\t3\n4\t5", frame)
+    assert w.tab.edits.added == 1 && saved(w).len() == 3 && saved(w)[2] == "db.orders.insertOne({age: 4, price: NumberDecimal(\"5\")})"
+}
+
+test "a document that is not here as a whole is not changed" {
+    let w = bloodtable.mongolook_tests.shown()
+    w.tab.rows.docs[0] = ""
+    assert put(mut w, 0, 2, "43") == bloodtable.edits.NOT_HERE && w.tab.is_saved()
+    w.tab.rows.columns[2] = "a.b"
+    assert put(mut w, 1, 2, "2").contains("as JSON")
+    w.tables[0].key = []
+    assert put(mut w, 1, 1, "2").contains("_id can repeat")
+}
+
+test "nothing that cannot work is offered for a view" {
+    for (table, fixed) in [(bloodtable.session.Table { name: "orders", key: ["_id"] }, false), (bloodtable.session.Table { name: "orders", is_view: true }, true), (bloodtable.session.Table { name: "orders" }, true)] {
+        let w = bloodtable.mongolook_tests.shown()
+        w.tables[0] = table.clone()
+        assert w.is_fixed() == fixed && w.actions().contains(.Import) == !table.is_view
+        w.row_menu = .Some(bloodtable.RowMenu { on: .Cell(at(0, 1)), view: VIEW })
+        assert [a for (a, _) in w.row_items()].contains(.Delete) == !fixed
+    }
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { id: "m", engine: .Mongo, place: .Host { host: "db.example", port: 27017 } })
+    w.receive(.Tables([bloodtable.session.Table { name: "a" }, bloodtable.session.Table { name: "b" }]))
+    w.on(.Side(.Reload))
+    w.receive(.Tables([bloodtable.session.Table { name: "a" }, bloodtable.session.Table { name: "b" }]))
+    assert w.tab.status == "2 collections loaded"
+}
+
+test "several changes say that one can fail alone, if the server has no transactions" {
+    let w = bloodtable.mongolook_tests.shown()
+    assert !w.apart
+    w.receive(.Apart)
+    assert w.apart
+}
+
+/// Opens the document in a row, and gives it another text.
+priv fn rewrite(mut w: bloodtable.Workspace, row: u64, f: |str| -> str) -> str {
+    w.tab.status = ""
+    w.tab.grid.apply(.Select(at(row, 0)), VIEW)
+    w.on(.Cells(.Document))
+    let .Some(c) = w.tab.cell.clone() else { return w.tab.status.clone() }
+    let text = f(c.editor.text().to_owned())
+    w.on(.EditCell(codeedit.Event { action: .SelectAll, frame: w.tab.frame }))
+    w.on(.EditCell(codeedit.Event { action: .Insert(text), frame: w.tab.frame }))
+    w.on(.ApplyCell)
+    let refused = w.tab.cell is .Some(_)
+    w.on(.CancelCell)
+    if refused { w.tab.status.clone() } else { "" }
+}
+
+test "a whole document is changed as JSON" {
+    let w = bloodtable.mongolook_tests.shown()
+    assert rewrite(mut w, 0, { t => t.clone() }) == "" && w.tab.is_saved()
+    assert rewrite(mut w, 0, { t => t.replace("42", "NumberLong(7), new: {a: [1]}").replace("\"note\": null,", "") }) == ""
+    assert w.tab.rows.columns == ["_id", "note", "age", "price", "at", "tags", "new"] && w.tab.grid.layout.cols() == 7
+    assert w.cell_at(at(0, 1)) == .Missing && w.cell_at(at(0, 6)) == .Text("{\"a\": [1]}") && w.cell_at(at(1, 6)) == .Missing
+    assert saved(w) == ["db.orders.replaceOne({_id: 1, note: {$$type: \"null\"}, age: {$$eq: 42, $$type: \"int\"}, new: {$$exists: false}}, {_id: 1, age: NumberLong(\"7\"), new: {a: [1]}, price: NumberDecimal(\"1.10\")})"]
+    assert w.tab.edits.changes(w.tables[0], w.tab.rows, .Mongo)[0].doc is .Some(d) && d.fields.is_empty()
+    // A cell that changes afterwards is part of it.
+    assert put(mut w, 0, 6, "{}") == "" && saved(w)[0].contains("new: {}, price")
+    w.on(.Cells(.Undo))
+    w.on(.Cells(.Undo))
+    assert w.tab.is_saved()
+    // Only the type.
+    assert rewrite(mut w, 0, { t => t.replace("42", "42.0") }) == "" && saved(w)[0].contains("age: 42.0")
+}
+
+test "a document that cannot be saved stays open" {
+    let w = bloodtable.mongolook_tests.shown()
+    for (from, to, why) in [("42", "", "Line 4"), ("\"_id\": 1", "\"_id\": 2", "_id"), ("\"_id\": 1", "\"_id\": 1.0", "_id"), ("\"_id\": 1,", "", "_id"), ("note", "age", "twice"), ("note", "$$note", "dollar"), ("\n}", "\n} x", "Nothing more")] {
+        let message = rewrite(mut w, 0, { t => t.replace(from, to) })
+        assert message.contains(why) && w.tab.is_saved()
+    }
+    assert rewrite(mut w, 0, { _ => "{note: null, _id: 1, age: 42, price: NumberDecimal('1.10')}" }).contains("order")
+    // A new one can have any _id.
+    w.on(.AddRow(VIEW))
+    assert rewrite(mut w, 2, { _ => "{_id: 'x', 'a.b': 1}" }) == "" && saved(w) == ["db.orders.insertOne({_id: \"x\", \"a.b\": 1})"]
+    w.safety = .ReadOnly
+    assert rewrite(mut w, 0, { t => t.clone() }).contains("Read-only")
+}
+
+test "copied JSON has just the fields and types of the documents" {
+    let w = bloodtable.mongolook_tests.shown()
+    w.tab.grid.apply(.Select(at(0, 0)), VIEW)
+    w.tab.grid.apply(.Extend(at(1, 5)), VIEW)
+    w.on(.Act(.Copy(.Json)))
+    assert w.copied == .Some("[\n  ${bloodtable.mongolook_tests.FIRST},\n  ${bloodtable.mongolook_tests.SECOND}\n]\n")
+    w.tab.grid.apply(.Select(at(0, 2)), VIEW)
+    w.tab.grid.apply(.Extend(at(1, 3)), VIEW)
+    w.on(.Act(.Copy(.JsonLines)))
+    assert w.copied == .Some("{\"age\": 42, \"price\": {\"$$numberDecimal\": \"1.10\"}}\n{\"age\": 1.5}\n")
+}
