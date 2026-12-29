@@ -96,8 +96,7 @@ into the app instead.
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
-| Option-Command-1 and 2 | Show the data of a table, or its structure |
-| Option-Command-3 | Show the tables and their foreign keys as a diagram |
+| Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
 | Option-Command-I | Show the whole row beside the grid |
 | Option-Shift-Command-D | Show who is connected to the server |
 | Option-Shift-Command-U | Show its users and roles |
@@ -211,6 +210,9 @@ Safe Mode. **Turn off** keeps the filter for later.
 Right-click a cell to copy it, to filter by its value, or to follow its foreign key. An arrow in a cell with a foreign
 key also opens the row that it means. Right-click the name of a column to sort, freeze or hide it, or to choose among
 its values. bloodtable remembers this for each table of a saved connection.
+
+Click the name of a column in a query result to sort the rows that are here. **Choose columns** in the menu of a header
+hides several at once, and **⇧⌘J** goes to a column by its name.
 
 At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
 count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
