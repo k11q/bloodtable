@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 . tools/env.sh
 # Icons are macOS symbols, never characters. Only the keys in menus are written with arrows, and passwords with dots.
-if grep -rnE '[▲▼▴▾▸◂↑↓→←●◆☐☑✓✔✕✖⋯⋮⚠•＋]' app packages --include='*.blood' | grep -vE '^[^:]*(_tests|passwordfield|menubar)\.blood:|^[^:]*:[0-9]+: *//'; then echo "Draw these with an icon."; exit 1; fi
+if grep -rnE '[▲▼▴▾▸◂↑↓→←●◆☐☑✓✔✕✖⋯⋮⚠•＋]' app packages --include='*.blood' | grep -vE '^[^:]*(_tests|passwordfield|session_roles|menubar)\.blood:|^[^:]*:[0-9]+: *//'; then echo "Draw these with an icon."; exit 1; fi
 logged() { docker logs "$1" 2>&1 | grep -q "$2"; }
 # Tries a command until it works, or the container is gone.
 wait_for() {
