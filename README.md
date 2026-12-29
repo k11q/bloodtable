@@ -117,6 +117,7 @@ into the app instead.
 | Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
 | Command-Return, in the search window | Open the table in a new tab |
 | Control-Command-4 | Search a text in all tables |
+| Control-Command-1 and 2 | Show the tables or the saved queries in the sidebar |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -157,6 +158,9 @@ A `.sql` file has a • before its name while it has unsaved changes. If another
 When you come back to the window, a changed file loads again if you wrote nothing in the meantime.
 The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
 makes another one.
+
+The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
+click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
