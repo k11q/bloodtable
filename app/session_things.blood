@@ -1,0 +1,145 @@
+/// Reads what a database has besides tables and views.
+namespace bloodtable.session
+
+@derive(Copy, Eq, Show, std.Json) pub enum ThingKind { Function, Procedure, Sequence, Type, Trigger }
+
+/// `args` are the types of the arguments, because several functions can have the same name. A trigger belongs to a `table`
+/// in the same schema.
+@derive(Eq, Show, std.Json) pub struct Thing { pub kind: ThingKind, pub schema: str = "", pub name: str, pub args: str = "", pub table: str = "" }
+
+/// What a server says about a `Thing`. `sql` makes it.
+@derive(Eq, Show) pub struct Definition {
+    pub sql: str
+    /// The types of its arguments, as in a `Thing`.
+    pub args: str = ""
+    /// Its language, owner and the like, to be read.
+    pub about: Vec<str> = []
+    pub comment: str = ""
+    /// The `sql_mode` of MySQL that it needs, if this connection has another one.
+    pub mode: str = ""
+    /// What `alter table` must say about a trigger that does not simply run, such as `disable`.
+    pub state: str = ""
+    /// The value that a sequence gives next.
+    pub next: str = ""
+    pub inputs: Vec<Input> = []
+    /// It can only be called by a trigger.
+    pub inner: bool = false
+}
+
+/// An argument. `mode` is `in`, `out`, `inout` or `variadic`.
+@derive(Eq, Show) pub struct Input { pub name: str, pub kind: str, pub mode: str = "in", pub optional: bool = false }
+
+const NOT_SHOWN: str = "This database has nothing like that."
+const NO_THING: str = "It is not there any more, or you may not see it."
+const THING_CHANGED: str = "Someone changed it on the server since you loaded it, so nothing was done. Copy what you need, discard your changes and reload."
+
+/// Whether the server says something else than before.
+priv fn differs(was: Definition, now: Reply) -> bool { !(now is .Thing(d) && d.sql == was.sql && d.mode == was.mode && d.state == was.state) }
+
+/// Without what extensions brought, and what belongs to a type. Aggregates have no text that could be shown.
+const PG_THINGS: str = "select kind, nspname, name, args from (select case p.prokind when 'p' then 'p' else 'f' end as kind, p.pronamespace as place, p.proname::text as name, oidvectortypes(p.proargtypes) as args from pg_proc p where p.prokind <> 'a' and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype in ('e', 'i')) union all select 's', c.relnamespace, c.relname::text, '' from pg_class c where c.relkind = 'S' and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') union all select 't', t.typnamespace, t.typname::text, '' from pg_type t left join pg_class c on c.oid = t.typrelid where (t.typtype in ('e', 'd', 'r') or t.typtype = 'c' and c.relkind = 'c') and not exists (select 1 from pg_depend d where d.classid = 'pg_type'::regclass and d.objid = t.oid and d.deptype = 'e')) x join pg_namespace n on n.oid = x.place where n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, name, args limit ${CATALOG_ROWS}"
+
+priv fn postgres_things(mut conn: pg.Conn) -> Vec<Thing> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { things_of(postgres_texts(mut conn, PG_THINGS)?) }
+
+const MYSQL_THINGS: str = "select if(routine_type = 'PROCEDURE', 'p', 'f') as kind, if(database() is null, routine_schema, '') as place, routine_name as name from information_schema.routines where if(database() is null, lower(routine_schema) not in ('information_schema', 'mysql', 'performance_schema', 'sys', 'metrics_schema'), routine_schema = database()) union all select 's', if(database() is null, table_schema, ''), table_name from information_schema.tables where table_type = 'SEQUENCE' and if(database() is null, lower(table_schema) not in ('information_schema', 'mysql', 'performance_schema', 'sys', 'metrics_schema'), table_schema = database()) order by place, name limit ${CATALOG_ROWS}"
+
+priv fn mysql_things(mut conn: mysql.Conn) -> Vec<Thing> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } { things_of(mysql_texts(mut conn, MYSQL_THINGS)?) }
+
+/// Each row is a letter for the kind, the schema, the name and maybe the arguments.
+priv fn things_of(rows: [Vec<str>]) -> Vec<Thing> {
+    [Thing { kind: match row[0] { "f" => .Function, "p" => .Procedure, "s" => .Sequence, _ => .Type }, schema: row[1].clone(), name: row[2].clone(), args: if row.len() > 3 { row[3].clone() } else { "" } } for row in rows]
+}
+
+/// `args` are not compared if they are `NEWEST`. Then it is the one that was made last.
+const PG_ROUTINE: str = "select p.oid::text, pg_get_functiondef(p.oid), oidvectortypes(p.proargtypes), l.lanname, pg_get_userbyid(p.proowner), obj_description(p.oid, 'pg_proc'), format_type(p.prorettype, null) from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang where n.nspname = SCHEMA and p.proname = NAME and p.prokind <> 'a' and ARGS in ('?', oidvectortypes(p.proargtypes)) order by p.oid desc limit 1"
+/// The last ones that go in are those with a default.
+const PG_INPUTS: str = "select coalesce(p.proargnames[k.at], ''), format_type(k.kind, null), coalesce(p.proargmodes[k.at]::text, 'i'), row_number() over (partition by coalesce(p.proargmodes[k.at]::text, 'i') in ('i', 'b', 'v') order by k.at) > p.pronargs - p.pronargdefaults from pg_proc p, unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) with ordinality k(kind, at) where p.oid = OID order by k.at"
+const PG_SEQUENCE: str = "select format_type(s.seqtypid, null), s.seqincrement::text, s.seqmin::text, s.seqmax::text, s.seqstart::text, s.seqcache::text, s.seqcycle, pg_get_userbyid(c.relowner), obj_description(c.oid, 'pg_class'), has_sequence_privilege(c.oid, 'select'), (select format('%I.%I.%I', tn.nspname, t.relname, a.attname) || '|' || d.deptype::text from pg_depend d join pg_class t on t.oid = d.refobjid join pg_namespace tn on tn.oid = t.relnamespace join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i') limit 1) from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = SCHEMA and c.relname = NAME"
+const PG_TYPE: str = "select t.oid::text, t.typtype::text, pg_get_userbyid(t.typowner), obj_description(t.oid, 'pg_type'), format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typdefault from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname = SCHEMA and t.typname = NAME"
+const PG_TRIGGER: str = "select pg_get_triggerdef(t.oid), t.tgenabled::text, obj_description(t.oid, 'pg_trigger') from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where not t.tgisinternal and n.nspname = SCHEMA and c.relname = TABLE and t.tgname = NAME"
+
+/// Puts all names into `query` at once, because each of them can have the words in it that stand for the others.
+fn about_thing(query: str, t: Thing) -> str {
+    let parts = ["${query[p.start..p.end]}" for p in sqltext.tokens(query, .Postgres)]
+    std.text.join([match p { "SCHEMA" => sqltext.literal(t.schema, .Postgres), "ARGS" => sqltext.literal(t.args, .Postgres), "TABLE" => sqltext.literal(t.table, .Postgres), "NAME" => sqltext.literal(t.name, .Postgres), _ => p.clone() } for p in parts], "")
+}
+
+priv fn postgres_thing(mut conn: pg.Conn, t: Thing) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let query = match t.kind { .Function | .Procedure => PG_ROUTINE, .Sequence => PG_SEQUENCE, .Type => PG_TYPE, .Trigger => PG_TRIGGER }
+    let rows = postgres_texts(mut conn, about_thing(query, t))?
+    if rows.is_empty() { return .Failed(NO_THING) }
+    let row = rows[0]
+    let named = bloodtable.thing_named(t.schema, t.name, .Postgres)
+    match t.kind {
+        .Function | .Procedure => {
+            let inputs = [Input { name: i[0].clone(), kind: i[1].clone(), mode: match i[2] { "o" => "out", "b" => "inout", "v" => "variadic", _ => "in" }, optional: i[3] == "t" && i[2] != "o" } for i in postgres_texts(mut conn, PG_INPUTS.replace("OID", row[0]))? if i[2] != "t"]
+            .Thing(Definition { sql: row[1].clone(), args: row[2].clone(), about: [row[3].clone(), "owned by ${row[4]}"], comment: row[5].clone(), inputs, inner: row[6] == "trigger" || row[6] == "event_trigger" })
+        }
+        .Sequence => {
+            let next = ""
+            if row[9] == "t" {
+                let now = postgres_texts(mut conn, "select case when is_called then last_value::numeric + ${row[1]} else last_value end from ${named}")?
+                if !now.is_empty() { next = now[0][0].clone() }
+            }
+            // One that belongs to an identity column always stays with that.
+            let owner = if row[10].ends_with("|a") { "\n    owned by ${row[10][0..row[10].len() - 2]}" } else { "" }
+            let about: Vec<str> = ["owned by ${row[7]}"]
+            if row[10].ends_with("|i") { about.push("numbers ${row[10][0..row[10].len() - 2]}") }
+            .Thing(Definition { sql: "create sequence ${named}\n    as ${row[0]}\n    increment by ${row[1]}\n    minvalue ${row[2]}\n    maxvalue ${row[3]}\n    start with ${row[4]}\n    cache ${row[5]}\n    ${if row[6] == "t" { "cycle" } else { "no cycle" }}${owner};\n\nalter sequence ${named} owner to ${sqltext.name_as(row[7], .Postgres)};", about, comment: row[8].clone(), next })
+        }
+        .Type => {
+            let sql = match row[1] {
+                "e" => { let labels = [sqltext.literal(l[0], .Postgres) for l in postgres_texts(mut conn, "select enumlabel from pg_enum where enumtypid = ${row[0]} order by enumsortorder")?]; "create type ${named} as enum (\n    ${std.text.join(labels, ",\n    ")}\n)" }
+                "d" => {
+                    let checks = ["\n    constraint ${sqltext.name_as(c[0], .Postgres)} ${c[1]}" for c in postgres_texts(mut conn, "select conname, pg_get_constraintdef(oid) from pg_constraint where contypid = ${row[0]} and contype = 'c' order by conname")?]
+                    "create domain ${named} as ${row[4]}${if row[6] == "" { "" } else { "\n    default ${row[6]}" }}${if row[5] == "t" { "\n    not null" } else { "" }}${std.text.join(checks, "")}"
+                }
+                "r" => "create type ${named} as range (\n    subtype = ${postgres_texts(mut conn, "select format_type(rngsubtype, null) from pg_range where rngtypid = ${row[0]}")?[0][0]}\n)"
+                _ => { let parts = ["${sqltext.name_as(c[0], .Postgres)} ${c[1]}" for c in postgres_texts(mut conn, "select a.attname, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_type t on t.typrelid = a.attrelid where t.oid = ${row[0]} and a.attnum > 0 and not a.attisdropped order by a.attnum")?]; "create type ${named} as (\n    ${std.text.join(parts, ",\n    ")}\n)" }
+            }
+            .Thing(Definition { sql, about: ["owned by ${row[2]}"], comment: row[3].clone() })
+        }
+        .Trigger => .Thing(Definition { sql: row[0].clone(), comment: row[2].clone(), state: match row[1] { "D" => "disable", "R" => "enable replica", "A" => "enable always", _ => "" } })
+    }
+}
+
+priv fn sqlite_thing(mut db: Lite, t: Thing) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let rows = sqlite_texts(mut db, "select sql from sqlite_schema where type = 'trigger' and name = $$1", t.name)?
+    if rows.is_empty() { .Failed(NO_THING) } else { .Thing(Definition { sql: rows[0][0].clone() }) }
+}
+
+priv fn mysql_thing(mut conn: mysql.Conn, t: Thing) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let named = bloodtable.thing_named(t.schema, t.name, .Mysql)
+    let row = mysql_texts(mut conn, "show create ${bloodtable.noun_of(t.kind)} ${named}")?[0].clone()
+    if t.kind == .Sequence { return .Thing(Definition { sql: row[1].clone(), next: mysql_texts(mut conn, "select next_not_cached_value from ${named}")?[0][0].clone() }) }
+    // The server only shows it to who made it, or may see all.
+    if row[2] == "" { return .Failed(NO_THING) }
+    let mode = if mysql_texts(mut conn, "select @@sql_mode")?[0][0] == row[1] { "" } else { row[1].clone() }
+    let schema = if t.schema == "" { "database()" } else { sqltext.literal(t.schema, .Mysql) }
+    let inputs = if t.kind == .Trigger { [] } else { [Input { name: i[0].clone(), kind: i[1].clone(), mode: std.text.lower(i[2]) } for i in mysql_texts(mut conn, "select parameter_name, dtd_identifier, parameter_mode from information_schema.parameters where specific_schema = ${schema} and specific_name = ${sqltext.literal(t.name, .Mysql)} and routine_type = '${if t.kind == .Procedure { "PROCEDURE" } else { "FUNCTION" }}' and ordinal_position > 0 order by ordinal_position")?] }
+    .Thing(Definition { sql: row[2].clone(), mode, inputs })
+}
+
+/// MySQL has no transaction for this.
+priv fn mysql_alter_thing(mut conn: mysql.Conn, statements: [str], t: Thing, was: Option<Definition>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    if was is .Some(old) && differs(old, mysql_thing(mut conn, t)?) { return .Failed(THING_CHANGED) }
+    let mode = mysql_texts(mut conn, "select @@sql_mode")?[0][0].clone()
+    let r = try { mysql_remake(mut conn, statements, was)? } catch { e => mysql_failure(e, true) }
+    if !(r is .Lost(_)) { let _ = conn.query("set sql_mode = ${sqltext.literal(mode, .Mysql)}", 0)? }
+    r
+}
+
+/// While the old one is there, making the new one must fail for that reason. If it fails for another, nothing is dropped.
+priv fn mysql_remake(mut conn: mysql.Conn, statements: [str], was: Option<Definition>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    for i in 0..statements.len {
+        let again = i > 0 && statements[i - 1].starts_with("drop ")
+        if i + 1 < statements.len && statements[i].starts_with("drop ") && (try conn.query(statements[i + 1], 0)) is .Err(e) && !(e is .Server { code, .. } && (code == 1304 || code == 1359)) { return mysql_failure(e, true) }
+        let .Err(e) = try conn.query(statements[i], 0) else { continue }
+        let r = mysql_failure(e, true)
+        if !again { return r }
+        let (.Failed(message), .Some(old)) = (r.clone(), was.clone()) else { return r }
+        return .Failed(if (try conn.query(old.sql, 0)) is .Ok(_) { "${message}\nThe old one is back." } else { "${message}\nThe old one is gone, and could not be made again. This is its SQL:\n${old.sql}" })
+    }
+    .Altered
+}

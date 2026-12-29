@@ -1,0 +1,229 @@
+/// A tab with the SQL of a function, sequence, type or trigger, where that can be changed.
+namespace bloodtable
+
+pub struct ThingTab {
+    /// A new one has no name yet.
+    pub thing: bloodtable.session.Thing
+    /// What the server said. `None` until then.
+    pub found: Option<bloodtable.session.Definition> = .None
+    /// It is loaded as soon as the server is free.
+    pub wants: bool = false
+    pub sql: codeedit.Editor
+    /// The text without the changes of the user.
+    pub start: str = ""
+    /// What is typed for the next value of a sequence, or for a new one of an enum.
+    pub field: str = ""
+    /// The form to call it.
+    pub call: Option<Call> = .None
+}
+
+/// What can be done with one of them.
+@derive(Copy, Eq, Show) pub enum ThingAction { Open, CopyName, Drop }
+
+pub enum ThingMsg {
+    /// Opens the one at this place of the list, or its menu.
+    Open(u64)
+    Menu(u64)
+    CloseMenu
+    Pick(ThingAction)
+    New(bloodtable.session.ThingKind)
+    Write(codeedit.Event)
+    /// Asks whether to drop the one in the tab.
+    Drop
+    /// Turns a trigger on or off.
+    Toggle
+    Field(str)
+    /// Takes what is in the field.
+    Apply
+}
+
+pub fn ThingTab.is_fresh(x: ThingTab) -> bool { x.thing.name == "" }
+
+pub fn ThingTab.is_saved(x: ThingTab) -> bool { x.sql.text() == x.start }
+
+pub fn ThingTab.title(x: ThingTab) -> str { if x.is_fresh() { "New ${noun_of(x.thing.kind)}" } else { thing_name(x.thing) } }
+
+/// What the server says about it besides the SQL.
+pub fn ThingTab.about(x: ThingTab) -> str {
+    let .Some(d) = x.found else { return "" }
+    let parts = ["${kind_name(x.thing.kind)}${if x.thing.table != "" { " of ${x.thing.table}" } else { "" }}"].to_vec()
+    for part in d.about { parts.push(part.clone()) }
+    if d.next != "" { parts.push("next value ${d.next}") }
+    match d.state { "disable" => parts.push("turned off"), "enable replica" => parts.push("runs only on a replica"), "enable always" => parts.push("also runs on a replica"), _ => {} }
+    if x.thing.kind == .Type && !x.is_enum() { parts.push("change it with a query") }
+    if d.comment != "" { parts.push(d.comment.replace("\n", " ")) }
+    std.text.join(parts, " · ")
+}
+
+pub fn ThingAction.label(a: ThingAction) -> str { match a { .Open => "Open", .CopyName => "Copy name", .Drop => "Drop…" } }
+
+pub fn Workspace.thing_actions(w: Workspace) -> Vec<ThingAction> { if w.safety == .ReadOnly { [.Open, .CopyName] } else { [.Open, .CopyName, .Drop] } }
+
+/// Whether the user may write in it.
+pub fn Workspace.can_write(w: Workspace, x: ThingTab) -> bool { w.safety != .ReadOnly && (x.is_fresh() || x.found is .Some(_) && x.thing.kind != .Type) }
+
+fn Workspace.on_thing(mut w: Workspace, move msg: ThingMsg) {
+    let all = w.side.things ?? []
+    match move msg {
+        .Open(i) => if i < all.len() { w.open_thing(all[i]) }
+        .Menu(i) => if i < all.len() { w.side.thing = .Some(all[i].clone()) }
+        .CloseMenu => w.side.thing = .None
+        .Pick(action) => if std.mem.replace(mut w.side.thing, .None) is .Some(t) {
+            match action { .Open => w.open_thing(t), .CopyName => w.copied = .Some(thing_name(t)), .Drop => w.drop_one(t, .None) }
+        }
+        .New(kind) => w.start_thing(bloodtable.session.Thing { kind, schema: w.usual_schema(), name: "" })
+        .Write(event) => if w.tab.thing.clone() is .Some(x) {
+            if w.can_write(x) && !w.busy { w.use_clipboard(event, x.sql.selected()) } else if !w.may_read(event, x.sql.selected()) { return }
+            x.sql.apply(event.action, event.frame)
+            w.tab.thing = .Some(x)
+        }
+        .Toggle => w.toggle_trigger()
+        .Field(text) => if w.tab.thing.clone() is .Some(x) { x.field = text; w.tab.thing = .Some(x) }
+        .Apply => w.apply_field()
+        .Drop => if w.tab.thing.clone() is .Some(x) && !x.is_fresh() { w.drop_one(x.thing, x.found) }
+    }
+}
+
+pub fn ThingTab.is_enum(x: ThingTab) -> bool { x.thing.kind == .Type && x.found is .Some(d) && d.sql.contains(" as enum (") }
+
+/// Whether it is turned off, or `None` if that cannot be changed.
+pub fn ThingTab.is_off(x: ThingTab, dialect: sqltext.Dialect) -> Option<bool> { if dialect == .Postgres && x.thing.kind == .Trigger && x.found is .Some(d) { .Some(d.state == "disable") } else { .None } }
+
+priv fn Workspace.toggle_trigger(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let .Some(off) = x.is_off(w.dialect()) else { return }
+    w.adjust(x, "Turn ${if off { "on" } else { "off" }} trigger ${x.thing.name}?", ThingChange { statements: ["alter table ${thing_named(x.thing.schema, x.thing.table, w.dialect())} ${if off { "enable" } else { "disable" }} trigger ${sqltext.name_as(x.thing.name, w.dialect())}"] })
+}
+
+priv fn Workspace.apply_field(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let named = thing_ref(x.thing, w.dialect())
+    if x.is_enum() {
+        // Spaces around it can be meant.
+        if x.field == "" { w.warn("Type the new value."); return }
+        w.adjust(x, "Add a value to ${thing_name(x.thing)}?", ThingChange { statements: ["alter type ${named} add value ${sqltext.literal(x.field, w.dialect())}"], losses: ["PostgreSQL cannot take a value out of a type again."] })
+    } else if x.thing.kind == .Sequence {
+        let number: Option<i64> = try std.num.parse_i64(std.text.trim(x.field))
+        let .Some(n) = number else { w.warn("Type a whole number for the next value."); return }
+        w.adjust(x, "Set the next value of ${thing_name(x.thing)}?", ThingChange { statements: ["alter sequence ${named} restart with ${n}"], losses: ["The next row gets ${n}. If numbers from there on are used already, new rows fail or have the same number twice."] })
+    }
+}
+
+/// Asks for a change that is not in the text. Afterwards that is loaded again, so it must be saved.
+priv fn Workspace.adjust(mut w: Workspace, x: ThingTab, title: str, c: ThingChange) {
+    if x.found is .None || !w.can_ask() || !w.is_settled() { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    if !x.is_saved() { w.warn("Save or discard your changes first."); return }
+    w.ask_thing(title, c, .Thing { thing: x.thing.clone(), was: x.found.clone(), now: .Some(x.thing.clone()) }, false)
+}
+
+/// Goes to its tab, or opens one, as `pick` does with a table.
+fn Workspace.open_thing(mut w: Workspace, t: bloodtable.session.Thing) {
+    let there = w.each({ tab => tab.thing is .Some(x) && x.thing == t })
+    for i in 0..there.len() { if there[i] { w.on_tabs(.Go(i)); return } }
+    w.show_thing(ThingTab { thing: t.clone(), wants: true, sql: codeedit.Editor.new("") })
+    w.tab.preview = !w.settings.new_tab
+    w.load_thing()
+}
+
+/// Opens a tab for one that does not exist yet.
+fn Workspace.start_thing(mut w: Workspace, t: bloodtable.session.Thing) {
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    let start = new_thing(t, w.dialect())
+    w.show_thing(ThingTab { thing: t.clone(), sql: codeedit.Editor.new(start), start })
+    w.tab.status = "Write the ${noun_of(t.kind)}, then save."
+    w.focus = .Some(.Editor)
+}
+
+priv fn Workspace.show_thing(mut w: Workspace, x: ThingTab) {
+    let previews = w.each({ tab => !w.settings.new_tab && tab.preview && tab.is_plain() })
+    if previews.contains(true) && !w.busy {
+        for i in 0..previews.len() { if previews[i] { w.go(i) } }
+        w.tab = Tab { view: w.tab.view, ..Tab.new(w.tab.id) }
+    } else if !w.tab.is_blank() { w.add_tab() }
+    w.tab.status = ""
+    w.tab.failed = false
+    w.tab.thing = .Some(x.clone())
+}
+
+/// After a statement that failed, PostgreSQL says nothing until the transaction ends.
+fn Workspace.load_thing(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    if !x.wants || w.busy || w.state != .Ready || w.transaction == .Failed { return }
+    x.wants = false
+    w.tab.thing = .Some(x.clone())
+    w.send(.Thing(x.thing.clone()), "Loading…")
+}
+
+/// Shows it as the server has it now.
+fn Workspace.reload_thing(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    if x.is_fresh() || !w.can_ask() { return }
+    if !x.is_saved() { w.warn("Save or discard your changes first."); return }
+    w.tab.thing = .Some(ThingTab { wants: true, ..x })
+    w.load_thing()
+}
+
+fn Workspace.take_thing(mut w: Workspace, found: bloodtable.session.Definition) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    // Only now is it known how the server writes them.
+    x.thing.args = found.args.clone()
+    x.sql = codeedit.Editor.new(found.sql)
+    x.start = found.sql.clone()
+    x.found = .Some(found.clone())
+    x.field = ""
+    w.tab.thing = .Some(x)
+    w.tab.status = std.mem.replace(mut w.tab.note, "")
+}
+
+fn Workspace.save_thing(mut w: Workspace, x: ThingTab) {
+    if x.is_saved() && !x.is_fresh() || !w.can_ask() || !w.is_settled() { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    try {
+        let t = x.thing.clone()
+        if x.found is .Some(was) && !x.is_fresh() {
+            let c = change_thing(t, was, x.sql.text(), w.dialect(), w.connection.engine == .Mariadb)?
+            // A changed head can mean other arguments.
+            let now = bloodtable.session.Thing { args: if t.args == "" && w.dialect() != .Postgres || t.kind != .Function && t.kind != .Procedure { "" } else if c.losses.is_empty() { t.args.clone() } else { NEWEST }, ..t.clone() }
+            w.ask_thing("Change ${noun_of(t.kind)} ${thing_name(t)}?", c, .Thing { thing: t, was: .Some(was.clone()), now: .Some(now) }, false)
+        } else {
+            let sql = one_statement(x.sql.text())
+            let now = created_thing(t, sql, w.dialect())?
+            w.ask_thing("Make ${noun_of(t.kind)} ${thing_name(now)}?", ThingChange { statements: [sql] }, .Thing { thing: t, was: .None, now: .Some(now) }, false)
+        }
+    } catch { structure.Problem { message } => w.warn(message) }
+}
+
+/// Asks before it changes something, whatever Safe Mode says, because nobody wrote exactly this SQL.
+fn Workspace.ask_thing(mut w: Workspace, title: str, c: ThingChange, move kind: bloodtable.session.Altering, destroys: bool) {
+    let sql = codeedit.Editor.new("${std.text.join(c.statements, ";\n\n")};")
+    w.confirm = .Some(Confirm { request: .Alter { statements: c.statements.clone(), kind }, status: "Saving…", statements: c.statements.clone(), destroys, title: title.clone(), losses: c.losses.clone(), sql })
+}
+
+/// With `was`, only if it is still that.
+fn Workspace.drop_one(mut w: Workspace, t: bloodtable.session.Thing, was: Option<bloodtable.session.Definition>) {
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    if !w.can_ask() || !w.is_settled() { return }
+    w.ask_thing("Drop ${noun_of(t.kind)} ${thing_label(t)}?", ThingChange { statements: [drop_thing(t, w.dialect())] }, .Thing { thing: t.clone(), was: was.clone(), now: .None }, true)
+}
+
+/// It changed on the server, and is `now` this or gone.
+fn Workspace.take_altered_thing(mut w: Workspace, old: bloodtable.session.Thing, now: Option<bloodtable.session.Thing>) {
+    let shown = w.place()
+    for i in 0..w.count() {
+        w.go(i)
+        let .Some(x) = w.tab.thing.clone() else { continue }
+        if x.thing != old || x.is_fresh() && i != shown { continue }
+        w.tab.thing = if now is .Some(t) { .Some(ThingTab { thing: t.clone(), wants: true, start: "${x.sql.text()}", ..x }) } else { .None }
+        if now is .Some(_) { w.tab.note = "Saved" }
+    }
+    w.go(shown)
+    w.tab.status = if now is .Some(_) { "Saved" } else { "${thing_name(old)} dropped" }
+    w.renew_things()
+    // The triggers of a table are listed with it.
+    if old.kind != .Trigger { return }
+    for i in 0..w.count() { w.on_tab(i) { mut tab => if tab.design is .Some(d) && d.is_saved() && d.old.name == old.table && d.old.schema == old.schema { tab.wish = .Some((bloodtable.session.Table { schema: old.schema.clone(), name: old.table.clone() }, .Parts)) } } }
+}
+
+/// Where new ones belong.
+priv fn Workspace.usual_schema(w: Workspace) -> str { if w.tab.page is .Some(p) { w.tables[p.table].schema.clone() } else if w.dialect() == .Postgres { "public" } else { "" } }
