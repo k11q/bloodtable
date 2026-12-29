@@ -73,7 +73,7 @@ into the app instead.
 | Command-Period | Stop the running statement |
 | Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
-| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
+| Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
 | Command-] and [ | Move the selected lines right or left |

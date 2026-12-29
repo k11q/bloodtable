@@ -1,0 +1,103 @@
+/// Finding text in the rows that are loaded.
+namespace bloodtable
+
+/// `found` are the cells with the text, row by row.
+pub struct Seek { pub text: str = "", pub any_case: bool = true, pub found: Vec<datagrid.Cell> = [], pub cut: bool = false }
+
+pub enum SeekMsg {
+    Open, Close
+    Type(str)
+    MatchCase
+    Next, Prev
+    /// Lets the database look at every row of the table.
+    Everywhere
+}
+
+/// shortcut: more cells than this are not looked at, because the window waits for it. Look in another task if that is too few.
+const SEEK_CELLS: u64 = 2_000_000
+
+/// Whether `text` is in what a cell shows.
+fn Seek.fits(s: Seek, shown: bloodtable.session.Cell) -> bool {
+    let (.Text(text) | .Partial(text)) = shown else { return false }
+    s.text != "" && if s.any_case { std.text.lower(text).contains(std.text.lower(s.text)) } else { text.contains(s.text) }
+}
+
+/// Looks again, after the text or the rows changed.
+fn Workspace.seek_again(mut w: Workspace) {
+    let .Some(s) = w.tab.seek.clone() else { return }
+    let (rows, cols) = (w.tab.grid.layout.rows(), w.tab.grid.layout.cols())
+    let last = if cols == 0 { 0 } else { std.num.min(rows, SEEK_CELLS / cols) }
+    s.cut = last < rows
+    s.found = []
+    if s.text != "" { for row in 0..last { for col in 0..cols { let cell = datagrid.Cell { row, col }; if s.fits(w.cell_at(cell)) { s.found.push(cell) } } } }
+    w.tab.seek = .Some(s)
+}
+
+/// Goes to the nearest found cell after the cursor, or before it, and around the end. `stay` allows the cursor's own.
+priv fn Workspace.seek_to(mut w: Workspace, forward: bool, stay: bool, view: datagrid.Size) {
+    let .Some(s) = w.tab.seek else { return }
+    if s.found.is_empty() { return }
+    let c = w.tab.grid.cursor
+    let to = if forward { s.found[0] } else { s.found[s.found.len() - 1] }
+    let seen = false
+    for f in s.found {
+        let after = f.row > c.row || f.row == c.row && f.col > c.col
+        if forward && !seen && (after || stay && f == c) { to = f; seen = true }
+        if !forward && !after && f != c { to = f }
+    }
+    w.tab.grid.apply(.Select(to), view)
+}
+
+fn Workspace.on_seek(mut w: Workspace, move msg: SeekMsg, view: datagrid.Size) {
+    if msg is .Open {
+        if w.tab.design is .Some(_) || w.tab.no_results || w.tab.rows.columns.is_empty() { return }
+        if w.tab.seek is .None { w.tab.seek = .Some(Seek {}) }
+        w.tab.search = .None
+        w.seek_again()
+        w.focus = .Some(.Seek)
+        return
+    }
+    let .Some(s) = w.tab.seek.clone() else { return }
+    match move msg {
+        .Open => {}
+        .Close => { w.tab.seek = .None; w.focus = .Some(.Grid) }
+        .Type(text) => { w.tab.seek = .Some(Seek { text, ..s }); w.seek_again(); w.seek_to(true, true, view) }
+        .MatchCase => { w.tab.seek = .Some(Seek { any_case: !s.any_case, ..s }); w.seek_again(); w.seek_to(true, true, view) }
+        .Next => w.seek_to(true, false, view)
+        .Prev => w.seek_to(false, false, view)
+        .Everywhere => w.seek_everywhere(s.text)
+    }
+}
+
+/// Which found cell has the cursor, and how many there are.
+pub fn Workspace.sought(w: Workspace) -> str {
+    let .Some(s) = w.tab.seek else { return "" }
+    if s.text == "" { return "" }
+    let many = "${grouped(s.found.len())}${if s.cut { " or more" } else { "" }}"
+    for i in 0..s.found.len() { if s.found[i] == w.tab.grid.cursor { return "${grouped(i + 1)} of ${many}" } }
+    if s.found.is_empty() { "None" } else { many }
+}
+
+/// The columns in which the database can look for text.
+pub fn Workspace.seekable(w: Workspace) -> Vec<str> {
+    let .Some(p) = w.tab.page else { return [] }
+    if w.dialect() == .Redis { return ["key"] }
+    let shown = w.tab.rows.columns[0..w.tab.grid.layout.cols()].to_vec()
+    if w.dialect() != .Mssql { return shown }
+    // It cannot turn these into text the way it does with dates.
+    let odd: Vec<str> = []
+    if w.catalog.find(w.tables[p.table].schema, w.tables[p.table].name) is .Some(shape) {
+        for c in shape.columns { for kind in ["binary", "varbinary", "image", "timestamp", "rowversion", "xml", "geography", "geometry", "hierarchyid", "sql_variant"] { if c.kind.starts_with(kind) { odd.push(c.name.clone()) } } }
+    }
+    [c.clone() for c in shown if !odd.contains(c)]
+}
+
+/// Takes the place of the filter, because "in any column" cannot be one condition among others.
+priv fn Workspace.seek_everywhere(mut w: Workspace, text: str) {
+    let .Some(page) = w.tab.page else { return }
+    let columns = w.seekable()
+    if text == "" || columns.is_empty() { return }
+    let look = bloodtable.look.Look { sort: w.tab.look.sort.clone(), any: columns.len() > 1, conditions: [bloodtable.look.Condition { column: c.clone(), compare: .Contains, value: text.clone() } for c in columns] }
+    w.browse(Page { offset: 0, ..page }, look)
+    if w.tab.look == look { w.tab.filter = .Some(Filter { look }) }
+}
