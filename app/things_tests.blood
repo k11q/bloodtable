@@ -1,0 +1,151 @@
+/// Functions, sequences, types and triggers: what servers say about them, and how they change.
+namespace bloodtable.things_tests
+
+fn thing(kind: bloodtable.session.ThingKind, name: str, args: str = "") -> bloodtable.session.Thing { bloodtable.session.Thing { kind, schema: "public", name: name.clone(), args: args.clone() } }
+
+/// An open server with the tables `orders` and `users`.
+fn holding(engine: connections.Engine = .Postgres) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { id: "c", engine, place: .Host { host: "db", port: 5432 }, database: "shop", user: "me", safety: .Off, ..connections.at_file("") })
+    w.receive(.Tables([bloodtable.session.Table { schema: "public", name: n.clone() } for n in ["orders", "users"]]))
+    w.calls = []
+    w
+}
+
+fn some() -> Vec<bloodtable.session.Thing> { [thing(.Function, "add", "integer"), thing(.Function, "add", "text"), thing(.Procedure, "clean"), bloodtable.session.Thing { schema: "hr", ..thing(.Function, "Pay") }, thing(.Sequence, "orders_id_seq"), thing(.Type, "mood")] }
+
+fn asked(w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> { bloodtable.workspace_tests.asked(w) }
+
+/// The groups below the tables as text, with `>` before a closed one.
+priv fn shelves(w: bloodtable.Workspace) -> Vec<str> {
+    let list = w.listing()
+    let out: Vec<str> = []
+    for line in list.lines {
+        if line is .Shelf(i) { let s = list.shelves[i]; out.push("${if s.folded { ">" } else { "" }}${bloodtable.kind_title(s.kind)}${if s.count is .Some(n) { " ${n}" } else { "" }}") }
+        if line is .Thing(i) { out.push(w.thing_title(i)) }
+    }
+    out
+}
+
+test "functions and the like are closed, and only loaded when one is opened" {
+    let w = holding()
+    assert shelves(w) == [">Functions", ">Procedures", ">Sequences", ">Types"] && w.calls.is_empty()
+    assert shelves(holding(.Mysql)) == [">Functions", ">Procedures"] && shelves(holding(.Sqlite)).is_empty()
+    w.on(.Side(.FoldThings(.Function)))
+    // Opening a table goes on meanwhile.
+    assert asked(w) == [.Things] && !w.busy
+    w.receive(.Things(some()))
+    // Those with the same name show their arguments.
+    assert shelves(w) == ["Functions 3", "add(integer)", "add(text)", "hr.Pay", ">Procedures 1", ">Sequences 1", ">Types 1"] && !w.busy
+    w.calls = []
+    w.on(.Side(.FoldThings(.Type)))
+    assert w.calls.is_empty() && shelves(w)[6] == "Types 1" && shelves(w)[7] == "mood"
+    w.on(.Side(.ToggleSchema("hr")))
+    assert shelves(w)[0] == "Functions 2"
+}
+
+test "they wait until the server is free" {
+    let w = holding()
+    w.on(.PickTable(0))
+    w.calls = []
+    w.on(.Side(.FoldThings(.Function)))
+    assert w.calls.is_empty()
+    w.receive(bloodtable.workspace_tests.numbers(1, 2, false))
+    assert asked(w).contains(.Things)
+    // Another connection to a server that says no asks only once.
+    let w = holding()
+    w.on(.Side(.FoldThings(.Function)))
+    w.receive(.NoThings("no"))
+    assert asked(w) == [.Things] && w.tab.failed && w.tab.status == "no"
+}
+
+test "the filter finds them, and goes to the first" {
+    let w = holding()
+    w.on(.Side(.Type("PAY")))
+    assert asked(w) == [.Things]
+    w.receive(.Things(some()))
+    assert shelves(w) == ["Functions 1", "hr.Pay"] && w.side.at == .Some(.Thing(3))
+    w.on(.Side(.Type("s")))
+    assert shelves(w) == ["Sequences 1", "orders_id_seq"] && w.side.at == .Some(.Table(0))
+    for _ in 0..2 { w.on(.Side(.Move { down: true, room: 400.0 })) }
+    assert w.side.at == .Some(.Thing(4))
+}
+
+test "a new list of tables loads them again only if someone sees them" {
+    let w = holding()
+    w.on(.Side(.FoldThings(.Function)))
+    w.receive(.Things(some()))
+    w.calls = []
+    w.on(.Side(.Reload))
+    w.receive(.Tables(w.tables.clone()))
+    assert asked(w) == [.Tables, .Things] && shelves(w)[0] == "Functions 3"
+    w.receive(.Things([]))
+    assert shelves(w)[0] == "Functions 0"
+    w.on(.Side(.FoldThings(.Function)))
+    w.calls = []
+    w.on(.Side(.Reload))
+    w.receive(.Tables(w.tables.clone()))
+    assert asked(w) == [.Tables] && shelves(w)[0] == ">Functions"
+}
+
+test "Find has them too" {
+    let app = bloodtable.app_tests.showing(holding())
+    app.on(.Find(.Open(.Everything)))
+    assert asked(app.works[0]).is_empty() && app.calls == [.Ask { link: app.works[0].link, request: .Things }]
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Things(some()) })
+    app.on(.Find(.Type("mood")))
+    assert app.find is .Some(f) && f.found == [.Thing(5)] && app.item(f.found[0]).name == "mood" && app.item(f.found[0]).detail == "Type"
+}
+
+test "thousands of them are quick" {
+    let w = holding()
+    w.on(.Side(.FoldThings(.Function)))
+    w.receive(.Things([thing(.Function, "f${i}") for i in 0..20000]))
+    let app = bloodtable.app_tests.showing(w)
+    let scene = bloodtable.draw_tests.open(app, 800.0, 600.0)
+    let list = bloodtable.root().child("side").child("tables")
+    assert scene.rect_of(list.child("thing3")) is .Some(_) && scene.rect_of(list.child("thing300")) is .None
+}
+
+/// The replies of a server to `requests`, or none without one. `name` is the end of its variable.
+fn ask(name: str, move requests: Vec<bloodtable.session.Request>, writable: bool = true) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { return [] }
+    let address = bloodtable.session.Address { url }
+    let replies = try { bloodtable.session_tests.ask(.Open { target: if name == "POSTGRES" { .Postgres(address) } else { .Mysql(address) }, writable }, move requests)? } catch { e => { std.r#test.fail_msg(e.message); return [] } }
+    [replies[i].clone() for i in 1..replies.len()]
+}
+
+/// Those of the kind, as text.
+priv fn listed(reply: bloodtable.session.Reply) -> Vec<str> { if reply is .Things(all) { ["${std.text.lower(bloodtable.kind_name(t.kind))} ${bloodtable.thing_label(t)}" for t in all] } else { ["${reply}"] } }
+
+test "PostgreSQL lists its own functions, sequences and types, and nothing of the system" {
+    provide { bloodtable.session.Machine } {
+        let r = ask("POSTGRES", [
+            .Run(["drop schema if exists \"li st\" cascade", "create schema \"li st\"", "set search_path = \"li st\"", "create type mood as enum ('a')", "create domain mail as text", "create type pair as (a int)", "create type span as range (subtype = float8)"
+                "create table t(id serial, m mood)", "create function f(a int, b mood) returns int language sql as 'select 1'", "create function f() returns int language sql as 'select 1'", "create procedure p() language sql as 'select 1'", "create aggregate ag(int) (sfunc = int4pl, stype = int)", "set search_path = public"])
+            .Things
+            // It must not end a transaction that the user has.
+            .Run(["begin"]), .Things, .Run(["rollback"])
+            .Run(["drop schema \"li st\" cascade"])
+        ])
+        if r.is_empty() { std.r#test.skip("no test server"); return }
+        let ours = [l.clone() for l in listed(r[1]) if l.contains("li st.")]
+        assert ours == ["function li st.f()", "function li st.f(integer, \"li st\".mood)", "type li st.mail", "type li st.mood", "procedure li st.p()", "type li st.pair", "type li st.span", "sequence li st.t_id_seq"]
+        assert ours.len() <= listed(r[1]).len() && !std.text.join(listed(r[1]), " ").contains("pg_") && r[3] == r[1]
+    }
+}
+
+test "MySQL and MariaDB list routines, and sequences are no tables" {
+    provide { bloodtable.session.Machine } {
+        for name in ["MYSQL", "MARIADB"] {
+            let maria = name == "MARIADB"
+            let r = ask(name, [
+                .Run(["drop database if exists things_list", "create database things_list", "use things_list", "create table t(a int)", "create function f(a int) returns int deterministic return 1", "create procedure p() select 1", if maria { "create sequence s" } else { "select 1" }])
+                .Things, .Tables, .Run(["drop database things_list"])
+            ])
+            if r.is_empty() { continue }
+            assert listed(r[1]) == if maria { ["function f()", "procedure p()", "sequence s"].to_vec() } else { ["function f()", "procedure p()"].to_vec() }
+            assert r[2] is .Tables(all) && [t.name.clone() for t in all] == ["t"]
+        }
+    }
+}
