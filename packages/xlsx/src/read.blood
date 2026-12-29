@@ -1,0 +1,408 @@
+/// Reads the values of sheets. Files can come from anywhere, so nothing in them is believed before it is checked, macros
+/// and links to other files are never looked at, and the result of a formula counts, but not the formula.
+namespace xlsx
+
+@derive(Eq, Show) pub struct Bad { pub message: str }
+
+const MOST_FILE: u64 = 268435456
+/// Unpacked, for one part and for all of them.
+const MOST_PART: u64 = 536870912
+const MOST_ALL: u64 = 2147483648
+const MOST_ENTRIES: u64 = 10000
+const MOST_SHARED: u64 = 5000000
+const MOST_STYLES: u64 = 65536
+const MOST_SHEETS: u64 = 1000
+/// Of XML, for one tag or text.
+const MOST_TOKEN: u64 = 4194304
+/// Empty ones count too, because each row gets as many as the widest.
+const MOST_CELLS: u64 = 200000000
+
+priv fn bad(message: str) -> Bad { Bad { message: message.clone() } }
+
+priv fn damaged() -> Bad { bad("This is no Excel file (.xlsx), or it is damaged.") }
+
+priv fn why(e: zip.Error) -> Bad {
+    match e {
+        .TooManyEntries { .. } | .ArchiveTooLarge { .. } | .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. } => bad("This Excel file is too large when it is unpacked. Save it as CSV, and import that.")
+        _ => damaged()
+    }
+}
+
+/// Goes through the tags and texts of XML.
+priv struct Walk { data: Vec<u8>, at: u64 = 0, scanner: xml.Scanner }
+
+priv fn walk(move data: Vec<u8>) -> Walk { Walk { data: move data, scanner: xml.Scanner.with_options(xml.Options { max_token_bytes: MOST_TOKEN, max_attributes: 100 }) } }
+
+priv fn Walk.next(mut w: Walk) -> Option<xml.Token> fails { Bad } {
+    loop {
+        match try { w.scanner.next()? } catch { _ => fail damaged() } {
+            .Token { token } => {
+                // Excel writes none, and they can only do harm.
+                if token.kind == .Declaration { fail bad("This Excel file has a document type, which does not belong there, so it was not read.") }
+                if token.kind != .Comment && token.kind != .Pi { return .Some(token) }
+            }
+            .NeedMore => {
+                if w.at >= w.data.len() { w.scanner.finish(); continue }
+                let end = std.num.min(w.at + PIECE, w.data.len())
+                w.scanner.push(w.data[w.at..end])
+                w.at = end
+            }
+            .Eof => return .None
+        }
+    }
+}
+
+/// Whether `t` begins the element `name`.
+priv fn Walk.opens(w: Walk, t: xml.Token, name: str) -> bool { (t.kind == .StartTag || t.kind == .EmptyTag) && t.named(w.scanner.buffer(), name) }
+
+priv fn Walk.closes(w: Walk, t: xml.Token, name: str) -> bool { t.kind == .EndTag && t.named(w.scanner.buffer(), name) }
+
+priv fn Walk.attr(w: Walk, t: xml.Token, name: str) -> Option<str> {
+    let buf = w.scanner.buffer()
+    if t.attr(buf, name) is .Some(a) { .Some(a.value(buf)) } else { .None }
+}
+
+priv fn Walk.count(w: Walk, t: xml.Token, name: str) -> Option<u64> {
+    let text = w.attr(t, name) ?? ""
+    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+}
+
+/// What a text in the file means.
+priv fn Walk.text(w: Walk, t: xml.Token) -> str {
+    let raw = t.content(w.scanner.buffer())
+    if t.kind == .Text { xml.decode(raw) } else { std.text.from_utf8_lossy(raw) }
+}
+
+/// The opposite of `escape`, for texts that have no entities any more.
+priv fn plain(text: str) -> str {
+    if !text.contains("_x") { return text.clone() }
+    let data = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    // The first half of a character that UTF-16 writes in two.
+    let high: u32 = 0
+    while i < data.len() {
+        if data[i] == '_' && i + 6 < data.len() && data[i + 1] == 'x' && data[i + 6] == '_' && ![is_hex(data[k]) for k in i + 2..i + 6].contains(false) {
+            let c: u32 = 0
+            for k in i + 2..i + 6 { c = c * 16 + (if data[k] <= '9' { data[k] - '0' } else { (data[k] | 32) - 'a' + 10 }).to_u32() }
+            i += 7
+            if c >= 0xd800 && c < 0xdc00 { high = c; continue }
+            if c >= 0xdc00 && c < 0xe000 { c = if high > 0 { 0x10000 + ((high - 0xd800) << 10) + (c - 0xdc00) } else { 0xfffd } }
+            high = 0
+            let _ = out.push_scalar(c)
+            continue
+        }
+        out.push_byte(data[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What the format of a cell makes of a number.
+@derive(Copy, Eq, Show) enum Shown { Plain, Day, Moment, Clock }
+
+/// An Excel file whose sheets can be read.
+pub struct File {
+    /// The names of the sheets, in their order.
+    pub names: Vec<str> = []
+    priv paths: Vec<str> = []
+    priv archive: zip.Archive
+    /// What the number of a style shows.
+    priv styles: Vec<Shown> = []
+    /// Its days count from 1904, as on old Macs.
+    priv from_1904: bool = false
+    priv shared: str = ""
+}
+
+priv fn limits() -> zip.Options { zip.Options { max_entries: MOST_ENTRIES, max_archive_bytes: MOST_FILE, max_entry_bytes: MOST_PART, max_inflated_bytes: MOST_ALL, max_inflate_bytes: MOST_PART } }
+
+/// The part `path`, or `None` if there is none.
+priv fn part(archive: zip.Archive, path: str) -> Option<Walk> fails { Bad } {
+    if archive.find(path) is .None { return .None }
+    .Some(walk(try { archive.bytes(path, limits())? } catch { e => fail why(e) }))
+}
+
+/// Where the last name in a path begins.
+priv fn after_slash(path: str) -> u64 { try { path.rfind("/")? + 1 } catch { _ => 0 } }
+
+/// The parts that the one at `path` leads to: name, kind and path.
+priv fn links(archive: zip.Archive, path: str) -> Vec<(str, str, str)> fails { Bad } {
+    let cut = after_slash(path)
+    let folder = path[0..cut].clone()
+    let out: Vec<(str, str, str)> = []
+    let .Some(w) = part(archive, "${folder}_rels/${path[cut..path.len()]}.rels")? else { return out }
+    while w.next()? is .Some(t) {
+        if !w.opens(t, "Relationship") || w.attr(t, "TargetMode") == .Some("External") { continue }
+        let kind = w.attr(t, "Type") ?? ""
+        let to = w.attr(t, "Target") ?? ""
+        let last = after_slash(kind)
+        out.push((w.attr(t, "Id") ?? "", kind[last..kind.len()].clone(), if to.starts_with("/") { to[1..to.len()].clone() } else { "${folder}${to}" }))
+    }
+    out
+}
+
+pub fn open(file: [u8]) -> File fails { Bad } {
+    // Files with a password, and those of Excel 97, begin like this.
+    if file.len >= 4 && file[0] == 0xd0 && file[1] == 0xcf && file[2] == 0x11 && file[3] == 0xe0 { fail bad("This file has a password, or is from an old Excel. Open it there, and save it as .xlsx without a password.") }
+    let archive = try { zip.Archive.from_bytes_with(file, limits())? } catch { e => fail why(e) }
+    let book = "xl/workbook.xml"
+    for (_, kind, path) in links(archive, "")? { if kind == "officeDocument" { book = path.clone() } }
+    let f = File { archive: move archive }
+    let parts = links(f.archive, book)?
+    let .Some(w) = part(f.archive, book)? else { fail damaged() }
+    while w.next()? is .Some(t) {
+        if w.opens(t, "workbookPr") { let v = w.attr(t, "date1904") ?? "0"; f.from_1904 = v == "1" || v == "true" }
+        if !w.opens(t, "sheet") || f.names.len() == MOST_SHEETS { continue }
+        let id = w.attr(t, "id") ?? ""
+        // Others are charts, which have no cells.
+        for (name, kind, path) in parts { if name == id && kind == "worksheet" { f.names.push(plain(w.attr(t, "name") ?? "Sheet")); f.paths.push(path.clone()) } }
+    }
+    if f.names.is_empty() { fail bad("This Excel file has no sheets with cells.") }
+    for (_, kind, path) in parts {
+        if kind == "sharedStrings" { f.shared = path.clone() }
+        if kind == "styles" { f.styles = styles(f.archive, path)? }
+    }
+    f
+}
+
+priv fn styles(archive: zip.Archive, path: str) -> Vec<Shown> fails { Bad } {
+    let out: Vec<Shown> = []
+    let .Some(w) = part(archive, path)? else { return out }
+    let own: Map<u64, Shown> = Map.new()
+    let inside = false
+    while w.next()? is .Some(t) {
+        if w.opens(t, "numFmt") && own.len() < MOST_STYLES { let _ = own.insert(w.count(t, "numFmtId") ?? 0, shown(w.attr(t, "formatCode") ?? "")) }
+        if w.opens(t, "cellXfs") { inside = t.kind == .StartTag }
+        if w.closes(t, "cellXfs") { inside = false }
+        if inside && w.opens(t, "xf") && out.len() < MOST_STYLES {
+            let id = w.count(t, "numFmtId") ?? 0
+            out.push(try { own.get(id)? } catch { _ => usual(id) })
+        }
+    }
+    out
+}
+
+/// The formats that every Excel has, also those of East Asia.
+priv fn usual(id: u64) -> Shown {
+    if id >= 14 && id <= 17 || id >= 27 && id <= 31 || id == 36 || id >= 50 && id <= 58 { .Day }
+    else if id == 22 { .Moment }
+    else if id >= 18 && id <= 21 || id >= 32 && id <= 35 || id >= 45 && id <= 47 { .Clock }
+    else { .Plain }
+}
+
+/// What a format such as `yyyy-mm-dd` shows. Only its first part counts, which is for positive numbers.
+fn shown(format: str) -> Shown {
+    let data = std.bytes.of_str(std.text.ascii_lower_str(format))
+    let (day, month, clock) = (false, false, false)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        i += 1
+        if b == ';' { break }
+        if b == '\\' || b == '_' || b == '*' { i += 1; continue }
+        if b == '"' { while i < data.len() && data[i] != '"' { i += 1 }; i += 1; continue }
+        if b == '[' {
+            // `[h]` counts hours, and the others are colours, countries and conditions.
+            if i + 1 < data.len() && (data[i] == 'h' || data[i] == 'm' || data[i] == 's') && (data[i + 1] == ']' || data[i + 1] == data[i]) { clock = true }
+            while i < data.len() && data[i] != ']' { i += 1 }
+            i += 1
+            continue
+        }
+        // `General` has an e, but no other letter of a date.
+        if b == 'g' && i + 6 <= data.len() && std.bytes.eq(data[i..i + 6], "eneral") { i += 6; continue }
+        if b == 'y' || b == 'd' { day = true }
+        if b == 'm' { month = true }
+        if b == 'h' || b == 's' { clock = true }
+    }
+    if day && clock { .Moment } else if day || month && !clock { .Day } else if clock { .Clock } else { .Plain }
+}
+
+/// The rows of one sheet.
+pub struct Sheet {
+    priv walk: Walk
+    priv shared: Vec<str>
+    priv styles: Vec<Shown>
+    priv from_1904: bool
+    /// How many columns the widest row has.
+    pub width: u64 = 0
+    /// The number of the last row, as Excel shows it.
+    pub row: u64 = 0
+}
+
+/// Has no rows.
+pub fn Sheet.none() -> Sheet { Sheet { walk: walk([]), shared: [], styles: [], from_1904: false } }
+
+/// Starts to read the sheet at the place `at` in `File.names`.
+pub fn File.sheet(f: File, at: u64) -> Sheet fails { Bad } {
+    if at >= f.paths.len() { fail bad("The file does not have this sheet any more.") }
+    let .Some(w) = part(f.archive, f.paths[at])? else { fail damaged() }
+    let shared = if f.shared == "" { [] } else { texts(f.archive, f.shared)? }
+    let s = Sheet { walk: move w, shared, styles: f.styles.clone(), from_1904: f.from_1904 }
+    s.measure()?
+    s
+}
+
+priv fn texts(archive: zip.Archive, path: str) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    let .Some(w) = part(archive, path)? else { return out }
+    while w.next()? is .Some(t) {
+        if !w.opens(t, "si") { continue }
+        if out.len() == MOST_SHARED { fail bad("This Excel file has too many texts. Save it as CSV, and import that.") }
+        out.push(if t.kind == .EmptyTag { "" } else { w.words("si")? })
+    }
+    out
+}
+
+/// All of a text up to the end of the element `end`, which can have parts with looks of their own.
+priv fn Walk.words(mut w: Walk, end: str) -> str fails { Bad } {
+    let (out, inside, hint) = ("", false, false)
+    while w.next()? is .Some(t) {
+        if w.closes(t, end) { return plain(out) }
+        // How to say Japanese words is no part of them.
+        if w.opens(t, "rPh") { hint = t.kind == .StartTag }
+        if w.closes(t, "rPh") { hint = false }
+        if w.opens(t, "t") { inside = t.kind == .StartTag }
+        if w.closes(t, "t") { inside = false }
+        if inside && !hint && (t.kind == .Text || t.kind == .Cdata) { out.push(w.text(t)) }
+    }
+    fail damaged()
+}
+
+/// Finds out how wide the rows are.
+priv fn Sheet.measure(mut s: Sheet) fails { Bad } {
+    let (rows, column): (u64, u64) = (0, 0)
+    while s.walk.next()? is .Some(t) {
+        if s.walk.opens(t, "row") { rows += 1; column = 0 }
+        if !s.walk.opens(t, "c") { continue }
+        column = s.place(t, column)?
+        // Cells that only have a look do not count.
+        if t.kind == .StartTag { s.width = std.num.max(s.width, column) }
+    }
+    if rows > MAX_ROWS || rows * s.width > MOST_CELLS { fail bad("This sheet is too large. Save it as CSV, and import that.") }
+    let data = std.mem.take(mut s.walk.data)
+    s.walk = walk(move data)
+}
+
+/// The column of a cell, from 1. Without a name it comes after the last one.
+priv fn Sheet.place(s: Sheet, t: xml.Token, last: u64) -> u64 fails { Bad } {
+    let column: u64 = 0
+    if s.walk.attr(t, "r") is .Some(name) {
+        for b in std.bytes.of_str(name) {
+            if b < 'A' || b > 'Z' { break }
+            column = column * 26 + (b - 'A').to_u64() + 1
+            if column > MAX_COLUMNS { fail damaged() }
+        }
+    }
+    if column == 0 { column = last + 1 }
+    if column <= last || column > MAX_COLUMNS { fail damaged() }
+    column
+}
+
+/// The next row that has a value, with as many cells as the widest one, or `None` after the last.
+pub fn Sheet.next(mut s: Sheet) -> Option<Vec<Cell>> fails { Bad } {
+    let cells: Vec<Cell> = []
+    let (column, any): (u64, bool) = (0, false)
+    while s.walk.next()? is .Some(t) {
+        if s.walk.opens(t, "row") {
+            s.row = s.walk.count(t, "r") ?? s.row + 1
+            cells = [Cell.Empty for _ in 0..s.width]
+            column = 0
+            any = false
+        }
+        if s.walk.closes(t, "row") && any { return .Some(cells) }
+        if !s.walk.opens(t, "c") { continue }
+        column = s.place(t, column)?
+        if t.kind == .EmptyTag || cells.is_empty() { continue }
+        let v = s.value(t, column)?
+        if v != .Empty { any = true; cells[column - 1] = v }
+    }
+    .None
+}
+
+/// Reads the rest of the cell that begins with `t`.
+priv fn Sheet.value(mut s: Sheet, t: xml.Token, column: u64) -> Cell fails { Bad } {
+    let kind = s.walk.attr(t, "t") ?? "n"
+    let style = s.walk.count(t, "s") ?? 0
+    if kind == "inlineStr" { return .Text(s.walk.words("c")?) }
+    let (text, inside, has_value, has_formula) = ("", false, false, false)
+    loop {
+        let .Some(t) = s.walk.next()? else { fail damaged() }
+        if s.walk.closes(t, "c") { break }
+        if s.walk.opens(t, "f") { has_formula = true }
+        if s.walk.opens(t, "v") { has_value = true; inside = t.kind == .StartTag }
+        if s.walk.closes(t, "v") { inside = false }
+        if inside && (t.kind == .Text || t.kind == .Cdata) { text.push(s.walk.text(t)) }
+    }
+    if !has_value {
+        if has_formula { fail bad("${letters(column - 1)}${s.row} has a formula, and its result is not in the file. Open it in Excel, and save it there.") }
+        return .Empty
+    }
+    match kind {
+        "s" => {
+            let at = try { std.num.parse_u64(std.text.trim(text))? } catch { _ => fail damaged() }
+            if at >= s.shared.len() { fail damaged() }
+            .Text(s.shared[at].clone())
+        }
+        "b" => .Bool(std.text.trim(text) == "1" || std.text.trim(text) == "true")
+        "n" => {
+            let n = std.text.trim(text)
+            if n == "" { return .Empty }
+            let look = if style < s.styles.len() { s.styles[style] } else { Shown.Plain }
+            number_cell(n, look, s.from_1904)
+        }
+        "d" => .Date(text)
+        // The text of a formula, or an error such as `#DIV/0!`.
+        _ => .Text(plain(text))
+    }
+}
+
+/// Excel writes 45.6 as 45.600000000000001, which is the same number for it.
+priv fn number_cell(text: str, look: Shown, from_1904: bool) -> Cell {
+    let n = try { std.num.parse_f64(text)? } catch { _ => return .Text(text.clone()) }
+    if look != .Plain && moment(n, look, from_1904) is .Some(found) { return .Date(found) }
+    if digits(text) is .Some((all, _)) && all.len() <= DIGITS && !text.contains("e") && !text.contains("E") { return .Number(text.clone()) }
+    .Number("${n}")
+}
+
+const DAY_MS: f64 = 86400000.0
+
+/// The date and time for a number of days, or `None` for what is none.
+fn moment(n: f64, look: Shown, from_1904: bool) -> Option<str> {
+    // The last one is the end of the year 9999.
+    if !(n >= 0.0 && n < 2958466.0) { return .None }
+    let all = std.f64.round(n * DAY_MS).to_u64()
+    let (days, ms) = (all / 86400000, all % 86400000)
+    // Times alone, also those that count more than a day.
+    if look == .Clock && days < 367 { return .Some(clock(all)) }
+    if from_1904 { days += 1462 }
+    // Excel has a February 29 in 1900, which never was.
+    if days == 0 || days == 60 || days > 2958465 { return .None }
+    let date = day_text(if days < 60 { days + 1 } else { days })
+    .Some(if ms == 0 && look == .Day { date } else { "${date} ${clock(ms)}" })
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+priv fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    let part = ms % 1000
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}${if part == 0 { "" } else { ".${if part < 100 { "0" } else { "" }}${two(part)}" }}"
+}
+
+/// The date that is `days` after 1899-12-30.
+priv fn day_text(days: u64) -> str {
+    let (year, left): (u64, u64) = (1900, days - 2)
+    // Two days before 1900 is its own start.
+    loop {
+        let size: u64 = if is_leap(year) { 366 } else { 365 }
+        if left < size { break }
+        left -= size
+        year += 1
+    }
+    for m in 0..12u64 {
+        let size = MONTHS[m] + if m == 1 && is_leap(year) { 1 } else { 0 }
+        if left < size { return "${year}-${two(m + 1)}-${two(left + 1)}" }
+        left -= size
+    }
+    ""
+}

@@ -9,19 +9,30 @@ const MONGO_BATCH_BYTES: u64 = 4000000
 
 priv fn mongo_export(mut conn: mongo.Conn, m: MongoWork, talk: Talk, e: Export) -> Reply
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
-    let r = match try mongosh.read(e.sql, if e.by_app { m.home } else { m.database }) { .Ok(.Send(r)) => r, .Ok(.Use(_)) => return .Failed(MONGO_NO_DOCS), .Err(p) => return .Failed(p.message) }
-    if r.answer != .Rows && r.answer != .First { return .Failed(MONGO_NO_DOCS) }
     let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
+    let parts = e.parts(.Mongo)
+    for i in 0..parts.len() {
+        e.each(talk, i)
+        if mongo_write(mut conn, m, e, parts[i].0, parts[i].1, mut out)? is .Some(why) { out.abort(); return .Failed(why) }
+    }
+    out.finish()
+}
+
+/// Says why there can be no file, if that is so.
+priv fn mongo_write(mut conn: mongo.Conn, m: MongoWork, e: Export, sql: str, options: rowtext.Options, mut out: bloodtable.files.Out) -> Option<str>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let r = match try mongosh.read(sql, if e.by_app { m.home } else { m.database }) { .Ok(.Send(r)) => r, .Ok(.Use(_)) => return .Some(MONGO_NO_DOCS), .Err(p) => return .Some(p.message) }
+    if r.answer != .Rows && r.answer != .First { return .Some(MONGO_NO_DOCS) }
     let as_json = e.format == .Json || e.format == .JsonLines
     let names = bloodtable.docfile.Names.new()
     // Each document can have other fields, so a table has to know all of them first.
     if !as_json { let _ = mongo_read(mut conn, m, r.database, r.command) { event => if event is .Docs(docs) { for d in docs { names.learn(d) } }; names.all.len() <= MONGO_WIDEST }? }
-    if names.all.len() > MONGO_WIDEST { out.abort(); return .Failed("These documents have more than ${MONGO_WIDEST} different fields. Export them as JSON.") }
+    if names.all.len() > MONGO_WIDEST { return .Some("These documents have more than ${MONGO_WIDEST} different fields. Export them as JSON.") }
     let columns: Vec<str> = if names.all.contains("_id") { ["_id"] } else { [] }
     for name in names.all { if name != "_id" { columns.push(name.clone()) } }
-    out.start(e.format, columns, e.options(.Mongo))
+    out.start(e.format, columns, options)
     let known = std.Set.new<str>()
     for c in columns { let _ = known.insert(c.clone()) }
     let late = false
@@ -35,8 +46,8 @@ priv fn mongo_export(mut conn: mongo.Conn, m: MongoWork, talk: Talk, e: Export) 
         }
         !late && !out.is_broken()
     }?
-    if late { out.abort(); return .Failed("Someone added a new field during the export, so nothing was written. Try again.") }
-    out.finish()
+    if late { return .Some("Someone added a new field during the export, so nothing was written. Try again.") }
+    .None
 }
 
 const MONGO_NO_DOCS: str = "This query gives no documents. Export the rows that are shown instead."
@@ -50,11 +61,11 @@ priv fn mongo_plain(v: mongo.Value) -> rowtext.Value {
 /// Reads the whole file before anything is added.
 priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) -> Reply
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
-    let .Some(into) = i.into else { return .Failed("Only JSON and CSV files can be imported into MongoDB.") }
+    let .Some(into) = i.into else { return .Failed("Only JSON, CSV and Excel files can be imported into MongoDB.") }
     let .Ok(.Send(place)) = try mongosh.read("${into.table}.drop()", m.home) else { return .Failed(MONGO_GONE) }
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { return .Failed(bloodtable.files.CHANGED) }
-    let (names, count) = try { mongo_names(into.format, data)? } catch { e => return .Failed(e.message) }
+    let (names, count) = try { mongo_names(into.format, data, into.how)? } catch { e => return .Failed(e.message) }
     let to: Map<str, str> = Map.new()
     for at in 0..names.len() {
         if into.takes.is_empty() { let _ = to.insert(names[at].clone(), names[at].clone()) }
@@ -64,7 +75,7 @@ priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) 
     let done: u64 = 0
     if together { conn.begin()? }
     let problem: Option<mongo.Error> = try {
-        let file = try { bloodtable.docfile.Reader.new(into.format, data)? } catch { e => fail mongo.Error.Config(e.message) }
+        let file = try { bloodtable.docfile.Reader.new(into.format, data, into.how)? } catch { e => fail mongo.Error.Config(e.message) }
         loop {
             let (docs, size): (Vec<mongo.Value>, u64) = ([], 0)
             while docs.len() < MONGO_BATCH && size < MONGO_BATCH_BYTES {
@@ -94,8 +105,8 @@ priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) 
 }
 
 /// The fields that a file has, and how many documents.
-priv fn mongo_names(format: rowtext.Format, data: [u8]) -> (Vec<str>, u64) fails { bloodtable.store.Error } {
-    let file = bloodtable.docfile.Reader.new(format, data)?
+priv fn mongo_names(format: rowtext.Format, data: [u8], how: rowtext.How) -> (Vec<str>, u64) fails { bloodtable.store.Error } {
+    let file = bloodtable.docfile.Reader.new(format, data, how)?
     let names = bloodtable.docfile.Names.new(file.columns())
     while file.next()? is .Some(d) { names.learn(d) }
     (names.all.clone(), file.count)

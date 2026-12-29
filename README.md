@@ -109,6 +109,7 @@ into the app instead.
 | Control-Command-C | Switch to another connection, open or saved |
 | Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
 | Command-Return, in the search window | Open the table in a new tab |
+| Control-Command-4 | Search a text in all tables |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -152,6 +153,14 @@ that you pick opens in a tab and does not run by itself. Right-click a result fo
 rename or delete a saved query. The history keeps the last 10,000 runs. Your queries, history and tabs are in
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
+
+**Search All Tables**, in the Go menu, looks for a text in the values of the tables that you choose. It reads them one after
+another over a connection of its own, which cannot change anything, and shows the first five rows of each while it runs. Click one
+to open its table with this filter. Large tables are slow and keep the server busy, so each gets ten seconds, and
+**Stop** keeps what was found. Tables that could not be searched are listed with the reason. Bytes and shapes are left out.
+MongoDB looks in the fields of the first 20 documents, and Elasticsearch for whole words. A DuckDB file, or a SQLite file on a server, is
+searched over the connection that you use, so other queries wait. It is not there for Redis and PGlite, nor if the SSH server
+wants a new code for each connection.
 
 ## Look after a server
 
@@ -281,9 +290,18 @@ runs again for that, the rows on screen, or the selected ones), the format and t
 begin. It shows how far it is, can be stopped, and shows the file in Finder at the end. The new file replaces an old one
 only once it is complete.
 
+For CSV you choose what separates the values, the quotes, what stands for NULL, the ends of lines, the names in the first
+row and a mark that tells Excel that the file is UTF-8. Copies are written the same way, and it is remembered. Texts that
+begin with `=`, `+`, `-` or `@` can run as formulas in Excel. bloodtable says when there are some, and only changes them
+if you turn that on.
+
+In **Excel** files (.xlsx), numbers with more digits than Excel keeps are texts, and so are dates with a time zone, before
+March 1900 or finer than a millisecond. SQLite does not check its types, so its dates are texts too. After 1,048,576 rows
+the rest goes on in another sheet, and texts are cut after 32,767 characters. The window says so whenever that happened.
+
 **Export Tables…** in the File menu, or in the menu of the tables that are selected in the list, exports several whole
-tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. The other
-formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
+tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. Excel
+gets one file with a sheet for each table. The other formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
 table that fails does not stop the others.
 
 **Save Database as SQL…** in the File menu does the same with all tables and views, and the file also makes them again,
@@ -301,10 +319,11 @@ except in MySQL and MariaDB, which stop at the first statement that fails. Trigg
 tables and the order of columns are not compared or not changed. This works for PostgreSQL, MySQL, MariaDB, SQLite and
 libSQL.
 
-**Import** first reads the whole CSV, TSV or JSON file and shows its columns with their first values. Choose where each
+**Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
-belong and missing keys are named before anything is written. The first row of CSV must have the names of the columns. It
-also runs files of SQL, and shows how they begin and whether they drop something. If anything goes wrong, nothing is kept,
+belong and missing keys are named before anything is written. What separates the
+values and the encoding are guessed, and you can change them, choose the sheet of an Excel file, or say that the first row
+has no names. Of formulas only the results are imported. It also runs files of SQL, and shows how they begin and whether they drop something. If anything goes wrong, nothing is kept,
 except where the file has its own `begin` and `commit`, where MySQL and MariaDB change a table, or in ClickHouse, which
 cannot undo anything.
 

@@ -1,0 +1,99 @@
+namespace xlsx.write_tests
+
+/// What Blood's own reader finds in a part of the file, which also checks its sizes and its checksum.
+fn part(file: [u8], name: str) -> str needs { std.r#test.Asserts } {
+    let found = try { zip.Archive.from_bytes(file)?.bytes(name, zip.Options.default())? } catch { e => { std.r#test.fail_msg("${name}: ${e}"); [] } }
+    std.text.from_utf8_lossy(found.view_of())
+}
+
+/// The cells of the only row of a sheet.
+priv fn cells(cells: [xlsx.Cell]) -> str needs { std.r#test.Asserts } {
+    let b = xlsx.Book.new()
+    b.sheet("t", [])
+    b.row(cells)
+    b.finish()
+    let text = part(b.take().view_of(), "xl/worksheets/sheet1.xml")
+    let (from, to) = (text.find("<row r=\"1\">") ?? 0, text.find("</row>") ?? 0)
+    text[from + 11..to].clone()
+}
+
+test "each kind of cell is written so that Excel keeps it" {
+    assert cells([.Text("a"), .Empty, .Bool(true), .Number("-1.50"), .Date("2024-02-29"), .Text("")])
+        == "<c r=\"A1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">a</t></is></c><c r=\"C1\" t=\"b\"><v>1</v></c><c r=\"D1\"><v>-1.50</v></c><c r=\"E1\" s=\"1\"><v>45351</v></c><c r=\"F1\" t=\"inlineStr\"><is><t xml:space=\"preserve\"></t></is></c>"
+}
+
+test "numbers that Excel would change are texts" {
+    for n in ["0", "-7", "123456789012345", "1000000000000000000000", "0.1", "3.141592653589793", "1e20", "1.5E-7", "-0.000001", "0.30000000000000004"] { assert cells([.Number(n.clone())]) == "<c r=\"A1\"><v>${n}</v></c>" }
+    for n in ["1234567890123456", "9007199254740993", "3.14159265358979323846", "007", "NaN", "Infinity", "1e400", "", "-", "1.", "$5", "1,5", "0x10", "1<2"] { assert cells([.Number(n.clone())]).starts_with("<c r=\"A1\" t=\"inlineStr\">") }
+    let b = xlsx.Book.new()
+    b.sheet("t", [])
+    b.row([.Number("1234567890123456"), .Number("NaN"), .Number("5")])
+    b.finish()
+    assert b.notes() == ["1 number has more digits than Excel keeps, so it is a text in the file."]
+}
+
+test "dates are only dates where Excel can have them" {
+    for (text, n, style) in [("1900-03-01", "61", 1u64), ("1970-01-01", "25569", 1), ("2000-02-29", "36585", 1), ("9999-12-31", "2958465", 1), ("2024-01-01 12:00:00", "45292.5", 2), ("2024-01-01T06:00:00", "45292.25", 2), ("2024-01-01 00:00:00.000000", "45292", 2), ("2024-01-01 00:00:43.2", "45292.0005", 3)] {
+        assert cells([.Date(text.clone())]) == "<c r=\"A1\" s=\"${style}\"><v>${n}</v></c>"
+    }
+    for text in ["1900-02-28", "0000-00-00", "2023-02-29", "2024-13-01", "2024-01-01 24:00:00", "2024-01-01 12:00:00+02", "2024-01-01 12:00:00.123456", "2024-01-01 12:00", "2024-01-01 12:00:00.", "infinity", "10000-01-01", "0044-03-15 BC", "2024-01-0x"] {
+        assert cells([.Date(text.clone())]) == cells([.Text(text.clone())])
+    }
+}
+
+test "every character of a text is safe" {
+    let all = cells([.Text("<a> & \"b\" ]]>\n\t\r\u{0}\u{1b}\u{ffff}_x0041_ _x00_ \u{1f600}")])
+    assert all.contains("&lt;a&gt; &amp; &quot;b&quot; ]]&gt;\n\t_x000D__x0000__x001B__xFFFF__x005F_x0041_ _x00_ \u{1f600}<")
+    // This is no formula, because only `f` makes one.
+    assert cells([.Text("=1+1")]).contains(">=1+1<")
+}
+
+test "sheets have names that Excel allows" {
+    let used: Vec<str> = []
+    for (name, want) in [("orders", "orders"), ("Orders", "Orders 2"), ("a/b\\c[1]:*?", "a-b-c-1----"), ("", "Sheet1"), ("'quoted'", "quoted"), ("History", "History1"), (" ' ", "Sheet1 2"), ("a name that is much longer than what fits", "a name that is much longer than"), ("a name that is much longer than this", "a name that is much longer th 2")] {
+        let name = xlsx.sheet_name(name, used)
+        assert name == want
+        used.push(name)
+    }
+    assert xlsx.sheet_name("\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}", []).len() == 60
+}
+
+test "what is too much for a sheet is said" {
+    let b = xlsx.Book.new()
+    b.most = 3
+    b.sheet("rows", ["n"])
+    for n in 0..5 { b.row([.Number("${n}")]) }
+    let long = "x".repeat(32768)
+    b.row([.Text(long.clone())])
+    b.row([.Text(long[0..32767].clone())])
+    b.finish()
+    let file = b.take()
+    assert part(file.view_of(), "xl/workbook.xml").contains("name=\"rows 2\" sheetId=\"2\"")
+    let last = part(file.view_of(), "xl/worksheets/sheet4.xml")
+    // The names of the columns come again.
+    assert last.contains(">n<") && last.contains(long[0..32767]) && !last.contains(long)
+    let notes = b.notes()
+    assert notes.len() == 2 && notes[0].starts_with("The text in A3 of “rows 3” was cut") && notes[1].ends_with("“rows 2”, “rows 3”, “rows 4”.")
+    let wide = xlsx.Book.new()
+    wide.sheet("t", [])
+    wide.row([xlsx.Cell.Empty for _ in 0..16385])
+    assert wide.problem is .Some(_)
+    assert xlsx.letters(0) == "A" && xlsx.letters(25) == "Z" && xlsx.letters(26) == "AA" && xlsx.letters(16383) == "XFD"
+}
+
+test "many rows come in pieces and are small" {
+    let b = xlsx.Book.new()
+    b.sheet("many", ["id", "note"])
+    let (file, most) = (std.bytes.Bytes.new(), 0u64)
+    for n in 0..30000 {
+        b.row([.Number("${n}"), .Text("note ${n * 7919 % 10007} \u{e9}")])
+        most = std.num.max(most, b.waiting())
+        if b.waiting() > 10000 { file.push_bytes(b.take().view_of()) }
+    }
+    b.finish()
+    file.push_bytes(b.take().view_of())
+    assert most < 80000
+    let text = part(file.view_of(), "xl/worksheets/sheet1.xml")
+    assert text.contains("<c r=\"B30001\" t=\"inlineStr\"><is><t xml:space=\"preserve\">note ${29999u64 * 7919 % 10007} \u{e9}</t></is></c></row></sheetData></worksheet>")
+    assert file.len() * 5 < text.len()
+}

@@ -12,7 +12,6 @@ const PREVIEW_BYTES: u64 = 80
 pub struct Exporting {
     pub which: Which
     pub format: rowtext.Format = .Csv
-    pub header: bool = true
     /// What SQL adds the rows to, quoted if needed.
     pub table: str
     /// The name of the file, without its ending.
@@ -21,13 +20,16 @@ pub struct Exporting {
     pub path: str = ""
     /// How many rows are in the file, once it is there.
     pub done: Option<u64> = .None
+    /// What one should know about it.
+    pub notes: Vec<str> = []
+    /// The first of these texts that Excel would run as a formula.
+    pub formula: Option<str> = .None
     pub problem: str = ""
 }
 
 pub enum ExportMsg {
     Which(Which)
     Format(rowtext.Format)
-    Header
     Table(str)
     Name(str)
     /// Asks for the place, and starts.
@@ -76,6 +78,18 @@ fn Workspace.start_export(mut w: Workspace) {
         table: if table is .Some(t) { bloodtable.look.table_name(t, w.dialect()) } else { "table_name" }
         name: if table is .Some(t) { t.name.replace("/", "-") } else { "query" }
     })
+    w.look_for_formulas()
+}
+
+/// Only in the rows that are here. The file says it for all.
+priv fn Workspace.look_for_formulas(mut w: Workspace) {
+    let .Some(e) = w.exporting.clone() else { return }
+    e.formula = .None
+    for row in w.rows_of(e.which) { for col in 0..w.tab.rows.columns.len() {
+        if e.formula is .Some(_) || w.tab.rows.kinds[col] == .Number || w.tab.rows.kinds[col] == .Bool { continue }
+        if w.cell_at(datagrid.Cell { row, col }) is .Text(text) | .Partial(text) && rowtext.is_formula(text) { e.formula = .Some(shortened(text, 30)) }
+    } }
+    w.exporting = .Some(e)
 }
 
 fn Workspace.on_export(mut w: Workspace, move msg: ExportMsg) {
@@ -85,9 +99,8 @@ fn Workspace.on_export(mut w: Workspace, move msg: ExportMsg) {
     if w.busy { return }
     e.problem = ""
     match move msg {
-        .Which(which) => e.which = which
+        .Which(which) => { e.which = which; w.exporting = .Some(e); w.look_for_formulas(); return }
         .Format(format) => e.format = format
-        .Header => e.header = !e.header
         .Table(text) => e.table = text
         .Name(text) => e.name = text
         .Start => {
@@ -110,12 +123,14 @@ pub fn Workspace.export(mut w: Workspace, path: str) {
     let status = "Exporting…"
     if e.which != .All {
         let rows = w.rows_of(e.which)
-        let text = try { if w.keeps_types(e.format) { w.documents_text(rows, [col for col in 0..w.tab.rows.columns.len()], e.format == .JsonLines)? } else { rowtext.write(e.format, w.tab.rows.columns, w.values(rows, [col for col in 0..w.tab.rows.columns.len()])?, w.export_options(e)) } }
+        let cols = [col for col in 0..w.tab.rows.columns.len()]
+        let request: bloodtable.session.Request = try { if w.keeps_types(e.format) { .Write { path: path.clone(), text: w.documents_text(rows, cols, e.format == .JsonLines)?, rows: rows.len() } }
+            else { .Put(bloodtable.session.Put { path: path.clone(), format: e.format, columns: w.tab.rows.columns.clone(), rows: w.values(rows, cols)?, options: w.export_options(e) }) } }
             catch { bloodtable.store.Error { .. } => { w.exporting = .Some(Exporting { path: "", problem: "A value is too long to be here as a whole, or is not text. Export ${if w.tab.page is .Some(_) { "the whole table" } else { "the whole query" }} instead.", ..e }); return } }
-        w.send(.Write { path: path.clone(), text, rows: rows.len() }, status)
+        w.send(request, status)
         return
     }
-    let request = bloodtable.session.Export { sql: "", format: e.format, table: e.table.clone(), path: path.clone(), header: e.header }
+    let request = bloodtable.session.Export { sql: "", format: e.format, table: e.table.clone(), path: path.clone(), csv: w.settings.csv, sheet: std.text.trim(e.name) }
     if w.tab.page is .Some(p) {
         w.send(.Export(bloodtable.session.Export { sql: bloodtable.look.all_sql(w.tables[p.table], w.tab.look, w.dialect()), by_app: w.dialect().has_documents(), ..request }), status)
     } else if w.tab.query() is .Some(sql) {
@@ -124,7 +139,18 @@ pub fn Workspace.export(mut w: Workspace, path: str) {
     }
 }
 
-priv fn Workspace.export_options(w: Workspace, e: Exporting) -> rowtext.Options { rowtext.Options { header: e.header, table: e.table.clone(), dialect: w.dialect() } }
+priv fn Workspace.export_options(w: Workspace, e: Exporting) -> rowtext.Options {
+    // Where a table is shown, the types are known. SQLite does not check its own.
+    let dates: Vec<bool> = if e.format == .Excel && w.tab.page is .Some(p) && w.dialect() != .Sqlite { [is_date_kind(w.kind_of(w.tables[p.table], c)) for c in w.tab.rows.columns] } else { [] }
+    rowtext.Options { csv: w.settings.csv, table: e.table.clone(), dialect: w.dialect(), sheet: std.text.trim(e.name), dates }
+}
+
+/// What has a zone does not count, because Excel has none.
+fn is_date_kind(kind: str) -> bool {
+    let low = std.text.lower(kind)
+    if low.starts_with("nullable(") { low = low[9..low.len()].clone() }
+    (low.starts_with("date") || low.starts_with("timestamp") || low.starts_with("smalldatetime")) && !low.contains(" with time zone") && !low.contains("tz") && !low.contains("offset") && !low.contains("'")
+}
 
 /// How the file will begin. Long values are cut here, but not in the file.
 pub fn Workspace.export_preview(w: Workspace, e: Exporting) -> Vec<str> {
@@ -138,7 +164,8 @@ pub fn Workspace.export_preview(w: Workspace, e: Exporting) -> Vec<str> {
     for row in rows[0..std.num.min(rows.len(), PREVIEW_ROWS)] {
         values.push([match w.cell_at(datagrid.Cell { row, col }) { .Null | .Missing => rowtext.Value.Null, .Text(text) | .Partial(text) => bloodtable.session.value_of(w.tab.rows.kinds[col], text), .Blob { start, .. } => .Bytes(start) } for col in 0..w.tab.rows.columns.len()])
     }
-    let lines = rowtext.write(e.format, w.tab.rows.columns, values, w.export_options(e)).split("\n")
+    // Excel files are no text, so this only shows the rows.
+    let lines = rowtext.write(if e.format == .Excel { .Csv } else { e.format }, w.tab.rows.columns, values, rowtext.Options { csv: if e.format == .Excel { rowtext.Csv { header: w.settings.csv.header } } else { rowtext.Csv { mark: false, ..w.settings.csv } }, ..w.export_options(e) }).split("\n")
     // The last line is empty.
     [shortened(lines[i], PREVIEW_BYTES) for i in 0..std.num.min(lines.len() - 1, PREVIEW_LINES)]
 }

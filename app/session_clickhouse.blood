@@ -98,6 +98,8 @@ linear struct HouseRows {
     seen: u64
     columns: Vec<str>
     kinds: Vec<Kind>
+    /// Which ones have dates without a zone.
+    dates: Vec<bool>
     /// The user chose another format, so lines are only text.
     foreign: bool
     query: str
@@ -115,13 +117,17 @@ priv fn house_start(mut h: House, sql: str) -> HouseRows
     let socket = try { bloodtable.route.open(h.door)? } catch { e => fail HouseError.Lost("${e}") }
     let answer = try { httpwire.send(h.server, move socket, move roots, request)? } catch { e => fail house_wire(e) }
     let foreign = !answer.headers.contains(HOUSE_FORMAT) && std.text.lower(answer.headers).contains("x-clickhouse-format:")
-    let out = HouseRows { answer, raw: std.bytes.Bytes.new(), at: 0, seen: 0, columns: [], kinds: [], foreign, query }
+    let out = HouseRows { answer, raw: std.bytes.Bytes.new(), at: 0, seen: 0, columns: [], kinds: [], dates: [], foreign, query }
     errdefer out.close()
     if out.answer.status != 200 { fail HouseError.Said(house_message(out.rest())) }
     if foreign { out.columns = ["Result"]; out.kinds = [.Text]; return out }
     if out.line()? is .Some(names) {
         out.columns = [house_text(raw) ?? "" for raw in house_split(names)]
-        if out.line()? is .Some(types) { out.kinds = [house_kind(house_text(raw) ?? "") for raw in house_split(types)] }
+        if out.line()? is .Some(types) {
+            let names = [house_text(raw) ?? "" for raw in house_split(types)]
+            out.kinds = [house_kind(name) for name in names]
+            out.dates = [is_house_date(name) for name in names]
+        }
         if out.kinds.len() != out.columns.len() { fail HouseError.Lost("The server sent something that is not from ClickHouse.") }
     }
     out
@@ -223,6 +229,9 @@ fn house_kind(name: str) -> Kind {
     for start in ["Int", "UInt", "Float", "BFloat", "Decimal"] { if name.starts_with(start) { return .Number } }
     if name.starts_with("Bool") { .Bool } else { .Text }
 }
+
+/// `DateTime('UTC')` has a zone.
+fn is_house_date(name: str) -> bool { (name.starts_with("Date") || name.starts_with("Nullable(Date") || name.starts_with("LowCardinality(Date") || name.starts_with("LowCardinality(Nullable(Date")) && !name.contains("'") }
 
 /// Bytes that are not text arrive as marks for that.
 priv fn is_damaged(text: str) -> bool { text.contains("\u{FFFD}") }
@@ -334,6 +343,7 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
             }
             .Explain { sql, .. } => house_run(mut h, "explain ${sql}", QUERY_ROWS)?
             .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Put(p) => bloodtable.files.put(talk, p)
             .Export(e) => house_export(mut h, talk, e)?
             .Dump(d) => house_dump(mut h, talk, d)?
             .Lacks(_) => .Lacks([])
@@ -351,7 +361,7 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
             .EndSession { session, .. } => house_end(mut h, session)?
             .Roles | .Grants(_) | .ChangeRole { .. } => .Failed(NO_ROLES)
             .Save(changes) => house_save(mut h, changes)?
-            .Peek { path, format } => bloodtable.files.peek(path, format, .Clickhouse)
+            .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Clickhouse)
             .Import(i) => house_import(mut h, talk, i)?
             .EndTransaction { commit } => .Ended { commit }
         }
@@ -375,7 +385,8 @@ priv fn house_export(mut h: House, talk: Talk, e: Export) -> Reply
     let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
-    house_write(mut h, e.sql, e.format, e.options(.Clickhouse), mut out)?
+    let parts = e.parts(.Clickhouse)
+    for i in 0..parts.len() { e.each(talk, i); house_write(mut h, parts[i].0, e.format, parts[i].1, mut out)? }
     out.finish()
 }
 
@@ -393,7 +404,7 @@ priv fn house_write(mut h: House, sql: str, format: rowtext.Format, options: row
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
     let r = house_start(mut h, sql)?
     let read: Result<(), HouseError> = try {
-        out.start(format, r.columns, options)
+        out.start(format, r.columns, rowtext.Options { dates: r.dates.clone(), ..options.clone() })
         while !out.is_broken() {
             let .Some(row) = r.next()? else { break }
             let values: Vec<rowtext.Value> = []

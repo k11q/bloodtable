@@ -21,11 +21,12 @@ pub linear struct Out {
 pub fn Out.create(path: str, fresh: bool = false) -> Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
     if fresh && is_there(path) { fail bloodtable.store.Error { message: taken(path) } }
     let file = try { std.sys.AtomicFile.create(path, 0o644u32)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: not_written(path) } }
-    Out { file: move file, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { header: false }), path: path.clone(), rows: 0, fresh, talk: .None, problem: .None }
+    Out { file: move file, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { csv: rowtext.Csv { header: false } }), path: path.clone(), rows: 0, fresh, talk: .None, problem: .None }
 }
 
 /// The names of the columns are only known once the query runs. The rows of another query can come after those of the first.
 pub fn Out.start(mut o: Out, format: rowtext.Format, columns: [str], options: rowtext.Options) needs { std.sys.Fs } {
+    if format == .Excel && o.writer.format() == .Excel { o.writer.sheet(columns, options); return }
     o.writer.finish()
     if o.writer.waiting() > 0 { o.flush() }
     o.writer = rowtext.Writer.new(format, columns, options)
@@ -43,6 +44,7 @@ pub fn Out.row(mut o: Out, values: [rowtext.Value]) needs { std.sys.Fs } {
     if o.problem is .Some(_) { return }
     o.writer.row(values)
     o.rows += 1
+    if o.writer.problem() is .Some(message) { o.problem = .Some(message); return }
     if o.writer.waiting() >= CHUNK { o.flush() }
 }
 
@@ -60,11 +62,14 @@ pub fn Out.is_broken(o: Out) -> bool { o.problem is .Some(_) }
 /// Puts the file in its place, and says how that went.
 pub fn Out.finish(move o: Out) -> bloodtable.session.Reply needs { std.sys.Fs } {
     o.writer.finish()
+    if o.problem is .None { o.problem = o.writer.problem() }
     o.flush()
-    let Out { file, path, rows, fresh, problem, .. } = move o
+    let notes = o.writer.notes()
+    let Out { file, path, rows, fresh, talk, problem, .. } = move o
     if problem is .Some(message) { (move file).abort(); return .Failed(message) }
     if fresh && is_there(path) { (move file).abort(); return .Failed(taken(path)) }
     try { (move file).commit()? } catch { std.sys.IoError { .. } => return .Failed(not_written(path)) }
+    if talk is .Some(talk) && !notes.is_empty() { bloodtable.session.reply(talk, .Noted(notes)) }
     .Exported(rows)
 }
 
@@ -77,6 +82,15 @@ priv fn Out.flush(mut o: Out) needs { std.sys.Fs } {
     let text = o.writer.take()
     try { o.file.write_all(text.view_of())? } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
     if o.talk is .Some(talk) { bloodtable.session.reply(talk, .Moved(o.rows)) }
+}
+
+/// Writes rows that are here already.
+pub fn put(talk: bloodtable.session.Talk, p: bloodtable.session.Put) -> bloodtable.session.Reply needs { std.sys.Fs } {
+    let out = try { Out.create(p.path)? } catch { e => return .Failed(e.message) }
+    out.talk = .Some(talk)
+    out.start(p.format, p.columns, p.options)
+    for row in p.rows { out.row(row) }
+    out.finish()
 }
 
 /// Puts `text` into a file, all of it or nothing.
@@ -143,7 +157,7 @@ const PEEK_STATEMENTS: u64 = 100
 const PEEK_BYTES: u64 = 400
 
 /// Reads all of a file without doing anything with it.
-pub fn peek(path: str, format: Option<rowtext.Format>, dialect: sqltext.Dialect) -> bloodtable.session.Reply needs { std.sys.Fs } {
+pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect: sqltext.Dialect) -> bloodtable.session.Reply needs { std.sys.Fs } {
     let data = try { read(path)? } catch { e => return .Failed(e.message) }
     let p = bloodtable.session.Peek { mark: std.crypto.sha256(data).to_vec() }
     let .Some(format) = format else {
@@ -154,7 +168,9 @@ pub fn peek(path: str, format: Option<rowtext.Format>, dialect: sqltext.Dialect)
         p.statements = [bloodtable.shortened(all[i], PEEK_BYTES) for i in 0..std.num.min(all.len(), PEEK_STATEMENTS)]
         return .Peeked(p)
     }
-    let reader = try { rowtext.Reader.new(format, data)? } catch { e => return .Failed(e.message) }
+    let reader = try { rowtext.Reader.new(format, data, how)? } catch { e => return .Failed(e.message) }
+    p.how = reader.how
+    p.sheets = reader.sheets.clone()
     p.columns = [bloodtable.session.FileColumn { name: name.clone() } for name in reader.columns]
     loop {
         let row = try { reader.next()? } catch { e => { p.problem = e.message; return .Peeked(p) } }
@@ -186,7 +202,7 @@ pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect
         let together = ![sqltext.controls_transaction(sql, dialect) for sql in statements].contains(true)
         return In { together, statements, reader: rowtext.Reader.none(data), inserts: rowtext.Inserts.new([], rowtext.Options {}) }
     }
-    let reader = try { rowtext.Reader.new(into.format, data)? } catch { e => fail bloodtable.store.Error { message: e.message } }
+    let reader = try { rowtext.Reader.new(into.format, data, into.how)? } catch { e => fail bloodtable.store.Error { message: e.message } }
     let columns: Vec<str> = []
     let picks: Vec<u64> = []
     for at in 0..reader.columns.len() {

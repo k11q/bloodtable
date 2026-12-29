@@ -4,10 +4,32 @@ namespace rowtext
 /// Why the text cannot be read, in words for the user.
 @derive(Eq, Show) pub struct Bad { pub message: str }
 
+@derive(Copy, Eq, Show) pub enum Encoding { Utf8, Utf16Low, Utf16High, Windows }
+
+/// How to read a file. What is `None` is guessed.
+@derive(Copy, Eq, Show)
+pub struct How {
+    pub separator: Option<Separator> = .None
+    pub encoding: Option<Encoding> = .None
+    /// The first row has the names of the columns.
+    pub header: bool = true
+    pub null: Null = .Empty
+    /// The place of the sheet in an Excel file.
+    pub sheet: u64 = 0
+}
+
 pub struct Reader {
     /// The names of the columns, in the order that `next` gives their values.
     pub columns: Vec<str>
+    /// How it is read, with what was guessed.
+    pub how: How = How {}
+    /// The names of the sheets of an Excel file.
+    pub sheets: Vec<str> = []
+    priv sheet: xlsx.Sheet = xlsx.Sheet.none()
+    priv is_excel: bool = false
     priv data: [u8]
+    /// The same as UTF-8, if it was something else.
+    priv decoded: Option<Vec<u8>> = .None
     /// JSON, and not CSV or TSV.
     priv is_json: bool
     /// The place in CSV.
@@ -23,28 +45,46 @@ pub struct Reader {
 pub fn readable(name: str) -> Option<Format> {
     let start = name.rfind(".") ?? 0
     let ending = std.text.ascii_lower_str(name[start..name.len()].clone())
-    match ending { ".csv" | ".txt" => .Some(.Csv), ".tsv" | ".tab" => .Some(.Tsv), ".json" => .Some(.Json), ".jsonl" | ".ndjson" => .Some(.JsonLines), _ => .None }
+    match ending { ".csv" | ".txt" => .Some(.Csv), ".xlsx" | ".xlsm" => .Some(.Excel), ".tsv" | ".tab" => .Some(.Tsv), ".json" => .Some(.Json), ".jsonl" | ".ndjson" => .Some(.JsonLines), _ => .None }
 }
 
 /// Has no rows.
 pub fn Reader.none(data: [u8]) -> Reader { Reader { columns: [], data, is_json: true, item: std.json.Cursor.new(data[data.len..data.len]) } }
 
-/// Starts to read what is in `file`. The first row of CSV and TSV has the names of the columns.
-pub fn Reader.new(format: Format, file: [u8]) -> Reader fails { Bad } {
+/// Starts to read what is in `file`.
+pub fn Reader.new(format: Format, file: [u8], how: How = How {}) -> Reader fails { Bad } {
     let bom: [u8; 3] = [0xef, 0xbb, 0xbf]
     let data = if file.len >= 3 && file[0..3] == bom[0..3] { file[3..file.len] } else { file }
-    let r = Reader { columns: [], data, is_json: format == .Json || format == .JsonLines, item: std.json.Cursor.new(data) }
+    let r = Reader { columns: [], how, data, is_json: format == .Json || format == .JsonLines, item: std.json.Cursor.new(data) }
     match format {
         .Csv | .Tsv => {
-            r.options.delimiter = if format == .Tsv { '\t' } else { delimiter(data) }
-            for v in r.separated()? ?? [] { r.columns.push(plain(v)) }
+            let encoding = how.encoding ?? encoding_of(file)
+            if encoding != .Utf8 { r.decoded = .Some(decode(file, encoding)) }
+            let separator = how.separator ?? if format == .Tsv { Separator.Tab } else { separator_of(if r.decoded is .Some(own) { own[0..own.len()] } else { data }) }
+            r.how = How { encoding: .Some(encoding), separator: .Some(separator), ..how }
+            r.options.delimiter = separator.byte()
+            let first = r.separated()? ?? []
+            r.columns = [if how.header { plain(first[i]) } else { "Column ${i + 1}" } for i in 0..first.len()]
+            if !how.header { r.line = csv.Cursor.new(0, 1) }
         }
         .Json | .JsonLines => {
             if r.item.at_end() { fail Bad { message: "The file is empty." } }
             r.listed = try { r.item.kind()? is .Array } catch { e => fail not_json(e) }
             r.columns = names(r.item, r.listed)?
         }
-        .Sql | .Markdown => fail Bad { message: "Rows can be read from CSV, TSV and JSON." }
+        .Excel => {
+            try {
+                let book = xlsx.open(file)?
+                r.sheet = book.sheet(how.sheet)?
+                r.sheets = book.names.clone()
+                r.is_excel = true
+                let first = if how.header { r.sheet.next()? ?? [] } else { [] }
+                r.columns = [if i < first.len() && first[i] != .Empty { plain(value(first[i])) } else { "Column ${i + 1}" } for i in 0..r.sheet.width]
+            } catch { xlsx.Bad { message } => fail Bad { message } }
+            // An empty sheet can be the first of several.
+            return r
+        }
+        .Sql | .Markdown => fail Bad { message: "Rows can be read from CSV, Excel, TSV and JSON." }
     }
     if r.columns.is_empty() { fail Bad { message: "The file has no rows." } }
     r
@@ -77,48 +117,104 @@ pub fn Reader.next(mut r: Reader) -> Option<Vec<Value>> fails { Bad } {
         }
         return .Some(out)
     }
+    if r.is_excel {
+        let .Some(cells) = try { r.sheet.next()? } catch { e => fail Bad { message: e.message.clone() } } else { return .None }
+        return .Some([value(c) for c in cells])
+    }
     let .Some(row) = r.separated()? else { return .None }
     if row.len() != r.columns.len() { fail Bad { message: "Line ${r.line.line - 1} has ${row.len()} values, and there are ${r.columns.len()} columns." } }
     .Some(row)
 }
 
+priv fn value(c: xlsx.Cell) -> Value { match c { .Empty => .Null, .Text(text) | .Date(text) => .Text(text.clone()), .Number(text) => .Number(text.clone()), .Bool(yes) => .Bool(yes) } }
+
 /// The values of the next line that is not empty.
 priv fn Reader.separated(mut r: Reader) -> Option<Vec<Value>> fails { Bad } {
+    let line = std.mem.replace(mut r.line, csv.Cursor.new(0, 1))
+    let data = if r.decoded is .Some(own) { own[0..own.len()] } else { r.data }
     let spans: Vec<csv.FieldSpan> = []
     loop {
-        let found = try { r.line.next_row(r.data, r.options, mut spans)? } catch {
-            csv.Error.UnclosedQuote { line, .. } => fail Bad { message: "A quote in line ${line} is never closed." }
-            _ => fail Bad { message: "Line ${r.line.line} cannot be read." }
+        let found = try { line.next_row(data, r.options, mut spans)? } catch {
+            csv.Error.UnclosedQuote { line: at, .. } => fail Bad { message: "A quote in line ${at} is never closed." }
+            _ => fail Bad { message: "Line ${line.line} cannot be read." }
         }
-        if found is .None { return .None }
+        if found is .None { r.line = line; return .None }
         if !spans.is_empty() { break }
     }
     let out: Vec<Value> = []
     for span in spans {
-        // Without quotes, nothing means NULL.
-        if span.quoting == .Plain && span.start == span.end { out.push(.Null); continue }
-        if span.quoting != .Escaped { out.push(.Text(std.text.from_utf8_lossy(span.slice(r.data)))); continue }
+        if span.quoting != .Escaped {
+            let text = std.text.from_utf8_lossy(span.slice(data))
+            out.push(if span.quoting == .Plain && text == r.how.null.text() { .Null } else { .Text(text) })
+            continue
+        }
         let text = std.bytes.Bytes.new()
-        csv.unescape_into(r.data, r.options, span.start, span.end, mut text)
+        csv.unescape_into(data, r.options, span.start, span.end, mut text)
         out.push(.Text(std.text.from_utf8_lossy(text.view_of())))
     }
+    r.line = line
     .Some(out)
 }
 
 /// What separates the names in the first line. Some countries write CSV with semicolons.
-priv fn delimiter(data: [u8]) -> u8 {
-    let marks: [u8; 4] = [',', ';', '\t', '|']
+priv fn separator_of(data: [u8]) -> Separator {
+    let all: [Separator; 4] = [.Comma, .Semicolon, .Tab, .Bar]
     let counts: [u64; 4] = [0, 0, 0, 0]
     let quoted = false
     for b in data {
         if b == '"' { quoted = !quoted }
         if quoted { continue }
         if b == '\n' { break }
-        for i in 0..4 { if b == marks[i] { counts[i] += 1 } }
+        for i in 0..4 { if b == all[i].byte() { counts[i] += 1 } }
     }
     let best: u64 = 0
     for i in 1..4 { if counts[i] > counts[best] { best = i } }
-    marks[best]
+    all[best]
+}
+
+/// How much is looked at to tell UTF-16, where every second byte of most texts is 0.
+const LOOKED_AT: u64 = 1000
+
+priv fn encoding_of(file: [u8]) -> Encoding {
+    if file.len >= 2 && file[0] == 0xff && file[1] == 0xfe { return .Utf16Low }
+    if file.len >= 2 && file[0] == 0xfe && file[1] == 0xff { return .Utf16High }
+    let zeros: [u64; 2] = [0, 0]
+    let size = std.num.min(file.len, LOOKED_AT)
+    for i in 0..size { if file[i] == 0 { zeros[i % 2] += 1 } }
+    if zeros[1] * 4 > size { return .Utf16Low }
+    if zeros[0] * 4 > size { return .Utf16High }
+    // Older files of Windows are nearly never right as UTF-8 by chance.
+    if (try std.text.from_utf8_slice(file)) is .Ok(_) { .Utf8 } else { .Windows }
+}
+
+/// What Windows has for the bytes from 0x80 to 0x9f. The others are as in Unicode.
+const WINDOWS: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+
+/// `file` as UTF-8.
+priv fn decode(file: [u8], encoding: Encoding) -> Vec<u8> {
+    let out = ""
+    if encoding == .Windows {
+        for b in file { out.push_scalar(if b >= 0x80 && b < 0xa0 { WINDOWS[(b - 0x80).to_u64()] } else { b.to_u32() }) }
+        return std.bytes.of_str(out)
+    }
+    let at: u64 = 0
+    while at + 1 < file.len {
+        let c = unit(file, at, encoding)
+        at += 2
+        if c >= 0xd800 && c < 0xdc00 && at + 1 < file.len {
+            let low = unit(file, at, encoding)
+            if low >= 0xdc00 && low < 0xe000 { at += 2; out.push_scalar(0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)); continue }
+        }
+        // The mark at the start is no text.
+        if at == 2 && c == 0xfeff { continue }
+        out.push_scalar(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn unit(file: [u8], at: u64, encoding: Encoding) -> u32 {
+    let (a, b) = (file[at].to_u32(), file[at + 1].to_u32())
+    if encoding == .Utf16Low { b << 8 | a } else { a << 8 | b }
 }
 
 priv fn object(mut item: std.json.Cursor, listed: bool) -> Option<std.json.Cursor> fails { Bad } {
