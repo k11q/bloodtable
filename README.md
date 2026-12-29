@@ -211,6 +211,9 @@ The triangle beside a condition uses only that one, and its menu duplicates and 
 name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
 Escape first takes such changes back.
 
+**Colour…** in the menu of a cell colours all rows, or only the cells, with the same value. **Colour rules…** there lists the rules of the
+table, for other comparisons too. The first rule that fits decides. Those for the result of a query are not saved.
+
 Right-click a cell to copy it, to filter by its value, or to follow its foreign key. An arrow in a cell with a foreign
 key also opens the row that it means. Right-click the name of a column to sort, freeze or hide it, or to choose among
 its values. bloodtable remembers this for each table of a saved connection.
