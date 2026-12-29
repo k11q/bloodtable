@@ -213,6 +213,11 @@ JSON is shown as a tree. Return or a click on an arrow opens and closes a part, 
 a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
+**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, a UUID (also one that MySQL's
+`uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
+values are blue, and the name says how they are shown. Only what you see changes: editing, copying, finding, filters and
+exports use the stored value. bloodtable remembers this for each table.
+
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
@@ -433,6 +438,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
+| `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
