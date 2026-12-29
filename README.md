@@ -95,7 +95,7 @@ into the app instead.
 | Option-Up and Down | Move the selected lines up or down |
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
-| Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
+| Command-S | Save changed rows, a changed structure, or the `.sql` file or the saved query of the tab. Marked tables come after those |
 | Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
 | Option-Command-I | Show the whole row beside the grid |
 | Option-Shift-Command-D | Show who is connected to the server |
@@ -153,6 +153,8 @@ is about, if the server says that, and **Copy** takes the message and the statem
 there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
+The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
+makes another one.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
