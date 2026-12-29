@@ -199,7 +199,8 @@ pub struct Workspace {
     /// What to ask before running something. Starts as `connection` says.
     pub safety: connections.Safety
     /// The levels of `safety` are shown, to choose one.
-    pub choosing_safety: bool = false
+    /// Where names without a schema are looked for first. Empty for the usual one.
+    pub schema: str = ""
     /// The databases on the server, as they were when someone last looked.
     pub databases: Vec<str> = []
     pub confirm: Option<Confirm> = .None
@@ -226,6 +227,8 @@ pub struct Workspace {
     /// The tab whose menu is open.
     pub tab_menu: Option<u64> = .None
     pub naming: Option<Naming> = .None
+    /// The tab that the pointer moves.
+    pub held: Option<u64> = .None
     pub slide: Slide = Slide {}
     /// What was opened last, the newest first.
     pub recent: Vec<Opened> = []
@@ -235,7 +238,9 @@ pub struct Workspace {
     pub made: u64 = 0
     pub asker: u64 = 0
     /// The tabs from which foreign keys were followed.
-    pub trail: Vec<u64> = []
+    pub trail: Vec<Stay> = []
+    /// Where the user came back from.
+    pub ahead: Vec<Stay> = []
     /// What to look for in the panel with a whole row, while that is shown.
     pub inspector: Option<str> = .None
     /// The last ones that were closed, the newest at the end.
@@ -263,6 +268,8 @@ pub struct Workspace {
     pub focus: Option<Focus> = .None
     /// A request is waiting for its reply. Until then, no other is sent.
     pub busy: bool = false
+    /// For how many seconds.
+    pub beats: u64 = 0
     /// What the waiting request does, if it must not be cut off.
     pub doing: Option<str> = .None
     /// The waiting request reloads the tables after a change, and must not disturb the message.
@@ -338,12 +345,11 @@ pub enum WorkMsg {
     Intake(IntakeMsg)
     Reconnect
     ShowDatabases
-    ShowSafety
     SetSafety(connections.Safety)
+    SetSchema(str)
     SetManual(bool)
     /// Commits, or rolls back.
     EndTransaction(bool)
-    HideSafety
     /// Runs what is in `confirm`.
     Confirm
     CancelConfirm
@@ -369,9 +375,17 @@ pub enum WorkMsg {
     Call(CallMsg)
     Menu(MenuMsg)
     Side(SideMsg)
-    /// Goes to the row that a foreign key means, and back.
+    /// Shows the rows, the structure or a chart.
+    View(TabView)
+    /// Goes to the row that a foreign key means.
     Follow
+    /// To the table that was shown before, or after.
     Back
+    Forward
+    /// Does this for the cell with the cursor and its column.
+    Row { action: RowAction, view: datagrid.Size }
+    /// Gives the keyboard to this part.
+    FocusOn(Focus)
     Results(ResultMsg)
     Problem(ProblemMsg)
     /// About the file of the shown tab.
@@ -470,9 +484,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             w.busy = true
             w.asker = w.tab.id
         }
-        .ShowSafety => w.choosing_safety = true
-        .HideSafety => w.choosing_safety = false
         .SetSafety(safety) => w.set_safety(safety)
+        .SetSchema(schema) => w.set_schema(schema)
         .SetManual(on) => w.set_manual(on)
         .EndTransaction(commit) => w.end_transaction(commit)
         .Confirm => {
@@ -504,7 +517,11 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Menu(m) => w.on_menu(move m)
         .Side(m) => w.on_side(move m)
         .Follow => { let cell = w.tab.grid.cursor; w.follow(cell) }
-        .Back => w.back()
+        .View(view) => w.go_view(view)
+        .Back => w.retrace(false)
+        .Forward => w.retrace(true)
+        .Row { action, view } => { w.row_menu = .Some(RowMenu { on: .Cell(w.tab.grid.cursor), view }); w.on_row_menu(.Pick(action)) }
+        .FocusOn(part) => w.focus = .Some(part)
         .Results(m) => if m is .All { w.fetch_all() } else { w.tab.on_results(m) }
         .Problem(m) => w.on_problem(m)
         .Stop => {
@@ -571,7 +588,34 @@ priv fn Workspace.dial(mut w: Workspace) {
 
 fn Workspace.start(w: Workspace) -> bloodtable.session.Start {
     let sql = w.connection.first_sql
-    bloodtable.session.Start { sql: [sql[s.start..s.end].clone() for s in sqltext.statements(sql, w.dialect())], limit: w.connection.statement_limit }
+    let all = [sql[s.start..s.end].clone() for s in sqltext.statements(sql, w.dialect())]
+    if w.schema != "" { all.push(schema_sql(w.schema, w.dialect())) }
+    bloodtable.session.Start { sql: all, limit: w.connection.statement_limit }
+}
+
+/// Extensions of PostgreSQL are mostly in `public`, so that stays in reach.
+fn schema_sql(schema: str, dialect: sqltext.Dialect) -> str {
+    if dialect == .DuckDb { return "set schema = ${sqltext.literal(sqltext.quote(schema, dialect), dialect)}" }
+    "set search_path to ${sqltext.quote(schema, dialect)}${if schema == "public" { "" } else { ", public" }}"
+}
+
+/// The schemas to choose from, if the server keeps a current one.
+pub fn Workspace.schemas(w: Workspace) -> Vec<str> {
+    if w.dialect() != .Postgres && w.dialect() != .DuckDb { return [] }
+    let out: Vec<str> = []
+    for t in w.tables { if !out.contains(t.schema) { out.push(t.schema.clone()) } }
+    if out.len() > 1 || w.schema != "" { out } else { [] }
+}
+
+pub fn Workspace.current_schema(w: Workspace) -> str { if w.schema != "" { w.schema.clone() } else if w.dialect() == .DuckDb { "main" } else { "public" } }
+
+/// Connects again, because settings of a session go with it.
+priv fn Workspace.set_schema(mut w: Workspace, schema: str) {
+    if schema == w.current_schema() { return }
+    if !w.is_saved() { w.warn("Save or discard your changes first."); return }
+    if !w.is_free() || !w.is_settled() { return }
+    w.schema = schema.clone()
+    w.reopen()
 }
 
 /// Connects again, and keeps everything on screen.
@@ -583,7 +627,6 @@ priv fn Workspace.dial_again(mut w: Workspace) {
 
 /// Until the connection is opened again. Its form changes it for good.
 priv fn Workspace.set_safety(mut w: Workspace, safety: connections.Safety) {
-    w.choosing_safety = false
     if !w.is_saved() { w.warn("Save or discard your changes first."); return }
     if !w.is_free() { return }
     // Only the server can be sure that nothing changes.
@@ -601,7 +644,6 @@ priv fn Workspace.reopen(mut w: Workspace) {
 
 /// Until the connection is opened again, like `set_safety`.
 priv fn Workspace.set_manual(mut w: Workspace, on: bool) {
-    w.choosing_safety = false
     if !w.connection.engine.can_wait() { return }
     if !w.is_saved() { w.warn("Save or discard your changes first."); return }
     if !w.is_free() || !w.is_settled() { return }
@@ -609,7 +651,7 @@ priv fn Workspace.set_manual(mut w: Workspace, on: bool) {
     w.reopen()
 }
 
-priv fn Workspace.stop(mut w: Workspace) {
+fn Workspace.stop(mut w: Workspace) {
     if !w.busy { return }
     if w.state == .Connecting { w.close("Cancelled.") }
     else if !w.stopping {
@@ -783,6 +825,7 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
     w.tab.failed = false
     w.tab.status = status.clone()
     w.idle = 0
+    w.beats = 0
 }
 
 /// Shows the answer to the last request, in the tab that sent it.
