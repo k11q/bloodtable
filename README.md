@@ -172,6 +172,9 @@ gets a scrambled form of the password, so that must be made of English letters, 
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
 conditions from the foreign keys, and after `=` the values of an enum.
 
+Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
+editor for a menu with what you need most.
+
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
 are fields, and Tab goes from one to the next.
 

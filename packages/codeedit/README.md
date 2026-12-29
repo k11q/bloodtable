@@ -9,7 +9,7 @@ so it works for any language.
 `Look` has the font, the width of a tab, and whether there are line numbers.
 
 The last two lists are places to mark, such as those that a search found, and parts that can run by
-themselves. Each part has a symbol beside its first line.
+themselves. Each part has a symbol beside its first line. `pair` frames two characters, such as brackets that belong together.
 
 Not included yet: multiple cursors, line wrapping, and showing text while an input method
 is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
