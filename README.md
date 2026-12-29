@@ -55,7 +55,7 @@ Up to 16 connections can be open, each in its own tab. If a server goes away, th
 SQL and unsaved changes, and tries to connect again for about 8 minutes. It never repeats a statement
 that was running. If a statement does not react to **Stop**, press it again to connect anew.
 
-Connections can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
+Under **General**, a connection can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these.
 
 An address given this way is visible to other programs on your Mac, so type one that has a password
@@ -386,7 +386,7 @@ change that, and so can these options at the end of an address, after a `?` and 
 
 ## Ways to a server
 
-**Route** in the form is how the app gets to the server:
+**Network** in the form is how the app gets to the server:
 
 - **SSH** goes through an SSH server, which then connects to the host and port in **General**. You
   log in with the keys in your agent, a key file, or a password, which is kept in your Keychain. The
@@ -414,7 +414,7 @@ the database is only encrypted if you choose that.
 
 ## SQLite files on a server
 
-Choose **SQLite**, and under **Route** choose **On a server, with SSH**. Then type where the file is, such as
+Choose **SQLite**, and under **Network** choose **On a server, with SSH**. Then type where the file is, such as
 `~/app/data.db`, because the app cannot list the files there.
 
 - **Work on the server** runs your statements there, on the real file. The server needs Python 3.6 or later, and its
