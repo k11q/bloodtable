@@ -100,7 +100,9 @@ priv fn mongo_do(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, request: Re
             .Ping => { let _ = conn.command("admin", mongo_one("ping", .Int(1)))?; .Alive }
             .EndTransaction { commit } => .Ended { commit }
             .Save(changes) => mongo_save(mut conn, m, changes)?
-            .Alter { .. } | .Structure(_) | .Export(_) | .Import(_) => .Failed(MONGO_NOT_YET)
+            .Structure(table) => mongo_indexes(mut conn, m, table)?
+            .Alter { statements, .. } => mongo_alter(mut conn, m, statements)?
+            .Export(_) | .Import(_) => .Failed(MONGO_NOT_YET)
         }
     } catch {
         // Through a tunnel, it is not possible to go to another server.
@@ -371,6 +373,39 @@ priv fn mongo_fits(mut conn: mongo.Conn, m: MongoWork, c: Change) -> bool
         if !same { return false }
     }
     true
+}
+
+/// The indexes of a collection. It has nothing else that is fixed, apart from rules that few use.
+priv fn mongo_indexes(mut conn: mongo.Conn, m: MongoWork, table: Table) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mongo.Error } {
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    for d in conn.query(if table.schema == "" { m.home } else { table.schema }, mongo_one("listIndexes", .Text(table.name.clone())), std.u64.MAX)?.docs {
+        let index = structure.Index { name: mongo_text(.Doc(d.clone()), "name") }
+        let more: Vec<str> = []
+        for (name, v) in d.fields {
+            match name {
+                "name" | "v" | "ns" => {}
+                "key" => index.columns = v.to_text(.Shell)
+                "unique" => index.unique = v is .Bool(true)
+                "partialFilterExpression" => index.condition = v.to_text(.Shell)
+                "expireAfterSeconds" => more.push("documents go after ${v.as_i64() ?? 0} s")
+                _ => more.push(if v is .Bool(true) { name.clone() } else { "${name} ${v.to_text(.Shell)}" })
+            }
+        }
+        index.more = std.text.join(more, ", ")
+        out.indexes.push(index)
+    }
+    .Structure { found: out, sql: "" }
+}
+
+/// Changes collections, one after the other.
+priv fn mongo_alter(mut conn: mongo.Conn, m: MongoWork, statements: [str]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    for i in 0..statements.len {
+        let r = try { mongo_look(mut conn, m, statements[i], 1)? } catch { e => mongo_failure(e, true) }
+        if r is .Lost(_) { return r }
+        if r is .Failed(why) { return .Failed(if i == 0 { why.clone() } else { "${why}\nThe first ${bloodtable.count(i, "change")} did happen, and cannot be undone." }) }
+    }
+    .Altered
 }
 
 /// How the server would run a statement. Nothing in it runs.
