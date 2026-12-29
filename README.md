@@ -274,8 +274,12 @@ cannot undo anything.
   What `print` writes is not shown.
 - MongoDB: a collection has a column for each field of the documents on the page. **No field** is something else than NULL, but a
   filter for NULL finds both. A typed value finds every type that it can be: `42` finds the number and the text. Queries are written
-  as in `mongosh`, but there is no JavaScript: no variables, functions or `forEach`. Documents can be changed with queries, and not in
-  the grid yet. Files, indexes and new collections are not there yet either. If the user is not in the database of the connection,
+  as in `mongosh`, but there is no JavaScript: no variables, functions or `forEach`. A changed value keeps its type, and a text that
+  does not fit that is refused. A new value gets the type of the other documents, or what it looks like, and the question before a
+  save says which. `NumberDecimal("1.10")` and the like choose one. **Edit the document as JSON** can change everything but `_id`. A
+  save writes nothing if someone else changed the same fields, or anything in a document that is deleted or edited as JSON. Several
+  changes need a replica set to be saved all or none; the app says so if the server is none. JSON files keep all types (Extended
+  JSON), CSV files do not: an empty value is no field there. Up to 10000 documents of a file are added all or none. If the user is not in the database of the connection,
   write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
   finds the primary by itself, but not through SSH or a proxy.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
