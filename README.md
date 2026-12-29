@@ -29,7 +29,8 @@ build/bloodtable mysql://user@localhost/shop
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
-own. **New connection** asks for the kind of database first. Then paste a whole address into **Host** to fill in the form, and press **Test** to try it before you save. Passwords go
+own. **New connection** asks for the kind of database first, or takes a whole address there and fills in the form from it.
+You can also paste an address into **Host**, and **Undo** takes that back. Press **Test** to try it before you save. Passwords go
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
@@ -54,7 +55,7 @@ Up to 16 connections can be open, each in its own tab. If a server goes away, th
 SQL and unsaved changes, and tries to connect again for about 8 minutes. It never repeats a statement
 that was running. If a statement does not react to **Stop**, press it again to connect anew.
 
-Connections can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
+Under **General**, a connection can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these.
 
 An address given this way is visible to other programs on your Mac, so type one that has a password
@@ -413,14 +414,14 @@ change that, and so can these options at the end of an address, after a `?` and 
 
 ## Ways to a server
 
-**Route** in the form is how the app gets to the server:
+**Network** in the form is how the app gets to the server:
 
 - **SSH** goes through an SSH server, which then connects to the host and port in **General**. You
   log in with the keys in your agent, a key file, or a password, which is kept in your Keychain. The
   first time, the app shows the key of the SSH server and asks. It remembers those you accept in
   `~/Library/Application Support/bloodtable/known_hosts`, also trusts the ones in `~/.ssh/known_hosts`,
   and refuses a server whose key has changed.
-  **SSH server** can also be a name from `~/.ssh/config`, which then fills in what you leave empty.
+  **SSH server** can also be a name from `~/.ssh/config`, which the form offers while you type, and which then fills in what you leave empty.
   **Through** lists the servers on the way, such as `me@first.example:2222, second.example`. You log in
   to those with keys, and accept the key of each one. `none` goes there directly, whatever
   `~/.ssh/config` says. If a server also wants a one-time code, the app asks for it. A code works once, so
@@ -441,7 +442,7 @@ the database is only encrypted if you choose that.
 
 ## SQLite files on a server
 
-Choose **SQLite**, and under **Route** choose **On a server, with SSH**. Then type where the file is, such as
+Choose **SQLite**, and under **Network** choose **On a server, with SSH**. Then type where the file is, such as
 `~/app/data.db`, because the app cannot list the files there.
 
 - **Work on the server** runs your statements there, on the real file. The server needs Python 3.6 or later, and its

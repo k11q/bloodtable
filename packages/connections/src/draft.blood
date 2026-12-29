@@ -126,7 +126,6 @@ pub fn Draft.get(d: Draft, field: Field) -> str {
     }
 }
 
-/// Changes one field. An address in the host field fills in the login, but keeps what it cannot say.
 pub fn Draft.set(mut d: Draft, field: Field, text: str) {
     match field {
         .Name => d.name = text.clone(), .File => { d.files = d.files && d.file == text; d.file = text.clone() }, .Port => d.port = text.clone()
@@ -136,30 +135,41 @@ pub fn Draft.set(mut d: Draft, field: Field, text: str) {
         .SshPassword => d.ssh_password = text.clone(), .SshKeyFile => d.ssh_key_file = text.clone(), .SshAgent => d.ssh_agent = text.clone(), .SshJumps => d.ssh_jumps = text.clone()
         .Group => d.group = text.clone(), .Tags => d.tags = text.clone()
         .FirstSql => d.first_sql = text.clone(), .ConnectLimit => d.connect_limit = text.clone(), .StatementLimit => d.statement_limit = text.clone()
-        .Host => {
-            d.host = text.clone()
-            if text.contains("://") && (try read_url(text, .Some(d.engine))) is .Ok(found) && !found.connection.engine.is_file() {
-                let new = Draft.from_found(found)
-                d = Draft {
-                    engine: new.engine, host: new.host.clone(), port: new.port.clone(), database: new.database.clone(), user: new.user.clone()
-                    password: new.password.clone(), login_from: "", source: .Keychain, tls: new.tls, ca_file: new.ca_file.clone(), options: new.options.clone()
-                    connect_limit: if new.connect_limit == "" { d.connect_limit.clone() } else { new.connect_limit.clone() }, ..d.clone()
-                }
-            }
-        }
+        .Host => d.host = text.clone()
     }
 }
 
+/// Fills in the login from an address, but keeps what an address cannot say.
+pub fn Draft.fill_from(mut d: Draft, found: Found) {
+    let new = Draft.from_found(found)
+    d = Draft {
+        engine: new.engine, host: new.host.clone(), port: new.port.clone(), database: new.database.clone(), user: new.user.clone()
+        password: new.password.clone(), login_from: "", source: .Keychain, tls: new.tls, ca_file: new.ca_file.clone(), options: new.options.clone()
+        connect_limit: if new.connect_limit == "" { d.connect_limit.clone() } else { new.connect_limit.clone() }, ..d.clone()
+    }
+}
+
+/// What is wrong with the host. An address belongs into the whole form.
+priv fn Draft.host_problem(d: Draft) -> Option<str> {
+    if !is_address(d.host) {
+        let bad = [std.text.trim(d.host).contains(sign) for sign in [" ", "/", "@"]].contains(true)
+        return if bad { .Some("Enter a name such as db.example.com, or an IP address.") } else { .None }
+    }
+    let found = try { read_url(d.host, .Some(d.engine))? } catch { e => return .Some(e.message) }
+    let engine = found.connection.engine
+    .Some(if engine.is_file() { "This is the address of a file. To use it, choose ${engine.info().label} as the database." } else { "Press Return to fill in the form from this address." })
+}
+
+/// What is wrong, in the order of the form.
 pub fn Draft.problems(d: Draft) -> Vec<Problem> {
     let out: Vec<Problem> = []
-    if d.can_limit() && typed_limit(d.statement_limit) is .None { out.push(Problem { field: .StatementLimit, message: BAD_LIMIT }) }
     if d.engine.is_file() {
         if std.text.trim(d.file) == "" { out.push(Problem { field: .File, message: if d.is_here() { "Choose a file." } else { "Enter where the file is on the server." } }) }
         d.check_route(mut out)
+        if d.can_limit() && typed_limit(d.statement_limit) is .None { out.push(Problem { field: .StatementLimit, message: BAD_LIMIT }) }
         return out
     }
-    if std.text.lower(d.host).starts_with("mongodb+srv:") { out.push(Problem { field: .Host, message: NO_SRV }) }
-    else if std.text.trim(d.host).contains(" ") || d.host.contains("/") { out.push(Problem { field: .Host, message: "Enter a name such as db.example.com, or an IP address." }) }
+    if d.host_problem() is .Some(message) { out.push(Problem { field: .Host, message }) }
     if typed_port(d.port, d.engine.info().port) is .None { out.push(Problem { field: .Port, message: BAD_PORT }) }
     if d.user == "" && d.login_from == "" && d.engine != .Redis && d.engine != .Clickhouse && d.engine != .Mongo && d.engine != .Libsql && d.engine != .Elastic { out.push(Problem { field: .User, message: "Enter the user name." }) }
     let secret = std.text.trim(d.secret)
@@ -169,9 +179,48 @@ pub fn Draft.problems(d: Draft) -> Vec<Problem> {
         .Command => if secret.contains("\n") || words(secret) is .None { out.push(Problem { field: .Secret, message: "Enter a command that prints the password, with all quotes closed." }) }
         .Keychain | .Ask | .Pgpass => {}
     }
-    if typed_limit(d.connect_limit) is .None { out.push(Problem { field: .ConnectLimit, message: BAD_LIMIT }) }
-    if (try option_check(d.options, d.engine)) is .Err(problem) { out.push(problem) }
     d.check_route(mut out)
+    if (try option_check(d.options, d.engine)) is .Err(problem) { out.push(problem) }
+    if typed_limit(d.connect_limit) is .None { out.push(Problem { field: .ConnectLimit, message: BAD_LIMIT }) }
+    if d.can_limit() && typed_limit(d.statement_limit) is .None { out.push(Problem { field: .StatementLimit, message: BAD_LIMIT }) }
+    out
+}
+
+/// The same for another database, without what does not fit there.
+pub fn Draft.changed_to(d: Draft, engine: Engine) -> Draft {
+    let out = Draft { engine, manual_commit: d.manual_commit && engine.can_wait(), files: d.files && engine == d.engine, ..d.clone() }
+    if engine.speaks() != d.engine.speaks() {
+        out.options = ""
+        out.first_sql = ""
+        if d.via == .Socket { out.via = .Direct }
+        if d.source == .Pgpass { out.source = .Keychain }
+    }
+    // In Redis it is a number.
+    if !engine.has_databases() || (engine == .Redis) != (d.engine == .Redis) { out.database = "" }
+    if engine == .Libsql { out.user = "" }
+    if engine.is_file() && !d.engine.is_file() {
+        // The way to a server says nothing about where a file is.
+        out = Draft { via: .Direct, route_from: "", host: "", port: "", user: "", password: "", ssh_password: "", login_from: "", source: .Keychain, secret: "", tls: .Automatic, ca_file: "", connect_limit: "", ..out }
+    }
+    if !engine.is_file() || engine == .DuckDb && !d.is_here() { out.file = "" }
+    if engine == .DuckDb { out.via = .Direct; out.route_from = "" }
+    if !engine.is_file() || out.is_here() { out.copied = false }
+    if !out.can_limit() { out.statement_limit = "" }
+    out
+}
+
+/// What `changed_to` takes away, by its name in the form.
+pub fn Draft.losses(d: Draft, engine: Engine) -> Vec<str> {
+    let new = d.changed_to(engine)
+    let gone = [d.get(field) != "" && new.get(field) == "" for field in [Field.File, .Host, .Port, .Database, .User, .CaFile, .Options, .FirstSql, .ConnectLimit, .StatementLimit]]
+    let password = d.password != new.password || d.source != new.source || d.keeps_password() && !new.keeps_password()
+    let all = [
+        (gone[0], "the file"), (gone[1], "host"), (gone[2], "port"), (gone[3], "database name"), (d.login_from != new.login_from, "login"), (gone[4], "user"), (password, "password")
+        (d.via != new.via || d.route_from != new.route_from, "the way to it"), (d.tls != new.tls, "encryption"), (gone[5], "certificate"), (gone[6], "options")
+        (d.manual_commit != new.manual_commit, "waiting for Commit"), (gone[7], "what runs after connecting"), (gone[8], "time to connect"), (gone[9], "time for a statement")
+    ]
+    let out: Vec<str> = []
+    for (is_gone, name) in all { if is_gone { out.push(name.clone()) } }
     out
 }
 
@@ -304,6 +353,17 @@ priv fn joined(parts: [str], mark: str) -> str {
     for i in 0..parts.len() { out.push("${if i == 0 { "" } else { mark }}${parts[i]}") }
     out
 }
+
+pub fn Draft.tag_list(d: Draft) -> Vec<str> { parts(d.tags, ",") }
+
+/// Adds a tag, or takes it away.
+pub fn Draft.toggle_tag(mut d: Draft, tag: str) {
+    let all = d.tag_list()
+    d.tags = joined(if all.contains(tag) { [t.clone() for t in all if t != tag] } else { all.push(tag.clone()); all }, ", ")
+}
+
+/// Whether saving would keep something else than `before`, or something is typed that cannot be saved yet.
+pub fn Draft.differs(d: Draft, before: Draft) -> bool { Draft { tags: "", ..d.clone() } != Draft { tags: "", ..before.clone() } || d.tag_list() != before.tag_list() }
 
 pub fn Draft.password_change(d: Draft) -> PasswordChange {
     if d.engine.is_file() || d.login_from != "" || d.password_from() != .Keychain { return .Delete }

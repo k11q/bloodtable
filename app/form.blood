@@ -5,8 +5,22 @@ pub enum Trial { None, Running, Passed(str), Failed(str) }
 
 pub struct Form {
     pub draft: connections.Draft
+    /// How it was when the form opened.
+    pub start: connections.Draft
+    /// What runs after connecting, as `draft` has it.
+    pub sql: codeedit.Editor
+    /// The editor wants the clipboard's text.
+    pub pasting: Option<codeedit.Frame> = .None
+    /// The offered SSH server that the arrow keys are on.
+    pub host_at: Option<u64> = .None
+    /// The question before what was typed is lost, and what comes after it.
+    pub asking: Option<Exit> = .None
+    /// The window closes once this is saved.
+    pub quits: bool = false
     pub password: ui.TextField = ui.TextField {}
     pub ssh_password: ui.TextField = ui.TextField {}
+    /// The password that can be read.
+    pub shown: Option<connections.Field> = .None
     /// Show what is wrong. Not before the user is done typing.
     pub checked: bool = false
     pub trial: Trial = .None
@@ -14,29 +28,57 @@ pub struct Form {
     /// Choosing the connection to take this from.
     pub borrowing: Option<connections.Part> = .None
     pub choosing_engine: bool = false
+    /// The other database, while the form asks whether what does not fit may go.
+    pub changing: Option<connections.Engine> = .None
+    /// The menu of the groups or the tags is open.
+    pub marking: Option<connections.Field> = .None
+    /// A new group or tag is being typed.
+    pub naming: Option<connections.Field> = .None
+    /// The password of an address that is in the host field.
+    pub secret: str = ""
+    pub filled: Option<Refill> = .None
 }
 
-@derive(Copy, Eq, Show) pub enum Pane { General, Route, Network, Safety, Advanced, List }
+@derive(Copy, Eq, Show) pub enum Exit { Close, Quit }
 
-pub fn Pane.label(p: Pane) -> str { match p { .General => "General", .Route => "Route", .Network => "Network", .Safety => "Safety", .Advanced => "Advanced", .List => "In the list" } }
+pub fn Form.new(draft: connections.Draft) -> Form {
+    let form = Form { draft: draft.clone(), start: draft.clone(), sql: codeedit.Editor.new(draft.first_sql) }
+    form.password.set(draft.password)
+    form
+}
+
+pub fn Form.is_changed(f: Form) -> bool { f.draft.differs(f.start) }
+
+/// The form was filled in from an address.
+pub struct Refill { pub before: connections.Draft, pub secret: str, pub after: connections.Draft }
+
+/// An address as it is shown, with dots for its password, and that password. `secret` is what the dots in `text` stand for.
+fn hide_password(text: str, secret: str) -> (str, str) {
+    // Some dots, but not all of them, stand for nothing.
+    let whole = whole_address(text, secret).replace(bloodtable.session.DOTS[0..3], "")
+    if connections.password_in(whole) is .Some((start, end)) { ("${whole[0..start]}${bloodtable.session.DOTS}${whole[end..]}", whole[start..end].clone()) } else { (whole, "") }
+}
+
+fn whole_address(shown: str, secret: str) -> str { shown.replace(bloodtable.session.DOTS, secret) }
+
+@derive(Copy, Eq, Show) pub enum Pane { General, Network, Safety, Advanced }
+
+pub fn Pane.label(p: Pane) -> str { match p { .General => "General", .Network => "Network", .Safety => "Safety", .Advanced => "Advanced" } }
 
 /// Where a field is in the form.
 priv fn pane_of(field: connections.Field) -> Pane {
     match field {
-        .Name | .File | .Host | .Port | .Database | .User | .Password | .Secret => .General
-        .Socket | .Proxy | .Command | .SshHost | .SshPort | .SshUser | .SshPassword | .SshKeyFile | .SshAgent | .SshJumps => .Route
-        .CaFile | .Options => .Network
-        .Group | .Tags => .List
+        .Name | .File | .Host | .Port | .Database | .User | .Password | .Secret | .Group | .Tags => .General
+        .Socket | .Proxy | .Command | .SshHost | .SshPort | .SshUser | .SshPassword | .SshKeyFile | .SshAgent | .SshJumps | .CaFile | .Options => .Network
         .FirstSql | .ConnectLimit | .StatementLimit => .Advanced
     }
 }
 
 /// The parts of the form that make sense for its database.
 pub fn Form.panes(f: Form) -> Vec<Pane> {
-    let all: Vec<Pane> = [.General, .Route, .Network, .Safety, .Advanced, .List]
-    let file = f.draft.engine.is_file()
-    let copied = file && f.draft.copied && !f.draft.is_here()
-    [p for p in all if !(p == .Network && file) && !(p == .Route && f.draft.engine == .DuckDb) && !(p == .Safety && copied)]
+    let all: Vec<Pane> = [.General, .Network, .Safety, .Advanced]
+    let copied = f.draft.engine.is_file() && f.draft.copied && !f.draft.is_here()
+    [p for p in all if !(p == .Network && f.draft.engine == .DuckDb) && !(p == .Safety && copied)]
 }
 
 /// Whether something is wrong in a part of the form, and should be shown.
@@ -46,7 +88,24 @@ pub fn Form.is_wrong(f: Form, pane: Pane) -> bool {
 }
 
 /// Choosing the kind of database for a new connection.
-pub struct Picking { pub text: str = "", pub at: u64 = 0 }
+pub struct Picking {
+    pub text: str = ""
+    /// The password of the address in `text`.
+    pub secret: str = ""
+    pub at: u64 = 0
+    /// The form that the user came back from.
+    pub kept: Option<Form> = .None
+}
+
+/// What was typed to choose a database: some of its name, or an address that is right or wrong.
+pub enum Pasted { Name, Address(connections.Found), Wrong(str) }
+
+pub fn Picking.pasted(p: Picking) -> Pasted {
+    let text = std.text.trim(p.text)
+    if !connections.is_address(text) && !text.starts_with("/") && !text.starts_with("~/") { return .Name }
+    let found = try { connections.read_url(whole_address(text, p.secret))? } catch { e => return .Wrong(e.message) }
+    .Address(found)
+}
 
 pub enum PickMsg {
     Type(str)
@@ -61,11 +120,30 @@ fn App.on_pick(mut app: App, move msg: PickMsg) {
     let .Some(p) = app.picking.clone() else { return }
     let found = found_engines(p.text)
     match move msg {
-        .Type(text) => app.picking = .Some(Picking { text })
+        .Type(text) => { let (text, secret) = hide_password(text, p.secret); app.picking = .Some(Picking { text, secret, at: 0, ..p }) }
         .Move { down } => if !found.is_empty() { app.picking = .Some(Picking { at: if down { std.num.min(p.at + 1, found.len() - 1) } else { p.at.saturating_sub(1) }, ..p }) }
-        .Take => if p.at < found.len() { app.on_pick(.Pick(found[p.at])) }
-        .Pick(engine) => { app.picking = .None; app.show_form(connections.Draft { engine }) }
-        .Cancel => app.picking = .None
+        .Take => match p.pasted() {
+            .Name => if p.at < found.len() { app.on_pick(.Pick(found[p.at])) }
+            .Address(a) => {
+                app.picking = .None
+                let .Some(form) = p.kept.clone() else { app.show_form(connections.Draft.from_found(a)); return }
+                let engine = a.connection.engine
+                if a.connection.place is .File(path) { form.draft.file = path.clone() } else { form.take(a, form.draft.clone(), form.secret.clone()) }
+                app.form = .Some(form)
+                app.focus = .Some(.Form)
+                if engine.is_file() { app.on_form(.Engine(engine)) }
+            }
+            .Wrong(_) => {}
+        }
+        .Pick(engine) => {
+            app.picking = .None
+            if p.kept is .None { app.show_form(connections.Draft { engine }); return }
+            app.form = p.kept
+            app.focus = .Some(.Form)
+            app.on_form(.Engine(engine))
+        }
+        // What was typed is in the form.
+        .Cancel => { app.picking = .None; if p.kept is .Some(_) { app.form = p.kept; app.focus = .Some(.Form) } }
     }
 }
 
@@ -77,9 +155,18 @@ pub fn found_engines(text: str) -> Vec<connections.Engine> {
 
 pub enum FormMsg {
     Set { field: connections.Field, text: str }
+    /// Puts back what an address changed.
+    Undo
     Password(ui.FieldChange)
     SshPassword(ui.FieldChange)
     Via(connections.Via)
+    /// To the next SSH server that is offered, or the one before.
+    HostStep { down: bool }
+    PickHost(u64)
+    /// Something was done in the editor for what runs after connecting.
+    Sql(codeedit.Event)
+    /// Moves the keyboard to a field.
+    GoTo(connections.Field)
     /// For a file on a server.
     Copied(bool)
     ToggleFiles
@@ -87,6 +174,10 @@ pub enum FormMsg {
     /// Offers all databases, or stops that.
     ChooseEngine(bool)
     Engine(connections.Engine)
+    /// Answers whether what does not fit may go.
+    ChangeEngine(bool)
+    /// To the choice of the database.
+    Back
     Tls(connections.Tls)
     Safety(connections.Safety)
     Environment(connections.Environment)
@@ -99,28 +190,70 @@ pub enum FormMsg {
     /// Takes it from the connection with this `id`.
     BorrowFrom(str)
     Own(connections.Part)
-    ChooseFile
+    /// Offers the groups or the tags, or stops that.
+    Marks(Option<connections.Field>)
+    /// The one at this place in that menu.
+    PickMark(u64)
+    /// The new group or tag is typed.
+    Named
+    /// Asks for the path in this field.
+    Choose(connections.Field)
     NewFile
+    /// Shows the password in this field, or hides it again.
+    Reveal(connections.Field)
     Test
+    StopTest
+    /// Goes to the field that is named beside the buttons.
+    GoToProblem
     Save
     Connect
+    /// Closes the form, but asks first if something was changed.
     Cancel
+    KeepEditing
+    Discard
 }
 
 pub fn App.show_form(mut app: App, draft: connections.Draft) {
-    let form = Form { draft: draft.clone() }
-    form.password.set(draft.password)
-    app.form = .Some(form)
+    app.form = .Some(Form.new(draft))
     app.focus = .Some(.Form)
 }
 
 fn App.on_form(mut app: App, move msg: FormMsg) {
     let .Some(form) = app.form.clone() else { return }
+    let had_ssh = form.shows_ssh()
     match move msg {
-        .Set { field, text } => {
-            form.draft.set(field, text)
-            // An address in the host field can bring a password.
-            if form.draft.password != form.password.value { form.password.set(form.draft.password) }
+        .Set { field: .Host, text } => {
+            let (shown, secret) = hide_password(text, form.secret)
+            let before = (form.draft.clone(), form.secret.clone())
+            // While it is typed letter by letter, its first ones can look like a whole address.
+            let pasted = whole_address(shown, secret).len() > whole_address(form.draft.host, form.secret).len() + LETTER_BYTES
+            form.draft.set(.Host, shown)
+            form.secret = secret
+            form.trial = .None
+            if pasted { let _ = form.fill(before.0, before.1) }
+        }
+        .Set { field, text } => { form.draft.set(field, text); form.host_at = .None; form.trial = .None }
+        .HostStep { down } => {
+            let n = app.offered_hosts().len()
+            if n > 0 { form.host_at = .Some(match form.host_at { .None => if down { 0 } else { n - 1 }, .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n } }) }
+        }
+        .PickHost(i) => {
+            let all = app.offered_hosts()
+            if i < all.len() { form.draft.ssh_host = all[i].clone(); form.host_at = .None; form.trial = .None }
+        }
+        .Sql(event) => {
+            let selected = form.sql.selected()
+            if event.action == .Paste { form.pasting = .Some(event.frame) }
+            if (event.action == .Copy || event.action == .Cut) && selected != "" { app.copied = .Some(selected) }
+            form.sql.apply(event.action, event.frame)
+            form.draft.first_sql = form.sql.text().to_owned()
+        }
+        .GoTo(field) => app.focus = .Some(.InForm(field))
+        .Undo => if form.filled.clone() is .Some(f) {
+            form.draft = f.before.clone()
+            form.secret = f.secret.clone()
+            form.shown = .None
+            form.password.set(form.draft.password)
             form.trial = .None
         }
         .Password(change) => {
@@ -138,11 +271,15 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
         .SshByPassword(on) => { form.draft.ssh_by_password = on; form.trial = .None }
         .ChooseEngine(on) => form.choosing_engine = on
         .Engine(engine) => {
-            // A way to a server says nothing about where a file is.
-            if engine.is_file() && !form.draft.engine.is_file() { form.draft.via = .Direct; form.draft.route_from = "" }
-            form.draft.engine = engine
             form.choosing_engine = false
-            form.trial = .None
+            if form.draft.losses(engine).is_empty() { form.change_engine(engine) } else { form.changing = .Some(engine) }
+        }
+        .ChangeEngine(yes) => if std.mem.replace(mut form.changing, .None) is .Some(engine) && yes { form.change_engine(engine) }
+        .Back => {
+            app.close_form()
+            app.picking = .Some(Picking { kept: .Some(Form { trial: .None, shown: .None, ..form }) })
+            app.focus = .Some(.Engine)
+            return
         }
         .Tls(tls) => { form.draft.tls = tls; form.trial = .None }
         .Safety(safety) => form.draft.safety = safety
@@ -155,14 +292,84 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
         .BorrowFrom(id) => if form.borrowing is .Some(part) { form.lend(part, id); form.borrowing = .None }
         .Own(part) => form.lend(part, "")
         .ToggleFiles => { form.draft.files = !form.draft.files; form.trial = .None }
-        .ChooseFile => app.wishes.push(.ChooseFile)
+        .Marks(field) => form.marking = field
+        .PickMark(i) => if std.mem.replace(mut form.marking, .None) is .Some(field) { app.pick_mark(mut form, field, i) }
+        .Named => form.naming = .None
+        .Choose(field) => app.wishes.push(.ChoosePath(field))
+        .Reveal(field) => form.shown = if form.shown == .Some(field) { .None } else { .Some(field) }
         .NewFile => app.wishes.push(.NewFile)
-        .Cancel => { app.cancel_trial(); app.stop_duck(); app.form = .None; return }
-        .Test => if !app.is_testing() && is_ready(mut form) { form.trial = .Running; app.wishes.push(.Test) }
-        .Save => if is_ready(mut form) { app.wishes.push(.Save { connect: false }) }
-        .Connect => if is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
+        .Cancel => { if !form.is_changed() { app.close_form(); return }; form.asking = .Some(.Close) }
+        .KeepEditing => form.asking = .None
+        .Discard => {
+            app.close_form()
+            if form.asking == .Some(.Quit) { app.on_leave(.Ask) }
+            return
+        }
+        .Test => if !app.is_testing() && app.is_ready(mut form) { form.trial = .Running; app.wishes.push(.Test) }
+        .Save => {
+            let quits = form.asking == .Some(.Quit)
+            form.asking = .None
+            if app.is_ready(mut form) { form.quits = quits; app.wishes.push(.Save { connect: false }) }
+        }
+        .StopTest => { app.cancel_trial(); form.trial = .None }
+        .GoToProblem => app.go_to_problem(mut form)
+        .Connect => if app.is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
     }
+    if form.sql.text() != form.draft.first_sql { form.sql = codeedit.Editor.new(form.draft.first_sql) }
+    if form.shows_ssh() && !had_ssh { app.wishes.push(.ReadSshHosts) }
+    // After any other change, undoing would take that back too.
+    if form.filled is .Some(f) && form.draft != f.after { form.filled = .None }
     app.form = .Some(form)
+}
+
+priv fn App.close_form(mut app: App) {
+    app.cancel_trial()
+    app.stop_duck()
+    app.form = .None
+}
+
+/// Asks before the window closes, if the form has something to lose.
+fn App.asks_to_save(mut app: App) -> bool {
+    if app.picking is .Some(p) && p.kept is .Some(_) { app.on_pick(.Cancel) }
+    let .Some(form) = app.form.clone() else { return false }
+    if !form.is_changed() { return false }
+    form.asking = .Some(.Quit)
+    app.form = .Some(form)
+    true
+}
+
+/// The most bytes that one letter has.
+const LETTER_BYTES: u64 = 4
+
+/// Fills in the form if there is the address of a server in the host field. `before` and `secret` are for undoing that.
+priv fn Form.fill(mut f: Form, before: connections.Draft, secret: str) -> bool {
+    if !connections.is_address(f.draft.host) { return false }
+    let found = try { connections.read_url(whole_address(f.draft.host, f.secret), .Some(f.draft.engine))? } catch { connections.BadUrl { .. } => return false }
+    if found.connection.engine.is_file() { return false }
+    f.take(found, before, secret)
+    true
+}
+
+/// Fills in the form from an address. `before` and `secret` are for undoing that.
+priv fn Form.take(mut f: Form, found: connections.Found, before: connections.Draft, secret: str) {
+    f.draft.fill_from(found)
+    f.secret = ""
+    f.shown = .None
+    f.password.set(f.draft.password)
+    f.filled = .Some(Refill { before: before.clone(), secret: secret.clone(), after: f.draft.clone() })
+}
+
+priv fn Form.change_engine(mut f: Form, engine: connections.Engine) {
+    f.draft = f.draft.changed_to(engine)
+    if f.draft.password != f.password.value { f.password.set(f.draft.password) }
+    if f.draft.ssh_password != f.ssh_password.value { f.ssh_password.set(f.draft.ssh_password) }
+    if !f.panes().contains(f.pane) { f.pane = .General }
+    f.trial = .None
+}
+
+/// Says what an address changed, without the password.
+pub fn Refill.text(f: Refill) -> str {
+    "Filled in from the address${if f.after.password == "" { "" } else { ", also the password" }}.${if f.after.tls == .Off { " It turns encryption off." } else { "" }}"
 }
 
 /// Takes `part` from the connection with this `id`, or from none.
@@ -178,11 +385,113 @@ pub fn App.lenders(app: App, part: connections.Part) -> Vec<connections.Connecti
     [c.clone() for c in app.connections if c.id != own && c.can_lend(part) && (c.route is .Ssh(_) || part == .Login || !for_file)]
 }
 
+priv fn Form.marks(f: Form, field: connections.Field) -> Vec<str> { if field == .Tags { return f.draft.tag_list() }; if f.draft.group == "" { [] } else { [f.draft.group.clone()] } }
+
+priv fn Form.shows_ssh(f: Form) -> bool { f.pane == .Network && f.draft.via == .Ssh }
+
+/// More servers than this are found by typing.
+const OFFERED_HOSTS: u64 = 5
+
+/// The servers in `~/.ssh/config` that have what is typed in their name. None once it is one of them.
+pub fn App.offered_hosts(app: App) -> Vec<str> {
+    let .Some(f) = app.form else { return [] }
+    let typed = std.text.lower(std.text.trim(f.draft.ssh_host))
+    let found = [h.clone() for h in app.ssh_hosts if std.text.lower(h).contains(typed)]
+    if found.contains(std.text.trim(f.draft.ssh_host)) { return [] }
+    [h.clone() for h in found[0..std.num.min(found.len(), OFFERED_HOSTS)]]
+}
+
+fn App.take_form_paste(mut app: App) -> Option<codeedit.Frame> {
+    let .Some(form) = app.form.clone() else { return .None }
+    let frame = std.mem.replace(mut form.pasting, .None)
+    app.form = .Some(form)
+    frame
+}
+
+/// Inserts the clipboard's text where it was asked for.
+pub fn App.paste(mut app: App, text: str, frame: codeedit.Frame) {
+    if app.form is .Some(_) { app.on_form(.Sql(codeedit.Event { action: .Insert(text.clone()), frame })) } else { app.works[app.current].paste(text, frame) }
+}
+
+/// Whether a field is the path of something on this Mac.
+pub fn Form.has_path(f: Form, field: connections.Field) -> bool {
+    match field { .CaFile | .SshKeyFile | .SshAgent | .Socket => true, .File => f.draft.is_here(), .Secret => f.draft.source == .File, _ => false }
+}
+
+/// The title of the file dialog for a field, and the folder where it starts.
+fn path_place(field: connections.Field, home: str) -> (str, Option<str>) {
+    match field {
+        .CaFile => ("Choose the certificate to trust", .None)
+        // Finder hides this folder.
+        .SshKeyFile => ("Choose a key file", .Some("${home}/.ssh"))
+        .SshAgent => ("Choose the socket of the agent", .None)
+        .Socket => ("Choose the socket of the server", .Some("/tmp"))
+        .Secret => ("Choose the file with the password", .None)
+        _ => ("Choose a database file", .None)
+    }
+}
+
+/// The groups or tags to choose from: what the connections have, and what the form has.
+pub fn App.known_marks(app: App, field: connections.Field) -> Vec<str> {
+    let .Some(f) = app.form else { return [] }
+    let out = if field == .Tags { app.tags() } else { app.groups() }
+    for own in f.marks(field) { if !out.contains(own) { out.push(own.clone()) } }
+    out
+}
+
+/// What the menu shows. The first item for groups is none, and the last one is for a new name.
+pub fn App.mark_items(app: App, field: connections.Field) -> Vec<MenuItem> {
+    let .Some(f) = app.form else { return [] }
+    let own = f.marks(field)
+    let out: Vec<MenuItem> = if field == .Tags { [] } else { [MenuItem { label: "No group", on: f.draft.group == "" }] }
+    for name in app.known_marks(field) { out.push(MenuItem { label: name.clone(), on: own.contains(name) }) }
+    out.push(MenuItem { label: if field == .Tags { "New tag…" } else { "New group…" }, line: !out.is_empty() })
+    out
+}
+
+priv fn App.pick_mark(mut app: App, mut form: Form, field: connections.Field, i: u64) {
+    let known = app.known_marks(field)
+    let first: u64 = if field == .Tags { 0 } else { 1 }
+    form.naming = .None
+    if i < first { form.draft.group = "" }
+    else if i - first < known.len() { if field == .Tags { form.draft.toggle_tag(known[i - first]) } else { form.draft.group = known[i - first].clone() } }
+    else {
+        form.naming = .Some(field)
+        // The last tag is the one that is typed.
+        if field == .Tags && !form.draft.tag_list().is_empty() { form.draft.tags.push(",") } else if field == .Group { form.draft.group = "" }
+        app.focus = .Some(.InForm(field))
+    }
+}
+
+/// The tags before the one that is typed, with their comma, and that one.
+pub fn Form.typed_tag(f: Form) -> (str, str) {
+    let comma: Option<u64> = try f.draft.tags.rfind(",")
+    let at = if comma is .Some(i) { i + 1 } else { 0 }
+    (f.draft.tags[0..at].clone(), f.draft.tags[at..f.draft.tags.len()].clone())
+}
+
 /// Whether the form can be used now. From here on it shows what is wrong with it.
-priv fn is_ready(mut form: Form) -> bool {
+priv fn App.is_ready(mut app: App, mut form: Form) -> bool {
+    // Look at it first.
+    if form.fill(form.draft.clone(), form.secret.clone()) { form.pane = .General; return false }
     form.checked = true
-    for p in form.draft.problems() { form.pane = pane_of(p.field); break }
-    form.draft.problems().is_empty()
+    if form.draft.problems().is_empty() { return true }
+    form.trial = .None
+    app.go_to_problem(mut form)
+    false
+}
+
+priv fn App.go_to_problem(mut app: App, mut form: Form) {
+    let all = form.draft.problems()
+    if all.is_empty() { return }
+    form.pane = pane_of(all[0].field)
+    app.focus = .Some(.InForm(all[0].field))
+}
+
+/// What is said beside the buttons: how the test goes, or else what is wrong first.
+pub fn Form.news(f: Form) -> Trial {
+    if f.checked && f.trial is .None { for p in f.draft.problems() { return .Failed(p.message.clone()) } }
+    f.trial.clone()
 }
 
 /// Tests `target` for the form.
@@ -226,19 +535,21 @@ fn App.tested(mut app: App, move reply: bloodtable.session.Reply) {
 pub fn App.show_trial(mut app: App, move trial: Trial) {
     if app.form.clone() is .Some(form) {
         form.trial = move trial
+        form.quits = false
         app.form = .Some(form)
     }
 }
 
 /// What is wrong with a field, if it should be shown.
 pub fn Form.problem(f: Form, field: connections.Field) -> Option<str> {
-    if f.checked { for p in f.draft.problems() { if p.field == field { return .Some(p.message.clone()) } } }
+    if f.checked || field == .Host && connections.is_address(f.draft.host) { for p in f.draft.problems() { if p.field == field { return .Some(p.message.clone()) } } }
     .None
 }
 
 /// Closes the form after `c` was saved, and opens `c` if that was asked for.
 pub fn App.saved_form(mut app: App, c: connections.Connection, connect: bool) {
     app.cancel_trial()
+    let quits = app.form is .Some(f) && f.quits
     app.form = .None
     app.failed = false
     app.status = "Saved ${c.title()}"
@@ -249,6 +560,8 @@ pub fn App.saved_form(mut app: App, c: connections.Connection, connect: bool) {
         }
     }
     if connect { app.start(c) }
+    // The window only closes with a message, and moving the keyboard brings one.
+    if quits { app.on_leave(.Ask); app.focus = .Some(.Search) }
 }
 
 /// Takes the file that was chosen in the dialog.
