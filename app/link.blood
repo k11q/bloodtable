@@ -1,0 +1,140 @@
+/// Connecting to a server: how far that is.
+namespace bloodtable
+
+/// After this many milliseconds, connecting takes longer than usual.
+const LATE_MS: u64 = 10_000
+
+/// What the step at this place does.
+pub fn Workspace.step_text(w: Workspace, i: u64) -> str {
+    match w.steps[i].0 {
+        .Password => "Look up the password"
+        .Tunnel(host) => "Go through the SSH server ${host}"
+        .Command => "Run the command that leads to the server"
+        .Reach { by_proxy } => if by_proxy { "Find the server through the proxy" } else { "Find the server" }
+        .LogIn { encrypted } => if encrypted { "Encrypt and log in" } else { "Log in" }
+        .Connect => if w.connection.engine.is_file() { "Open the file" } else { "Connect and log in" }
+        .Sql => "Run the SQL for after connecting"
+        .Tables => "Read the ${several(w.noun())}"
+    }
+}
+
+/// How long it took, or takes so far. Workers and the window use the same clock.
+pub fn Workspace.step_time(w: Workspace, i: u64, clock: u64) -> str {
+    if i + 1 < w.steps.len() { return shown_time(w.steps[i + 1].1.saturating_sub(w.steps[i].1)) }
+    let ms = clock.saturating_sub(w.steps[i].1)
+    if ms < 1000 { "" } else { "${ms / 1000} s" }
+}
+
+fn Workspace.is_late(w: Workspace, clock: u64) -> bool { !w.steps.is_empty() && clock.saturating_sub(w.steps[0].1) >= LATE_MS }
+
+/// What to say about a failure, and what helps.
+@derive(Eq, Show) pub struct Obstacle {
+    pub text: str = ""
+    /// Where to change that in the form.
+    pub field: Option<connections.Field> = .None
+    /// The password that can be typed again right there.
+    pub retypes: Option<connections.Part> = .None
+    /// The same can work a little later.
+    pub passes: bool = false
+}
+
+/// Why connecting failed, in words for the user.
+pub fn Workspace.obstacle(w: Workspace) -> Obstacle {
+    let c = w.connection
+    let step: Option<bloodtable.session.Step> = if w.steps.is_empty() { .None } else { .Some(w.steps[w.steps.len() - 1].0.clone()) }
+    let passes = w.cause == .Some(.Unreachable)
+    let hop = if step is .Some(.Tunnel(host)) { host.clone() } else { "" }
+    match w.cause {
+        .Some(.Password) => return match c.password {
+            .Keychain | .Ask => Obstacle { text: "The server does not accept this user or password.", field: .Some(if c.engine == .Libsql { .Password } else { .User }), retypes: .Some(.Login) }
+            .Pgpass => Obstacle { text: "The server does not accept the user, or the password in the password file.", field: .Some(.User) }
+            .Variable(_) | .File(_) | .Command(_) => Obstacle { text: "The server does not accept this user, or the password that was looked up.", field: .Some(.Secret) }
+        }
+        .Some(.Database) => return Obstacle { text: "The server has no database called ${c.database}.", field: .Some(.Database) }
+        .Some(.Encryption) => return Obstacle { text: "The connection could not be encrypted, so the password was not sent.", field: .Some(.CaFile) }
+        .Some(.SshLogin) => return Obstacle { text: "The SSH server ${hop} does not accept this login.", field: .Some(.SshKeyFile) }
+        .Some(.SshPassword) => return Obstacle { text: "The SSH server ${hop} does not accept this user or password.", field: .Some(.SshUser), retypes: .Some(.Way) }
+        .Some(.SshKey) => return Obstacle { text: "The SSH server ${hop} has another key than before. It may be a new one, or someone is in between. Ask whoever runs it. If the new key is right, remove the old one from known_hosts." }
+        .Some(.Unreachable) | .None => {}
+    }
+    if c.route is .Socket(_) && passes { return Obstacle { text: "The socket cannot be opened. The server may not be running.", field: .Some(.Socket), passes } }
+    match step {
+        .Some(.Password) => Obstacle { text: "The password could not be looked up.", field: .Some(if c.password == .Pgpass { .User } else { .Secret }) }
+        .Some(.Tunnel(host)) => Obstacle { text: if passes { "The SSH server ${host} cannot be reached." } else { "The way through the SSH server ${host} does not work." }, field: .Some(.SshHost), passes }
+        .Some(.Command) => Obstacle { text: "The command did not lead to the server.", field: .Some(.Command), passes }
+        .Some(.Reach { by_proxy: true }) => Obstacle { text: "The proxy did not lead to the server.", field: .Some(.Proxy), passes }
+        .Some(.Sql) => Obstacle { text: "The SQL to run after connecting did not work, so the connection was not opened.", field: .Some(.FirstSql), passes }
+        _ if c.engine.is_file() => Obstacle { text: "The file could not be opened.", field: .Some(.File), passes }
+        _ if passes => Obstacle { text: "The server cannot be reached.", field: .Some(.Host), passes }
+        _ => Obstacle {}
+    }
+}
+
+/// Which password the shown failure offers to type again.
+pub fn App.retypes(app: App) -> Option<connections.Part> { if app.home.failure is .Some(f) { f.obstacle.retypes } else { .None } }
+
+/// What to paste to somebody who can help.
+pub fn Failure.text(f: Failure) -> str { "Could not connect to ${f.connection.title()} (${f.connection.summary()})\n${f.obstacle.text}${if f.obstacle.text == "" { "" } else { "\n" }}${f.message}" }
+
+/// Whether a typed password can be saved: for a saved connection that has it itself.
+pub fn App.can_remember(app: App, c: connections.Connection, part: connections.Part) -> bool {
+    // It could have been changed meanwhile, and its password must not go elsewhere.
+    app.find(c.id) is .Some(saved) && saved.lender(part) == "" && connections.settled(saved, app.connections) is .Ok(now) && (if part == .Login { connections.same_login(now, c) } else { connections.same_ssh_login(now, c) })
+}
+
+/// How to save the password that was typed for `c` and worked, if the user wants that.
+fn App.kept(app: App, c: connections.Connection, secrets: connections.Secrets) -> Option<Wish> {
+    let .Some(part) = secrets.remember else { return .None }
+    let .Some(saved) = app.find(c.id) else { return .None }
+    if !app.can_remember(c, part) { return .None }
+    .Some(.Remember { part, connection: if part == .Login { connections.Connection { password: .Keychain, ..saved } } else { saved }, password: if part == .Login { secrets.password.clone() } else { secrets.ssh.clone() } })
+}
+
+/// A tick has ten seconds.
+const TICK_S: u64 = 10
+
+/// What the bar says while there is no connection, and the reason.
+pub fn Workspace.broken_text(w: Workspace) -> (str, str) {
+    let reason = w.gone.split("\n")[0].clone()
+    match w.state {
+        .Lost(wait) => ("The connection was lost. Next try in about ${wait * TICK_S} s, ${w.tries} of ${TRIES} did not work.", reason)
+        .Closed => if w.gone == "" { ("Disconnected. Everything here stays as it is.", "") } else { ("Not connected. ${w.obstacle().text}", reason) }
+        .Connecting | .Ready => (if w.gone == "" { "Connecting…" } else { "The connection was lost. Try ${w.tries} of ${TRIES}…" }, if w.steps.is_empty() { "" } else { w.step_text(w.steps.len() - 1) })
+    }
+}
+
+/// Lets go of the server, after asking about what runs there. Everything on screen stays.
+fn Workspace.disconnect(mut w: Workspace) {
+    if w.state == .Closed { return }
+    if w.state == .Ready && (w.busy || w.transaction != .None) {
+        w.closing = .Some(Closing { tabs: w.each({ tab => tab.id }), next: .Some(.Do(.Disconnect)), keeps: true, settles: true, from: w.tab.id })
+        w.go_on_closing()
+        return
+    }
+    w.leave_aside()
+    w.leave_hunt()
+    w.close("Disconnected")
+    w.gone = ""
+    w.tab.failed = false
+    // What still comes from that worker is about nothing any more.
+    w.link.attempt += 1
+    w.pinging = false
+    w.counting = false
+    w.side.asks = false
+}
+
+/// Connects again where a connection is shown that ended, with what is saved for it now.
+fn Workspace.resume(mut w: Workspace, c: connections.Connection, secrets: connections.Secrets) {
+    w.connection = c.clone()
+    w.secrets = secrets.clone()
+    w.on(.Reconnect)
+}
+
+/// What getting the connection back is called.
+pub fn Workspace.connect_label(w: Workspace) -> str { if w.broken && w.gone == "" { "Connect" } else if w.state is .Lost(_) { "Reconnect now" } else { "Reconnect" } }
+
+/// The workspace that has the connection with this `id` open.
+pub fn App.connected(app: App, id: str) -> Option<u64> {
+    for i in 0..app.works.len() { if app.works[i].connection.id == id && app.works[i].state != .Closed { return .Some(i) } }
+    .None
+}

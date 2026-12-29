@@ -10,6 +10,8 @@ priv fn draw_attempt(app: App, mut v: ui.View<Msg>, theme: ui.Theme) {
     if !app.is_slow() { return }
     dialog(mut v, "attempt", "Connecting to ${w.connection.title()}…", DIALOG_W, theme, Msg.CancelAttempt) { mut v =>
         note(mut v, "text", w.connection.summary(), theme)
+        draw_steps(mut v, w, app.ticks, theme)
+        if w.is_late(app.ticks) { note(mut v, "late", "This takes longer than usual.", theme) }
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
             v.spacer("space", .Fill, .Hug)
             button(mut v, "cancel", "Cancel", .Normal, true, theme, Msg.CancelAttempt)
@@ -17,18 +19,53 @@ priv fn draw_attempt(app: App, mut v: ui.View<Msg>, theme: ui.Theme) {
     }
 }
 
+/// One line for each step, with how long it took.
+priv fn draw_steps(mut v: ui.View<Msg>, w: Workspace, clock: u64, theme: ui.Theme) {
+    if w.steps.is_empty() { return }
+    v.col("steps", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..w.steps.len() {
+            let runs = i + 1 == w.steps.len()
+            v.row("${i}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                icon(mut v, "mark", if runs { "circle.dotted" } else { "checkmark" }, if runs { theme.text } else { theme.muted })
+                v.text_box("name", w.step_text(i), .Fill, .Hug, v.style(ui.Style { color: .Some(if runs { theme.text } else { theme.muted }) }))
+                v.text("time", w.step_time(i, clock), v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, 0u8) }))
+            }
+        }
+    }
+}
+
 priv fn draw_failure(app: App, mut v: ui.View<Msg>, theme: ui.Theme) {
     let .Some(f) = app.home.failure else { return }
+    let t = f.obstacle
+    // What helps comes last, where Return is.
+    let edits_first = t.field is .Some(_) && t.retypes is .None && !t.passes
+    let main = if edits_first { Msg.Home(.EditFailed) } else { Msg.Home(.Retry) }
     dialog(mut v, "failure", "Could not connect to ${f.connection.title()}", DIALOG_W, theme, Msg.Home(.CloseFailure)) { mut v =>
         note(mut v, "text", f.connection.summary(), theme)
+        if t.text != "" { v.text_box("why", t.text, .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text) })) }
         boxed(mut v, "message", shortened(f.message, FAILURE_BYTES), palette(theme).danger, ui.Font.sized(TEXT_PT, 0u8), theme)
+        if t.retypes is .Some(part) {
+            passwordfield.view(mut v, "password", if part == .Way { "Password on the SSH server" } else { "Password" }, f.password, field_spec(mut v, theme, f.password.value == "", false), { move change => Msg.Home(.Retype(move change)) })
+            v.on_key(.Enter, ui.Mods {}, Msg.Home(.Retry))
+            if app.can_remember(f.connection, part) { draw_remember(mut v, f.remember, theme) }
+        }
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "edit", "Edit…", .Normal, true, theme, Msg.Home(.EditFailed))
+            button(mut v, "copy", "Copy", .Quiet, true, theme, Msg.Home(.CopyFailure))
             v.spacer("space", .Fill, .Hug)
             button(mut v, "close", "Close", .Quiet, true, theme, Msg.Home(.CloseFailure))
-            button(mut v, "retry", "Try again ↩", .Normal, true, theme, Msg.Home(.Retry))
+            if edits_first { button(mut v, "retry", "Try again", .Normal, true, theme, Msg.Home(.Retry)) }
+            button(mut v, "edit", if edits_first { "Edit… ↩" } else { "Edit…" }, .Normal, true, theme, Msg.Home(.EditFailed))
+            if !edits_first { button(mut v, "retry", if t.retypes is .Some(_) { "Connect ↩" } else { "Try again ↩" }, .Normal, true, theme, Msg.Home(.Retry)) }
         }
-        v.key(.Enter, ui.Mods {}, Msg.Home(.Retry))
+        v.key(.Enter, ui.Mods {}, main.clone())
+    }
+}
+
+/// Offers to save the password that is being typed.
+priv fn draw_remember(mut v: ui.View<Msg>, on: bool, theme: ui.Theme) {
+    v.row("remember", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        switch(mut v, "pick", "Remember in the Keychain once it worked", on, theme, Msg.Home(.Remember(!on)))
+        v.text("label", "Remember in the Keychain once it worked", v.style(ui.Style { color: .Some(theme.text) }))
     }
 }
 
@@ -62,10 +99,34 @@ priv fn draw_question(app: App, mut v: ui.View<Msg>, theme: ui.Theme) {
         note(mut v, "text", q.connection.summary(), theme)
         passwordfield.view(mut v, "password", "Password of ${q.connection.user}", q.password, field_spec(mut v, theme, q.password.value == "", false), { move change => Msg.Home(.Password(move change)) })
         v.on_key(.Enter, ui.Mods {}, Msg.Home(.Answer))
+        if app.can_remember(q.connection, .Login) { draw_remember(mut v, q.remember, theme) }
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
             v.spacer("space", .Fill, .Hug)
             button(mut v, "cancel", "Cancel", .Quiet, true, theme, Msg.Home(.CancelAnswer))
             button(mut v, "connect", "Connect ↩", .Normal, true, theme, Msg.Home(.Answer))
         }
+    }
+}
+
+const LINK_H: f32 = 48.0
+/// One line. The rest of a long text is in the tab that was waiting.
+const SAID_H: f32 = 17.0
+
+priv fn link_height(app: App) -> f32 { if app.is_open() && !app.home.shown && app.works[app.current].broken { LINK_H } else { 0.0 } }
+
+/// Says above everything that there is no connection, and what can be done.
+priv fn draw_link_bar(w: Workspace, mut v: ui.View<Msg>, theme: ui.Theme) {
+    let (text, reason) = w.broken_text()
+    let help = if w.state == .Closed && w.gone != "" { w.obstacle() } else { Obstacle {} }
+    v.row("link", ui.Box { h: .Fixed(LINK_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: bar(mut v, theme) }) { mut v =>
+        if w.state != .Connecting { icon(mut v, "mark", if w.gone == "" { "bolt.horizontal" } else { "exclamationmark.triangle" }, if w.gone == "" { theme.muted } else { palette(theme).danger }) }
+        v.col("said", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text_box("text", text, .Fill, .Fixed(SAID_H), v.style(ui.Style { color: .Some(theme.text), font: medium() }))
+            if reason != "" { v.text_box("reason", reason, .Fill, .Fixed(SAID_H), v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, 0u8) })) }
+        }
+        if w.state == .Closed && w.gone != "" { button(mut v, "details", if help.retypes is .Some(_) { "Password…" } else { "Details…" }, .Quiet, true, theme, Msg.Home(.ShowFailure)) }
+        if help.field is .Some(where) && w.connection.id != "" { button(mut v, "edit", "Edit…", .Quiet, true, theme, Msg.Home(.EditAt { id: w.connection.id.clone(), field: where })) }
+        if w.state != .Closed { button(mut v, "disconnect", "Disconnect", .Quiet, true, theme, Msg.Work(.Disconnect)) }
+        if w.state != .Connecting { button(mut v, "reconnect", w.connect_label(), .Normal, true, theme, Msg.Work(.Reconnect)) }
     }
 }
