@@ -96,6 +96,7 @@ into the app instead.
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, or the `.sql` file or the saved query of the tab. Marked tables come after those |
+| Shift-Command-S | Save the SQL of the tab as a `.sql` file, and stay with that file |
 | Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
 | Option-Command-I | Show the whole row beside the grid |
 | Option-Shift-Command-D | Show who is connected to the server |
@@ -152,7 +153,8 @@ If a query fails, what the server said takes the place of the rows. **Show in Ed
 is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
 there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
 
-A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
+A `.sql` file has a • before its name while it has unsaved changes. If another app changed or deleted the file, saving asks first.
+When you come back to the window, a changed file loads again if you wrote nothing in the meantime.
 The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
 makes another one.
 
