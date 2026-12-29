@@ -118,7 +118,7 @@ into the app instead.
 | Command-Comma | Settings |
 | Option-Command-/ | Show all keys |
 
-The menu bar has the same commands.
+The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 
 ## Tabs, results and queries
 
@@ -446,7 +446,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
-| `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the menu bar and the list of keys |
+| `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
+| `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |

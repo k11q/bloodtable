@@ -102,7 +102,11 @@ static NSMenu *add_menu(NSString *title) {
 }
 
 static NSString *key_text(uint32_t code) {
+    // The toolkit's own codes, from `KEY_INSERT` to `KEY_END`, and from `KEY_F1`.
+    static const uint32_t moves[] = {NSInsertFunctionKey, NSDeleteFunctionKey, NSLeftArrowFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSDownArrowFunctionKey, NSPageUpFunctionKey, NSPageDownFunctionKey, NSHomeFunctionKey, NSEndFunctionKey};
     if (code == 127) code = NSBackspaceCharacter;
+    else if (code >= 57348 && code <= 57357) code = moves[code - 57348];
+    else if (code >= 57364 && code <= 57398) code = NSF1FunctionKey + code - 57364;
     return [[NSString alloc] initWithBytes:&code length:4 encoding:NSUTF32LittleEndianStringEncoding] ?: @"";
 }
 
