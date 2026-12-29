@@ -84,7 +84,10 @@ into the app instead.
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
-| Command-] and [ | Move the selected lines right or left |
+| Command-] and [ | Move the selected lines right or left. Tab and Shift-Tab do the same if there are several |
+| Shift-Command-D, Shift-Command-K | While you write SQL, duplicate or delete the selected lines |
+| Command-Backspace, Option-Forward Delete | Delete to the start of the line, or the next word |
+| Command-E | Find the selected text |
 | Option-Up and Down | Move the selected lines up or down |
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
