@@ -90,6 +90,7 @@ into the app instead.
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
 | Option-Command-1 and 2 | Show the data of a table, or its structure |
+| Option-Command-3 | Show the tables and their foreign keys as a diagram |
 | Option-Command-I | Show the whole row beside the grid |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
@@ -202,6 +203,15 @@ the list, and that of the table is above it.
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
 tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
 the list again, and hides schemas that you do not need. **Find** still looks in those.
+
+## Diagram
+
+**View > Diagram** shows the tables of a schema with lines for their foreign keys. A fork is at the end that can have many rows. For one
+table and those it is linked with, right-click it and choose **Show links in a diagram**. Drag boxes to where you want them: each connection
+keeps that, and the arrow in the bar arranges them automatically again. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
+see what it is linked with, double-click it for its rows, and right-click it for its structure. **⋯** exports an SVG file or copies the diagram as Mermaid.
+
+Views are not shown. Redis, MongoDB and ClickHouse have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -397,6 +407,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
+| `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
@@ -416,6 +427,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
+| `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
 
