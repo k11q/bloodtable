@@ -1,0 +1,144 @@
+/// Exporting rows: which, how, and to what file.
+namespace bloodtable
+
+const PREVIEW_ROWS: u64 = 5
+const PREVIEW_LINES: u64 = 8
+const PREVIEW_BYTES: u64 = 80
+
+/// Which rows go to the file.
+@derive(Copy, Eq, Show) pub enum Which { All, Shown, Selected }
+
+/// The export that is being set up, or that runs.
+pub struct Exporting {
+    pub which: Which
+    pub format: rowtext.Format = .Csv
+    pub header: bool = true
+    /// What SQL adds the rows to, quoted if needed.
+    pub table: str
+    /// The name of the file, without its ending.
+    pub name: str
+    /// Where it goes, once that is known.
+    pub path: str = ""
+    /// How many rows are in the file, once it is there.
+    pub done: Option<u64> = .None
+    pub problem: str = ""
+}
+
+pub enum ExportMsg {
+    Which(Which)
+    Format(rowtext.Format)
+    Header
+    Table(str)
+    Name(str)
+    /// Asks for the place, and starts.
+    Start
+    /// Closes the window. What runs goes on.
+    Close
+    /// Shows the file in Finder.
+    Show
+}
+
+/// The rows that can be exported now.
+pub fn Workspace.exports(w: Workspace) -> Vec<Which> {
+    let out: Vec<Which> = []
+    if w.dialect() == .Redis { return out }
+    // A query runs again for all of its rows, so it must not change anything.
+    if w.tab.page is .Some(_) || w.tab.query() is .Some(sql) && sqltext.effect(sql, w.dialect()) == .Reads { out.push(.All) }
+    if w.tab.rows.rows.len() > 0 { out.push(.Shown) }
+    let (rows, _) = w.tab.grid.selection()
+    if rows.end - rows.first > 1 && rows.end <= w.tab.rows.rows.len() { out.push(.Selected) }
+    out
+}
+
+pub fn Workspace.which_label(w: Workspace, which: Which) -> str {
+    match which {
+        .All => if w.tab.page is .None { "The whole query" } else if w.tab.is_filtered() { "All that match the filter" } else { "The whole table" }
+        .Shown => "These ${count(w.tab.rows.rows.len(), "row")}"
+        .Selected => "${w.rows_of(.Selected).len()} selected"
+    }
+}
+
+priv fn Workspace.rows_of(w: Workspace, which: Which) -> Vec<u64> {
+    let (rows, _) = w.tab.grid.selection()
+    if which == .Selected { [row for row in rows.first..rows.end] } else { [row for row in 0..w.tab.rows.rows.len()] }
+}
+
+/// Whether the file is being written.
+pub fn Workspace.is_exporting(w: Workspace) -> bool { w.busy && w.doing == .Some(EXPORT) }
+
+fn Workspace.start_export(mut w: Workspace) {
+    if !w.is_free() { return }
+    let all = w.exports()
+    if all.is_empty() { w.warn("There are no rows to export."); return }
+    let table: Option<bloodtable.session.Table> = if w.tab.page is .Some(p) { .Some(w.tables[p.table].clone()) } else { .None }
+    w.exporting = .Some(Exporting {
+        which: all[0]
+        table: if table is .Some(t) { bloodtable.look.table_name(t, w.dialect()) } else { "table_name" }
+        name: if table is .Some(t) { t.name.replace("/", "-") } else { "query" }
+    })
+}
+
+fn Workspace.on_export(mut w: Workspace, move msg: ExportMsg) {
+    let .Some(e) = w.exporting.clone() else { return }
+    if msg is .Close { w.exporting = .None; return }
+    if msg is .Show { w.file_wish = .Some(.Show(e.path.clone())); return }
+    if w.busy { return }
+    e.problem = ""
+    match move msg {
+        .Which(which) => e.which = which
+        .Format(format) => e.format = format
+        .Header => e.header = !e.header
+        .Table(text) => e.table = text
+        .Name(text) => e.name = text
+        .Start => {
+            let name = std.text.trim(e.name).replace("/", "-")
+            if name == "" { e.problem = "The file has no name." }
+            else if e.format == .Sql && std.text.trim(e.table) == "" { e.problem = "Type the name of the table for the SQL." }
+            else { w.file_wish = .Some(.Export("${name}.${e.format.ending()}")) }
+        }
+        .Close | .Show => {}
+    }
+    w.exporting = .Some(e)
+}
+
+/// Writes the rows to the file at `path`, which the user has chosen.
+pub fn Workspace.export(mut w: Workspace, path: str) {
+    let .Some(e) = w.exporting.clone() else { return }
+    if !w.is_free() { w.exporting = .None; return }
+    e.path = path.clone()
+    w.exporting = .Some(e.clone())
+    let status = "Exporting…"
+    if e.which != .All {
+        let rows = w.rows_of(e.which)
+        let text = try { rowtext.write(e.format, w.tab.rows.columns, w.values(rows, [col for col in 0..w.tab.rows.columns.len()])?, w.export_options(e)) }
+            catch { bloodtable.store.Error { .. } => { w.exporting = .Some(Exporting { path: "", problem: "A value is too long to be here as a whole, or is not text. Export ${if w.tab.page is .Some(_) { "the whole table" } else { "the whole query" }} instead.", ..e }); return } }
+        w.send(.Write { path: path.clone(), text, rows: rows.len() }, status)
+        return
+    }
+    let request = bloodtable.session.Export { sql: "", format: e.format, table: e.table.clone(), path: path.clone(), header: e.header }
+    if w.tab.page is .Some(p) {
+        w.send(.Export(bloodtable.session.Export { sql: bloodtable.look.all_sql(w.tables[p.table], w.tab.look, w.dialect()), ..request }), status)
+    } else if w.tab.query() is .Some(sql) {
+        // The rows were not kept, so the query has to run again.
+        w.send_safely(.Export(bloodtable.session.Export { sql: sql.clone(), ..request }), status, [sql])
+    }
+}
+
+priv fn Workspace.export_options(w: Workspace, e: Exporting) -> rowtext.Options { rowtext.Options { header: e.header, table: e.table.clone(), dialect: w.dialect() } }
+
+/// How the file will begin. Long values are cut here, but not in the file.
+pub fn Workspace.export_preview(w: Workspace, e: Exporting) -> Vec<str> {
+    let rows = w.rows_of(e.which)
+    let values: Vec<Vec<rowtext.Value>> = []
+    for row in rows[0..std.num.min(rows.len(), PREVIEW_ROWS)] {
+        values.push([match w.cell_at(datagrid.Cell { row, col }) { .Null => rowtext.Value.Null, .Text(text) | .Partial(text) => bloodtable.session.value_of(w.tab.rows.kinds[col], text) } for col in 0..w.tab.rows.columns.len()])
+    }
+    let lines = rowtext.write(e.format, w.tab.rows.columns, values, w.export_options(e)).split("\n")
+    // The last line is empty.
+    [shortened(lines[i], PREVIEW_BYTES) for i in 0..std.num.min(lines.len() - 1, PREVIEW_LINES)]
+}
+
+/// The export ended without a file.
+fn Workspace.export_failed(mut w: Workspace, message: str) {
+    if w.exporting.clone() is .Some(e) && e.path != "" && e.done is .None { w.exporting = .Some(Exporting { path: "", problem: message.clone(), ..e }) }
+}
