@@ -1,0 +1,369 @@
+/// A picture of the tables, and how foreign keys connect them.
+namespace bloodtable
+
+/// How high the name of a table and a column are, before zooming.
+const BOX_HEAD_H: f64 = 32.0
+const BOX_LINE_H: f64 = 24.0
+/// Beside the texts in a box, and below them.
+const BOX_PAD: f64 = 12.0
+const BOX_END_H: f64 = 4.0
+/// Between a column and its type.
+const BOX_GAP: f64 = 20.0
+/// Room for the symbol of a key.
+const MARK_W: f64 = 18.0
+/// How many characters of a name and of a type are shown at most.
+const NAME_CHARS: u64 = 32
+const KIND_CHARS: u64 = 20
+/// Around the picture if all of it is shown, and how much of it always stays in sight.
+const DIAGRAM_EDGE: f64 = 32.0
+const IN_SIGHT: f64 = 60.0
+const LEAST_ZOOM: f64 = 0.04
+const MOST_ZOOM: f64 = 2.0
+/// What one press of a key zooms by.
+const ZOOM_STEP: f64 = 1.25
+/// How far the pointer must go before a press moves a table.
+const DRAG_FROM: f64 = 4.0
+/// New tables are so far below the others that the user placed.
+const NEW_GAP: f64 = 72.0
+
+/// What a diagram shows: all tables of a schema, or only `table` and those that it is linked with. With `keys`, only the
+/// columns that are part of a key.
+@derive(Eq, Show, std.Json) pub struct Drawn { pub schema: str = "", pub table: str = "", pub keys: bool = false }
+
+/// Where all tables of a diagram are, since the user moved one.
+@derive(Eq, Show, std.Json) pub struct Arranged { pub scope: Drawn, pub places: Vec<Placed> = [] }
+
+@derive(Eq, Show, std.Json) pub struct Placed { pub schema: str = "", pub name: str, pub x: f64, pub y: f64 }
+
+/// A column in a box. `primary` and `foreign` say which keys it is part of.
+@derive(Eq, Show) pub struct BoxLine { pub name: str, pub kind: str, pub primary: bool = false, pub foreign: bool = false }
+
+/// `marks` is how many symbols stand before the columns.
+@derive(Eq, Show) pub struct TableBox { pub schema: str, pub name: str, pub lines: Vec<BoxLine>, pub marks: u64, pub size: tablemap.Size }
+
+/// A foreign key between two boxes. `one` means that no two rows can lead to the same one.
+@derive(Eq, Show) pub struct Tie { pub link: tablemap.Link, pub one: bool, pub columns: Vec<str>, pub to: Vec<str> }
+
+/// What is in the middle of the view. With `fits`, `zoom` is relative to that at which all is shown, which depends on the window.
+@derive(Copy, Eq, Show) pub struct Camera { pub x: f64, pub y: f64, pub zoom: f64 = 1.0, pub fits: bool = true }
+
+/// What the pointer holds: the empty space, or a box. `x` and `y` are where in the view it was last, and `moved` whether
+/// it went far enough to mean it.
+@derive(Copy, Eq, Show) pub struct Hold { pub box: Option<u64>, pub x: f64, pub y: f64, pub moved: bool = false }
+
+pub struct Diagram {
+    pub scope: Drawn
+    pub boxes: Vec<TableBox>
+    pub ties: Vec<Tie>
+    /// Where the boxes and lines are without the user, and where they are now.
+    pub auto: tablemap.Plan
+    pub now: tablemap.Plan
+    pub camera: Camera
+    pub picked: Option<u64> = .None
+    /// The line below the pointer.
+    pub near: Option<u64> = .None
+    pub hold: Option<Hold> = .None
+}
+
+pub enum DiagramMsg {
+    /// Shows the schema of the shown table, or `about` and those that it is linked with.
+    Open { about: Option<bloodtable.session.Table> }
+    Scroll { dx: f64, dy: f64, view: datagrid.Size }
+    /// Zooms around the middle.
+    Zoom(f64)
+    /// Zooms around a point of the view.
+    ZoomAt { by: f64, x: f64, y: f64, view: datagrid.Size }
+    /// Shows all of it.
+    Fit
+    Press { x: f64, y: f64, view: datagrid.Size }
+    Drag { x: f64, y: f64, view: datagrid.Size }
+    Drop
+    Near(Option<u64>)
+    /// Forgets where the user moved the tables.
+    Tidy
+}
+
+/// Whether the database has foreign keys to show.
+pub fn Workspace.has_diagram(w: Workspace) -> bool { has_foreign_keys(w.dialect()) }
+
+fn has_foreign_keys(dialect: sqltext.Dialect) -> bool { dialect.has_sql() && dialect != .Clickhouse }
+
+fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
+    if msg is .Open { about } { w.open_diagram(about); return }
+    let .Some(d) = std.mem.replace(mut w.tab.diagram, .None) else { return }
+    match move msg {
+        .Open { .. } => {}
+        .Scroll { dx, dy, view } => { let c = d.seen(view); d.look_at(Camera { x: c.x + dx / c.zoom, y: c.y + dy / c.zoom, ..c }, view) }
+        .Zoom(by) => d.camera.zoom = if d.camera.fits { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, 1.0 / LEAST_ZOOM) } else { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, MOST_ZOOM) }
+        .ZoomAt { by, x, y, view } => {
+            let c = d.seen(view)
+            let zoom = std.f64.clamp(c.zoom * by, LEAST_ZOOM, MOST_ZOOM)
+            // What is below the pointer stays there.
+            let (from_x, from_y) = (x - view.w / 2.0, y - view.h / 2.0)
+            d.look_at(Camera { x: c.x + from_x / c.zoom - from_x / zoom, y: c.y + from_y / c.zoom - from_y / zoom, zoom, fits: false }, view)
+        }
+        .Fit => d.camera = d.whole()
+        .Press { x, y, view } => {
+            let box = d.box_at(d.point(x, y, view))
+            if box is .Some(_) { d.picked = box }
+            d.hold = .Some(Hold { box, x, y })
+        }
+        .Drag { x, y, view } => if d.hold is .Some(h) {
+            let (dx, dy) = (x - h.x, y - h.y)
+            if h.moved || std.f64.abs(dx) + std.f64.abs(dy) >= DRAG_FROM {
+                let c = d.seen(view)
+                // The view must not change its zoom while a box goes further out.
+                d.camera = c
+                if h.box is .Some(i) { d.move_box(i, dx / c.zoom, dy / c.zoom) } else { d.look_at(Camera { x: c.x - dx / c.zoom, y: c.y - dy / c.zoom, ..c }, view) }
+                d.hold = .Some(Hold { box: h.box, x, y, moved: true })
+            }
+        }
+        .Drop => {
+            if d.hold is .Some(h) {
+                if h.box is .Some(_) && h.moved { w.arrange(d) }
+                if h.box is .None && !h.moved { d.picked = .None }
+            }
+            d.hold = .None
+        }
+        .Near(line) => d.near = line
+        .Tidy => {
+            w.arranged = [a.clone() for a in w.arranged if a.scope != d.scope]
+            d.now = d.auto.clone()
+            d.camera = d.whole()
+        }
+    }
+    w.tab.diagram = .Some(d)
+}
+
+/// Shows a diagram in the tab that has it, or in a new one.
+priv fn Workspace.open_diagram(mut w: Workspace, about: Option<bloodtable.session.Table>) {
+    if !w.has_diagram() { return }
+    let scope = if about is .Some(t) { Drawn { schema: t.schema.clone(), table: t.name.clone() } } else { Drawn { schema: w.diagram_schema() } }
+    let there = w.each({ tab => tab.diagram is .Some(d) && d.scope.schema == scope.schema && d.scope.table == scope.table })
+    for i in 0..there.len() { if there[i] { w.on_tabs(.Go(i)); w.focus = .Some(.Grid); return } }
+    if !w.tab.is_blank() { w.add_tab() }
+    w.tab.status = ""
+    w.tab.diagram = .Some(w.diagram_of(scope))
+    w.focus = .Some(.Grid)
+}
+
+/// The schemas that have tables.
+pub fn Workspace.diagram_schemas(w: Workspace) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in w.tables { if !t.is_view && !out.contains(t.schema) { out.push(t.schema.clone()) } }
+    out
+}
+
+/// The schema of what is shown, or else the first one that the sidebar shows, where the usual ones come before others.
+priv fn Workspace.diagram_schema(w: Workspace) -> str {
+    if w.tab.page is .Some(p) { return w.tables[p.table].schema.clone() }
+    if w.tab.diagram is .Some(d) { return d.scope.schema.clone() }
+    let all = [s.clone() for s in w.diagram_schemas() if !w.side.hidden.contains(s)]
+    for s in all { if is_usual(s) { return s.clone() } }
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+/// Makes the diagrams of all tabs again, because the tables changed.
+fn Workspace.renew_diagrams(mut w: Workspace) {
+    let old = w.each({ tab => tab.diagram.clone() })
+    for i in 0..old.len() {
+        let .Some(d) = old[i].clone() else { continue }
+        let new = w.diagram_of(d.scope)
+        if d.camera != d.whole() { new.camera = d.camera }
+        if d.picked is .Some(p) { new.picked = new.box_of(d.boxes[p].schema, d.boxes[p].name) }
+        w.on_tab(i) { mut tab => tab.diagram = .Some(new.clone()) }
+    }
+}
+
+/// What `scope` shows, where the user left it.
+fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
+    let shapes: Vec<(sqltext.Shape, Vec<str>)> = []
+    for t in w.tables { if !t.is_view && (scope.table != "" || t.schema == scope.schema) && w.catalog.find(t.schema, t.name) is .Some(shape) { shapes.push((shape, t.key.clone())) } }
+    if scope.table != "" {
+        // Those that it leads to, and those that lead to it.
+        let near: Vec<(str, str)> = [(scope.schema.clone(), scope.table.clone())]
+        for (shape, _) in shapes { for l in shape.links {
+            if same_table(shape.schema, shape.name, scope.schema, scope.table) { near.push((l.schema.clone(), l.table.clone())) }
+            if same_table(l.schema, l.table, scope.schema, scope.table) { near.push((shape.schema.clone(), shape.name.clone())) }
+        } }
+        shapes = [s.clone() for s in shapes if [same_table(n.0, n.1, s.0.schema, s.0.name) for n in near].contains(true)]
+    }
+    // Columns that others lead to count as keys too, or their lines would end nowhere.
+    let wanted: Vec<Vec<str>> = [[] for _ in shapes]
+    let ends: Vec<(u64, u64, u64)> = []
+    for i in 0..shapes.len() {
+        for k in 0..shapes[i].0.links.len() {
+            let l = shapes[i].0.links[k]
+            for j in 0..shapes.len() { if same_table(shapes[j].0.schema, shapes[j].0.name, l.schema, l.table) { for c in l.to { wanted[j].push(c.clone()) }; ends.push((i, k, j)); break } }
+        }
+    }
+    let boxes: Vec<TableBox> = []
+    for i in 0..shapes.len() { boxes.push(box_for(shapes[i].0, shapes[i].1, scope.keys, wanted[i])) }
+    let ties: Vec<Tie> = []
+    for (from, k, to) in ends {
+        let l = shapes[from].0.links[k]
+        // Some databases leave out the columns if they are the primary key.
+        let there = if l.to.is_empty() { shapes[to].1.clone() } else { l.to.clone() }
+        let one = !l.columns.is_empty() && l.columns.len() == shapes[from].1.len() && ![shapes[from].1.contains(c) for c in l.columns].contains(false)
+        ties.push(Tie { link: tablemap.Link { from, from_y: boxes[from].height_of(l.columns), to, to_y: boxes[to].height_of(there) }, one, columns: l.columns.clone(), to: there })
+    }
+    let auto = tablemap.plan([b.size for b in boxes], [t.link for t in ties])
+    let d = Diagram { scope: scope.clone(), boxes, ties, now: auto.clone(), auto, camera: Camera { x: 0.0, y: 0.0 } }
+    for a in w.arranged { if a.scope == scope { d.put(a.places) } }
+    d.camera = d.whole()
+    d
+}
+
+fn same_table(schema: str, name: str, other_schema: str, other: str) -> bool { std.text.eq_ignore_ascii_case(name, other) && std.text.eq_ignore_ascii_case(schema, other_schema) }
+
+priv fn box_for(shape: sqltext.Shape, key: Vec<str>, keys: bool, wanted: Vec<str>) -> TableBox {
+    let lines: Vec<BoxLine> = []
+    let (marks, chars) = (0u64, 0u64)
+    for c in shape.columns {
+        let line = BoxLine { name: c.name.clone(), kind: c.kind.clone(), primary: key.contains(c.name), foreign: [l.columns.contains(c.name) for l in shape.links].contains(true) }
+        if keys && !line.primary && !line.foreign && !wanted.contains(c.name) { continue }
+        marks = std.num.max(marks, if line.primary { 1 } else { 0 } + if line.foreign { 1 } else { 0 })
+        chars = std.num.max(chars, std.num.min(std.text.str_width(c.name), NAME_CHARS) + std.num.min(std.text.str_width(c.kind), KIND_CHARS))
+        lines.push(line)
+    }
+    let inside = std.f64.max(marks.to_f64() * MARK_W + chars.to_f64() * datagrid.CHAR_W + BOX_GAP, std.num.min(std.text.str_width(shape.name), NAME_CHARS).to_f64() * datagrid.CHAR_W)
+    let size = tablemap.Size { w: std.f64.ceil(inside + 2.0 * BOX_PAD), h: BOX_HEAD_H + if lines.is_empty() { 0.0 } else { lines.len().to_f64() * BOX_LINE_H + BOX_END_H } }
+    TableBox { schema: shape.schema.clone(), name: shape.name.clone(), lines, marks, size }
+}
+
+/// Where the line of a key with these columns begins, from the top.
+priv fn TableBox.height_of(b: TableBox, columns: Vec<str>) -> f64 {
+    for i in 0..b.lines.len() { if !columns.is_empty() && std.text.eq_ignore_ascii_case(b.lines[i].name, columns[0]) { return BOX_HEAD_H + (i.to_f64() + 0.5) * BOX_LINE_H } }
+    BOX_HEAD_H / 2.0
+}
+
+pub fn Diagram.box_of(d: Diagram, schema: str, name: str) -> Option<u64> {
+    for i in 0..d.boxes.len() { if same_table(d.boxes[i].schema, d.boxes[i].name, schema, name) { return .Some(i) } }
+    .None
+}
+
+/// Whether the user moved a box.
+pub fn Diagram.is_arranged(d: Diagram) -> bool { d.now != d.auto }
+
+/// Puts boxes where the user left them. New ones go below.
+priv fn Diagram.put(mut d: Diagram, places: [Placed]) {
+    let new = [true for _ in d.boxes]
+    let (left, low): (Option<f64>, f64) = (.None, 0.0)
+    for p in places {
+        let .Some(i) = d.box_of(p.schema, p.name) else { continue }
+        new[i] = false
+        // The file has whole numbers.
+        let home = d.auto.places[i]
+        d.now.places[i] = if std.f64.abs(home.x - p.x) < 1.0 && std.f64.abs(home.y - p.y) < 1.0 { home } else { tablemap.Point { x: p.x, y: p.y } }
+        low = if left is .None { p.y + d.boxes[i].size.h } else { std.f64.max(low, p.y + d.boxes[i].size.h) }
+        left = .Some(std.f64.min(left ?? p.x, p.x))
+    }
+    let .Some(x) = left else { return }
+    for i in 0..new.len() {
+        if !new[i] { continue }
+        d.now.places[i] = tablemap.Point { x, y: low + NEW_GAP }
+        x += d.boxes[i].size.w + NEW_GAP
+    }
+    for k in 0..d.ties.len() { d.lead(k) }
+}
+
+/// Leads the line `k` as planned if both of its boxes are where they were planned, or else directly.
+priv fn Diagram.lead(mut d: Diagram, k: u64) {
+    let l = d.ties[k].link
+    d.now.lines[k] = if d.is_home(l.from) && d.is_home(l.to) { d.auto.lines[k].clone() } else { tablemap.direct(d.now.places[l.from], d.boxes[l.from].size, d.now.places[l.to], d.boxes[l.to].size, l) }
+}
+
+priv fn Diagram.is_home(d: Diagram, i: u64) -> bool { d.now.places[i] == d.auto.places[i] }
+
+priv fn Diagram.move_box(mut d: Diagram, i: u64, dx: f64, dy: f64) {
+    let p = d.now.places[i]
+    d.now.places[i] = tablemap.Point { x: p.x + dx, y: p.y + dy }
+    for k in 0..d.ties.len() { if d.ties[k].link.from == i || d.ties[k].link.to == i { d.lead(k) } }
+}
+
+/// Remembers where all boxes are.
+priv fn Workspace.arrange(mut w: Workspace, d: Diagram) {
+    w.arranged = [a.clone() for a in w.arranged if a.scope != d.scope]
+    w.arranged.push(Arranged { scope: d.scope.clone(), places: [Placed { schema: d.boxes[i].schema.clone(), name: d.boxes[i].name.clone(), x: std.f64.round(d.now.places[i].x), y: std.f64.round(d.now.places[i].y) } for i in 0..d.boxes.len()] })
+}
+
+/// The left top and the right bottom corner of everything.
+pub fn Diagram.extent(d: Diagram) -> (tablemap.Point, tablemap.Point) {
+    if d.boxes.is_empty() { return (tablemap.Point { x: 0.0, y: 0.0 }, tablemap.Point { x: 0.0, y: 0.0 }) }
+    let (low, high) = (d.now.places[0], d.now.places[0])
+    let reach = [d.now.places[i] for i in 0..d.boxes.len()]
+    for i in 0..d.boxes.len() { reach.push(tablemap.Point { x: d.now.places[i].x + d.boxes[i].size.w, y: d.now.places[i].y + d.boxes[i].size.h }) }
+    for line in d.now.lines { for p in line { reach.push(p) } }
+    for p in reach {
+        low = tablemap.Point { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }
+        high = tablemap.Point { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) }
+    }
+    (low, high)
+}
+
+/// Shows all of it.
+fn Diagram.whole(d: Diagram) -> Camera {
+    let (low, high) = d.extent()
+    Camera { x: (low.x + high.x) / 2.0, y: (low.y + high.y) / 2.0 }
+}
+
+/// What a view of this size shows, with the zoom as it really is.
+pub fn Diagram.seen(d: Diagram, view: datagrid.Size) -> Camera {
+    if !d.camera.fits { return d.camera }
+    let (low, high) = d.extent()
+    let all = std.f64.min((view.w - 2.0 * DIAGRAM_EDGE) / std.f64.max(high.x - low.x, 1.0), (view.h - 2.0 * DIAGRAM_EDGE) / std.f64.max(high.y - low.y, 1.0))
+    Camera { zoom: std.f64.clamp(std.f64.clamp(all, LEAST_ZOOM, 1.0) * d.camera.zoom, LEAST_ZOOM, MOST_ZOOM), fits: false, ..d.camera }
+}
+
+/// Moves the view, but not so far that nothing is in it.
+priv fn Diagram.look_at(mut d: Diagram, c: Camera, view: datagrid.Size) {
+    let (low, high) = d.extent()
+    let (w, h) = (std.f64.max(view.w / 2.0 - IN_SIGHT, 0.0) / c.zoom, std.f64.max(view.h / 2.0 - IN_SIGHT, 0.0) / c.zoom)
+    d.camera = Camera { x: std.f64.clamp(c.x, low.x - w, high.x + w), y: std.f64.clamp(c.y, low.y - h, high.y + h), ..c }
+}
+
+/// The place in the picture that is at this point of the view.
+pub fn Diagram.point(d: Diagram, x: f64, y: f64, view: datagrid.Size) -> tablemap.Point {
+    let c = d.seen(view)
+    tablemap.Point { x: c.x + (x - view.w / 2.0) / c.zoom, y: c.y + (y - view.h / 2.0) / c.zoom }
+}
+
+/// The box at a place, which is the last one if several are there, because that is painted over the others.
+pub fn Diagram.box_at(d: Diagram, p: tablemap.Point) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..d.boxes.len() {
+        let (at, size) = (d.now.places[i], d.boxes[i].size)
+        if p.x >= at.x && p.x < at.x + size.w && p.y >= at.y && p.y < at.y + size.h { out = .Some(i) }
+    }
+    out
+}
+
+/// The line that is not further from a place than `reach`.
+pub fn Diagram.line_at(d: Diagram, p: tablemap.Point, reach: f64) -> Option<u64> {
+    if d.box_at(p) is .Some(_) { return .None }
+    for i in 0..d.now.lines.len() {
+        let line = d.now.lines[i]
+        for k in 1..line.len() {
+            let (a, b) = (line[k - 1], line[k])
+            if p.x >= std.f64.min(a.x, b.x) - reach && p.x <= std.f64.max(a.x, b.x) + reach && p.y >= std.f64.min(a.y, b.y) - reach && p.y <= std.f64.max(a.y, b.y) + reach { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Such as `orders.customer_id points to customers.id`.
+pub fn Diagram.tie_text(d: Diagram, k: u64) -> str {
+    let t = d.ties[k]
+    "${end_text(d.boxes[t.link.from].name, t.columns)} points to ${end_text(d.boxes[t.link.to].name, t.to)}"
+}
+
+priv fn end_text(table: str, columns: Vec<str>) -> str { if columns.len() == 1 { "${table}.${columns[0]}" } else { "${table} (${std.text.join(columns, ", ")})" } }
+
+/// What the bar at the bottom says.
+pub fn Diagram.says(d: Diagram) -> str {
+    if d.near is .Some(k) && k < d.ties.len() { return d.tie_text(k) }
+    "${count(d.boxes.len(), "table")}, ${if d.ties.is_empty() { "no foreign keys" } else { count(d.ties.len(), "foreign key") }}"
+}
+
+/// What the tab is called.
+pub fn Drawn.title(s: Drawn) -> str { if s.table != "" { "Diagram of ${s.table}" } else if is_usual(s.schema) { "Diagram" } else { "Diagram of ${s.schema}" } }
