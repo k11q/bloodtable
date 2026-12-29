@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Microsoft SQL Server and MongoDB databases,
+It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server and MongoDB databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server and MongoDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, libSQL and MongoDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -283,6 +283,12 @@ cannot undo anything.
   write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
   finds the primary by itself, but not through SSH or a proxy.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
+- libSQL and Turso: type the host and the token, or paste an address such as `libsql://shop-me.turso.io`. `http://` means **Encryption:
+  Off**. Without TLS, a token is only sent to this Mac or through SSH, a socket or a command. A server lets go of a transaction when
+  another program has waited five seconds to write; the app then says so, and nothing of the transaction is saved. **Stop** ends a
+  statement by hanging up. If the server then does not answer, the app says that it cannot tell, and connects again. After a few seconds without use
+  the server forgets settings that you made with `pragma`, except those under **Run after connecting**. `attach`, `vacuum` and
+  temporary tables do not exist there. A table cannot be built again while a view uses it, or while any view is broken: drop the view first.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
 - When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS allows
