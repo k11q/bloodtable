@@ -191,14 +191,17 @@ at once.
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
-it. Change them like rows: double-click a cell, press **Add** or **Remove**, and save. Under **More** are the
+it. Change them like rows: double-click a cell or type into it, press **Add** or **Remove** below the list, and save. Types,
+tables, columns and what happens on delete are offered in a list, which gets shorter while you type, and anything else can
+be typed too. Yes and no turn around at once. Command-Z takes back the last change. Under **More** are the
 parts of a column that have no place of their own, such as `auto_increment` or `collate`.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, or edit a view. With several
-tables selected, this is for all of them, after one question. The **⋯** below the list makes a table or a view, loads
+tables selected, this is for all of them, after one question. The **⋯** below the list makes a table, which starts with a number and a name for each row, or a view, loads
 the list again, and hides schemas that you do not need. **Find** still looks in those.
 
-You see the SQL of each change first. Afterwards:
+You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
+also where changes run at once. Afterwards:
 
 - SQLite and PostgreSQL do all of it or nothing. MySQL and MariaDB cannot undo a statement that changes a
   table, so if a later one fails, the app says how many did run.
