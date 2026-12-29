@@ -1,0 +1,186 @@
+/// Documents as rows that can be changed: which type a new value gets, and the statements that save it.
+namespace bloodtable.documents
+
+/// The documents of a page. Those that cannot be changed are not there.
+pub struct Page {
+    pub docs: Vec<Option<mongo.Doc>>
+    /// The type of each field, or nothing if it has several.
+    priv kinds: Map<str, str>
+}
+
+/// shortcut: reads all documents of the page for each change, which is slow above some 10 MB, so keep them read if that hurts.
+pub fn Page.new(rows: bloodtable.session.Rows) -> Page {
+    let docs: Vec<Option<mongo.Doc>> = []
+    let kinds: Map<str, str> = Map.new()
+    for text in rows.docs {
+        let doc: Option<mongo.Doc> = try mongo.Doc.from_text(text)
+        if doc is .Some(d) {
+            for (name, v) in d.fields {
+                if v is .Null { continue }
+                let known: Option<str> = try kinds.get(name)
+                if known is .None { let _ = kinds.insert(name.clone(), v.kind()) } else if known is .Some(kind) && kind != v.kind() { let _ = kinds.insert(name.clone(), "") }
+            }
+        }
+        docs.push(doc)
+    }
+    Page { docs, kinds }
+}
+
+/// What the document of a loaded row has in this field.
+pub fn Page.loaded(p: Page, row: u64, name: str) -> Option<mongo.Value> { if row < p.docs.len() && p.docs[row] is .Some(d) { d.get(name) } else { .None } }
+
+/// The value that a typed text stands for. It keeps the type that the field has. A new one gets that of the other
+/// documents, or what it looks like.
+pub fn Page.typed(p: Page, row: u64, name: str, text: str) -> mongo.Value fails { bloodtable.store.Error } {
+    if p.loaded(row, name) is .Some(old) && !(old is .Null) {
+        if old is .Damaged(_) { fail bloodtable.store.Error { message: "${name} has bytes that are not text, so it cannot be changed here." } }
+        if read_as(text, old.kind()) is .Some(v) { return v }
+        fail bloodtable.store.Error { message: "${name} has the type ${old.kind()} here, and ${if text == "" { "an empty text" } else { bloodtable.shortened(text.replace("\n", " "), 40) }} does not fit that. To give it another type, edit the document as JSON." }
+    }
+    let usual: Option<str> = try p.kinds.get(name)
+    if usual is .Some(kind) && kind != "" && read_as(text, kind) is .Some(v) { return v }
+    natural(text)
+}
+
+/// `text` as a value of this type, if it can be one.
+priv fn read_as(text: str, kind: str) -> Option<mongo.Value> {
+    if kind == "string" { return .Some(.Text(text.clone())) }
+    if kind == "decimal" && mongo.Decimal.from_text(text) is .Some(d) { return .Some(.Decimal(d)) }
+    let written: Option<mongo.Value> = try mongo.Value.from_text(text)
+    if written is .Some(v) {
+        if v.kind() == kind { return .Some(v) }
+        let whole = v.as_i64()
+        if kind == "long" { return if whole is .Some(n) { .Some(.Long(n)) } else { .None } }
+        if kind == "int" { return if whole is .Some(n) && n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { .Some(.Int(n.to_i32())) } else { .None } }
+        // Above 2^53, a double does not have every whole number.
+        if kind == "double" { return if whole is .Some(n) && n >= -9007199254740992 && n <= 9007199254740992 { .Some(.Double(n.to_f64())) } else { .None } }
+    }
+    // The grid shows these without their type.
+    let name = match kind { "objectId" => "ObjectId", "date" => "ISODate", "binData" => "UUID", _ => return .None }
+    if text.contains("\"") || text.contains("\\") { return .None }
+    let named: Option<mongo.Value> = try mongo.Value.from_text("${name}(\"${text}\")")
+    if named is .Some(v) && v.kind() == kind { .Some(v) } else { .None }
+}
+
+/// What `text` looks like. `NumberDecimal("1.10")` and the like say it themselves.
+priv fn natural(text: str) -> mongo.Value {
+    if text == "" || std.text.trim(text) != text { return .Text(text.clone()) }
+    let written: Option<mongo.Value> = try mongo.Value.from_text(text)
+    match written {
+        .Some(.Double(_)) => if "+-.0123456789".contains(text[0..text.next_grapheme(0)]) { return written.clone() ?? .Null }
+        .None | .Some(.Null) | .Some(.Undefined) | .Some(.Regex { .. }) | .Some(.Text(_)) | .Some(.Damaged(_)) | .Some(.MinKey) | .Some(.MaxKey) => {}
+        .Some(v) => return v.clone()
+    }
+    let kind = if text.len() == 24 { "objectId" } else if text.len() > 15 && text.byte(4) == '-' && text.byte(10) == 'T' { "date" } else { return .Text(text.clone()) }
+    read_as(text, kind) ?? .Text(text.clone())
+}
+
+/// What the grid shows of a value, all of it. Nothing for bytes, and for what has no value.
+pub fn shown(v: mongo.Value) -> Option<str> {
+    match v {
+        .Null => .None
+        .Text(text) => .Some(text.clone())
+        .Double(_) | .Decimal(_) | .Id(_) | .Date(_) => .Some(bare(v))
+        .Binary { kind, bytes } => if kind == 4 && bytes.len() == 16 { .Some(bare(v)) } else { .None }
+        .Doc(_) | .List(_) | .Int(_) | .Bool(_) => .Some(v.to_text(.Relaxed))
+        .Long(n) => .Some("${n}")
+        _ => .Some(v.to_text(.Shell))
+    }
+}
+
+/// Without the name of its type: `ObjectId("65…")` is only `65…`.
+priv fn bare(v: mongo.Value) -> str {
+    let text = v.to_text(.Shell)
+    let (start, end): (Option<u64>, Option<u64>) = (try text.find("(\""), try text.rfind("\")"))
+    if start is .Some(from) && end is .Some(to) { text[from + 2..to].clone() } else { text }
+}
+
+/// Why a field of a loaded document cannot be changed by itself, if it cannot.
+pub fn locked(name: str, is_new: bool) -> Option<str> {
+    if name == "_id" && !is_new { return .Some("The _id of a document cannot be changed. Copy the document as a new row, and delete this one.") }
+    if name == bloodtable.session.MONGO_REST { return .Some("These fields have no column of their own. Edit the document as JSON to change them.") }
+    if !is_plain(name) { return .Some("MongoDB cannot change ${name} by itself, because of the dot or dollar sign in its name. Edit the document as JSON.") }
+    .None
+}
+
+/// With a dot, the name would be the way to a field in another one.
+priv fn is_plain(name: str) -> bool { name != "" && !name.contains(".") && !name.starts_with("$$") }
+
+/// The value of an edit, or nothing for no field.
+pub fn edited(e: bloodtable.edits.Edit) -> Option<mongo.Value> {
+    if e.is_default { return .None }
+    if e.value is .None { return .Some(.Null) }
+    let exact: Option<mongo.Value> = try mongo.Value.from_text(e.exact)
+    .Some(if exact is .Some(v) { v.clone() } else { .Text(e.value.clone() ?? "") })
+}
+
+/// The document of a row with its unsaved changes.
+pub fn Page.now(p: Page, e: bloodtable.edits.Edits, columns: [str], row: u64) -> mongo.Doc {
+    let base = if row < p.docs.len() { p.docs[row].clone() ?? mongo.Doc {} } else { mongo.Doc {} }
+    for edit in e.of_row(row) {
+        let name = columns[edit.col]
+        let value = edited(edit)
+        let place: Option<u64> = .None
+        for i in 0..base.fields.len() { if base.fields[i].0 == name { place = .Some(i) } }
+        match value {
+            .None => base.fields = [(n.clone(), v.clone()) for (n, v) in base.fields if n != name]
+            .Some(v) => if place is .Some(i) { base.fields[i] = (name.clone(), v) } else { base.fields.push((name.clone(), v)) }
+        }
+    }
+    let .Some(order) = e.order(row) else { return base }
+    let out = mongo.Doc {}
+    for name in order { if base.get(name) is .Some(v) { out.fields.push((name.clone(), v)) } }
+    for (name, v) in base.fields { if !order.contains(name) { out.fields.push((name.clone(), v.clone())) } }
+    out
+}
+
+/// One statement for each changed document, as `Edits.changes` has them. Each finds its document by `_id`, and by the
+/// old values of the fields that it changes.
+pub fn changes(e: bloodtable.edits.Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let page = Page.new(rows)
+    let out: Vec<bloodtable.session.Change> = []
+    for row in e.deleted {
+        if row >= rows.rows.len() { continue }
+        let q = one("_id", page.loaded(row, "_id") ?? .Null)
+        out.push(change(table, "delete", "deletes", mongo.Doc { fields: [("q", .Doc(q)), ("limit", .Int(1))] }, .Some(bloodtable.session.DocCheck { doc: rows.docs[row].clone() })))
+    }
+    for row in 0..rows.rows.len() + e.added {
+        if e.is_deleted(row) { continue }
+        if row >= rows.rows.len() { out.push(change(table, "insert", "documents", page.now(e, rows.columns, row), .None)); continue }
+        let edits = e.of_row(row)
+        if edits.is_empty() { continue }
+        let q = one("_id", page.loaded(row, "_id") ?? .Null)
+        let (sets, unsets, fields) = (mongo.Doc {}, mongo.Doc {}, [rows.columns[edit.col].clone() for edit in edits])
+        for edit in edits {
+            let name = rows.columns[edit.col].clone()
+            if is_plain(name) { q.fields.push((name.clone(), .Doc(unchanged(page.loaded(row, name))))) }
+            if edited(edit) is .Some(v) { sets.fields.push((name, v)) } else { unsets.fields.push((name, .Text(""))) }
+        }
+        let u = mongo.Doc {}
+        if e.order(row) is .Some(_) { u = page.now(e, rows.columns, row); fields = [] } else {
+            if !sets.fields.is_empty() { u.fields.push(("$$set", .Doc(sets))) }
+            if !unsets.fields.is_empty() { u.fields.push(("$$unset", .Doc(unsets))) }
+        }
+        out.push(change(table, "update", "updates", mongo.Doc { fields: [("q", .Doc(q)), ("u", .Doc(u))] }, .Some(bloodtable.session.DocCheck { doc: rows.docs[row].clone(), fields })))
+    }
+    out
+}
+
+/// The condition that a field still has this value. The server thinks that 1 equals 1.0, and that null equals no field.
+priv fn unchanged(old: Option<mongo.Value>) -> mongo.Doc {
+    match old {
+        .None => one("$$exists", .Bool(false))
+        .Some(.Null) => one("$$type", .Text("null"))
+        .Some(.Undefined) => one("$$type", .Text("undefined"))
+        .Some(v) => mongo.Doc { fields: [("$$eq", v.clone()), ("$$type", .Text(v.kind()))] }
+    }
+}
+
+priv fn change(table: bloodtable.session.Table, name: str, items: str, item: mongo.Doc, doc: Option<bloodtable.session.DocCheck>) -> bloodtable.session.Change {
+    let command = mongo.Doc { fields: [(name.clone(), .Text(table.name.clone())), (items.clone(), .List([.Doc(item.clone())]))] }
+    // `db` is the database of the connection, whatever its name is.
+    let (database, current) = if table.schema == "" { ("db", "db") } else { (table.schema.clone(), "") }
+    bloodtable.session.Change { sql: mongosh.write(database, command, current), doc: doc.clone() }
+}
+
+priv fn one(name: str, value: mongo.Value) -> mongo.Doc { mongo.Doc { fields: [(name.clone(), value.clone())] } }

@@ -60,9 +60,10 @@ if docker info >/dev/null 2>&1; then
     clickhouse_tls=$(docker port "$clickhouse" 8443/tcp)
     export BLOODTABLE_TEST_CLICKHOUSE_TLS="clickhouse://default:test@localhost:${clickhouse_tls##*:}"
 
-    mongo=$(docker run -d --rm -p 127.0.0.1::27017 -v "$PWD/app/testdata:/certs:ro" --entrypoint bash mongo:8 /certs/mongo.sh)
+    mongo=$(docker run -d --rm -p 127.0.0.1::27017 -p 127.0.0.1::27018 -v "$PWD/app/testdata:/certs:ro" --entrypoint bash mongo:8 /certs/mongo.sh)
     wait_for "$mongo" logged "$mongo" '^READY'
     export BLOODTABLE_TEST_MONGO="mongodb://root:te%3Ast%2F%40%C3%A9@$(docker port "$mongo" 27017/tcp)/?tls=false"
+    export BLOODTABLE_TEST_MONGO_ALONE="mongodb://$(docker port "$mongo" 27018/tcp)/?tls=false"
 
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
