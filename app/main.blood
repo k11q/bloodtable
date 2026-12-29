@@ -32,6 +32,7 @@ pub fn main() -> u8 {
         try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.warn(e.message) }
         try { app.papers = bloodtable.papers.load(std.path.parent(file) ?? ".")? } catch { e => app.warn(e.message) }
         try { app.use_settings(bloodtable.papers.load_settings(std.path.parent(file) ?? ".")?) } catch { e => app.warn(e.message) }
+        app.duck.here = std.sys.Fs.exists(bloodtable.library.file_in(std.sys.Env.var("HOME") ?? "")) ?? false
         if !args.is_empty() { open_address(mut app, args[0]) }
         scope {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -50,7 +51,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, macshell.Sys } {
+priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys } {
     post(mut app, mut board, links)
     let menus = macshell.Bar.new<Msg>()
     let chosen = macshell.chosen_fd()
@@ -92,7 +93,7 @@ priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>, chosen: i32
     if !app.works.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
 }
 
-priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys } {
+priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
     app.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
     if msg is .Poll { while links.answers.try_recv() is .Ok(answer) { app.receive(answer) } }
     app.update(move msg, mut cmds)
@@ -103,7 +104,7 @@ priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, m
     post(mut app, mut board, links)
 }
 
-priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys } {
+priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
     let folder = std.path.parent(file) ?? "."
     try {
         match wish {
@@ -157,12 +158,17 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
             // macOS lets only a bundled app notify. The window says the same, so a failure is no news.
             .Notify { title, text } => { let _ = (try ui.desktop.notify(ui.desktop.Notification { title: title.clone(), body: text.clone() })) is .Ok(_) }
             .ShowReadme => try { ui.desktop.open_url(README)? } catch { e => fail bloodtable.store.Error { message: "Could not open ${README}: ${e}" } }
-            .ChooseFile => if choose_file(if app.form is .Some(_) { "Choose a SQLite database" } else { "Choose a SQLite database or a SQL file" })? is .Some(path) {
+            .ChooseFile => if choose_file(if app.form is .Some(_) { "Choose a database file" } else { "Choose a database or a SQL file" })? is .Some(path) {
                 if app.form is .None && is_sql_path(path) { app.open_sql(path)? } else { app.chose_file(path) }
             }
+            .NewFile => if choose_place("New database", "data.duckdb")? is .Some(path) {
+                bloodtable.session.duck_create(path)?
+                app.chose_file(path)
+            }
+            .ChooseLibrary => if choose_file("Choose the archive of DuckDB")? is .Some(path) { app.install_duck(.Some(path)) }
             .Sql(step) => app.step_sql(step)?
             .WorkFile(wanted) => {
-                let chosen: Option<str> = match wanted { .Export(name) => choose_place(name)?, .Show(path) => { show_file(path)?; .None }, .Import => choose_file("Choose a CSV, JSON or SQL file")? }
+                let chosen: Option<str> = match wanted { .Export(name) => choose_place("Export", name)?, .Show(path) => { show_file(path)?; .None }, .Import => choose_file("Choose a CSV, JSON or SQL file")? }
                 if chosen is .Some(path) { app.chose_work_file(wanted, path) }
             }
         }
@@ -179,7 +185,7 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
 priv fn saved_secrets(c: connections.Connection) -> connections.Secrets needs { ui.desktop.CredentialHost } fails { bloodtable.store.Error } {
     // Every look into the Keychain can ask the user.
     connections.Secrets {
-        password: if c.engine == .Sqlite || c.password != .Keychain { "" } else { bloodtable.store.password(password_id(c))? ?? "" }
+        password: if c.engine.is_file() || c.password != .Keychain { "" } else { bloodtable.store.password(password_id(c))? ?? "" }
         ssh: if c.route.has_password() { bloodtable.store.password(way_password_id(c))? ?? "" } else { "" }
     }
 }
@@ -240,7 +246,7 @@ priv fn show_file(path: str) needs { ui.desktop.Host } fails { bloodtable.store.
 }
 
 /// Where to put a new file.
-priv fn choose_place(name: str) -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
-    try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some(name.clone()) })? }
+priv fn choose_place(title: str, name: str) -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
+    try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(name.clone()) })? }
     catch { e => fail bloodtable.store.Error { message: "Could not show the file dialog: ${e}" } }
 }

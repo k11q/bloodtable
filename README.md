@@ -2,7 +2,7 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server and MongoDB databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server and MongoDB databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
 
@@ -65,7 +65,7 @@ into the app instead.
 | Command-N | New connection |
 | Command-L | Show the saved connections |
 | Control-Command-Up and Down | Go to the open connection before or after |
-| Command-O | Open a SQLite file, or a `.sql` file in a tab |
+| Command-O | Open a SQLite or DuckDB file, or a `.sql` file in a tab |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
 | Option-Command-Return | Run without the limit of 10,000 rows |
@@ -203,7 +203,7 @@ the list again, and hides schemas that you do not need. **Find** still looks in 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
 
-- SQLite and PostgreSQL do all of it or nothing. MySQL and MariaDB cannot undo a statement that changes a
+- SQLite, DuckDB and PostgreSQL do all of it or nothing. MySQL and MariaDB cannot undo a statement that changes a
   table, so if a later one fails, the app says how many did run.
 - SQLite cannot change most things in place. The app then makes a new table, copies the rows and puts it in
   place of the old one, with its indexes and triggers. Large tables take a while. New names for columns must
@@ -249,7 +249,7 @@ cannot undo anything.
 - Binary values survive an export and import only as SQL. CSV has them as `0x…`, and JSON as Base64.
 - An imported file is read into memory as a whole. Files with commands for `psql` are refused: use
   `pg_dump --inserts`.
-- Only tables with a primary key can be edited in the grid. A save is refused if someone else has
+- Only tables with a primary key can be edited in the grid, except in DuckDB and ClickHouse. A save is refused if someone else has
   changed the same cells since they were loaded.
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
@@ -282,6 +282,7 @@ cannot undo anything.
   JSON), CSV files do not: an empty value is no field there. Up to 10000 documents of a file are added all or none. If the user is not in the database of the connection,
   write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
   finds the primary by itself, but not through SSH or a proxy.
+- DuckDB: see below.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - libSQL and Turso: type the host and the token, or paste an address such as `libsql://shop-me.turso.io`. `http://` means **Encryption:
   Off**. Without TLS, a token is only sent to this Mac or through SSH, a socket or a command. A server lets go of a transaction when
@@ -345,6 +346,26 @@ Choose **SQLite**, and under **Route** choose **On a server, with SSH**. Then ty
 
 Encrypted files are not supported yet.
 
+## DuckDB files
+
+DuckDB is not part of this app. The first time you need it, the app offers to download DuckDB 2.0.1 from github.com, 19 MB, and
+does nothing until you press **Install**. Without internet, **Choose a file…** takes the same archive from another computer. It
+is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it is exactly the file that this app was made for.
+
+- Files that end in `.duckdb` or `.ddb` open as DuckDB. For another ending, make a connection and choose **DuckDB** there.
+- **Open read-only** changes nothing, and lets other programs read the file at the same time. Otherwise only one program can
+  have it open, and the app says which one does.
+- **Allow file access** lets SQL read and write other files, such as `from 'sales.parquet'`, and use the internet. It is off,
+  because views in a file can do that too, and turns off when you choose another file. Extensions are never loaded by themselves.
+- A file can replace functions of DuckDB with its own. If it does that with one that the app needs to find the right rows, it is
+  not opened.
+- A table without a primary key can be edited too: a row is only changed if exactly one has all of the loaded values.
+- DuckDB cannot undo only a part of a transaction. If a statement, a save or an import fails while your own transaction is open,
+  everything since the last commit is undone.
+- Tables are changed with a query, and not under **Structure**. Some statements take a while to stop.
+- A file with `?` in its name opens only read-only. If a schema has the same name as the file, rename the file.
+- Not there yet: Parquet, CSV and JSON files as tables, attached databases, and encrypted files.
+
 ## Code
 
 | Path | Contents |
@@ -367,6 +388,7 @@ Encrypted files are not supported yet.
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
+| `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/sample.blood` | Makes the sample database |
@@ -388,9 +410,9 @@ Encrypted files are not supported yet.
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
 
-Four parts are separate packages that you can use in your own projects:
-[datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite),
+Five parts are separate packages that you can use in your own projects:
+[datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite), [duckdb](https://github.com/k11q/duckdb),
 [mysql](https://github.com/k11q/mysql) and [sshtunnel](https://github.com/k11q/sshtunnel).
 
 `./check.sh` runs the type checks, lint and tests that must pass before each commit. It tests
-with real servers in Docker when Docker is running.
+with real servers in Docker when Docker is running, and with DuckDB if `DUCKDB_LIBRARY` is the path of its library.

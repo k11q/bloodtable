@@ -17,6 +17,9 @@ wait_for() {
 # SQL Server does not start in every Docker for Apple silicon, so it is not started here. `tools/mssql.sh` can do that.
 if [ -z "${BLOODTABLE_TEST_MSSQL:-}" ] && nc -z 127.0.0.1 21433 2>/dev/null; then export BLOODTABLE_TEST_MSSQL='sqlserver://sa:Test-1234@127.0.0.1:21433/master'; fi
 [ -n "${BLOODTABLE_TEST_MSSQL:-}" ] || echo "There is no SQL Server, so its tests are skipped."
+# DuckDB's library is not downloaded here. The driver's own `check.sh` does that, in ../duckdb.
+[ -n "${DUCKDB_LIBRARY:-}" ] || DUCKDB_LIBRARY="$(cd .. && pwd)/duckdb/.duckdb/libduckdb.dylib"
+if [ -f "$DUCKDB_LIBRARY" ]; then export DUCKDB_LIBRARY; else unset DUCKDB_LIBRARY; echo "There is no DuckDB library, so its tests are skipped."; fi
 if docker info >/dev/null 2>&1; then
     # PostgreSQL wants to own its key file.
     server=$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 -v "$PWD/app/testdata:/certs:ro" \

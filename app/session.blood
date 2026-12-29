@@ -18,6 +18,7 @@ const NO_ROW: str = "This row is not there any more."
 pub enum Target {
     /// A file path.
     Sqlite(str)
+    DuckDb(DuckFile)
     RemoteFile(RemoteFile)
     /// With a `postgres://` URL.
     Postgres(Address)
@@ -34,6 +35,9 @@ pub enum Target {
     /// With a `libsql://` URL.
     Libsql(Address)
 }
+
+/// With `files`, its SQL can reach other files and the internet.
+@derive(Eq, Show) pub struct DuckFile { pub path: str, pub files: bool = false }
 
 /// A SQLite file on the last computer on the way. With `copied`, it is read here, and nothing can change it.
 /// `token` is chosen anew for each connection.
@@ -79,6 +83,8 @@ pub enum Job {
     Open { target: Target, writable: bool, manual: bool = false, start: Start = Start {} }
     /// Connects, says what answered, and leaves again.
     Test(Target)
+    /// Gets DuckDB's library, from an archive at this path or else from the internet.
+    Install(Option<str>)
 }
 
 /// What a connection begins with. `limit` is how many seconds each statement may take, or 0.
@@ -159,8 +165,8 @@ pub enum Request {
     pub values: Vec<Option<str>> = []
     /// For Redis, where a command cannot say when it is to do nothing.
     pub checks: Vec<KeyCheck> = []
-    /// For ClickHouse, which takes nearly every value and has no keys that are unique, and for SQL Server, which loses
-    /// letters that a column does not have.
+    /// For ClickHouse, which takes nearly every value and has no keys that are unique, for SQL Server, which loses
+    /// letters that a column does not have, and for DuckDB, which cannot undo a part of a transaction.
     pub row: Option<RowCheck> = .None
     /// For MongoDB, where 1 equals 1.0.
     pub doc: Option<DocCheck> = .None
@@ -169,7 +175,7 @@ pub enum Request {
 /// The document as it was loaded, and which fields must still be the same. Without `fields`, all of it.
 @derive(Eq, Show) pub struct DocCheck { pub doc: str, pub fields: Vec<str> = [] }
 
-/// What must be true before a row is saved. `fits` finds it in ClickHouse, and is empty for a new one. `sets` are
+/// What must be true before a row is saved. `fits` finds it in ClickHouse and DuckDB, and is empty for a new one. `sets` are
 /// the columns that get a value.
 @derive(Eq, Show) pub struct RowCheck { pub table: Table, pub fits: str = "", pub sets: Vec<(str, Option<str>)> = [] }
 
@@ -236,7 +242,7 @@ pub enum Reply {
     Altered
     /// `None` if it is not text.
     Whole(Option<str>)
-    /// So many rows or statements of a file are done.
+    /// So many rows or statements of a file are done, or bytes of a download.
     Moved(u64)
     /// How many rows are in the file.
     Exported(u64)
@@ -248,6 +254,10 @@ pub enum Reply {
     /// What answered a test, such as "PostgreSQL 16.4", and how long that took.
     Tested { server: str, ms: u64 }
     Alive
+    /// DuckDB's library is there now.
+    Installed
+    /// DuckDB's library is missing, or it is another one. Nothing was opened.
+    NoLibrary
     /// The answer was no.
     Failed(str)
     /// Nothing happened yet, because the user must accept this first.
@@ -267,9 +277,19 @@ pub enum Reply {
 /// How to stop the worker's running statement from another thread.
 @derive(Copy) pub struct Stop {
     pub sqlite: sqlite.Stopper
+    pub duck: duckdb.Stopper
     /// Marks this app's connections among all others on a server.
     pub token: u64
 }
+
+pub fn Stop.new(token: u64) -> Stop needs { sqlite.Sys, duckdb.Sys } fails { sqlite.Error } {
+    Stop { sqlite: sqlite.Stopper.new()?, duck: try { duckdb.Stopper.new()? } catch { e => fail sqlite.Error { code: 0, message: e.message } }, token }
+}
+
+pub fn Stop.stop(s: Stop) needs { sqlite.Sys, duckdb.Sys } { s.sqlite.stop(); s.duck.stop() }
+
+/// Lets statements run again.
+pub fn Stop.reset(s: Stop) needs { sqlite.Sys, duckdb.Sys } { s.sqlite.reset(); s.duck.reset() }
 
 /// What a worker needs to talk to the window.
 @derive(Copy) pub struct Talk {
@@ -283,7 +303,7 @@ pub enum Reply {
 /// several threads.
 pub layer Machine = {
     std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live,
-    std.sys.Env.Snapshot, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemProcess, std.tasks.PoolTasks, sqlite.Sys
+    std.sys.Env.Snapshot, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemProcess, std.tasks.PoolTasks, sqlite.Sys, duckdb.Sys
 }
 
 /// What to do once connected. A value and not a function, because it goes to another task.
@@ -298,13 +318,14 @@ enum Errand {
 
 /// Does `job`. An opened connection answers requests until they are closed, or until it is lost.
 pub fn work(talk: Talk, job: Job)
-    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let start = std.sys.Clock.now()
     let last = match job {
         // Even before connecting, because not every server can refuse changes.
         .Open { target, writable: false, start, .. } if start.may_change(dialect_of(target)) => Option.Some(Reply.Failed(START_CHANGES))
         .Open { target, writable, manual, start } => bloodtable.route.run(target, .Serve { talk, writable, manual, start: start.clone() })
         .Test(target) => bloodtable.route.run(target, .Version)
+        .Install(path) => Option.Some(bloodtable.library.install(talk, path))
     }
     match move last {
         .None => {}
@@ -319,7 +340,7 @@ const START_CHANGES: str = "The SQL to run after connecting can change something
 priv fn Start.may_change(s: Start, dialect: sqltext.Dialect) -> bool { [sqltext.effect(sql, dialect) == .Reads && !sqltext.controls_transaction(sql, dialect) for sql in s.sql].contains(false) }
 
 priv fn dialect_of(target: Target) -> sqltext.Dialect {
-    match target { .Sqlite(_) | .RemoteFile(_) | .Libsql(_) => .Sqlite, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql, .Mongo(_) => .Mongo }
+    match target { .Sqlite(_) | .RemoteFile(_) | .Libsql(_) => .Sqlite, .DuckDb(_) => .DuckDb, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql, .Mongo(_) => .Mongo }
 }
 
 /// The answer to `Values`, from what its statement gave.
@@ -333,7 +354,7 @@ pub struct Halt { pub target: Target, pub stop: Stop }
 
 /// Does what is in `halts`, until that is closed.
 pub fn work_halts(halts: std.sync.Channel<Halt>)
-    needs { std.tasks.Tasks, sqlite.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
         let Halt { target, stop } = try { halts.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         // If this fails the statement goes on, and the user can press Stop again.
