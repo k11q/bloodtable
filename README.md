@@ -174,9 +174,9 @@ Hold Option to sort by several columns.
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode. **Turn off** keeps the filter for later.
 
-Right-click a cell to copy it, to filter by its value, or to follow its foreign key. Right-click the name of a
-column to sort, freeze or hide it, or to choose among its values. bloodtable remembers this for each table of a saved
-connection.
+Right-click a cell to copy it, to filter by its value, or to follow its foreign key. An arrow in a cell with a foreign
+key also opens the row that it means. Right-click the name of a column to sort, freeze or hide it, or to choose among
+its values. bloodtable remembers this for each table of a saved connection.
 
 At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
 count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
