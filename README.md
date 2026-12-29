@@ -74,6 +74,9 @@ into the app instead.
 | Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it |
 | Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write |
 | Shift-Command-P | See every change of the rows and all SQL that a save will run |
+| Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
+| Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
+| Backspace or Delete | Delete the selected rows when saving. Again keeps them |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
