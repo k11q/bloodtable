@@ -11,6 +11,8 @@ pub struct ThingTab {
     pub sql: codeedit.Editor
     /// The text without the changes of the user.
     pub start: str = ""
+    /// What is typed for the next value of a sequence, or for a new one of an enum.
+    pub field: str = ""
     /// The form to call it.
     pub call: Option<Call> = .None
 }
@@ -28,6 +30,11 @@ pub enum ThingMsg {
     Write(codeedit.Event)
     /// Asks whether to drop the one in the tab.
     Drop
+    /// Turns a trigger on or off.
+    Toggle
+    Field(str)
+    /// Takes what is in the field.
+    Apply
 }
 
 pub fn ThingTab.is_fresh(x: ThingTab) -> bool { x.thing.name == "" }
@@ -41,6 +48,9 @@ pub fn ThingTab.about(x: ThingTab) -> str {
     let .Some(d) = x.found else { return "" }
     let parts = ["${kind_name(x.thing.kind)}${if x.thing.table != "" { " of ${x.thing.table}" } else { "" }}"].to_vec()
     for part in d.about { parts.push(part.clone()) }
+    if d.next != "" { parts.push("next value ${d.next}") }
+    match d.state { "disable" => parts.push("turned off"), "enable replica" => parts.push("runs only on a replica"), "enable always" => parts.push("also runs on a replica"), _ => {} }
+    if x.thing.kind == .Type && !x.is_enum() { parts.push("change it with a query") }
     if d.comment != "" { parts.push(d.comment.replace("\n", " ")) }
     std.text.join(parts, " · ")
 }
@@ -67,8 +77,44 @@ fn Workspace.on_thing(mut w: Workspace, move msg: ThingMsg) {
             x.sql.apply(event.action, event.frame)
             w.tab.thing = .Some(x)
         }
+        .Toggle => w.toggle_trigger()
+        .Field(text) => if w.tab.thing.clone() is .Some(x) { x.field = text; w.tab.thing = .Some(x) }
+        .Apply => w.apply_field()
         .Drop => if w.tab.thing.clone() is .Some(x) && !x.is_fresh() { w.drop_one(x.thing, x.found) }
     }
+}
+
+pub fn ThingTab.is_enum(x: ThingTab) -> bool { x.thing.kind == .Type && x.found is .Some(d) && d.sql.contains(" as enum (") }
+
+/// Whether it is turned off, or `None` if that cannot be changed.
+pub fn ThingTab.is_off(x: ThingTab, dialect: sqltext.Dialect) -> Option<bool> { if dialect == .Postgres && x.thing.kind == .Trigger && x.found is .Some(d) { .Some(d.state == "disable") } else { .None } }
+
+priv fn Workspace.toggle_trigger(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let .Some(off) = x.is_off(w.dialect()) else { return }
+    w.adjust(x, "Turn ${if off { "on" } else { "off" }} trigger ${x.thing.name}?", ThingChange { statements: ["alter table ${thing_named(x.thing.schema, x.thing.table, w.dialect())} ${if off { "enable" } else { "disable" }} trigger ${sqltext.name_as(x.thing.name, w.dialect())}"] })
+}
+
+priv fn Workspace.apply_field(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let named = thing_ref(x.thing, w.dialect())
+    if x.is_enum() {
+        // Spaces around it can be meant.
+        if x.field == "" { w.warn("Type the new value."); return }
+        w.adjust(x, "Add a value to ${thing_name(x.thing)}?", ThingChange { statements: ["alter type ${named} add value ${sqltext.literal(x.field, w.dialect())}"], losses: ["PostgreSQL cannot take a value out of a type again."] })
+    } else if x.thing.kind == .Sequence {
+        let number: Option<i64> = try std.num.parse_i64(std.text.trim(x.field))
+        let .Some(n) = number else { w.warn("Type a whole number for the next value."); return }
+        w.adjust(x, "Set the next value of ${thing_name(x.thing)}?", ThingChange { statements: ["alter sequence ${named} restart with ${n}"], losses: ["The next row gets ${n}. If numbers from there on are used already, new rows fail or have the same number twice."] })
+    }
+}
+
+/// Asks for a change that is not in the text. Afterwards that is loaded again, so it must be saved.
+priv fn Workspace.adjust(mut w: Workspace, x: ThingTab, title: str, c: ThingChange) {
+    if x.found is .None || !w.can_ask() || !w.is_settled() { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    if !x.is_saved() { w.warn("Save or discard your changes first."); return }
+    w.ask_thing(title, c, .Thing { thing: x.thing.clone(), was: x.found.clone(), now: .Some(x.thing.clone()) }, false)
 }
 
 /// Goes to its tab, or opens one, as `pick` does with a table.
@@ -125,6 +171,7 @@ fn Workspace.take_thing(mut w: Workspace, found: bloodtable.session.Definition) 
     x.sql = codeedit.Editor.new(found.sql)
     x.start = found.sql.clone()
     x.found = .Some(found.clone())
+    x.field = ""
     w.tab.thing = .Some(x)
     w.tab.status = std.mem.replace(mut w.tab.note, "")
 }
@@ -154,7 +201,7 @@ fn Workspace.ask_thing(mut w: Workspace, title: str, c: ThingChange, move kind: 
 }
 
 /// With `was`, only if it is still that.
-priv fn Workspace.drop_one(mut w: Workspace, t: bloodtable.session.Thing, was: Option<bloodtable.session.Definition>) {
+fn Workspace.drop_one(mut w: Workspace, t: bloodtable.session.Thing, was: Option<bloodtable.session.Definition>) {
     if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
     if !w.can_ask() || !w.is_settled() { return }
     w.ask_thing("Drop ${noun_of(t.kind)} ${thing_label(t)}?", ThingChange { statements: [drop_thing(t, w.dialect())] }, .Thing { thing: t.clone(), was: was.clone(), now: .None }, true)
@@ -167,7 +214,7 @@ fn Workspace.take_altered_thing(mut w: Workspace, old: bloodtable.session.Thing,
         w.go(i)
         let .Some(x) = w.tab.thing.clone() else { continue }
         if x.thing != old || x.is_fresh() && i != shown { continue }
-        w.tab.thing = if now is .Some(t) { .Some(ThingTab { thing: t.clone(), wants: true, ..x }) } else { .None }
+        w.tab.thing = if now is .Some(t) { .Some(ThingTab { thing: t.clone(), wants: true, start: "${x.sql.text()}", ..x }) } else { .None }
         if now is .Some(_) { w.tab.note = "Saved" }
     }
     w.go(shown)
