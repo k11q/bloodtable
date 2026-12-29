@@ -1,0 +1,126 @@
+/// Shows what a save will do, before it does that.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum Did { Changed, Added, Deleted }
+
+/// One changed cell, or one row that has none. `row` is its number, or 0 for a new one.
+@derive(Eq, Show) pub struct ReviewLine { pub did: Did, pub row: u64, pub column: str = "", pub old: str = "", pub new: str = "" }
+
+/// What is shown with the question before a save. Nothing can be written in `sql`.
+pub struct Review { pub lines: Vec<ReviewLine>, pub grid: datagrid.Grid, pub sql: codeedit.Editor }
+
+pub enum ReviewMsg {
+    /// Shows it, also where a save would not ask.
+    Open
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    Read(codeedit.Event)
+    /// Copies all SQL.
+    Copy
+}
+
+const REVIEW_NAMES: [str; 5] = ["", "Row", "Column", "Before", "After"]
+
+fn Workspace.on_review(mut w: Workspace, move msg: ReviewMsg) {
+    if msg is .Open { w.save_rows(true); return }
+    let .Some(c) = w.confirm.clone() else { return }
+    let .Some(r) = c.review else { return }
+    match move msg {
+        .Open => {}
+        .Copy => w.copied = .Some(r.sql.text().to_owned())
+        .Grid { action, view } => {
+            r.grid.apply(action, view)
+            if action is .Copy && r.grid.cursor.row < r.lines.len() { w.copied = .Some(r.lines[r.grid.cursor.row].text(r.grid.cursor.col)) }
+        }
+        .Read(event) => if w.may_read(event, r.sql.selected()) { r.sql.apply(event.action, event.frame) }
+    }
+    w.confirm = .Some(Confirm { review: .Some(r), ..c })
+}
+
+pub fn ReviewLine.text(l: ReviewLine, col: u64) -> str {
+    match col {
+        0 => match l.did { .Changed => "Changed", .Added => "Added", .Deleted => "Deleted" }
+        1 => if l.row == 0 { "new" } else { "${l.row}" }
+        2 => l.column.clone()
+        3 => l.old.clone()
+        _ => l.new.clone()
+    }
+}
+
+/// Every change, in the order in which they are saved.
+pub fn Workspace.review_lines(w: Workspace) -> Vec<ReviewLine> {
+    let first = w.tab.grid.numbers ?? 1
+    let out: Vec<ReviewLine> = []
+    for row in w.tab.edits.deleted {
+        if row < w.tab.rows.rows.len() { out.push(ReviewLine { did: .Deleted, row: first + row, old: shortened(std.text.join([plain_cell(c) for c in w.tab.rows.rows[row]], ", "), 200) }) }
+    }
+    let empty: Vec<u64> = [row for row in w.tab.rows.rows.len()..w.tab.rows.rows.len() + w.tab.edits.added if !w.tab.edits.is_deleted(row)]
+    for edit in w.tab.edits.cells {
+        if w.tab.edits.is_deleted(edit.row) { continue }
+        let column = w.tab.rows.columns[edit.col].clone()
+        let new = if edit.is_default { "DEFAULT" } else { edit.value.clone() ?? "NULL" }
+        if edit.row < w.tab.rows.rows.len() { out.push(ReviewLine { did: .Changed, row: first + edit.row, column, old: plain_cell(w.tab.rows.rows[edit.row][edit.col]), new }) }
+        else { out.push(ReviewLine { did: .Added, row: 0, column, new }) }
+    }
+    for row in empty { if !w.tab.edits.touches(row) { out.push(ReviewLine { did: .Added, row: 0, new: "defaults only" }) } }
+    out
+}
+
+priv fn plain_cell(c: bloodtable.session.Cell) -> str { match c { .Null => "NULL", .Text(text) | .Partial(text) => text.clone() } }
+
+/// A change as SQL with its values in it. They are sent separately, but mean the same.
+pub fn whole_sql(c: bloodtable.session.Change, dialect: sqltext.Dialect) -> str {
+    if c.values.is_empty() { return c.sql.clone() }
+    let (out, at, next): (str, u64, u64) = ("", 0, 0)
+    for t in sqltext.tokens(c.sql, dialect) {
+        let word = c.sql[t.start..t.end]
+        let i = if t.kind == .Param && word == "?" { next }
+            else if t.kind == .Param && word.starts_with("$$") { (std.num.parse_u64(word[1..word.len()].clone()) ?? 0).saturating_sub(1) }
+            else if dialect == .Mssql && word.starts_with("@p") { (std.num.parse_u64(word[2..word.len()].clone()) ?? 0).saturating_sub(1) }
+            else { continue }
+        if i >= c.values.len() { continue }
+        next = i + 1
+        out.push(c.sql[at..t.start])
+        out.push(if c.values[i] is .Some(text) { sqltext.literal(text, dialect) } else { "null" })
+        at = t.end
+    }
+    out.push(c.sql[at..c.sql.len()])
+    out
+}
+
+/// Such as "2 rows changed, 1 added".
+pub fn Workspace.changes_text(w: Workspace) -> str {
+    let (changed, added, deleted) = w.tab.edits.counts(w.tab.rows.rows.len())
+    let parts: Vec<str> = []
+    if changed > 0 { parts.push("${count(changed, "row")} changed") }
+    if added > 0 { parts.push("${if parts.is_empty() { count(added, "row") } else { "${added}" }} added") }
+    if deleted > 0 { parts.push("${if parts.is_empty() { count(deleted, "row") } else { "${deleted}" }} deleted") }
+    if parts.is_empty() { "Nothing to save" } else { std.text.join(parts, ", ") }
+}
+
+fn Workspace.save(mut w: Workspace) {
+    w.apply_cell()
+    if w.tab.cell is .Some(_) { return }
+    if w.tab.design.clone() is .Some(d) { w.save_design(d); return }
+    w.save_rows(false)
+}
+
+/// Saves the changes of the rows, or asks first if that is needed or wanted with `ask`.
+priv fn Workspace.save_rows(mut w: Workspace, ask: bool) {
+    w.apply_cell()
+    if w.tab.cell is .Some(_) || w.tab.design is .Some(_) || w.tab.edits.is_empty() || !w.can_ask() { return }
+    let .Some(page) = w.tab.page else { w.warn("The table of these rows is gone, or has another key now. Copy what you need, and discard the changes."); return }
+    if w.dialect() == .Redis && bloodtable.keys.refusal(w.tab.edits, w.tab.rows) is .Some(reason) { w.warn(reason); return }
+    // Rows that were added and deleted again.
+    if w.tab.edits.counts(w.tab.rows.rows.len()) == (0, 0, 0) { w.discard(); return }
+    let table = w.tables[page.table].clone()
+    let changes = w.tab.edits.changes(table, w.tab.rows, w.dialect())
+    let (request, status) = (bloodtable.session.Request.Save(changes.clone()), "Saving…")
+    if ask { w.confirm = .Some(Confirm { request, status, statements: [c.sql.clone() for c in changes], destroys: false, sql: codeedit.Editor.new("") }) }
+    else { w.send_safely(request, status, [c.sql.clone() for c in changes]) }
+    let .Some(c) = w.confirm.clone() else { return }
+    let lines = w.review_lines()
+    let widths = [std.f64.min(std.f64.max((datagrid.fit_width([REVIEW_NAMES[col].clone()]) + datagrid.CHAR_W), datagrid.fit_width([lines[i].text(col) for i in 0..std.num.min(lines.len(), FIRST_ROWS)])), 280.0) for col in 0..REVIEW_NAMES.len()]
+    let end = if w.dialect() == .Redis { "\n" } else { ";\n" }
+    let sql = codeedit.Editor.new(std.text.join([whole_sql(c, w.dialect()) for c in changes], end))
+    w.confirm = .Some(Confirm { title: "Save to ${table_label(table)}?", review: .Some(Review { grid: datagrid.Grid.new(datagrid.Layout.new(widths, lines.len(), ROW_H)), lines, sql }), ..c })
+}

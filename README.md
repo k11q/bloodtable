@@ -71,7 +71,15 @@ into the app instead.
 | Option-Command-Return | Run without the limit of 10,000 rows |
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
-| Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
+| Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
+| Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write. In a structure, only undo |
+| Shift-Command-P | See every change of the rows and all SQL that a save will run |
+| Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
+| Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
+| Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
+| Backspace or Delete | Delete the selected rows when saving. Again keeps them |
+| Click a value in the panel with the whole row | Change it there for all selected rows |
+| Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
@@ -82,7 +90,6 @@ into the app instead.
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, or the `.sql` file of the tab |
 | Option-Command-1 and 2 | Show the data of a table, or its structure |
-| Command-Z | Take back the last change to a structure |
 | Option-Command-I | Show the whole row beside the grid |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
@@ -95,6 +102,10 @@ into the app instead.
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |
 | Shift-Command-O | Find a table, a saved query or an earlier one |
+| Command-K | Switch to another database of this server |
+| Control-Command-C | Switch to another connection, open or saved |
+| Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
+| Command-Return, in the search window | Open the table in a new tab |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -132,8 +143,10 @@ is about, if the server says that.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
 
-**Find** looks through tables, saved queries and the history. A query that you pick opens in a tab and
-does not run by itself. The history keeps the last 10,000 runs. Your queries, history and tabs are in
+**Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
+a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
+that you pick opens in a tab and does not run by itself. Right-click a result for its structure, to copy it, or to
+rename or delete a saved query. The history keeps the last 10,000 runs. Your queries, history and tabs are in
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
 
@@ -317,6 +330,7 @@ Encrypted files are not supported yet.
 | `app/notices.blood` | When to send a notification |
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
