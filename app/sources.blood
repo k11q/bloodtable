@@ -1,10 +1,146 @@
-/// The documents of Elasticsearch as rows that can be changed.
+/// The documents of Elasticsearch as rows that can be changed: which type a new value gets, and the requests that save it.
 namespace bloodtable.sources
 
-/// Why a field of a loaded document cannot be changed by itself, if it cannot.
-pub fn locked(name: str, is_new: bool) -> Option<str> { .Some("Documents cannot be changed here yet. Write a request.") }
+/// A document in the order of its fields, with its `_id` as the first one.
+pub struct Doc { pub fields: Vec<(str, std.json.Value)> = [] }
+
+pub fn Doc.get(d: Doc, name: str) -> Option<std.json.Value> {
+    for (n, v) in d.fields { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn Doc.to_text(d: Doc) -> str { value_of(d.fields).encode() }
+
+priv fn value_of(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (name, v) in fields { o.push(name, v.clone()) }
+    o.finish()
+}
+
+/// The documents of a page. Those that cannot be changed are not there.
+pub struct Page {
+    pub docs: Vec<Option<Doc>>
+    /// The type of each field, or nothing if it has several.
+    priv kinds: Map<str, str>
+}
+
+pub fn Page.new(rows: bloodtable.session.Rows) -> Page {
+    let docs: Vec<Option<Doc>> = []
+    let kinds: Map<str, str> = Map.new()
+    for text in rows.docs {
+        let hit: Option<std.json.Value> = try std.json.Value.parse(text)
+        let .Some(h) = hit else { docs.push(.None); continue }
+        let d = Doc { fields: [("_id", h.get("_id") ?? .Null)] }
+        if h.get_view("_source") is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                d.fields.push((keys[i].clone(), values[i].clone()))
+                if values[i] is .Null { continue }
+                let (known, now): (Option<str>, str) = (try kinds.get(keys[i]), kind(values[i]))
+                if known is .None { let _ = kinds.insert(keys[i].clone(), now) } else if known is .Some(k) && k != now { let _ = kinds.insert(keys[i].clone(), "") }
+            }
+        }
+        docs.push(.Some(d))
+    }
+    Page { docs, kinds }
+}
+
+/// What the document of a loaded row has in this field.
+pub fn Page.loaded(p: Page, row: u64, name: str) -> Option<std.json.Value> { if row < p.docs.len() && p.docs[row] is .Some(d) { d.get(name) } else { .None } }
+
+/// What a value is, as people say it.
+pub fn kind(v: std.json.Value) -> str { match v { .Null => "null", .Bool { .. } => "true or false", .Number { .. } => "number", .Str { .. } => "text", .List { .. } => "list", .Object { .. } => "object" } }
+
+/// The value that a typed text stands for. It keeps the type that the field has. A new one gets that of the other
+/// documents, or what it looks like.
+pub fn Page.typed(p: Page, row: u64, name: str, text: str) -> std.json.Value fails { bloodtable.store.Error } {
+    if name == "_id" { return .Str { value: text.clone() } }
+    if p.loaded(row, name) is .Some(old) && !(old is .Null) {
+        if read_as(text, kind(old)) is .Some(v) { return v }
+        fail bloodtable.store.Error { message: "${name} has the type ${kind(old)} here, and ${if text == "" { "an empty text" } else { bloodtable.shortened(text.replace("\n", " "), 40) }} does not fit that. To give it another type, edit the document as JSON." }
+    }
+    let usual: Option<str> = try p.kinds.get(name)
+    if usual is .Some(k) && k != "" && read_as(text, k) is .Some(v) { return v }
+    natural(text)
+}
+
+/// `text` as a value of this type, if it can be one. Numbers keep all of their digits.
+priv fn read_as(text: str, wanted: str) -> Option<std.json.Value> {
+    if wanted == "text" { return .Some(.Str { value: text.clone() }) }
+    let v: Option<std.json.Value> = try std.json.Value.parse(text)
+    if v is .Some(found) && kind(found) == wanted { v } else { .None }
+}
+
+/// What `text` looks like. Only JSON is something else than text, so `007` is not a number.
+pub fn natural(text: str) -> std.json.Value {
+    if std.text.trim(text) == text {
+        let v: Option<std.json.Value> = try std.json.Value.parse(text)
+        if v is .Some(found) && !(found is .Null) && !(found is .Str { .. }) { return found.clone() }
+    }
+    .Str { value: text.clone() }
+}
 
 /// What the grid shows of a value, or nothing for null. Texts are as they are, and numbers as they were sent.
 pub fn shown(v: std.json.Value) -> Option<str> { match v { .Null => .None, .Str { value } => .Some(value.clone()), _ => .Some(v.encode()) } }
 
-pub fn changes(e: bloodtable.edits.Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> { [] }
+/// Why a field of a loaded document cannot be changed by itself, if it cannot.
+pub fn locked(name: str, is_new: bool) -> Option<str> {
+    if name == "_id" && !is_new { return .Some("The _id of a document cannot be changed. Copy the document as a new row, and delete this one.") }
+    if name == "_index" { return .Some("A document stays in its index.") }
+    if name == bloodtable.session.MONGO_REST { return .Some("These fields have no column of their own. Edit the document as JSON to change them.") }
+    .None
+}
+
+/// The value of an edit, or nothing for no field.
+pub fn edited(e: bloodtable.edits.Edit) -> Option<std.json.Value> {
+    if e.is_default { return .None }
+    if e.value is .None { return .Some(.Null) }
+    let exact: Option<std.json.Value> = try std.json.Value.parse(e.exact)
+    .Some(if exact is .Some(v) { v.clone() } else { .Str { value: e.value.clone() ?? "" } })
+}
+
+/// The document of a row with its unsaved changes.
+pub fn Page.now(p: Page, e: bloodtable.edits.Edits, columns: [str], row: u64) -> Doc {
+    let base = if row < p.docs.len() { p.docs[row].clone() ?? Doc {} } else { Doc {} }
+    for edit in e.of_row(row) {
+        let name = columns[edit.col]
+        let place: Option<u64> = .None
+        for i in 0..base.fields.len() { if base.fields[i].0 == name { place = .Some(i) } }
+        match edited(edit) {
+            .None => base.fields = [(n.clone(), v.clone()) for (n, v) in base.fields if n != name]
+            .Some(v) => if place is .Some(i) { base.fields[i] = (name.clone(), v) } else { base.fields.push((name.clone(), v)) }
+        }
+    }
+    let .Some(order) = e.order(row) else { return base }
+    let out = Doc {}
+    for name in order { if base.get(name) is .Some(v) { out.fields.push((name.clone(), v)) } }
+    for (name, v) in base.fields { if !order.contains(name) { out.fields.push((name.clone(), v.clone())) } }
+    out
+}
+
+/// A request for each changed document. The server only takes it if nobody changed the document since it was loaded, which it
+/// knows by two numbers. All of the document is sent, because a part of one could not remove a field in an object.
+pub fn changes(e: bloodtable.edits.Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let page = Page.new(rows)
+    let out: Vec<bloodtable.session.Change> = []
+    for row in e.deleted { if row < rows.rows.len() { out.push(at_place("DELETE", rows.docs[row], "")) } }
+    for row in 0..rows.rows.len() + e.added {
+        if e.is_deleted(row) || row < rows.rows.len() && !e.touches(row) { continue }
+        let now = page.now(e, rows.columns, row)
+        let body = bloodtable.laid_out(value_of([(name.clone(), v.clone()) for (name, v) in now.fields if name != "_id"]).encode())
+        if row < rows.rows.len() { out.push(at_place("PUT", rows.docs[row], "\n${body}")); continue }
+        let name = elastic.part(table.name)
+        // Without an _id, the server makes one.
+        out.push(bloodtable.session.Change { sql: if now.get("_id") is .Some(.Str { value: id }) && id != "" { "PUT /${name}/_create/${elastic.part(id)}?refresh=true\n${body}" } else { "POST /${name}/_doc?refresh=true\n${body}" } })
+    }
+    out
+}
+
+/// A request for exactly this version of a loaded document, in the index that it came from.
+priv fn at_place(method: str, hit: str, body: str) -> bloodtable.session.Change {
+    let h: std.json.Value = std.json.Value.parse(hit) ?? .Null
+    let routing = if h.get_view("_routing") is .Some(.Str { value }) { "&routing=${elastic.part(value)}" } else { "" }
+    let sql = "${method} /${elastic.part(part_of(h, "_index"))}/_doc/${elastic.part(part_of(h, "_id"))}?if_seq_no=${part_of(h, "_seq_no")}&if_primary_term=${part_of(h, "_primary_term")}${routing}&refresh=true${body}"
+    bloodtable.session.Change { sql, hit: value_of([(name.clone(), h.get(name) ?? .Null) for name in ["_index", "_id", "_routing", "_seq_no", "_primary_term"] if h.get_view(name) is .Some(_)]).encode() }
+}
+
+fn part_of(hit: std.json.Value, name: str) -> str { if hit.get_view(name) is .Some(v) { shown(v) ?? "" } else { "" } }
