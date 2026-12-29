@@ -13,9 +13,37 @@ pub enum Value {
     Bytes(Vec<u8>)
 }
 
-pub struct Options {
-    /// Column names in the first row of CSV and TSV.
+/// Which values are in quotes: only where it is needed, all that are text, or everything but NULL.
+@derive(Copy, Eq, Show, std.Json) pub enum Quotes { Needed, Texts, All }
+
+@derive(Copy, Eq, Show, std.Json) pub enum Separator { Comma, Semicolon, Tab, Bar }
+
+/// What stands for NULL: nothing, `NULL`, or `\N` as MySQL and PostgreSQL write it. It is never in quotes, and the same as a text always is.
+@derive(Copy, Eq, Show, std.Json) pub enum Null { Empty, Word, Slash }
+
+/// How CSV is written, and also TSV, but that is always separated by tabs.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Csv {
+    /// Column names in the first row.
     pub header: bool = true
+    pub separator: Separator = .Comma
+    pub quotes: Quotes = .Needed
+    pub null: Null = .Empty
+    /// Lines end as on Windows.
+    pub windows: bool = false
+    /// Starts with a mark (BOM) that tells Excel that this is UTF-8.
+    pub mark: bool = false
+    /// Puts a `'` before texts that Excel would run as formulas.
+    pub harmless: bool = false
+}
+
+pub fn Separator.byte(s: Separator) -> u8 { match s { .Comma => ',', .Semicolon => ';', .Tab => '\t', .Bar => '|' } }
+
+pub fn Null.text(n: Null) -> str { match n { .Empty => "", .Word => "NULL", .Slash => "\\N" } }
+
+@derive(Eq, Show)
+pub struct Options {
+    pub csv: Csv = Csv {}
     /// The table that SQL adds the rows to, quoted if needed.
     pub table: str = "rows"
     pub dialect: sqltext.Dialect = .Sqlite
@@ -31,9 +59,11 @@ const MAX_INSERT: u64 = 1048576
 
 pub struct Writer {
     priv format: Format
-    priv header: bool
+    priv csv: Csv
     priv columns: Vec<str>
     priv rows: u64 = 0
+    /// How many texts look like formulas.
+    priv formulas: u64 = 0
     priv inserts: Inserts
     priv out: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -51,9 +81,12 @@ pub fn Format.ending(f: Format) -> str {
 
 /// Starts with what comes before the first row.
 pub fn Writer.new(format: Format, columns: [str], options: Options) -> Writer {
-    let w = Writer { format, header: options.header, columns: columns.to_vec(), inserts: Inserts.new(columns, options) }
+    let w = Writer { format, csv: options.csv, columns: columns.to_vec(), inserts: Inserts.new(columns, options) }
     match format {
-        .Csv | .Tsv => if w.header { w.separated([Value.Text(c.clone()) for c in columns]) }
+        .Csv | .Tsv => {
+            if options.csv.mark { w.out.push_str("\u{feff}") }
+            if options.csv.header { w.separated([Value.Text(c.clone()) for c in columns]) }
+        }
         .Json => w.out.push_str("[")
         .Markdown => {
             w.out.push_str("|")
@@ -110,11 +143,14 @@ pub fn Writer.waiting(w: Writer) -> u64 { w.out.len() }
 pub fn Writer.take(mut w: Writer) -> std.bytes.Bytes { std.mem.replace(mut w.out, std.bytes.Bytes.new()) }
 
 /// All rows at once.
-pub fn write(format: Format, columns: [str], rows: [Vec<Value>], options: Options) -> str {
+pub fn write(format: Format, columns: [str], rows: [Vec<Value>], options: Options) -> str { write_noted(format, columns, rows, options).0 }
+
+/// The same, with what `Writer.notes` says.
+pub fn write_noted(format: Format, columns: [str], rows: [Vec<Value>], options: Options) -> (str, Vec<str>) {
     let w = Writer.new(format, columns, options)
     for row in rows { w.row(row) }
     w.finish()
-    std.text.from_utf8_lossy(w.take().view_of())
+    (std.text.from_utf8_lossy(w.take().view_of()), w.notes())
 }
 
 /// The values as a list for `in`, each one once. NULL is left out, because `in` never finds it.
@@ -138,14 +174,42 @@ pub fn plain(v: Value) -> str {
 }
 
 priv fn Writer.separated(mut w: Writer, values: [Value]) {
-    let options = csv.Options { delimiter: if w.format == .Tsv { '\t' } else { ',' } }
+    let options = csv.Options { delimiter: if w.format == .Tsv { '\t' } else { w.csv.separator.byte() } }
+    let null = w.csv.null.text()
     for i in 0..values.len {
         if i > 0 { w.out.push_byte(options.delimiter) }
+        if values[i] == .Null {
+            // Alone in its row, nothing would be an empty line.
+            w.out.push_str(if null == "" && values.len == 1 { "\"\"" } else { null })
+            continue
+        }
         let text = plain(values[i])
-        // Quotes tell an empty text from NULL. Alone in its row, it would be an empty line without them.
-        if text == "" && (values[i] != .Null || values.len == 1) { w.out.push_str("\"\"") } else { csv.write_field(mut w.out, std.bytes.of_str(text), options) }
+        if values[i] is .Text(_) && is_formula(text) {
+            w.formulas += 1
+            if w.csv.harmless { text = "'${text}" }
+        }
+        let quoted = text == "" || text == null || w.csv.quotes == .All || w.csv.quotes == .Texts && values[i] is .Text(_)
+        if quoted { w.out.push_str("\"${text.replace("\"", "\"\"")}\"") } else { csv.write_field(mut w.out, std.bytes.of_str(text), options) }
     }
-    w.out.push_str("\n")
+    w.out.push_str(if w.csv.windows { "\r\n" } else { "\n" })
+}
+
+/// Whether Excel would run `text` when it opens the file. Numbers with a sign and phone numbers are safe.
+pub fn is_formula(text: str) -> bool {
+    if text == "" { return false }
+    let first = text.byte(0)
+    if first == '=' || first == '@' || first == '\t' || first == '\r' { return true }
+    if first != '+' && first != '-' { return false }
+    for b in std.bytes.of_str(text[1..text.len()]) { if !(b >= '0' && b <= '9' || b == '.' || b == ',' || b == ' ') { return true } }
+    false
+}
+
+/// What one should know about the file, as sentences.
+pub fn Writer.notes(w: Writer) -> Vec<str> {
+    if w.formulas == 0 { return [] }
+    let one = w.formulas == 1
+    if w.csv.harmless { return ["${w.formulas} ${if one { "text that begins" } else { "texts that begin" }} with =, +, - or @ got a ' in front, so that Excel does not run ${if one { "it" } else { "them" }}."] }
+    ["${w.formulas} ${if one { "text begins" } else { "texts begin" }} with =, +, - or @. Excel runs such texts as formulas."]
 }
 
 priv fn Writer.object(mut w: Writer, values: [Value]) {
