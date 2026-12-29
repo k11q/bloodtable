@@ -106,7 +106,7 @@ pub fn locked(table: bloodtable.session.Table, rows: bloodtable.session.Rows, ro
 pub fn nameless(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, dialect: sqltext.Dialect) -> Option<str> {
     if table.is_view { return .Some("Views cannot be edited.") }
     // There the whole row is what names it.
-    if dialect == .Clickhouse { return .None }
+    if dialect == .Clickhouse || dialect == .DuckDb && table.key.is_empty() { return .None }
     if table.key.is_empty() && dialect == .Mongo { return .Some("The _id can repeat in this collection, so its documents cannot be edited.") }
     if table.key.is_empty() { return .Some("This table has no primary key, so its rows cannot be edited.") }
     if row >= rows.rows.len() { return .None }
@@ -134,7 +134,7 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
     for row in e.deleted {
         if row >= loaded { continue }
         let c = bloodtable.session.Change { sql: "delete from ${name}" }
-        add_key(mut c, table, rows, row, dialect)
+        if dialect == .DuckDb { add_place(mut c, table, rows, row, []) } else { add_key(mut c, table, rows, row, dialect) }
         out.push(c)
     }
     for row in 0..loaded {
@@ -145,8 +145,10 @@ pub fn Edits.changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable
             if i > 0 { c.sql.push(", ") }
             c.sql.push("${sqltext.quote(rows.columns[edits[i].col], dialect)} = ${if edits[i].is_default { "default" } else { bind(mut c.values, edits[i].value, dialect) }}")
         }
-        add_key(mut c, table, rows, row, dialect)
-        for edit in edits { add_unchanged(mut c, rows, edit, dialect) }
+        if dialect == .DuckDb { add_place(mut c, table, rows, row, edits) } else {
+            add_key(mut c, table, rows, row, dialect)
+            for edit in edits { add_unchanged(mut c, rows, edit, dialect) }
+        }
         if dialect == .Mssql { c.row = .Some(bloodtable.session.RowCheck { table: table.clone(), sets: sets_of(rows, edits) }) }
         out.push(c)
     }
@@ -176,7 +178,7 @@ priv fn Edits.house_changes(e: Edits, table: bloodtable.session.Table, rows: blo
     let out: Vec<bloodtable.session.Change> = []
     for row in e.deleted {
         if row >= loaded { continue }
-        let fits = whole_row(rows, row)
+        let fits = whole_row(rows, row, .Clickhouse)
         out.push(bloodtable.session.Change { sql: "alter table ${name} delete where ${fits}", row: .Some(bloodtable.session.RowCheck { table: table.clone(), fits }) })
     }
     for row in 0..loaded + e.added {
@@ -186,7 +188,7 @@ priv fn Edits.house_changes(e: Edits, table: bloodtable.session.Table, rows: blo
         let names = [sqltext.quote(column, .Clickhouse) for (column, _) in sets]
         let values = [if value is .Some(text) { sqltext.literal(text, .Clickhouse) } else { "null" } for (_, value) in sets]
         if row < loaded {
-            let fits = whole_row(rows, row)
+            let fits = whole_row(rows, row, .Clickhouse)
             let parts = std.text.join(["${names[i]} = ${values[i]}" for i in 0..names.len()], ", ")
             out.push(bloodtable.session.Change { sql: "alter table ${name} update ${parts} where ${fits}", row: .Some(bloodtable.session.RowCheck { table: table.clone(), fits, sets }) })
             continue
@@ -198,15 +200,33 @@ priv fn Edits.house_changes(e: Edits, table: bloodtable.session.Table, rows: blo
     out
 }
 
-/// The condition that a row of ClickHouse still has every value that was loaded, apart from those that were cut.
-pub fn whole_row(rows: bloodtable.session.Rows, row: u64) -> str {
+/// Says which row it is in SQL that has the values in it, so that DuckDB can first look whether there is exactly one. It
+/// cannot undo only a part of a transaction.
+priv fn add_place(mut c: bloodtable.session.Change, table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, edits: [Edit]) {
+    let parts: Vec<str> = []
+    for name in table.key { if column(rows, name) is .Some(col) && rows.rows[row][col] is .Text(text) { parts.push("${sqltext.quote(name, .DuckDb)} = ${sqltext.literal(text, .DuckDb)}") } }
+    // Without a whole key, all of the row must still be the same.
+    let fits = if parts.is_empty() || parts.len() < table.key.len() { whole_row(rows, row, .DuckDb) } else {
+        for edit in edits {
+            let name = sqltext.quote(rows.columns[edit.col], .DuckDb)
+            match rows.rows[row][edit.col] { .Null | .Missing => parts.push("${name} is null"), .Text(old) => parts.push("cast(${name} as text) = ${sqltext.literal(old, .DuckDb)}"), .Partial(_) => {} }
+        }
+        std.text.join(parts, " and ")
+    }
+    c.sql.push(" where ${fits}")
+    c.row = .Some(bloodtable.session.RowCheck { table: table.clone(), fits })
+}
+
+/// The condition that a row of ClickHouse or DuckDB still has every value that was loaded, apart from those that were cut.
+pub fn whole_row(rows: bloodtable.session.Rows, row: u64, dialect: sqltext.Dialect) -> str {
     let parts: Vec<str> = []
     for col in 0..rows.columns.len() {
-        let name = sqltext.quote(rows.columns[col], .Clickhouse)
+        let name = sqltext.quote(rows.columns[col], dialect)
         match rows.rows[row][col] {
             .Null | .Missing => parts.push("${name} is null")
             .Text(text) => {
-                let value = sqltext.literal(text, .Clickhouse)
+                let value = sqltext.literal(text, dialect)
+                if dialect == .DuckDb { parts.push("cast(${name} as text) = ${value}"); continue }
                 // The text of a decimal has fewer zeros than what is shown, and that of a list has other quotes.
                 let number = col < rows.kinds.len() && rows.kinds[col] == .Number
                 parts.push(if number { "(${name} = ${value} or toString(${name}) = ${value})" }
@@ -266,11 +286,11 @@ priv fn is_exact(rows: bloodtable.session.Rows, name: str) -> bool { column(rows
 priv fn add_same_text(mut c: bloodtable.session.Change, name: str, text: str, dialect: sqltext.Dialect) {
     let value = bind(mut c.values, .Some(text.clone()), dialect)
     c.sql.push(match dialect {
-        // Never here: `keys.changes` writes those of Redis, and `house_changes` those of ClickHouse.
-        .Redis | .Clickhouse | .Mongo => ""
+        // Never here: `keys.changes` writes those of Redis, `house_changes` those of ClickHouse, and `add_place` that of DuckDB.
+        .Redis | .Clickhouse | .Mongo | .DuckDb => ""
         // The dot keeps spaces at the end.
         .Mssql => " and cast(${name} as nvarchar(max)) collate Latin1_General_100_BIN2 + N'.' = ${value} + N'.'"
-        .Sqlite | .DuckDb => " and cast(${name} as text) = ${value}"
+        .Sqlite => " and cast(${name} as text) = ${value}"
         .Postgres => " and format('%s', ${name}) = ${value}"
         // As bytes, because in MySQL `a` equals `A`.
         .Mysql => " and cast(cast(${name} as char) as binary) = cast(${value} as binary)"

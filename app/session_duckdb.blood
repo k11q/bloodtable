@@ -19,7 +19,7 @@ fn duck_errand(file: DuckFile, errand: Errand) -> Option<Reply> needs { duckdb.S
     try {
         let db = duck_open(file, writable)?
         defer db.close()
-        duck_serve(db, writable, errand)?
+        duck_serve(db, file.path, writable, errand)?
     } catch { e => .Some(duck_failure(e)) }
 }
 
@@ -77,7 +77,7 @@ pub fn duck_create(path: str) needs { duckdb.Sys, std.sys.Fs, std.sys.Env } fail
     db.close()
 }
 
-priv fn duck_serve(db: duckdb.Db, writable: bool, errand: Errand) -> Option<Reply> needs { duckdb.Sys, std.sys.Fs, std.sys.Clock } fails { duckdb.Error } {
+priv fn duck_serve(db: duckdb.Db, path: str, writable: bool, errand: Errand) -> Option<Reply> needs { duckdb.Sys, std.sys.Fs, std.sys.Clock } fails { duckdb.Error } {
     let odd = duck_texts(db, "select distinct function_name from system.main.duckdb_functions() where not internal and function_name in (${OWN}) order by 1")?
     if !odd.is_empty() { return .Some(.Failed("This file has its own version of ${std.text.join([row[0].clone() for row in odd], ", ")}, so this app could show or change the wrong rows. It was not opened.")) }
     match errand {
@@ -86,8 +86,9 @@ priv fn duck_serve(db: duckdb.Db, writable: bool, errand: Errand) -> Option<Repl
             db.set_time_limit(start.limit * 1000)
             for sql in start.sql { if (try duck_run(db, sql, 1)) is .Err(e) { return start_failure(duck_failure(e)) } }
             reply(talk, .Tables(duck_tables(db)?))
+            reply(talk, .Catalog(duck_catalog(db)))
             serve(talk) { request =>
-                let r = if !writable && may_change(request, .DuckDb) { Reply.Failed(READ_ONLY) } else { duck_answer(db, talk, manual, request) }
+                let r = if !writable && may_change(request, .DuckDb) { Reply.Failed(READ_ONLY) } else if touches(request, path) { Reply.Failed("This is the open database itself. Choose another file.") } else { duck_answer(db, talk, manual, request) }
                 // Not before the request, because it can be stopped before it begins.
                 talk.stop.duck.reset()
                 (r, duck_transaction(db))
@@ -107,7 +108,7 @@ priv fn duck_transaction(db: duckdb.Db) -> Transaction needs { duckdb.Sys } {
     if first is .None || second is .None { .Failed } else if first == second { .Open } else { .None }
 }
 
-priv fn duck_answer(db: duckdb.Db, talk: Talk, manual: bool, request: Request) -> Reply needs { duckdb.Sys } {
+priv fn duck_answer(db: duckdb.Db, talk: Talk, manual: bool, request: Request) -> Reply needs { duckdb.Sys, std.sys.Fs } {
     within(duck_transaction(db), manual, request, .DuckDb) { sql =>
         if sql is .Some(text) {
             if text == "rollback" { talk.stop.duck.reset() }
@@ -116,10 +117,13 @@ priv fn duck_answer(db: duckdb.Db, talk: Talk, manual: bool, request: Request) -
     }
 }
 
-priv fn duck_do(db: duckdb.Db, talk: Talk, request: Request) -> Reply needs { duckdb.Sys } {
+priv fn duck_do(db: duckdb.Db, talk: Talk, request: Request) -> Reply needs { duckdb.Sys, std.sys.Fs } {
     try {
         match request {
-            .Tables => .Tables(duck_tables(db)?)
+            .Tables => {
+                reply(talk, .Tables(duck_tables(db)?))
+                .Catalog(duck_catalog(db))
+            }
             .Browse { table, look, offset, rows } => duck_run(db, bloodtable.look.page_sql(table, look, .DuckDb, rows + 1, offset), rows)?
             .Values { column, sql } => values_of(column, duck_run(db, sql, bloodtable.MOST_VALUES)?)
             .Count { table, look, exact } => count_rows(table, look, exact, .DuckDb) { sql => try { duck_run(db, sql, 1)? } catch { e => duck_failure(e) } }
@@ -134,7 +138,19 @@ priv fn duck_do(db: duckdb.Db, talk: Talk, request: Request) -> Reply needs { du
             .Databases => .Databases([])
             .Ping => .Alive
             .EndTransaction { commit } => .Ended { commit }
-            _ => .Failed("This does not work with DuckDB yet.")
+            .Explain { sql, measure } => {
+                let found = duck_texts(db, "explain (${if measure { "analyze, " } else { "" }}format json) ${sql}")?
+                let raw = if found.is_empty() || found[0].len() < 2 { "" } else { found[0][1].clone() }
+                plan_rows(plans.duckdb(raw), raw)
+            }
+            .Save(changes) => duck_save(db, talk, changes)?
+            .Whole(sql) => duck_whole(db, sql)?
+            .Structure(table) => duck_structure(db, table)?
+            .Alter { statements, .. } => { for sql in statements { db.run(sql)? }; .Altered }
+            .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Export(e) => duck_export(db, talk, e)?
+            .Peek { path, format } => bloodtable.files.peek(path, format, .DuckDb)
+            .Import(i) => duck_import(db, talk, i)?
         }
     } catch { e => duck_failure(e) }
 }
@@ -179,4 +195,137 @@ priv fn duck_cell(stmt: duckdb.Stmt, col: i32, kind: duckdb.Kind) -> Cell needs 
     if stmt.is_null(col) { .Null } else if kind == .Blob { .Partial("blob, ${stmt.size(col)} bytes") }
         // A little over the limit is enough for `text_cell` to notice.
         else { text_cell(stmt.preview(col, MAX_VALUE_BYTES + 4)) }
+}
+
+/// Whether it reads or writes the open file, or the one with its last changes, in another way than DuckDB. macOS would then
+/// let go of DuckDB's lock on it.
+priv fn touches(request: Request, own: str) -> bool needs { std.sys.Fs } {
+    let path = match request { .Export(e) => e.path.clone(), .Write { path, .. } | .Peek { path, .. } => path.clone(), .Import(i) => i.path.clone(), _ => return false }
+    is_same_file(path, own) || is_same_file(path, "${own}.wal")
+}
+
+/// Also if a link leads there, or the name is written in another way. Nothing is opened, as that
+/// would let go of the lock too.
+fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))?.inode == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b))?.inode } catch { std.sys.IoError { .. } => false }
+}
+
+const ALL_UNDONE: str = "Everything since the last commit was undone, because DuckDB cannot undo only a part."
+
+/// Goes on in the user's transaction, or else begins one. Returns whether it did that.
+priv fn duck_begin(db: duckdb.Db) -> bool needs { duckdb.Sys } fails { duckdb.Error } {
+    if duck_transaction(db) != .None { return false }
+    db.run("begin")?
+    true
+}
+
+/// Keeps what was done since `duck_begin`, or nothing if `r` is a failure.
+priv fn duck_end(db: duckdb.Db, talk: Talk, began: bool, move r: Reply) -> Reply needs { duckdb.Sys } {
+    if !(r is .Failed(_)) {
+        if !began { return r }
+        if (try db.run("commit")) is .Err(e) { r = duck_failure(e) } else { return r }
+    }
+    // Also if the user stopped it.
+    talk.stop.duck.reset()
+    let undone = (try db.run("rollback")) is .Ok(_)
+    if r is .Failed(why) && !began && undone { .Failed("${why}\n${ALL_UNDONE}") } else { r }
+}
+
+priv fn duck_save(db: duckdb.Db, talk: Talk, changes: [Change]) -> Reply needs { duckdb.Sys } fails { duckdb.Error } {
+    // Before the first change, so that there is nothing to undo.
+    for change in changes {
+        let .Some(check) = change.row.clone() else { continue }
+        match duck_texts(db, "select count(*) from ${bloodtable.look.table_name(check.table, .DuckDb)} where ${check.fits}")?[0][0] { "1" => {}, "0" => return .Failed(CONFLICT), _ => return .Failed(TWINS) }
+    }
+    let began = duck_begin(db)?
+    let r = try {
+        let ok = true
+        for change in changes { if ok { let _ = db.read(change.sql, change.values, 1)?; ok = db.changes() == 1 } }
+        if ok { Reply.Saved } else { Reply.Failed(CONFLICT) }
+    } catch { e => duck_failure(e) }
+    duck_end(db, talk, began, r)
+}
+
+priv fn duck_whole(db: duckdb.Db, sql: str) -> Reply needs { duckdb.Sys } fails { duckdb.Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if !stmt.step()? { return .Failed(NO_ROW) }
+    let found = if stmt.columns()[0].kind == .Blob { Reply.Whole(.None) } else { whole(stmt.preview(0, MAX_WHOLE_BYTES + 4)) }
+    if stmt.step()? { return .Failed(TWINS) }
+    found
+}
+
+const HERE: str = "database_name = system.main.current_database() and not internal"
+
+fn duck_catalog(db: duckdb.Db) -> sqltext.Catalog needs { duckdb.Sys } {
+    let out = sqltext.Catalog {}
+    // Without it, only the help while writing is missing.
+    for row in duck_texts(db, "select schema_name, table_name, column_name, data_type from system.main.duckdb_columns() where ${HERE} order by schema_name <> 'main', schema_name, table_name, column_index limit ${CATALOG_ROWS}") ?? [] {
+        let values: Vec<str> = if row[3].starts_with("ENUM(") { [row[3][t.start + 1..t.end - 1].clone().replace("''", "'") for t in sqltext.tokens(row[3], .DuckDb) if t.kind == .Text] } else { [] }
+        add_column(mut out, .Some(row[0].clone()), .Some(row[1].clone()), sqltext.Column { name: row[2].clone(), kind: row[3].clone(), values })
+    }
+    // A foreign key never leads to another schema.
+    let links = "select schema_name, table_name, constraint_index, unnest(constraint_column_names), schema_name, referenced_table, unnest(referenced_column_names), system.main.generate_subscripts(constraint_column_names, 1) from system.main.duckdb_constraints() where database_name = system.main.current_database() and constraint_type = 'FOREIGN KEY' order by 1, 2, 3, 8"
+    add_links(mut out, duck_texts(db, links) ?? [])
+    out
+}
+
+priv fn duck_structure(db: duckdb.Db, table: Table) -> Reply needs { duckdb.Sys } fails { duckdb.Error } {
+    let (schema, name, kind) = (sqltext.literal(table.schema, .DuckDb), sqltext.literal(table.name, .DuckDb), if table.is_view { "view" } else { "table" })
+    let made = duck_texts(db, "select sql from system.main.duckdb_${kind}s() where ${HERE} and schema_name = ${schema} and ${kind}_name = ${name}")?
+    if made.is_empty() { return .Failed(NO_TABLE) }
+    let columns = [structure.Column { name: row[0].clone(), kind: row[1].clone(), nullable: row[2] == "true", default: row[3].clone() } for row in duck_texts(db, "select column_name, data_type, is_nullable, column_default from system.main.duckdb_columns() where ${HERE} and schema_name = ${schema} and table_name = ${name} order by column_index")?]
+    let out = structure.parse(made[0][0], .DuckDb) ?? structure.Structure { name: table.name.clone(), columns: columns.clone() }
+    out.schema = table.schema.clone()
+    // In the statement, it is in brackets.
+    for i in 0..std.num.min(out.columns.len(), columns.len()) { if out.columns[i].default != "" { out.columns[i].default = columns[i].default.clone() } }
+    let all: Vec<str> = [made[0][0].clone()]
+    for row in duck_texts(db, "select sql from system.main.duckdb_indexes() where database_name = system.main.current_database() and schema_name = ${schema} and table_name = ${name} and sql is not null order by index_name")? {
+        if structure.parse_index(row[0], .DuckDb) is .Some(index) { out.indexes.push(index.clone()) }
+        all.push(row[0].clone())
+    }
+    .Structure { found: out, sql: std.text.join(all, "\n\n") }
+}
+
+priv fn duck_export(db: duckdb.Db, talk: Talk, e: Export) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
+    let out = try { bloodtable.files.Out.create(e.path)? } catch { problem => return .Failed(problem.message) }
+    out.talk = .Some(talk)
+    errdefer out.abort()
+    let stmt = db.prepare(e.sql)?
+    defer stmt.finalize()
+    // The columns are known once the first row is, or if there is none.
+    let has_row = stmt.step()?
+    let columns = stmt.columns()
+    out.start(e, [c.name.clone() for c in columns], .DuckDb)
+    while has_row && !out.is_broken() {
+        out.row([duck_value(stmt, i.to_i32(), columns[i].kind) for i in 0..columns.len()])
+        has_row = stmt.step()?
+    }
+    stmt.finish()?
+    out.finish()
+}
+
+priv fn duck_value(stmt: duckdb.Stmt, col: i32, kind: duckdb.Kind) -> rowtext.Value needs { duckdb.Sys } {
+    match stmt.value(col) { .Null => .Null, .Blob(bytes) => .Bytes(bytes), .Text(text) => match kind { .Number => .Number(text), .Bool => .Bool(text == "true"), _ => .Text(text) } }
+}
+
+priv fn duck_import(db: duckdb.Db, talk: Talk, i: Import) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
+    let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
+    let file = try { bloodtable.files.In.new(i, data, .DuckDb)? } catch { e => return .Failed(e.message) }
+    file.talk = .Some(talk)
+    let alone = duck_transaction(db) == .None
+    let began = file.together && duck_begin(db)?
+    let r = duck_run_file(db, i, mut file)
+    // A file that began a transaction itself leaves it open when it fails.
+    r = if file.together || alone && r is .Failed(_) { duck_end(db, talk, began || alone, r) } else { r }
+    file.explain(r)
+}
+
+priv fn duck_run_file(db: duckdb.Db, i: Import, mut file: bloodtable.files.In) -> Reply needs { duckdb.Sys } {
+    loop {
+        let sql = try { file.next()? } catch { e => return .Failed(e.message) }
+        let .Some(sql) = sql else { return imported(i, file) }
+        if (try db.run(sql)) is .Err(e) { return duck_failure(e) }
+    }
 }

@@ -167,7 +167,8 @@ test "nothing in a file runs by opening it, and it cannot change what this app a
         make(home, path, hostile)?
         let table = bloodtable.session.Table { schema: "main", name: "t", key: ["id"] }
         let job = read(path)
-        let all = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } { bloodtable.session_tests.all_answers(job, [.Browse { table: table.clone(), look: bloodtable.look.Look {}, offset: 0 }, .Count { table: table.clone(), look: bloodtable.look.Look {}, exact: false }])? }
+        let all = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } { bloodtable.session_tests.all_answers(job, [.Browse { table: table.clone(), look: bloodtable.look.Look {}, offset: 0 }, .Structure(table.clone()), .Count { table: table.clone(), look: bloodtable.look.Look {}, exact: false }])? }
+        assert [a.reply is .Catalog(c) && !c.tables.is_empty() || a.reply is .Structure { .. } for a in all if a.reply is .Catalog(_) || a.reply is .Structure { .. }] == [true, true]
         assert all[0].reply is .Tables(tables) && tables.contains(table)
         for a in all { if "${a.reply}".contains("ran") { std.r#test.fail_msg("${a.reply}") } }
         assert all[all.len() - 1].reply is .Counted { total: .Some(.Exact(1)), .. }
@@ -247,5 +248,160 @@ test "a file that this app has open is not opened twice" {
         assert refused is .Some(replies) && text(replies[0]).contains("still open here")
         assert ask(home, open(path), [])? == [.Tables([])]
         assert text(ask(home, open("/a?b.duckdb"), [])?[0]).contains("question mark")
+    }
+}
+
+priv fn loaded(table: bloodtable.session.Table) -> bloodtable.session.Request { .Browse { table: table.clone(), look: bloodtable.look.Look {}, offset: 0 } }
+
+/// The row that has `b` in its second column.
+priv fn place(rows: bloodtable.session.Rows, b: str) -> u64 { for i in 0..rows.rows.len() { if rows.rows[i][1] == .Text(b.clone()) { return i } }; 99 }
+
+priv fn back(path: str, format: rowtext.Format) -> bloodtable.session.Request {
+    .Import(bloodtable.session.Import { path: path.clone(), into: if format == .Sql { .None } else { .Some(bloodtable.session.Into { table: "c", columns: ["id", "note", "price", "raw", "ok"], format }) } })
+}
+
+test "a save changes exactly one row, or nothing" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home(dir)?
+        let path = dir.join("a.duckdb")?
+        make(home, path, ["create table k(id int primary key, v text default 'new', d double)", "insert into k values (1, 'a', 0.1), (2, null, 2), (3, 'c', 3)", "create table n(a int, b text)", "insert into n values (1, 'x'), (1, 'y'), (2, 'z'), (2, 'z')"])?
+        let (k, n) = (bloodtable.session.Table { schema: "main", name: "k", key: ["id"] }, bloodtable.session.Table { schema: "main", name: "n" })
+        let first = ask(home, open(path), [loaded(k), loaded(n)])?
+        let (.Rows(rows), .Rows(bare)) = (first[0].clone(), first[1].clone()) else { assert false; return }
+        let good = bloodtable.edits.Edits { added: 1, deleted: [2] }
+        good.set(rows, 0, 1, .Some("it's"))
+        good.set(rows, 0, 2, .Some("0.25"))
+        good.set(rows, 1, 0, .Some("9"))
+        good.set(rows, 3, 0, .Some("4"))
+        // The second change fails, so the first must go too.
+        let bad = bloodtable.edits.Edits { added: 1 }
+        bad.set(rows, 1, 1, .Some("lost"))
+        bad.set(rows, 3, 0, .Some("1"))
+        let show = bloodtable.session.Request.Run(["select * from k order by id"])
+        let saved = ask(home, open(path), [.Save(bad.changes(k, rows, .DuckDb)), show.clone(), .Save(good.changes(k, rows, .DuckDb)), show.clone(), .Save(good.changes(k, rows, .DuckDb)), show])?
+        assert saved[0] is .Failed(_) && text(saved[1]) == "1|a|0.1\n2|NULL|2.0\n3|c|3.0"
+        assert saved[2] == .Saved && text(saved[3]) == "1|it's|0.25\n4|new|NULL\n9|NULL|2.0"
+        assert saved[4] is .Failed(_) && saved[5] == saved[3]
+        // Without a key, all of the row says which one it is.
+        assert bloodtable.edits.locked(n, bare, 0, .DuckDb) is .None
+        let (one, twin) = (bloodtable.edits.Edits {}, bloodtable.edits.Edits { deleted: [place(bare, "z")] })
+        one.set(bare, place(bare, "y"), 1, .Some("Y"))
+        let all = ask(home, open(path), [.Save(one.changes(n, bare, .DuckDb)), .Save(twin.changes(n, bare, .DuckDb)), .Run(["select * from n order by a, b"])])?
+        assert all[0] == .Saved && all[1] is .Failed(why) && why.contains("several rows") && text(all[2]) == "1|Y\n1|x\n2|z\n2|z" || { std.r#test.fail_msg("${all}"); false }
+    }
+}
+
+test "a save in the user's own transaction waits for the commit" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home(dir)?
+        let path = dir.join("a.duckdb")?
+        make(home, path, ["create table k(id int primary key, v text)", "insert into k values (1, 'a')"])?
+        let k = bloodtable.session.Table { schema: "main", name: "k", key: ["id"] }
+        let rows = bloodtable.session.Rows { columns: ["id", "v"], rows: [[.Text("1"), .Text("a")]] }
+        let (good, stale, twice) = (bloodtable.edits.Edits {}, bloodtable.edits.Edits {}, bloodtable.edits.Edits { added: 1 })
+        good.set(rows, 0, 1, .Some("b"))
+        stale.set(rows, 0, 1, .Some("c"))
+        twice.set(rows, 1, 0, .Some("1"))
+        let show = bloodtable.session.Request.Run(["select v from k"])
+        let all = ask(home, open(path), [.Run(["begin"]), .Save(good.changes(k, rows, .DuckDb)), .Save(stale.changes(k, rows, .DuckDb)), show.clone(), .Save(twice.changes(k, rows, .DuckDb)), show])?
+        // A row that is gone is noticed before anything is ruined, but a refused one undoes all.
+        assert all[1] == .Saved && all[2] is .Failed(why) && !why.contains("undone") && text(all[3]) == "b"
+        assert all[4] is .Failed(why) && why.contains("Everything since the last commit was undone") && text(all[5]) == "a"
+    }
+}
+
+test "the structure, the whole of a value, and a plan" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home(dir)?
+        let path = dir.join("a.duckdb")?
+        make(home, path, ["create table p(id int primary key)", "create type mood as enum('a,b', 'it''s')", "create table t(id int primary key, \"o d\" decimal(9, 2) not null default 1.5, m mood, pid int references p(id), long text, raw blob)", "create unique index i1 on t(\"o d\")", "insert into t values (1, 1, null, null, repeat('é', 5000), 'a'::blob)", "create view v as select id from t"])?
+        let env = std.sys.EnvMap.from([("HOME", home.clone())])?
+        let all = provide { std.sys.Env.Fixed(env) } { bloodtable.session_tests.all_answers(read(path), [
+            .Structure(bloodtable.session.Table { schema: "main", name: "t", key: ["id"] }), .Structure(bloodtable.session.Table { schema: "main", name: "v", is_view: true }), .Structure(bloodtable.session.Table { schema: "main", name: "gone" })
+            .Whole("select long from t"), .Whole("select raw from t"), .Whole("select 1 where false"), .Whole("from range(2)"), .Explain { sql: "select * from t where id = 1", measure: false }, .Explain { sql: "select * from t", measure: true }
+        ])? }
+        let r = [a.reply.clone() for a in all]
+        assert r[1] is .Catalog(c) && c.tables.len() == 3 && "${c}".contains("it's") && "${c}".contains("a,b")
+        assert r[2] is .Structure { found, sql } && [c.name.clone() for c in found.columns] == ["id", "o d", "m", "pid", "long", "raw"] && found.columns[0].key && !found.columns[1].nullable && found.columns[1].default == "1.5" && found.links.len() == 1 && found.links[0].table.contains("p") && [i.name.clone() for i in found.indexes].contains("i1") && sql.contains("CREATE UNIQUE INDEX i1") || { std.r#test.fail_msg("${r[2]}"); false }
+        assert r[3] is .Structure { found, sql } && found.columns.len() == 1 && sql.starts_with("CREATE VIEW") || { std.r#test.fail_msg("${r[3]}"); false }
+        assert r[4] is .Failed(_)
+        assert r[5] is .Whole(.Some(long)) && long.len() == 10000
+        assert r[6] == .Whole(.None) && r[7] is .Failed(_) && r[8] is .Failed(_)
+        assert text(r[9]).contains("Seq scan on") && text(r[10]).contains("Seq scan on") || { std.r#test.fail_msg("${r[9]} ${r[10]}"); false }
+    }
+}
+
+test "rows go out and come back, and a failed import adds nothing" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home(dir)?
+        let path = dir.join("a.duckdb")?
+        make(home, path, ["create table t(id int primary key, note text, price decimal(30, 2), raw blob, ok bool)", "insert into t values (1, 'it''s \"a\", b\n\\c', 12345678901234567.25, '\\x00\\xFF'::blob, true), (2, '', -1, null, false), (3, null, null, null, null)", "insert into t select r, 'n', r, null, true from range(4, 2005) x(r)", "create table c as from t limit 0"])?
+        for format in [rowtext.Format.Sql, .Csv, .Tsv, .Json, .JsonLines] {
+            let out = dir.join("out.${format.ending()}")?
+            // Only SQL keeps bytes.
+            let sql = if format == .Sql { "select * from t" } else { "select * replace (null::blob as raw) from t" }
+            let replies = ask(home, open(path), [.Run(["delete from c"]), .Export(bloodtable.session.Export { sql: sql.clone(), format, table: "c", path: out.clone() }), back(out, format), .Run(["select count(*) from (${sql} except from c)"]), .Run(["select count(*) from c"])])?
+            assert replies[1] == .Exported(2004) && text(replies[3]) == "0" && text(replies[4]) == "2004" || { std.r#test.fail_msg("${format} ${replies}"); false }
+        }
+        let (bad, own) = (dir.join("bad.sql")?, dir.join("own.sql")?)
+        std.sys.Fs.write_atomic(bad, "insert into c(id) values (7000); insert into nowhere values (1);")?
+        std.sys.Fs.write_atomic(own, "begin; insert into c(id) values (7001); insert into nowhere values (1); commit;")?
+        let count = bloodtable.session.Request.Run(["select count(*) from c where id >= 7000"])
+        let failed = ask(home, open(path), [back(bad, .Sql), count.clone(), back(own, .Sql), count.clone(), .Run(["begin", "insert into c(id) values (7002)"]), back(bad, .Sql), count])?
+        assert failed[0] is .Failed(a) && a.starts_with("Statement 2: ") && text(failed[1]) == "0" && failed[2] is .Failed(b) && b.starts_with("Statement 3: ") && text(failed[3]) == "0"
+        assert failed[5] is .Failed(c) && c.contains("Everything since the last commit was undone") && text(failed[6]) == "0"
+    }
+}
+
+test "the open database is not read or replaced as another file" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home(dir)?
+        let (path, link) = (dir.join("a.duckdb")?, dir.join("link.csv")?)
+        make(home, path, ["create table t(a int)"])?
+        std.sys.Fs.symlink(path, link)?
+        for other in [path.clone(), link, "${path}.wal"] {
+            let replies = ask(home, open(path), [
+                .Run(["insert into t values (1)"]), .Peek { path: other.clone(), format: .None }, .Import(bloodtable.session.Import { path: other.clone() }), .Write { path: other.clone(), text: "x", rows: 1 }
+                .Export(bloodtable.session.Export { sql: "select 1", format: .Csv, table: "", path: other.clone() }), .Run(["select count(*) > 0 from t"])
+            ])?
+            for i in 1..5 { assert replies[i] is .Failed(why) && why.contains("the open database itself") || { std.r#test.fail_msg("${other} ${replies}"); false } }
+            assert text(replies[5]) == "true"
+        }
+    }
+}
+
+/// Whether this process has a lock on the file, which only another one can see.
+priv fn is_held(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let run = std.sys.command("/usr/bin/perl")
+    run.args = ["-MFcntl", "-e", "open(F, '+<', $$ARGV[0]) or exit 3; $$l = pack('qqiss', 0, 0, 0, F_WRLCK, 0); exit(fcntl(F, F_SETLK, $$l) ? 3 : 7)", path.clone()]
+    std.sys.Process.run_status(run)?.status is .Code { code: 7 }
+}
+
+test "nothing this app does with an open file lets go of the lock on it" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = home(dir)?
+        let (path, link) = (dir.join("a.duckdb")?, dir.join("link")?)
+        make(home, path, ["create table t(a int)"])?
+        std.sys.Fs.symlink(path, link)?
+        assert !is_held(path)?
+        let db = duckdb.Db.open(path, .ReadWrite, [])?
+        defer db.close()
+        assert is_held(path)?
+        assert bloodtable.session.is_same_file(link, path) && !bloodtable.session.is_same_file(home, path)
+        assert bloodtable.with_full_path(connections.at_file(path)).place is .File(full) && bloodtable.session.is_same_file(full, path)
+        assert ask(home, open(path), [])?[0] is .Failed(_) && ask(home, .Test(file(path)), [])?[0] is .Failed(_)
+        assert is_held(path)?
     }
 }
