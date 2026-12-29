@@ -232,6 +232,11 @@ runs again for that, the rows on screen, or the selected ones), the format and t
 begin. It shows how far it is, can be stopped, and shows the file in Finder at the end. The new file replaces an old one
 only once it is complete.
 
+**Export Tables…** in the File menu, or in the menu of the tables that are selected in the list, exports several whole
+tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. The other
+formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
+table that fails does not stop the others.
+
 **Import** first reads the whole CSV, TSV or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
 belong and missing keys are named before anything is written. The first row of CSV must have the names of the columns. It
@@ -362,6 +367,7 @@ Encrypted files are not supported yet.
 | `app/actions.blood` | Copying, and the menu for that, exports and imports |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/exporting.blood` | The window for exports |
+| `app/batch.blood` | Exports several tables |
 | `app/intake.blood` | The window for imports |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |

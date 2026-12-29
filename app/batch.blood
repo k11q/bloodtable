@@ -1,0 +1,239 @@
+/// Exporting several tables at once: SQL goes into one file, everything else into a file for each table.
+namespace bloodtable
+
+@derive(Copy, Eq, Show)
+pub enum BatchStep {
+    /// The tables and the format are being chosen.
+    Choose
+    /// Some files are there already, and the user has to say whether they may go.
+    Ask
+    Run
+    Done
+}
+
+/// What becomes of one table. With `replaces`, there is a file in its place that may go.
+pub struct Job { pub table: bloodtable.session.Table, pub file: str, pub replaces: bool = false }
+
+/// All tables that can be exported, and which of them are wanted.
+pub struct Batch {
+    pub tables: Vec<bloodtable.session.Table>
+    pub picked: Vec<bool>
+    pub format: rowtext.Format = .Csv
+    pub header: bool = true
+    /// Part of the names to show.
+    pub find: str = ""
+    pub step: BatchStep = .Choose
+    /// Some foreign keys go in a circle, so no order of the tables is right.
+    pub circle: bool = false
+    pub jobs: Vec<Job> = []
+    /// The job that is running.
+    pub at: u64 = 0
+    /// The folder, or the one file.
+    pub path: str = ""
+    /// How many tables are in their files, with how many rows.
+    pub done: u64 = 0
+    pub rows: u64 = 0
+    /// The tables that failed, and why.
+    pub failed: Vec<(str, str)> = []
+    pub stopped: bool = false
+    /// The window is closed, and the export goes on.
+    pub hidden: bool = false
+}
+
+pub enum BatchMsg {
+    Open
+    Toggle(u64)
+    /// Picks all that are listed, or none of them.
+    ToggleAll
+    Find(str)
+    Format(rowtext.Format)
+    Header
+    /// Asks for the place, and starts.
+    Start
+    /// Yes, the files that are there may go.
+    Replace
+    Close
+    /// Shows the files in Finder.
+    Show
+}
+
+/// Whether everything goes into one file.
+pub fn Batch.is_one(b: Batch) -> bool { b.format == .Sql }
+
+/// Rows cannot be added to most views, so SQL leaves them out.
+priv fn Batch.takes(b: Batch, i: u64) -> bool { !(b.is_one() && b.tables[i].is_view) }
+
+/// The places of the tables that the list shows.
+pub fn Batch.listed(b: Batch) -> Vec<u64> {
+    let wanted = std.text.lower(std.text.trim(b.find))
+    [i for i in 0..b.tables.len() if b.takes(i) && std.text.lower(table_label(b.tables[i])).contains(wanted)]
+}
+
+pub fn Batch.wanted(b: Batch) -> Vec<bloodtable.session.Table> { [b.tables[i].clone() for i in 0..b.tables.len() if b.picked[i] && b.takes(i)] }
+
+pub fn Batch.all_listed(b: Batch) -> bool { ![b.picked[i] for i in b.listed()].contains(false) }
+
+/// A name for the file of each table. A Mac does not tell upper from lower case there.
+pub fn file_names(tables: [bloodtable.session.Table], ending: str) -> Vec<str> {
+    let (out, seen): (Vec<str>, std.Set<str>) = ([], std.Set.new<str>())
+    for t in tables {
+        let base = table_label(t).replace("/", "-")
+        let (name, n): (str, u64) = (base.clone(), 1)
+        while seen.contains(std.text.lower(name)) { n += 1; name = "${base} ${n}" }
+        let _ = seen.insert(std.text.lower(name))
+        out.push("${name}.${ending}")
+    }
+    out
+}
+
+pub fn Workspace.can_batch(w: Workspace) -> bool { w.dialect() != .Redis && !w.tables.is_empty() }
+
+pub fn Workspace.is_batching(w: Workspace) -> bool { w.batch is .Some(b) && b.step == .Run }
+
+/// Opens the window with these tables chosen.
+fn Workspace.start_batch(mut w: Workspace, tables: Vec<bloodtable.session.Table>) {
+    if !w.can_batch() || !w.is_free() { return }
+    w.batch = .Some(Batch { tables: w.tables.clone(), picked: [tables.contains(t) for t in w.tables] })
+}
+
+fn Workspace.on_batch(mut w: Workspace, move msg: BatchMsg) {
+    if msg is .Open {
+        let picked = w.picked()
+        if picked.is_empty() && w.tab.page is .Some(p) { picked = [w.tables[p.table].clone()] }
+        w.start_batch(picked)
+        return
+    }
+    let .Some(b) = w.batch.clone() else { return }
+    if msg is .Close {
+        if b.step == .Run { b.hidden = true } else if b.step == .Ask { b.step = .Choose } else { w.batch = .None; return }
+        w.batch = .Some(b)
+        return
+    }
+    if msg is .Show { w.file_wish = .Some(.Show(b.path.clone())); return }
+    if w.busy { return }
+    match move msg {
+        .Toggle(i) => if i < b.picked.len() { b.picked[i] = !b.picked[i] }
+        .ToggleAll => { let on = !b.all_listed(); for i in b.listed() { b.picked[i] = on } }
+        .Find(text) => b.find = text
+        .Format(format) => b.format = format
+        .Header => b.header = !b.header
+        .Start => {
+            let tables = b.wanted()
+            if tables.is_empty() || b.step != .Choose { return }
+            w.file_wish = .Some(if b.is_one() { .Export("${if tables.len() == 1 { table_label(tables[0]).replace("/", "-") } else { "tables" }}.sql") } else { .Folder(file_names(tables, b.format.ending())) })
+        }
+        .Replace => { w.batch = .Some(b); w.run_batch(); return }
+        .Open | .Close | .Show => {}
+    }
+    if b.is_one() { b.circle = w.has_circle(w.arriving(b.wanted())) }
+    w.batch = .Some(b)
+}
+
+/// `tables` in an order in which their rows can come: each after those that its foreign keys lead to.
+pub fn Workspace.arriving(w: Workspace, tables: [bloodtable.session.Table]) -> Vec<bloodtable.session.Table> {
+    let all = w.leaving(tables)
+    [all[all.len() - 1 - i].clone() for i in 0..all.len()]
+}
+
+/// Whether a table comes before one that it leads to, or leads to itself.
+priv fn Workspace.has_circle(w: Workspace, tables: [bloodtable.session.Table]) -> bool {
+    for shape in w.catalog.tables {
+        if shape.links.is_empty() { continue }
+        let .Some(i) = spot_of(tables, shape.schema, shape.name) else { continue }
+        for link in shape.links { if spot_of(tables, link.schema, link.table) is .Some(j) && j >= i { return true } }
+    }
+    false
+}
+
+/// Goes on once the folder is chosen. The files in `present` are there already.
+pub fn Workspace.batch_into(mut w: Workspace, folder: str, present: Vec<str>) {
+    let .Some(b) = w.batch.clone() else { return }
+    if b.step != .Choose { return }
+    let tables = b.wanted()
+    let names = file_names(tables, b.format.ending())
+    b.jobs = [Job { table: tables[i].clone(), file: names[i].clone(), replaces: present.contains(names[i]) } for i in 0..tables.len()]
+    b.path = folder.clone()
+    if !present.is_empty() { b.step = .Ask }
+    w.batch = .Some(b)
+    if present.is_empty() { w.run_batch() }
+}
+
+/// Writes all of the tables to the file at `path`. The window that asked for it has also asked whether to replace one.
+fn Workspace.batch_to(mut w: Workspace, path: str) {
+    let .Some(b) = w.batch.clone() else { return }
+    if b.step != .Choose { return }
+    b.jobs = [Job { table: t.clone(), file: "" } for t in w.arriving(b.wanted())]
+    b.path = path.clone()
+    w.batch = .Some(b)
+    w.run_batch()
+}
+
+priv fn Workspace.run_batch(mut w: Workspace) {
+    let .Some(b) = w.batch.clone() else { return }
+    if b.jobs.is_empty() || !w.is_free() { w.batch = .None; return }
+    b.step = .Run
+    w.batch_ms = 0
+    w.batch = .Some(b)
+    w.next_job()
+}
+
+/// Sends the job at `Batch.at`, or all of them if there is one file.
+priv fn Workspace.next_job(mut w: Workspace) {
+    let .Some(b) = w.batch.clone() else { return }
+    let d = w.dialect()
+    let job = b.jobs[b.at].clone()
+    let jobs: Vec<Job> = if b.is_one() { b.jobs.clone() } else { [job.clone()] }
+    let parts = [bloodtable.session.Piece { sql: bloodtable.look.all_sql(j.table, bloodtable.look.Look {}, d), table: bloodtable.look.table_name(j.table, d) } for j in jobs]
+    w.send(.Export(bloodtable.session.Export {
+        sql: parts[0].sql.clone(), table: parts[0].table.clone(), more: parts[1..parts.len()].to_vec()
+        format: b.format, header: b.header, by_app: d == .Mongo
+        path: if b.is_one() { b.path.clone() } else { "${b.path}/${job.file}" }
+        // Someone can have made it since we looked.
+        fresh: !b.is_one() && !job.replaces
+    }), "Exporting…")
+}
+
+/// The answer to a job. A table that failed does not keep the others from their files.
+fn Workspace.take_job(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    let .Some(b) = w.batch.clone() else { return }
+    b.stopped = w.stopping
+    w.batch_ms += w.took
+    w.busy = false
+    w.stopping = false
+    match move reply {
+        .Exported(rows) => { b.rows += rows; b.done += if b.is_one() { b.jobs.len() } else { 1 } }
+        .Failed(message) => if message == bloodtable.session.STOPPED { b.stopped = true } else { b.failed.push((table_label(b.jobs[b.at].table), message)) }
+        _ => {}
+    }
+    // After an error in it, a transaction answers nothing any more.
+    let goes_on = !b.is_one() && !b.stopped && w.transaction != .Failed && b.at + 1 < b.jobs.len()
+    if goes_on { b.at += 1 } else { b.step = .Done }
+    w.batch = .Some(b)
+    if goes_on { w.next_job() } else { w.end_batch() }
+}
+
+/// Says how it went, also if the window was hidden. Bad news opens that again.
+priv fn Workspace.end_batch(mut w: Workspace) {
+    let .Some(b) = w.batch.clone() else { return }
+    w.tab.failed = !b.failed.is_empty()
+    w.tab.status = b.summary(w.noun())
+    if b.hidden && b.failed.is_empty() { w.batch = .None } else { b.hidden = false; w.batch = .Some(b) }
+}
+
+/// The connection is gone, so what was running will never answer.
+fn Workspace.lose_batch(mut w: Workspace) {
+    if !w.is_batching() { return }
+    let .Some(b) = w.batch.clone() else { return }
+    b.failed.push((table_label(b.jobs[b.at].table), "The connection was lost."))
+    b.step = .Done
+    b.hidden = false
+    w.batch = .Some(b)
+}
+
+pub fn Batch.summary(b: Batch, noun: str) -> str {
+    let (all, what) = (b.jobs.len(), count(b.rows, "row"))
+    let start = if b.stopped { "Stopped. " } else { "" }
+    if b.done == all { return "${start}${count(all, noun)} exported, with ${what}" }
+    if b.is_one() { return "${start}Nothing was exported, and there is no file" }
+    if b.done == 0 { "${start}Nothing was exported" } else { "${start}${b.done} of ${count(all, noun)} exported, with ${what}" }
+}
