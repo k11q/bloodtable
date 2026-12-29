@@ -93,6 +93,10 @@ into the app instead.
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |
 | Shift-Command-O | Find a table, a saved query or an earlier one |
+| Command-K | Switch to another database of this server |
+| Control-Command-C | Switch to another connection, open or saved |
+| Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
+| Command-Return, in the search window | Open the table in a new tab |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -130,8 +134,10 @@ is about, if the server says that.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
 
-**Find** looks through tables, saved queries and the history. A query that you pick opens in a tab and
-does not run by itself. The history keeps the last 10,000 runs. Your queries, history and tabs are in
+**Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
+a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
+that you pick opens in a tab and does not run by itself. Right-click a result for its structure, to copy it, or to
+rename or delete a saved query. The history keeps the last 10,000 runs. Your queries, history and tabs are in
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
 
