@@ -1,0 +1,155 @@
+/// Looking at whole values that are not plain text.
+namespace bloodtable.viewer_tests
+
+const VIEW: datagrid.Size = datagrid.Size { w: 600.0, h: 300.0 }
+
+/// A table with two short values of bytes and a long one, of which only the start is here.
+fn files() -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.editing()
+    w.tab.show(bloodtable.session.Rows { columns: ["id", "name"], kinds: [.Number, .Text], rows: [
+        [.Text("1"), .Blob { start: std.bytes.of_str("Hello, bytes and more\n"), size: 22 }], [.Text("2"), .Blob { start: [0, 255], size: 2 }], [.Text("3"), .Blob { start: [7u8 for _ in 0..1000], size: 5000 }]
+    ] })
+    w
+}
+
+fn look(mut w: bloodtable.Workspace, row: u64) {
+    w.on(.Grid { action: .Select(datagrid.Cell { row, col: 1 }), view: VIEW })
+    w.on(.Cells(.Large))
+}
+
+test "bytes that are here already are shown without asking the server" {
+    let w = files()
+    look(mut w, 0)
+    let .Some(x) = w.tab.viewer else { assert false; return }
+    assert w.calls.is_empty() && x.name == "name" && x.size == 22 && x.is_whole() && w.focus == .Some(.Viewer)
+    assert x.hex_row(0) == ("00000000", "48 65 6c 6c 6f 2c 20 62  79 74 65 73 20 61 6e 64", "Hello, bytes and")
+    assert x.hex_row(1) == ("00000010", "20 6d 6f 72 65 0a", " more.")
+    // They are not text that could be typed over.
+    assert w.tab.cell is .None && w.tab.is_large()
+    w.on(.Viewer(.Close))
+    assert w.tab.viewer is .None && w.focus == .Some(.Grid)
+}
+
+test "a long value of bytes is loaded, and says so if it was cut" {
+    let w = files()
+    look(mut w, 2)
+    assert bloodtable.workspace_tests.asked(w) == [.Whole("select \"name\" from \"users\" where \"id\" = '3' limit 1")] && w.tab.viewer is .None
+    w.receive(.Bytes(bloodtable.session.Binary { bytes: [7u8 for _ in 0..3000], size: 5000 }))
+    let .Some(x) = w.tab.viewer else { assert false; return }
+    assert !x.is_whole() && x.says() == "The first 3,000 of 5,000 bytes"
+    // A part of a value must not look like all of it in a file.
+    w.on(.Viewer(.Save))
+    assert w.file_wish is .None && w.tab.failed
+}
+
+test "bytes are saved to a file as they are" {
+    let w = files()
+    look(mut w, 1)
+    w.on(.Viewer(.Save))
+    assert w.file_wish == .Some(.Bytes { name: "name", bytes: [0, 255] })
+}
+
+test "the hex view copies what is selected" {
+    let w = files()
+    look(mut w, 0)
+    w.on(.Viewer(.Grid { action: .Select(datagrid.Cell { row: 1, col: 1 }), view: VIEW }))
+    w.on(.Viewer(.Grid { action: .Copy, view: VIEW }))
+    assert w.copied == .Some("206d6f72650a")
+}
+
+test "other rows close a value, because it is not in them" {
+    let w = files()
+    look(mut w, 0)
+    w.tab.show(bloodtable.session.Rows { columns: ["id"], rows: [[.Text("1")]] })
+    assert w.tab.viewer is .None
+}
+
+test "servers only send the start of long bytes, and their size" {
+    let t = bloodtable.session.Table { name: "f", key: ["id"] }
+    let at: Vec<bloodtable.look.Condition> = [bloodtable.look.Condition { column: "id", value: "1" }]
+    assert bloodtable.look.bytes_sql(t, "b", at.clone(), .Postgres) == "select substring(\"b\" from 1 for 16000000), octet_length(\"b\") from \"f\" where \"id\" = '1' limit 1"
+    assert bloodtable.look.bytes_sql(t, "b", at.clone(), .Mysql) == "select substring(`b`, 1, 16000000), length(`b`) from `f` where `id` = '1' limit 1"
+    assert bloodtable.look.bytes_sql(t, "b", at.clone(), .Mssql) == "select top 1 substring([b], 1, 16000000), datalength([b]) from [f] where [id] = N'1'"
+    assert bloodtable.look.bytes_sql(t, "b", at.clone(), .Sqlite) == bloodtable.look.value_sql(t, "b", at.clone(), .Sqlite)
+}
+
+test "all bytes of a value come, from a file and from DuckDB" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let targets: Vec<(bloodtable.session.Target, str)> = [(.Sqlite(":memory:"), "select randomblob(3000)")]
+        if bloodtable.duckdb_tests.place(dir.join("a.duckdb")?)? is .Some(t) { targets.push((t, "select repeat('ab', 1500)::blob")) }
+        for (target, sql) in targets {
+            let r = bloodtable.session_tests.ask(.Open { target: target.clone(), writable: true }, [.Whole(sql.clone()), .Run([sql.clone()])])?
+            assert r[1] is .Bytes(b) && b.bytes.len() == 3000 && b.size == 3000
+            assert r[2] is .Rows(found) && found.rows[0][0] is .Blob { start, size } && start.len() == 1000 && size == 3000
+        }
+    }
+}
+
+test "bytes are written to a file whole" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("x")?
+        assert bloodtable.files.write_bytes(path, [0, 255, 10]) is .Exported(_) && std.sys.Fs.read(path)? == [0, 255, 10]
+        assert bloodtable.files.write_bytes(dir.join("none/x")?, [1]) is .Failed(_)
+    }
+}
+
+priv fn load(mut w: bloodtable.Workspace, move bytes: Vec<u8>) { w.load_value(move bytes) }
+
+test "a file goes into a cell, which is saved only if its old bytes are still there" {
+    let w = files()
+    look(mut w, 0)
+    w.on(.Viewer(.Load))
+    assert w.file_wish == .Some(.LoadBytes)
+    load(mut w, [1, 254])
+    assert w.cell_at(datagrid.Cell { row: 0, col: 1 }) == .Blob { start: [1, 254], size: 2 } && w.tab.viewer is .Some(x) && x.bytes == [1, 254]
+    let sql = w.tab.edits.changes(w.tables[0], w.tab.rows, .Postgres)[0]
+    assert sql.sql == "update \"users\" set \"name\" = decode($$1, 'hex') where \"id\" = $$2 and octet_length(\"name\") = 22 and substring(\"name\" from 1 for 22) = decode($$3, 'hex')"
+    assert sql.values == [.Some("01fe"), .Some("1"), .Some("48656c6c6f2c20627974657320616e64206d6f72650a")]
+    w.on(.Cells(.Undo))
+    assert w.tab.edits.is_empty()
+}
+
+test "a large file does not go into a cell, nor any file into a table that cannot be changed" {
+    let w = files()
+    look(mut w, 0)
+    load(mut w, [0u8 for _ in 0..300000])
+    assert w.tab.edits.is_empty() && w.tab.failed
+    w.safety = .ReadOnly
+    w.on(.Viewer(.Load))
+    assert w.file_wish is .None
+}
+
+test "a NULL in a column for bytes can get a file" {
+    let w = files()
+    w.receive(.Catalog(sqltext.Catalog { tables: [sqltext.Shape { schema: "", name: "users", columns: [sqltext.Column { name: "name", kind: "BLOB" }] }] }))
+    w.tab.rows.rows[0][1] = .Null
+    look(mut w, 0)
+    assert w.tab.viewer is .Some(x) && x.says() == "NULL"
+    load(mut w, [9])
+    assert w.tab.edits.changes(w.tables[0], w.tab.rows, .Mysql)[0].sql == "update `users` set `name` = unhex(?) where `id` = ? and cast(cast(`id` as char) as binary) = cast(? as binary) and `name` is null"
+}
+
+test "bytes from a file are saved and come back in every database, unless someone changed them" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "blobs in cells")? {
+            let name = sqltext.quote(p.copy, p.dialect)
+            let table = bloodtable.session.Table { schema: match p.dialect { .Postgres => "public", .Mssql => "dbo", .DuckDb => "main", _ => "" }, name: p.copy.clone(), key: ["id"] }
+            let make: Vec<str> = ["drop table if exists ${name}", "create table ${name}(id int primary key, raw ${p.bytes})", "insert into ${name} values (1, null), (2, ${rowtext.value_sql(.Bytes([5u8 for _ in 0..1500]), p.dialect)})"]
+            let rows = bloodtable.session.Rows { columns: ["id", "raw"], kinds: [.Number, .Text], rows: [[.Text("1"), .Null], [.Text("2"), .Blob { start: [5u8 for _ in 0..1000], size: 1500 }]] }
+            let e = bloodtable.edits.Edits {}
+            for row in 0..2 { e.put(bloodtable.edits.Edit { row, col: 1, value: .Some("00ff27"), is_bytes: true }, false) }
+            let save = bloodtable.session.Request.Save(e.changes(table, rows, p.dialect))
+            let r = bloodtable.files_tests.ask(p, [.Run(make), save.clone(), .Run(["select raw from ${name} order by id"]), save, .Whole(bloodtable.look.bytes_sql(table, "raw", [bloodtable.look.Condition { column: "id", value: "2" }], p.dialect)), .Run(["drop table ${name}"])])?
+            assert r[1] == .Saved
+            assert r[2] is .Rows(found) && (found.rows[0] == found.rows[1] && (found.rows[0][0] == .Blob { start: [0, 255, 39], size: 3 } || found.rows[0][0] == .Text("\\x00ff27")))
+            // The old bytes are not there any more.
+            assert r[3] is .Failed(_) && r[4] == .Bytes(bloodtable.session.Binary { bytes: [0, 255, 39], size: 3 })
+        }
+    }
+}

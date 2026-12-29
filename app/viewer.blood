@@ -1,0 +1,137 @@
+/// A whole value that no cell can show, above the rows.
+namespace bloodtable
+
+/// How many bytes are on a line of the hex view.
+const HEX_BYTES: u64 = 16
+/// The largest file that goes into a cell. All of it is in the SQL that the user can look at before saving.
+const LOADED_BYTES: u64 = 256000
+/// The columns of the hex view.
+const HEX_COLUMNS: [str; 3] = ["Offset", "Hex", "Text"]
+
+/// `size` is that of the whole value, of which `bytes` can be only the start. `grid` has the lines of the hex view.
+pub struct Viewer {
+    pub cell: datagrid.Cell
+    /// The column.
+    pub name: str
+    pub bytes: Vec<u8>
+    pub size: u64
+    pub is_null: bool = false
+    pub grid: datagrid.Grid
+}
+
+pub enum ViewerMsg {
+    Close
+    /// Asks for a file for the bytes.
+    Save
+    /// Asks for a file whose bytes go into the cell.
+    Load
+    /// In the hex view.
+    Grid { action: datagrid.Action, view: datagrid.Size }
+}
+
+pub fn Viewer.is_whole(x: Viewer) -> bool { x.bytes.len() == x.size }
+
+/// What the bar says about the value.
+pub fn Viewer.says(x: Viewer) -> str { if x.is_null { "NULL" } else if x.is_whole() { count(x.size, "byte") } else { "The first ${grouped(x.bytes.len())} of ${count(x.size, "byte")}" } }
+
+/// One line of the hex view: where it starts, the bytes, and those that are printable as text.
+pub fn Viewer.hex_row(x: Viewer, row: u64) -> (str, str, str) {
+    let start = row * HEX_BYTES
+    let (hex, text) = ("", "")
+    for i in start..std.num.min(start + HEX_BYTES, x.bytes.len()) {
+        if i > start { hex.push(if i == start + HEX_BYTES / 2 { "  " } else { " " }) }
+        std.enc.push_hex(mut hex, [x.bytes[i]], 1)
+        text.push(if x.bytes[i] >= ' ' && x.bytes[i] <= '~' { std.text.from_utf8_lossy([x.bytes[i]]) } else { "." })
+    }
+    let at = start.to_u32()
+    (std.enc.hex_str([(at >> 24).to_u8(), (at >> 16 & 255).to_u8(), (at >> 8 & 255).to_u8(), (at & 255).to_u8()]), hex, text)
+}
+
+/// The bytes of a cell as far as they are here, and the size of all of them, if it has bytes.
+pub fn Workspace.bytes_at(w: Workspace, cell: datagrid.Cell) -> Option<bloodtable.session.Binary> {
+    if w.tab.edits.get(cell.row, cell.col) is .Some(edit) && edit.is_bytes { let bytes: Vec<u8> = std.enc.hex_decode_vec(edit.value ?? "") ?? []; return .Some(bloodtable.session.Binary { size: bytes.len(), bytes }) }
+    match w.cell_at(cell) {
+        .Blob { start, size } => .Some(bloodtable.session.Binary { bytes: start, size })
+        .Text(text) if cell.col < w.tab.rows.kinds.len() && w.tab.rows.kinds[cell.col] == .Bytes => if bloodtable.session.value_of(.Bytes, text) is .Bytes(bytes) { .Some(bloodtable.session.Binary { bytes: bytes.clone(), size: bytes.len() }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether there is a cell whose value can be shown with more room.
+fn Workspace.can_view(w: Workspace) -> bool { w.tab.cell is .None && w.tab.design is .None && w.tab.diagram is .None && !w.tab.no_results && w.tab.grid.layout.rows() > 0 }
+
+/// Shows a value in the way that suits it, and loads all of it first if that is needed.
+fn Workspace.view_value(mut w: Workspace, cell: datagrid.Cell) {
+    w.apply_cell()
+    if w.tab.cell is .Some(_) { return }
+    w.tab.viewer = .None
+    if w.cell_at(cell) is .Null && w.can_load(cell) {
+        w.show_bytes(cell, bloodtable.session.Binary { bytes: [], size: 0 })
+        if w.tab.viewer.clone() is .Some(x) { w.tab.viewer = .Some(Viewer { is_null: true, ..x }) }
+        return
+    }
+    let .Some(found) = w.bytes_at(cell) else { w.open_cell(cell, .Large); return }
+    if found.bytes.len() == found.size { w.show_bytes(cell, found) } else { w.load_whole(cell, .Some(.Large)) }
+}
+
+fn Workspace.show_bytes(mut w: Workspace, cell: datagrid.Cell, move found: bloodtable.session.Binary) {
+    let lines = (found.bytes.len() + HEX_BYTES - 1) / HEX_BYTES
+    w.tab.viewer = .Some(Viewer { cell, name: w.tab.rows.columns[cell.col].clone(), size: found.size, bytes: move found.bytes, grid: datagrid.Grid.new(datagrid.Layout.new([96.0, 432.0, 168.0], lines, ROW_H)) })
+    w.tab.failed = false
+    w.tab.status = ""
+    w.focus = .Some(.Viewer)
+}
+
+/// Whether a file can go into this cell.
+pub fn Workspace.can_load(w: Workspace, cell: datagrid.Cell) -> bool {
+    if w.busy || w.safety == .ReadOnly || w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(_) { return false }
+    if w.dialect() == .Redis || w.dialect() == .Mongo || w.dialect() == .Clickhouse { return false }
+    if w.bytes_at(cell) is .Some(_) { return true }
+    let name = w.tab.rows.columns[cell.col].clone()
+    let kind = ""
+    if w.shape() is .Some(shape) { for c in shape.columns { if c.name == name { kind = std.text.lower(c.kind) } } }
+    kind.contains("blob") || kind.contains("binary") || kind == "bytea" || kind == "image"
+}
+
+/// Puts the bytes of a file into the cell that is shown.
+pub fn Workspace.load_value(mut w: Workspace, move bytes: Vec<u8>) {
+    let cell = if w.tab.viewer is .Some(x) { x.cell } else { return }
+    if !w.can_load(cell) { return }
+    if bytes.len() > LOADED_BYTES { w.warn("This file is too large for a cell here."); return }
+    let same = w.cell_at(cell) == .Blob { start: bytes.clone(), size: bytes.len() } && w.tab.edits.get(cell.row, cell.col) is .None
+    let hex = std.enc.hex_str(bytes)
+    if !same { w.change { mut e, _ => e.put(bloodtable.edits.Edit { row: cell.row, col: cell.col, value: .Some(hex.clone()), is_bytes: true }, false) } }
+    w.show_bytes(cell, bloodtable.session.Binary { size: bytes.len(), bytes: move bytes })
+}
+
+/// The answer to a request for a whole value, which turned out to be bytes.
+fn Workspace.take_bytes(mut w: Workspace, move found: bloodtable.session.Binary) {
+    if std.mem.replace(mut w.tab.wanted, .None) is .Some((cell, _)) { w.show_bytes(cell, move found) }
+}
+
+fn Workspace.on_viewer(mut w: Workspace, move msg: ViewerMsg) {
+    let .Some(x) = std.mem.replace(mut w.tab.viewer, .None) else { return }
+    match move msg {
+        .Close => { w.focus = .Some(.Grid); return }
+        .Save => if x.is_whole() { w.file_wish = .Some(.Bytes { name: x.name.replace("/", "-"), bytes: x.bytes.clone() }) } else { w.warn("Only the start of this value is here, so it cannot be saved. Export the rows instead.") }
+        .Load => if w.can_load(x.cell) { w.file_wish = .Some(.LoadBytes) }
+        .Grid { action, view } => {
+            if action is .Copy { w.copied = .Some(x.taken()) }
+            x.grid.apply(action, view)
+        }
+    }
+    w.tab.viewer = .Some(move x)
+}
+
+/// The selected lines as hex, or as text if only that is selected.
+priv fn Viewer.taken(x: Viewer) -> str {
+    let (rows, cols) = x.grid.selection()
+    if cols.first == 2 { return std.text.join([x.hex_row(row).2.clone() for row in rows.first..rows.end], "\n") }
+    std.enc.hex_str(x.bytes[rows.first * HEX_BYTES..std.num.min(rows.end * HEX_BYTES, x.bytes.len())])
+}
+
+/// Puts a value into the file that the user chose for it.
+pub fn App.save_value(mut app: App, path: str, bytes: [u8]) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    if bloodtable.files.write_bytes(path, bytes) is .Failed(message) { fail bloodtable.store.Error { message } }
+    app.say_saved(path)
+}
