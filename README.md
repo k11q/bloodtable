@@ -117,7 +117,7 @@ into the app instead.
 | Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
 | Command-Return, in the search window | Open the table in a new tab |
 | Control-Command-4 | Search a text in all tables |
-| Control-Command-1 and 2 | Show the tables or the saved queries in the sidebar |
+| Control-Command-1 to 3 | Show the tables, the saved queries or the history in the sidebar |
 | Command-Y | Show the history |
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
@@ -161,6 +161,8 @@ makes another one.
 
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved.
+The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
+connections, and pauses the history or clears it.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
