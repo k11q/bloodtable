@@ -218,6 +218,13 @@ stays text. **⌥↩** again, or **Edit**, changes the text. Values of query res
 values are blue, and the name says how they are shown. Only what you see changes: editing, copying, finding, filters and
 exports use the stored value. bloodtable remembers this for each table.
 
+## Charts
+
+**⌥⌘4**, or the symbol at the bottom right, draws the loaded rows as bars, a line, an area or points. Choose the columns for across and up,
+and one that splits the rows into series. The pointer or the arrow keys show the values of a point. Rows of the same category are
+added up. At most 2,000 points and 20 series are drawn; the bar at the bottom says what was left out. Dates have the same distance
+from each other, in the order of the rows.
+
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
@@ -438,6 +445,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
+| `app/chart.blood` | A chart of the loaded rows |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
@@ -459,6 +467,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/tablemap/` | Places tables, and the lines between them |
+| `packages/charts/` | Turns columns into series, points and axes with round steps |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads PNG |
 | `packages/plans/` | Reads query plans |
