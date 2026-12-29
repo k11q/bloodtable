@@ -1,0 +1,254 @@
+/// Paints the diagram of the tables, and turns the pointer and keys into what happens in it.
+namespace bloodtable
+
+/// Below this zoom, columns cannot be read, so a box has only its name.
+const NEAR_ZOOM: f64 = 0.45
+/// How large the name is then at most, and the size below which it says nothing.
+const FAR_PT: f64 = 11.0
+const LEAST_PT: f64 = 4.0
+/// How round the corners of lines are, and how long and wide the marks at their ends, before zooming.
+const BEND: f64 = 6.0
+const FORK_W: f64 = 10.0
+const FORK_H: f64 = 5.0
+const BAR_AT: f64 = 7.0
+/// How close to a line the pointer must be.
+const LINE_REACH: f64 = 5.0
+/// How far an arrow key goes.
+const PAN: f64 = 60.0
+
+/// A straight or bent piece of a line, in points of the view.
+@derive(Copy) priv struct Stroke { from: ui.canvas.Pt, over: Option<ui.canvas.Pt>, to: ui.canvas.Pt, ink: ui.Color, width: f32 }
+
+/// Where things of the picture are in a view of this size.
+@derive(Copy) priv struct Lens { camera: Camera, view: datagrid.Size }
+
+priv fn Lens.x(l: Lens, x: f64) -> f64 { (x - l.camera.x) * l.camera.zoom + l.view.w / 2.0 }
+priv fn Lens.y(l: Lens, y: f64) -> f64 { (y - l.camera.y) * l.camera.zoom + l.view.h / 2.0 }
+priv fn Lens.shows(l: Lens, low: tablemap.Point, high: tablemap.Point) -> bool { l.x(high.x) >= 0.0 && l.x(low.x) <= l.view.w && l.y(high.y) >= 0.0 && l.y(low.y) <= l.view.h }
+/// In the middle of a pixel, or thin lines are blurred.
+priv fn Lens.pt(l: Lens, p: tablemap.Point) -> ui.canvas.Pt { ui.canvas.Pt.new((std.f64.floor(l.x(p.x)) + 0.5).to_f32(), (std.f64.floor(l.y(p.y)) + 0.5).to_f32()) }
+
+/// What can be done with the picture.
+priv fn draw_diagram_bar(w: Workspace, d: Diagram, mut v: ui.View<Msg>, h: f32, view: datagrid.Size, theme: ui.Theme) {
+    v.row("diagram", ui.Box { h: .Fixed(h), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 6.0, style: bar(mut v, theme) }) { mut v =>
+        let schemas = w.diagram_schemas()
+        if schemas.len() > 1 && d.scope.table == "" {
+            menu_button(mut v, "schema", d.scope.schema, .Normal, true, theme, Msg.Work(.Diagram(.Choose(.Some(.Schemas)))))
+            v.describe(0, "Schema ${d.scope.schema}. Show another one")
+        }
+        choices(mut v, "lines", ["All columns", "Keys only"], [!d.scope.keys, d.scope.keys], theme, { i => Msg.Work(.Diagram(.Keys(i == 1))) })
+        v.row("search", ui.Box { w: .Fixed(PART_W) }) { mut v =>
+            v.field("find", "Find a table", d.find, field_spec(mut v, theme, d.find == "", d.find != "" && !d.finds()), { move text => Msg.Work(.Diagram(.Find { text, view })) })
+            v.on_key(.Enter, ui.Mods {}, Msg.Work(.Diagram(.FindNext(view))))
+            v.on_key(.Escape, ui.Mods {}, Msg.Work(.Diagram(.EndFind)))
+        }
+        v.spacer("space", .Fill, .Fixed(0.0))
+        if d.is_arranged() { tool(mut v, "tidy", "arrow.uturn.backward", "Arrange automatically", false, .Quiet, true, theme, Msg.Work(.Diagram(.Tidy))) }
+        icon_button(mut v, "out", "minus.magnifyingglass", "Zoom out", theme, Msg.Work(.Diagram(.Zoom(1.0 / ZOOM_STEP))))
+        v.text_box("zoom", "${std.f64.round(d.seen(view).zoom * 100.0).to_u64()}%", .Fixed(40.0), .Hug, v.style(ui.Style { color: .Some(theme.muted), font: ui.Font { align: .Center, ..medium() } }))
+        icon_button(mut v, "in", "plus.magnifyingglass", "Zoom in", theme, Msg.Work(.Diagram(.Zoom(ZOOM_STEP))))
+        button(mut v, "fit", "Fit", .Quiet, true, theme, Msg.Work(.Diagram(.Fit)))
+        v.describe(0, "Show all of it")
+        icon_button(mut v, "more", "ellipsis", "Copy or export the diagram", theme, Msg.Work(.Diagram(.Choose(.Some(.More)))))
+        opens_below(mut v, Msg.Work(.Diagram(.Choose(.Some(.More)))))
+    }
+}
+
+priv fn draw_diagram(w: Workspace, d: Diagram, mut v: ui.View<Msg>, view: datagrid.Size, theme: ui.Theme) {
+    let lens = Lens { camera: d.seen(view), view }
+    let all = ui.Box { w: .Fixed(view.w.to_f32()), h: .Fixed(view.h.to_f32()) }
+    // Named like the grid, whose place it takes, also for the keyboard.
+    v.stack("rows", all) { mut v =>
+        v.stack("body", ui.Box { style: v.style(ui.Style { clip_children: true }), ..all }) { mut v =>
+            draw_ties(d, mut v, lens, theme)
+            let linked = d.linked()
+            for i in 0..d.boxes.len() {
+                let (at, size) = (d.now.places[i], d.boxes[i].size)
+                if lens.shows(at, tablemap.Point { x: at.x + size.w, y: at.y + size.h }) { v.stack_at("box", i, all) { mut v => draw_box(d, i, linked[i], mut v, lens, theme) } }
+            }
+            if d.boxes.is_empty() {
+                v.col("empty", ui.Box { justify: .Center, ..all }) { mut v => centered(mut v, "text row") { mut v =>
+                    v.text("text", if w.catalog.tables.is_empty() && !w.tables.is_empty() { "Loading…" } else if d.scope.table != "" { "The table ${d.scope.table} is not there any more." } else { "No tables yet." }, v.style(ui.Style { color: .Some(theme.muted) }))
+                } }
+            }
+        }
+        v.describe(0, if d.picked is .Some(i) { "Diagram. ${d.boxes[i].name}" } else { "Diagram. ${d.says()}" })
+        v.on_input { move e => diagram_input(w, d, view, e) }
+    }
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'f' }, cmd, Msg.Work(.Diagram(.StartFind)))
+    v.key(.Char { ch: '+' }, cmd, Msg.Work(.Diagram(.Zoom(ZOOM_STEP))))
+    // On many keyboards, a plus needs Shift.
+    v.key(.Char { ch: '=' }, cmd, Msg.Work(.Diagram(.Zoom(ZOOM_STEP))))
+    v.key(.Char { ch: '-' }, cmd, Msg.Work(.Diagram(.Zoom(1.0 / ZOOM_STEP))))
+}
+
+fn diagram_input(w: Workspace, d: Diagram, view: datagrid.Size, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let (x, y) = (e.x.to_f64(), e.y.to_f64())
+    let at = d.point(x, y, view)
+    let on = d.box_at(at)
+    if menu_spot(e) is .Some(spot) {
+        let .Some(i) = on else { return .Send(Msg.At { spot, then: [Msg.Work(.Diagram(.Choose(.Some(.More))))] }) }
+        let .Some(table) = spot_of(w.tables, d.boxes[i].schema, d.boxes[i].name) else { return .Pass }
+        return .Send(Msg.At { spot, then: [Msg.Work(.Diagram(.Pick(i))), Msg.Work(.Menu(.Open(table)))] })
+    }
+    let msg: DiagramMsg = match e.kind {
+        .Down { button: .Left, clicks: 2 } if on is .Some(_) => .Data(on ?? 0)
+        .Key { key: .Enter, .. } if e.mods == ui.Mods {} && d.picked is .Some(_) => .Data(d.picked ?? 0)
+        .Down { button: .Left, .. } => .Press { x, y, view }
+        .Move if d.hold is .Some(_) => .Drag { x, y, view }
+        .Up { .. } | .Cancel if d.hold is .Some(_) => .Drop
+        .Move => { let near = d.line_at(at, LINE_REACH / d.seen(view).zoom); if near == d.near { return .Pass }; .Near(near) }
+        .Leave if d.near is .Some(_) => .Near(.None)
+        .Wheel { dy, .. } if e.mods.cmd => .ZoomAt { by: std.f64.pow(2.0, 0.0 - dy.to_f64() / 200.0), x, y, view }
+        .Wheel { dx, dy, .. } => .Scroll { dx: dx.to_f64(), dy: dy.to_f64(), view }
+        .Key { key: .Left, .. } if e.mods == ui.Mods {} => .Scroll { dx: 0.0 - PAN, dy: 0.0, view }
+        .Key { key: .Right, .. } if e.mods == ui.Mods {} => .Scroll { dx: PAN, dy: 0.0, view }
+        .Key { key: .Up, .. } if e.mods == ui.Mods {} => .Scroll { dx: 0.0, dy: 0.0 - PAN, view }
+        .Key { key: .Down, .. } if e.mods == ui.Mods {} => .Scroll { dx: 0.0, dy: PAN, view }
+        _ => return .Pass
+    }
+    .Send(Msg.Work(.Diagram(msg)))
+}
+
+/// The lines, below the boxes.
+priv fn draw_ties(d: Diagram, mut v: ui.View<Msg>, lens: Lens, theme: ui.Theme) {
+    let zoom = lens.camera.zoom
+    let strokes: Vec<Stroke> = []
+    for lit in [false, true] {
+        for k in 0..d.ties.len() {
+            let line = d.now.lines[k]
+            if d.is_lit(k) != lit || line.len() < 2 { continue }
+            let (low, high) = (line[0], line[0])
+            for p in line { low = tablemap.Point { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }; high = tablemap.Point { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) } }
+            if !lens.shows(low, high) { continue }
+            let ink = if lit { theme.accent } else { ui.Color.mix_srgb(theme.bg, theme.text, if d.picked is .Some(_) { 0.16 } else { 0.32 }) }
+            add_line(mut strokes, line, lens, if zoom >= NEAR_ZOOM { BEND * zoom } else { 0.0 }, ink, if lit { 1.5 } else { 1.0 })
+            if zoom >= NEAR_ZOOM { add_ends(mut strokes, d.ties[k], line, lens, ink) }
+        }
+    }
+    // One canvas has only room for so many.
+    let most = ui.canvas.CTX_STROKES
+    let size = ui.Size { w: lens.view.w.to_f32(), h: lens.view.h.to_f32() }
+    for part in 0..(strokes.len() + most - 1) / most {
+        v.canvas_static("lines ${part}", size) { mut c =>
+            for i in part * most..std.num.min((part + 1) * most, strokes.len()) {
+                let s = strokes[i]
+                let style = ui.canvas.StrokeStyle { width: s.width, ink: s.ink }
+                if s.over is .Some(over) { c.quad_bezier(s.from, over, s.to, style) } else { c.line(s.from, s.to, style) }
+            }
+        }
+        v.decorative()
+    }
+}
+
+priv fn add_line(mut out: Vec<Stroke>, line: [tablemap.Point], lens: Lens, bend: f64, ink: ui.Color, width: f32) {
+    let points = [lens.pt(p) for p in line]
+    let from = points[0]
+    for i in 1..points.len() {
+        let to = points[i]
+        if i + 1 == points.len() { out.push(Stroke { from, over: .None, to, ink, width }); return }
+        let (before, after) = (ui.canvas.Pt.dist(points[i - 1], to), ui.canvas.Pt.dist(to, points[i + 1]))
+        let r = std.f32.min(bend.to_f32(), std.f32.min(before, after) / 2.0)
+        let (a, b) = (towards(to, points[i - 1], r), towards(to, points[i + 1], r))
+        out.push(Stroke { from, over: .None, to: a, ink, width })
+        if r > 0.0 { out.push(Stroke { from: a, over: .Some(to), to: b, ink, width }) }
+        from = b
+    }
+}
+
+/// The point that is `by` away from `p` on the way to `q`.
+priv fn towards(p: ui.canvas.Pt, q: ui.canvas.Pt, by: f32) -> ui.canvas.Pt {
+    let all = ui.canvas.Pt.dist(p, q)
+    if all <= 0.0 { p } else { ui.canvas.Pt.new(p.x + (q.x - p.x) * by / all, p.y + (q.y - p.y) * by / all) }
+}
+
+/// A fork where there can be many rows, and a bar where there is only one.
+priv fn add_ends(mut out: Vec<Stroke>, tie: Tie, line: Vec<tablemap.Point>, lens: Lens, ink: ui.Color) {
+    let zoom = lens.camera.zoom
+    for (end, next, one) in [(line[0], line[1], tie.one), (line[line.len() - 1], line[line.len() - 2], true)] {
+        let p = lens.pt(end)
+        let away: f64 = if next.x < end.x { -1.0 } else { 1.0 }
+        let half = (FORK_H * zoom).to_f32()
+        if one {
+            let x = p.x + (away * BAR_AT * zoom).to_f32()
+            out.push(Stroke { from: ui.canvas.Pt.new(x, p.y - half), over: .None, to: ui.canvas.Pt.new(x, p.y + half), ink, width: 1.0 })
+        } else {
+            let tip = ui.canvas.Pt.new(p.x + (away * FORK_W * zoom).to_f32(), p.y)
+            for side in [0.0 - half, half] { out.push(Stroke { from: tip, over: .None, to: ui.canvas.Pt.new(p.x, p.y + side), ink, width: 1.0 }) }
+        }
+    }
+}
+
+priv fn draw_box(d: Diagram, i: u64, clear: bool, mut v: ui.View<Msg>, lens: Lens, theme: ui.Theme) {
+    let b = d.boxes[i]
+    let zoom = lens.camera.zoom
+    let (left, top) = (std.f64.floor(lens.x(d.now.places[i].x)), std.f64.floor(lens.y(d.now.places[i].y)))
+    let (w, h) = (b.size.w * zoom, b.size.h * zoom)
+    let on = d.picked == .Some(i)
+    // What has nothing to do with the picked table steps back.
+    let (ink, second, muted) = if clear { (theme.text, palette(theme).second, theme.muted) } else { (theme.subtle, theme.subtle, theme.subtle) }
+    let _ = v.paint_rect(ui.PaintRect { at: rect(left, top, w, h), fill: palette(theme).card, radius: (RADIUS.to_f64() * zoom).to_f32(), border_w: if on { 1.5 } else { 1.0 }, border_color: if on { theme.accent } else { palette(theme).hair } })
+    if zoom < NEAR_ZOOM {
+        let pt = std.f64.min(FAR_PT, (w - 6.0) / (std.text.str_width(b.name).to_f64() * 0.62))
+        if pt >= LEAST_PT { paint_box_text(mut v, b.name, rect(left + 3.0, top + h / 2.0 - pt, w - 6.0, 2.0 * pt), ui.Font { align: .Center, ..ui.Font.sized(pt.to_f32(), ui.FACE_MEDIUM) }, ink) }
+        return
+    }
+    // Whole and half sizes only, or each step of the zoom would need letters of its own.
+    let pt = (std.f64.floor(TEXT_PT.to_f64() * zoom * 2.0) / 2.0).to_f32()
+    let (pad, head_h, line_h) = (BOX_PAD * zoom, BOX_HEAD_H * zoom, BOX_LINE_H * zoom)
+    paint_box_text(mut v, b.name, rect(left + pad, top, w - 2.0 * pad, head_h), ui.Font.sized(pt, ui.FACE_MEDIUM), ink)
+    if !b.lines.is_empty() { let _ = v.paint_rect(ui.PaintRect { at: rect(left + 1.0, std.f64.round(top + head_h) - 1.0, w - 2.0, 1.0), fill: palette(theme).hair }) }
+    let mono = ui.Font.sized(pt, ui.FACE_MONO)
+    let first = std.f64.max(0.0 - top - head_h, 0.0) / line_h
+    for n in std.num.min(first.to_u64(), b.lines.len())..b.lines.len() {
+        let line = b.lines[n]
+        let y = top + head_h + n.to_f64() * line_h
+        if y > lens.view.h { break }
+        let x = left + pad + b.marks.to_f64() * MARK_W * zoom
+        let room = left + w - pad - x
+        let kind = ui.tokens.fit(line.kind, KIND_CHARS, .Right)
+        let kind_w = v.measure_text(kind, mono).to_f64()
+        paint_box_text(mut v, line.name, rect(x, y, room - kind_w, line_h), mono, if line.primary || line.foreign { ink } else { second })
+        paint_box_text(mut v, kind, rect(x, y, room, line_h), ui.Font { align: .Right, ..mono }, muted)
+    }
+    for n in std.num.min(first.to_u64(), b.lines.len())..b.lines.len() {
+        let y = top + head_h + n.to_f64() * line_h
+        if y > lens.view.h { break }
+        let x = left + pad
+        if b.lines[n].primary { draw_mark(mut v, "primary ${n}", "key.fill", x, y, zoom, if clear { palette(theme).changed } else { muted }); x += MARK_W * zoom }
+        if b.lines[n].foreign { draw_mark(mut v, "foreign ${n}", "arrow.turn.down.right", x, y, zoom, muted) }
+    }
+}
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> ui.Rect { ui.Rect.new(x.to_f32(), y.to_f32(), std.f64.max(w, 0.0).to_f32(), std.f64.max(h, 0.0).to_f32()) }
+
+/// One line in the middle of the height of `area`, shortened to its width.
+priv fn paint_box_text(mut v: ui.View<Msg>, text: str, area: ui.Rect, font: ui.Font, color: ui.Color) {
+    let (wide, chars) = (v.measure_text(text, font), std.text.str_width(text))
+    let shown = if wide > area.w { ui.tokens.fit(text, (area.w / wide * chars.to_f32()).to_u64(), .Right) } else { text.clone() }
+    let h = font.size_pt * 1.4
+    let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(area.x, area.y + (area.h - h) / 2.0, area.w, h), color, font })
+}
+
+/// A symbol at the start of a line. A part cannot begin outside of the view, but it can stick out if it is aligned to its end.
+priv fn draw_mark(mut v: ui.View<Msg>, key: str, symbol: str, x: f64, y: f64, zoom: f64, color: ui.Color) {
+    let size = 12.0 * zoom
+    let (right, bottom) = (x + size, y + (BOX_LINE_H * zoom + size) / 2.0)
+    if right <= 0.0 || bottom <= 0.0 { return }
+    v.col(key, ui.Box { w: .Fixed(right.to_f32()), h: .Fixed(bottom.to_f32()), justify: .End, align: .End }) { mut v =>
+        v.icon("icon", symbol, ui.Size { w: size.to_f32(), h: size.to_f32() }, ui.IconSpec { pt_size: (std.f64.floor(10.0 * zoom * 2.0) / 2.0).to_f32(), tint: .Color { color } })
+        v.decorative()
+    }
+}
+
+/// The menu of the schemas, or of the whole diagram.
+priv fn draw_diagram_menu(w: Workspace, mut v: ui.View<Msg>, pop: Pop, theme: ui.Theme) {
+    let .Some(d) = w.tab.diagram else { return }
+    let .Some(menu) = d.choosing else { return }
+    let close = Msg.Work(.Diagram(.Choose(.None)))
+    match menu {
+        .Schemas => draw_items(mut v, "diagram schemas", "Schema", plain_items(w.diagram_schemas(), d.scope.schema), pop, theme, close, { i => Msg.Work(.Diagram(.Show(i))) })
+        .More => draw_items(mut v, "diagram menu", "Diagram", [MenuItem { label: "Export as SVG…" }, MenuItem { label: "Copy as Mermaid" }], pop, theme, close, { i => Msg.Work(.Diagram(if i == 0 { .Export } else { .Copy })) })
+    }
+}
