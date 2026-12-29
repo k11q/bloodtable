@@ -1,4 +1,4 @@
-/// A whole value that no cell can show, above the rows.
+/// A whole value above the rows: bytes as a picture or hex, JSON as a tree or text, and text that cannot be changed.
 namespace bloodtable
 
 /// How many bytes are on a line of the hex view.
@@ -6,10 +6,12 @@ const HEX_BYTES: u64 = 16
 /// The largest file that goes into a cell. All of it is in the SQL that the user can look at before saving.
 /// shortcut: each step that can be undone has all of them again, which is why it is not more. Keep the bytes apart from the steps for that.
 const LOADED_BYTES: u64 = 256000
+/// More than this of a value is not painted in a tree.
+const PART_BYTES: u64 = 500
 /// The columns of the hex view.
 const HEX_COLUMNS: [str; 3] = ["Offset", "Hex", "Text"]
 
-/// `size` is that of the whole value, of which `bytes` can be only the start. `grid` has the lines of the hex view,
+/// `size` is that of the whole value, of which `bytes` can be only the start. `grid` has the lines of the hex view or the tree,
 /// `shown` is what the cell shows, and `image` is the picture in the window.
 pub struct Viewer {
     pub cell: datagrid.Cell
@@ -21,10 +23,21 @@ pub struct Viewer {
     pub is_null: bool = false
     pub look: Option<picture.Look> = .None
     pub image: Option<ui.ImageId> = .None
-    /// Not as a picture.
-    pub as_hex: bool = true
+    /// If it is text, that is here too, so that parts of it can be selected.
+    pub text: Option<codeedit.Editor> = .None
+    pub tree: Option<jsontree.Tree> = .None
+    /// Why there is no tree.
+    pub problem: str = ""
+    pub face: Face = .Hex
+    /// The menu of the selected part of the tree is open.
+    pub menu: bool = false
     pub grid: datagrid.Grid
 }
+
+/// A way to look at a value.
+@derive(Copy, Eq, Show) pub enum Face { Picture, Hex, Tree, Text }
+
+@derive(Copy, Eq, Show) pub enum PartAction { CopyValue, CopyName, CopyPath, OpenAll, CloseAll }
 
 pub enum ViewerMsg {
     Close
@@ -32,8 +45,16 @@ pub enum ViewerMsg {
     Save
     /// Asks for a file whose bytes go into the cell.
     Load
-    Hex(bool)
-    /// In the hex view.
+    Show(Face)
+    /// Changes it instead, in the large editor.
+    Edit
+    /// In the text, which only lets itself be read.
+    Read(codeedit.Event)
+    /// Shows only the parts of the tree with this in them.
+    Search(str)
+    /// Does something with the selected part, or closes its menu.
+    Pick(Option<PartAction>)
+    /// In the hex view or the tree.
     Grid { action: datagrid.Action, view: datagrid.Size }
 }
 
@@ -43,13 +64,26 @@ pub fn Viewer.is_whole(x: Viewer) -> bool { x.bytes.len() == x.size }
 pub fn Viewer.says(x: Viewer) -> str {
     if x.is_null { return "NULL" }
     if !x.is_whole() { return "The first ${grouped(x.bytes.len())} of ${count(x.size, "byte")}" }
+    if x.tree is .Some(t) && t.search != "" { return if t.found == 0 { "Nothing found" } else { "${grouped(t.found)} found" } }
+    if x.text is .Some(_) { return "${if x.tree is .Some(_) || x.problem != "" { "JSON" } else { "Text" }}, ${count(x.size, "byte")}${if x.problem == "" { "" } else { ". ${x.problem}" }}" }
     let .Some(l) = x.look else { return count(x.size, "byte") }
     let size = if l.head.w == 0 || l.head.h == 0 { "" } else { ", ${grouped(l.head.w)} × ${grouped(l.head.h)} pixels" }
-    "${l.head.kind.name()}${size}, ${count(x.size, "byte")}"
+    "${l.head.kind.name()}${size}, ${count(x.size, "byte")}${if l.problem == "" { "" } else { ". ${l.problem}" }}"
 }
 
-/// Whether there is a picture to look at.
-pub fn Viewer.has_picture(x: Viewer) -> bool { x.look is .Some(l) && l.pixels is .Some(_) || x.image is .Some(_) }
+/// Also after the window took the pixels.
+priv fn Viewer.has_picture(x: Viewer) -> bool { x.look is .Some(l) && l.pixels is .Some(_) || x.image is .Some(_) }
+
+/// The ways to look at it, if there are several.
+pub fn Viewer.faces(x: Viewer) -> Vec<Face> { if x.has_picture() { [.Picture, .Hex] } else if x.tree is .Some(_) { [.Tree, .Text] } else { [] } }
+
+pub fn Face.label(f: Face) -> str { match f { .Picture => "Picture", .Hex => "Hex", .Tree => "Tree", .Text => "Text" } }
+
+/// A name for the file with it.
+priv fn Viewer.file_name(x: Viewer) -> str {
+    let ending = if x.look is .Some(l) { ".${std.text.lower(l.head.kind.name())}" } else if x.tree is .Some(_) || x.problem != "" { ".json" } else if x.text is .Some(_) { ".txt" } else { "" }
+    "${x.name.replace("/", "-")}${ending}"
+}
 
 /// One line of the hex view: where it starts, the bytes, and those that are printable as text.
 pub fn Viewer.hex_row(x: Viewer, row: u64) -> (str, str, str) {
@@ -86,17 +120,75 @@ fn Workspace.view_value(mut w: Workspace, cell: datagrid.Cell) {
         w.show_bytes(cell, bloodtable.session.Binary { bytes: [], size: 0 }, true)
         return
     }
-    let .Some(found) = w.bytes_at(cell) else { w.open_cell(cell, .Large); return }
+    let .Some(found) = w.bytes_at(cell) else {
+        match w.cell_at(cell) {
+            .Partial(_) => w.load_whole(cell, .Some(.Large))
+            .Text(text) if !w.can_edit(cell) || is_tree(text) => {
+                w.show_text(cell, text)
+                if w.tab.page is .Some(_) && w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(reason) { w.tab.status = reason }
+            }
+            _ => w.open_cell(cell, .Large)
+        }
+        return
+    }
     if found.bytes.len() == found.size { w.show_bytes(cell, bloodtable.session.binary(found.bytes, found.size)) } else { w.load_whole(cell, .Some(.Large)) }
 }
 
 fn Workspace.show_bytes(mut w: Workspace, cell: datagrid.Cell, move found: bloodtable.session.Binary, is_null: bool = false) {
     let lines = (found.bytes.len() + HEX_BYTES - 1) / HEX_BYTES
-    let as_hex = found.look is .None || found.look is .Some(l) && l.pixels is .None
-    w.tab.viewer = .Some(Viewer { cell, shown: w.cell_at(cell), name: w.tab.rows.columns[cell.col].clone(), size: found.size, is_null, bytes: move found.bytes, look: move found.look, as_hex, grid: datagrid.Grid.new(datagrid.Layout.new([96.0, 432.0, 168.0], lines, ROW_H)) })
+    let face: Face = if found.look is .Some(l) && l.pixels is .Some(_) { .Picture } else { .Hex }
+    w.tab.viewer = .Some(Viewer { cell, shown: w.cell_at(cell), name: w.tab.rows.columns[cell.col].clone(), size: found.size, is_null, bytes: move found.bytes, look: move found.look, face, grid: datagrid.Grid.new(datagrid.Layout.new([96.0, 432.0, 168.0], lines, ROW_H)) })
     w.tab.failed = false
     w.tab.status = ""
     w.focus = .Some(.Viewer)
+}
+
+/// Whether `text` can only be meant as JSON with parts, even if it is damaged or too large.
+priv fn is_tree(text: str) -> bool { try { let _ = jsontree.Tree.read(text)?; true } catch { r => r != .NotJson } }
+
+fn Workspace.show_text(mut w: Workspace, cell: datagrid.Cell, text: str) {
+    let tree: Option<jsontree.Tree> = .None
+    let problem = ""
+    try { tree = .Some(jsontree.Tree.read(text)?) } catch { r => if r != .NotJson { problem = r.message() } }
+    let face: Face = if tree is .Some(_) { .Tree } else { .Text }
+    let x = Viewer { cell, shown: w.cell_at(cell), name: w.tab.rows.columns[cell.col].clone(), size: text.len(), bytes: std.bytes.of_str(text), text: .Some(codeedit.Editor.new(laid_out(text))), tree: move tree, problem, face, grid: datagrid.Grid.new(datagrid.Layout.new([280.0, 460.0], 0, ROW_H)) }
+    x.change_tree { mut _ => }
+    w.tab.viewer = .Some(move x)
+    w.tab.failed = false
+    w.tab.status = ""
+    w.focus = .Some(face.focus())
+}
+
+priv fn Face.focus(f: Face) -> Focus { if f == .Text { .ViewerText } else { .Viewer } }
+
+/// Changes the tree, and gives the grid as many rows as it has then.
+priv fn Viewer.change_tree(mut x: Viewer, f: |mut jsontree.Tree|) {
+    let .Some(t) = std.mem.replace(mut x.tree, .None) else { return }
+    f(mut t)
+    let old = x.grid.clone()
+    x.grid = datagrid.Grid.new(datagrid.Layout.new([old.layout.col_w(0), old.layout.col_w(1)], t.rows.len(), ROW_H))
+    let last = std.num.max(t.rows.len(), 1) - 1
+    x.grid.cursor = datagrid.Cell { row: std.num.min(old.cursor.row, last), col: old.cursor.col }
+    x.grid.anchor = x.grid.cursor
+    x.grid.scroll = old.scroll
+    x.tree = .Some(move t)
+}
+
+/// Whether the text of a cell can be changed.
+fn Workspace.can_edit(w: Workspace, cell: datagrid.Cell) -> bool { !w.busy && w.tab.page is .Some(_) && w.safety != .ReadOnly && w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .None }
+
+/// What the menu of the selected part offers.
+pub fn Viewer.part_items(x: Viewer) -> Vec<(PartAction, MenuItem)> {
+    let .Some(t) = x.tree else { return [] }
+    if !x.menu || x.grid.cursor.row >= t.rows.len() { return [] }
+    let node = t.rows[x.grid.cursor.row]
+    let out: Vec<(PartAction, MenuItem)> = [(.CopyValue, MenuItem { label: "Copy the value", key: "⌘C" }), (.CopyPath, MenuItem { label: "Copy the path" })]
+    if t.nodes[node].key is .Some(_) { out.push((.CopyName, MenuItem { label: "Copy the name" })) }
+    if t.nodes[node].has_parts() && t.search == "" {
+        out.push((.OpenAll, MenuItem { label: "Open everything in it", line: true }))
+        out.push((.CloseAll, MenuItem { label: "Close everything in it" }))
+    }
+    out
 }
 
 /// Closes a value if another cell was selected, or the cell has something else now.
@@ -139,20 +231,49 @@ fn Workspace.on_viewer(mut w: Workspace, move msg: ViewerMsg) {
     let .Some(x) = std.mem.replace(mut w.tab.viewer, .None) else { return }
     match move msg {
         .Close => { w.focus = .Some(.Grid); return }
-        .Save => if x.is_whole() { w.file_wish = .Some(.Bytes { name: x.name.replace("/", "-"), bytes: x.bytes.clone() }) } else { w.warn("Only the start of this value is here, so it cannot be saved. Export the rows instead.") }
-        .Hex(on) => x.as_hex = on
+        .Edit => { w.open_cell(x.cell, .Large); return }
+        .Read(event) => if std.mem.replace(mut x.text, .None) is .Some(e) {
+            if w.may_read(event, e.selected()) { e.apply(event.action, event.frame) }
+            x.text = .Some(move e)
+        }
+        .Search(text) => {
+            x.grid.cursor = datagrid.Cell { row: 0, col: 0 }
+            x.grid.scroll = datagrid.Point { x: 0.0, y: 0.0 }
+            x.change_tree { mut t => t.look_for(text) }
+        }
+        .Pick(action) => {
+            x.menu = false
+            w.focus = .Some(.Viewer)
+            if action is .Some(a) && x.tree is .Some(t) && x.grid.cursor.row < t.rows.len() {
+                let node = t.rows[x.grid.cursor.row]
+                match a {
+                    .CopyValue => w.copied = .Some(t.value(node))
+                    .CopyName => w.copied = .Some(t.name(node))
+                    .CopyPath => w.copied = .Some(t.path(node))
+                    .OpenAll | .CloseAll => x.change_tree { mut t => t.turn_all(node, a == .OpenAll) }
+                }
+            }
+        }
+        .Save => if x.is_whole() { w.file_wish = .Some(.Bytes { name: x.file_name(), bytes: x.bytes.clone() }) } else { w.warn("Only the start of this value is here, so it cannot be saved. Export the rows instead.") }
+        .Show(face) => { x.face = face; w.focus = .Some(face.focus()) }
         .Load => if w.can_load(x.cell) { w.file_wish = .Some(.LoadBytes) }
         .Grid { action, view } => {
             if action is .Copy { w.copied = .Some(x.taken()) }
             x.grid.apply(action, view)
+            if action is .Menu { on: .Cell(_), .. } && x.tree is .Some(_) { x.menu = true }
+            if (action is .Open(_) || action is .Icon(_)) && x.tree is .Some(t) && x.grid.cursor.row < t.rows.len() {
+                let node = t.rows[x.grid.cursor.row]
+                x.change_tree { mut t => t.turn(node) }
+            }
         }
     }
     w.tab.viewer = .Some(move x)
 }
 
-/// The selected lines as hex, or as text if only that is selected.
+/// The selected lines as hex, or as text if only that is selected. Of a tree, the names or the values.
 priv fn Viewer.taken(x: Viewer) -> str {
     let (rows, cols) = x.grid.selection()
+    if x.tree is .Some(t) { return std.text.join([if cols.first == 0 && cols.end == 1 { t.name(t.rows[i]) } else { t.value(t.rows[i]) } for i in rows.first..std.num.min(rows.end, t.rows.len())], "\n") }
     if cols.first == 2 { return std.text.join([x.hex_row(row).2.clone() for row in rows.first..rows.end], "\n") }
     std.enc.hex_str(x.bytes[rows.first * HEX_BYTES..std.num.min(rows.end * HEX_BYTES, x.bytes.len())])
 }

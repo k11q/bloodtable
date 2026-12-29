@@ -209,6 +209,10 @@ longer, the bar says so. A PNG picture is shown as a picture. JPEG, GIF, WebP an
 bytes, but only their size and hex are shown. Save a value to a file, or load a file of up to 256 KB into the cell; it
 is saved like every other change. ClickHouse, MongoDB and Redis cannot take files.
 
+JSON is shown as a tree. Return or a click on an arrow opens and closes a part, the search leaves only what fits and where it is, and
+a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
+stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
+
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
@@ -428,7 +432,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
 | `app/design.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
-| `app/viewer.blood` | Whole values that no cell can show: hex and pictures |
+| `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
@@ -449,6 +453,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/tablemap/` | Places tables, and the lines between them |
+| `packages/jsontree/` | JSON as a tree whose parts open and close |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads PNG |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
