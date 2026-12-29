@@ -1,0 +1,155 @@
+/// Importing a file: what is in it, where it goes, and what is wrong with it. Nothing is written before the user says so.
+namespace bloodtable
+
+/// The file that is being looked at, or that runs.
+pub struct Intake {
+    pub path: str
+    /// Where rows go, or `None` for a file of SQL.
+    pub table: Option<bloodtable.session.Table>
+    /// The columns of that table.
+    pub columns: Vec<str> = []
+    pub format: Option<rowtext.Format> = .None
+    pub peek: Option<bloodtable.session.Peek> = .None
+    /// For each column of the file the place of the one it goes to, or `None` to skip it.
+    pub takes: Vec<Option<u64>> = []
+    /// The column of the file that has its menu open.
+    pub choosing: Option<u64> = .None
+    /// The first statements. Nobody can change them here.
+    pub sql: codeedit.Editor
+    pub problem: str = ""
+}
+
+pub enum IntakeMsg {
+    Choose(u64)
+    CloseChoice
+    /// Where the column with the open menu goes: 0 to skip it, or the place of a column after that.
+    Take(u64)
+    Read(codeedit.Event)
+    Start
+    /// Closes the window. What runs goes on.
+    Close
+}
+
+/// Looks at a file of SQL, or of rows for the table that is shown.
+pub fn Workspace.import(mut w: Workspace, path: str) {
+    if !w.is_free() { return }
+    let file = std.path.file_name(path) ?? path
+    let i = Intake { path: path.clone(), table: .None, sql: codeedit.Editor.new("") }
+    if !std.text.lower(file).ends_with(".sql") {
+        let .Some(format) = rowtext.readable(file) else { w.warn("Only CSV, TSV, JSON and SQL files can be imported."); return }
+        let .Some(page) = w.tab.page else { w.warn("Open the table that should get the rows first."); return }
+        let table = w.tables[page.table].clone()
+        if table.is_view { w.warn("Views cannot get rows."); return }
+        i.table = .Some(table)
+        i.columns = w.tab.rows.columns.clone()
+        i.format = .Some(format)
+    }
+    w.send(.Peek { path: path.clone(), format: i.format }, "Looking at ${file}…")
+    w.intake = .Some(i)
+}
+
+/// Whether the file is being imported.
+pub fn Workspace.is_importing(w: Workspace) -> bool { w.busy && w.doing == .Some(IMPORT) }
+
+fn Workspace.take_peek(mut w: Workspace, move p: bloodtable.session.Peek) {
+    w.tab.status = ""
+    let .Some(i) = w.intake.clone() else { return }
+    i.takes = [spot_like(c.name, i.columns) for c in p.columns]
+    let more = p.count.saturating_sub(p.statements.len())
+    if i.table is .None { i.sql = codeedit.Editor.new("${std.text.join(p.statements, ";\n")};${if more > 0 { "\n-- and ${count(more, "more statement")}" } else { "" }}") }
+    i.peek = .Some(p)
+    w.intake = .Some(i)
+}
+
+/// Where `name` is in `columns`. Only upper and lower case may differ.
+priv fn spot_like(name: str, columns: [str]) -> Option<u64> {
+    for i in 0..columns.len { if columns[i] == name { return .Some(i) } }
+    for i in 0..columns.len { if std.text.lower(columns[i]) == std.text.lower(name) { return .Some(i) } }
+    .None
+}
+
+fn Workspace.on_intake(mut w: Workspace, move msg: IntakeMsg) {
+    let .Some(i) = w.intake.clone() else { return }
+    if msg is .Close { w.intake = .None; return }
+    if msg is .Read(event) {
+        if w.may_read(event, i.sql.selected()) { i.sql.apply(event.action, event.frame); w.intake = .Some(i) }
+        return
+    }
+    if w.busy { return }
+    let .Some(p) = i.peek.clone() else { return }
+    match move msg {
+        .Choose(at) => i.choosing = .Some(at)
+        .CloseChoice => i.choosing = .None
+        .Take(to) => if std.mem.replace(mut i.choosing, .None) is .Some(at) && at < i.takes.len() && to <= i.columns.len() {
+            i.takes[at] = if to == 0 { .None } else { .Some(to - 1) }
+            i.problem = ""
+        }
+        .Start => {
+            if w.stops(i) is .Some(_) || !w.can_ask() { return }
+            let request = bloodtable.session.Import { path: i.path.clone(), mark: p.mark.clone() }
+            if i.table is .Some(table) && i.format is .Some(format) {
+                request.into = .Some(bloodtable.session.Into { table: bloodtable.look.table_name(table, w.dialect()), columns: i.columns.clone(), format, takes: i.takes.clone() })
+            }
+            i.problem = ""
+            w.send(.Import(request), "Importing…")
+        }
+        .Read(_) | .Close => {}
+    }
+    w.intake = .Some(i)
+}
+
+/// Why this cannot be imported.
+pub fn Workspace.stops(w: Workspace, i: Intake) -> Option<str> {
+    let p = i.peek?
+    if p.problem != "" { return .Some(p.problem.clone()) }
+    if i.table is .None { return .None }
+    if p.count == 0 { return .Some("The file has no rows.") }
+    let used: Vec<u64> = []
+    for take in i.takes {
+        let .Some(to) = take else { continue }
+        if used.contains(to) { return .Some("Several columns go to ${i.columns[to]}.") }
+        used.push(to)
+    }
+    if used.is_empty() { .Some("Choose where at least one column goes.") } else { .None }
+}
+
+/// What may go wrong, or not be as expected.
+pub fn Workspace.doubts(w: Workspace, i: Intake) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(p) = i.peek else { return out }
+    let .Some(table) = i.table else {
+        if p.destroys > 0 { out.push("${count(p.destroys, "statement")} can drop something, or change every row of a table.") }
+        if !p.together || w.dialect() == .Clickhouse { out.push(if w.dialect() == .Clickhouse { "ClickHouse cannot undo anything. If a statement fails, those before it stay." } else { "The file has its own transactions. If a statement fails, those before it can stay." }) }
+        return out
+    }
+    let skipped = [p.columns[c].name.clone() for c in 0..p.columns.len() if i.takes[c] is .None]
+    if !skipped.is_empty() { out.push("Not imported: ${shortened(std.text.join(skipped, ", "), 200)}") }
+    for c in 0..p.columns.len() {
+        let .Some(to) = i.takes[c] else { continue }
+        let name = i.columns[to].clone()
+        if p.columns[c].odd is .Some((row, text)) && is_number_kind(w.kind_of(table, name)) { out.push("Row ${row} has “${text}” for ${name}, which is a number.") }
+        if p.columns[c].empty is .Some(row) && table.key.contains(name) { out.push("Row ${row} has nothing for ${name}, which is part of the key.") }
+    }
+    out
+}
+
+/// The type of a column, or nothing if that is not known.
+fn Workspace.kind_of(w: Workspace, table: bloodtable.session.Table, column: str) -> str {
+    for t in w.catalog.tables {
+        if t.name != table.name || t.schema != table.schema { continue }
+        for c in t.columns { if c.name == column { return c.kind.clone() } }
+    }
+    ""
+}
+
+fn is_number_kind(kind: str) -> bool {
+    let low = std.text.lower(kind)
+    let end: u64 = 0
+    while end < low.len() && low.byte(end) >= 'a' && low.byte(end) <= 'z' { end += 1 }
+    match low[0..end] { "int" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "uint" | "numeric" | "decimal" | "float" | "double" | "real" | "serial" | "bigserial" => true, _ => false }
+}
+
+/// The import ended without all of the file.
+fn Workspace.import_failed(mut w: Workspace, message: str) {
+    if w.intake.clone() is .Some(i) { w.intake = .Some(Intake { problem: message.clone(), ..i }) }
+}

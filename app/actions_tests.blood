@@ -139,22 +139,49 @@ test "a query runs again for its export, unless it changes something" {
     assert w.calls.is_empty() && w.confirm is .Some(_) && !w.is_exporting()
 }
 
-test "an import asks first, adds rows, and shows them" {
+/// A file with these columns and two rows.
+priv fn file_of(names: [str]) -> bloodtable.session.Reply {
+    .Peeked(bloodtable.session.Peek { mark: [7], count: 2, columns: [bloodtable.session.FileColumn { name: name.clone(), samples: ["a", "b"], empty: .Some(2), odd: .Some((1, "a")) } for name in names] })
+}
+
+priv fn take(mut w: bloodtable.Workspace, from: u64, to: u64) {
+    w.on(.Intake(.Choose(from)))
+    w.on(.Intake(.Take(to)))
+}
+
+test "an import looks at the file first, adds rows, and shows them" {
     let w = people()
-    w.safety = .AskChanges
+    w.catalog = sqltext.Catalog { tables: [sqltext.Shape { schema: "public", name: "people", columns: [sqltext.Column { name: "id", kind: "integer" }, sqltext.Column { name: "name", kind: "text" }] }] }
     w.on(.Act(.Import))
     assert w.file_wish == .Some(.Import)
     w.import("/x/new.CSV")
-    assert w.calls.is_empty() && w.confirm is .Some(c) && c.statements == ["Add the rows of new.CSV to people"]
-    w.on(.Confirm)
-    assert bloodtable.workspace_tests.asked(w) == [.Import(bloodtable.session.Import { path: "/x/new.CSV", into: .Some(bloodtable.session.Into { table: "\"public\".\"people\"", columns: ["id", "name", "ok"], format: .Csv }) })]
+    assert bloodtable.workspace_tests.asked(w) == [.Peek { path: "/x/new.CSV", format: .Some(.Csv) }]
+    w.calls = []
+    w.on(.Intake(.Start))
+    assert w.calls.is_empty()
+    w.receive(file_of(["ID", "full name", "x"]))
+    assert w.intake is .Some(i) && i.takes == [.Some(0), .None, .None] && w.stops(i) is .None
+    assert w.intake is .Some(i) && w.doubts(i) == ["Not imported: full name, x", "Row 1 has “a” for id, which is a number.", "Row 2 has nothing for id, which is part of the key."]
+    take(mut w, 1, 1)
+    assert w.intake is .Some(i) && w.stops(i) == .Some("Several columns go to id.")
+    w.on(.Intake(.Start))
+    assert w.calls.is_empty()
+    take(mut w, 1, 2)
+    w.on(.Intake(.Start))
+    assert bloodtable.workspace_tests.asked(w) == [.Import(bloodtable.session.Import { path: "/x/new.CSV", mark: [7], into: .Some(bloodtable.session.Into { table: "\"public\".\"people\"", columns: ["id", "name", "ok"], format: .Csv, takes: [.Some(0), .Some(1), .None] }) })]
+    w.receive(.Moved(1))
+    assert w.is_importing() && w.moved == 1
+    w.receive(.Failed("Rows 1 to 2: no"))
+    assert w.intake is .Some(i) && i.problem == "Rows 1 to 2: no" && !w.busy
+    w.on(.Intake(.Start))
     w.calls = []
     w.receive(.Imported(2))
-    assert bloodtable.workspace_tests.asked(w)[0] is .Browse { .. } && w.busy
+    assert w.intake is .None && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. } && w.busy
     w.receive(.Rows(bloodtable.session.Rows { columns: ["id"], kinds: [.Number], rows: [[.Text("1")]] }))
     assert w.tab.status == "2 rows added. 1 row"
     w.import("/x/new.csv")
-    w.on(.Confirm)
+    w.receive(file_of(["id"]))
+    w.on(.Intake(.Start))
     w.receive(.Imported(2))
     w.receive(.Failed("no"))
     w.on(.PickTable(0))
@@ -162,13 +189,38 @@ test "an import asks first, adds rows, and shows them" {
     assert w.tab.status == "1 row"
 }
 
-test "a file of SQL can change the tables, so they are loaded again" {
+test "a file that cannot be read as a whole is not imported" {
     let w = people()
-    w.import("/x/dump.sql")
-    assert bloodtable.workspace_tests.asked(w) == [.Import(bloodtable.session.Import { path: "/x/dump.sql" })]
+    w.import("/x/a.csv")
+    w.receive(.Peeked(bloodtable.session.Peek { count: 1, columns: [bloodtable.session.FileColumn { name: "id" }], problem: "Line 3 has 1 values" }))
     w.calls = []
-    w.receive(.RanFile(3))
-    assert bloodtable.workspace_tests.asked(w) == [.Tables] && w.tab.status == "Done, 3 statements run" && w.tab.page is .None
+    w.on(.Intake(.Start))
+    assert w.calls.is_empty()
+    w.on(.Intake(.Close))
+    w.import("/x/b.csv")
+    w.receive(.Failed("Could not read /x/b.csv"))
+    assert w.intake is .Some(i) && i.peek is .None && i.problem.contains("Could not read")
+    // An answer for a window that is gone does nothing.
+    w.on(.Intake(.Close))
+    w.receive(file_of(["id"]))
+    assert w.intake is .None
+}
+
+test "a file of SQL is shown, and can change the tables, so they are loaded again" {
+    let app = bloodtable.app_tests.opened()
+    app.works[0] = people()
+    app.works[0].import("/x/dump.sql")
+    app.works[0].calls = []
+    app.works[0].receive(.Peeked(bloodtable.session.Peek { mark: [1], count: 3, statements: ["drop table a", "create table a (n int)"], destroys: 1, together: false }))
+    assert app.works[0].intake is .Some(i) && i.sql.text().ends_with("-- and 1 more statement") && app.works[0].doubts(i).len() == 2
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    // Return is not enough for a file that drops something.
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    assert app.calls.is_empty()
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("intake").child("buttons").child("start"))
+    assert app.calls.len() == 1 && app.works[0].is_importing()
+    app.works[0].receive(.RanFile(3))
+    assert app.works[0].intake is .None && bloodtable.workspace_tests.asked(app.works[0]) == [.Tables] && app.works[0].tab.status == "Done, 3 statements run" && app.works[0].tab.page is .None
 }
 
 test "an import that makes no sense is refused" {
@@ -176,7 +228,7 @@ test "an import that makes no sense is refused" {
         let w = people()
         w.tab.page = if page < 2 { .Some(bloodtable.Page { table: page, offset: 0 }) } else { .None }
         w.import(file)
-        assert w.calls.is_empty() && w.confirm is .None && w.tab.failed && w.tab.status.starts_with(reason)
+        assert w.calls.is_empty() && w.intake is .None && w.tab.failed && w.tab.status.starts_with(reason)
     }
     let w = people()
     w.safety = .ReadOnly

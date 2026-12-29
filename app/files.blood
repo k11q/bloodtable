@@ -74,6 +74,8 @@ pub struct In {
     talk: Option<bloodtable.session.Talk> = .None
     priv statements: Vec<str> = []
     priv has_rows: bool = false
+    /// The places of the columns of the file that are taken.
+    priv picks: Vec<u64> = []
     /// Those of the table that the rows have.
     pub columns: Vec<str> = []
     priv as_text: bool = false
@@ -89,8 +91,53 @@ pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodtable.store.
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
 }
 
+/// What the user looked at must be what runs.
+const CHANGED: str = "The file has changed since you looked at it, so nothing was done. Import it again."
+/// How much of a file is shown.
+const SAMPLES: u64 = 3
+const SAMPLE_BYTES: u64 = 40
+const PEEK_STATEMENTS: u64 = 100
+const PEEK_BYTES: u64 = 400
+
+/// Reads all of a file without doing anything with it.
+pub fn peek(path: str, format: Option<rowtext.Format>, dialect: sqltext.Dialect) -> bloodtable.session.Reply needs { std.sys.Fs } {
+    let data = try { read(path)? } catch { e => return .Failed(e.message) }
+    let p = bloodtable.session.Peek { mark: std.crypto.sha256(data).to_vec() }
+    let .Some(format) = format else {
+        let all = try { statements(std.text.from_utf8_lossy(data), dialect)? } catch { e => return .Failed(e.message) }
+        p.count = all.len()
+        p.together = ![sqltext.controls_transaction(sql, dialect) for sql in all].contains(true)
+        p.destroys = [true for sql in all if sqltext.effect(sql, dialect) == .Destroys].len()
+        p.statements = [bloodtable.shortened(all[i], PEEK_BYTES) for i in 0..std.num.min(all.len(), PEEK_STATEMENTS)]
+        return .Peeked(p)
+    }
+    let reader = try { rowtext.Reader.new(format, data)? } catch { e => return .Failed(e.message) }
+    p.columns = [bloodtable.session.FileColumn { name: name.clone() } for name in reader.columns]
+    loop {
+        let row = try { reader.next()? } catch { e => { p.problem = e.message; return .Peeked(p) } }
+        let .Some(values) = row else { return .Peeked(p) }
+        p.count += 1
+        for i in 0..values.len() {
+            let text = if values[i] == .Null { "NULL" } else { rowtext.plain(values[i]) }
+            if p.count <= SAMPLES { p.columns[i].samples.push(bloodtable.shortened(text, SAMPLE_BYTES)) }
+            if values[i] == .Null { if p.columns[i].empty is .None { p.columns[i].empty = .Some(p.count) } }
+            else if p.columns[i].odd is .None && !(values[i] is .Bool(_)) && !is_number(text) { p.columns[i].odd = .Some((p.count, bloodtable.shortened(text, SAMPLE_BYTES))) }
+        }
+    }
+}
+
+/// Whether it looks like a number to most databases.
+priv fn is_number(text: str) -> bool {
+    let digits = false
+    for b in std.bytes.of_str(std.text.trim(text)) {
+        if b >= '0' && b <= '9' { digits = true } else if !(b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E') { return false }
+    }
+    digits
+}
+
 /// Prepares the statements for `data`, which is what `i.path` has in it.
 pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect) -> In fails { bloodtable.store.Error } {
+    if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { fail bloodtable.store.Error { message: CHANGED } }
     let .Some(into) = i.into else {
         let statements = statements(std.text.from_utf8_lossy(data), dialect)?
         let together = ![sqltext.controls_transaction(sql, dialect) for sql in statements].contains(true)
@@ -98,8 +145,15 @@ pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect
     }
     let reader = try { rowtext.Reader.new(into.format, data)? } catch { e => fail bloodtable.store.Error { message: e.message } }
     let columns: Vec<str> = []
-    for name in reader.columns { columns.push(column_like(name, into.columns)?) }
-    In { has_rows: true, columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
+    let picks: Vec<u64> = []
+    for at in 0..reader.columns.len() {
+        if into.takes.is_empty() { columns.push(column_like(reader.columns[at], into.columns)?) }
+        else if at < into.takes.len() && into.takes[at] is .Some(to) && to < into.columns.len() { columns.push(into.columns[to].clone()) }
+        else { continue }
+        picks.push(at)
+    }
+    if columns.is_empty() { fail bloodtable.store.Error { message: "No column of the file goes to the table." } }
+    In { has_rows: true, picks, columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
 }
 
 /// Writes each value as text after `head`, for a server that reads them itself.
@@ -124,7 +178,8 @@ pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
     loop {
         let row = try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } }
         last = i.count
-        let .Some(values) = row else { full = i.inserts.finish(); break }
+        let .Some(all) = row else { full = i.inserts.finish(); break }
+        let values = [all[at].clone() for at in i.picks]
         i.count += 1
         full = i.inserts.add(if i.as_text { [if v == .Null { rowtext.Value.Null } else { rowtext.Value.Text(rowtext.plain(v)) } for v in values] } else { values })
         if full is .Some(_) { break }

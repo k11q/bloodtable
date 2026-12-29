@@ -224,12 +224,17 @@ MySQL and MariaDB do not have this, because they commit some statements on their
 **Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
 updates or a list for `in`. A single selected cell stands for its whole row.
 
-It also exports every row of the table, with its filter and order, or of the last query, which runs
-again for that. The new file replaces an old one only once it is complete.
+**Export** opens a window where you choose the rows (the whole table with its filter and order, the last query, which
+runs again for that, the rows on screen, or the selected ones), the format and the name of the file, and see how it will
+begin. It shows how far it is, can be stopped, and shows the file in Finder at the end. The new file replaces an old one
+only once it is complete.
 
-**Import** adds the rows of a CSV, TSV or JSON file to the open table. The first row of CSV must have the
-names of the columns. It also runs files of SQL. If anything goes wrong, nothing is kept, except where
-the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, which they cannot undo.
+**Import** first reads the whole CSV, TSV or JSON file and shows its columns with their first values. Choose where each
+one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
+belong and missing keys are named before anything is written. The first row of CSV must have the names of the columns. It
+also runs files of SQL, and shows how they begin and whether they drop something. If anything goes wrong, nothing is kept,
+except where the file has its own `begin` and `commit`, where MySQL and MariaDB change a table, or in ClickHouse, which
+cannot undo anything.
 
 ## Limits
 
@@ -335,8 +340,10 @@ Encrypted files are not supported yet.
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
 | `app/look.blood` | Which rows of a table to show, and the SQL for that |
-| `app/actions.blood` | Copying, and what to export or import |
+| `app/actions.blood` | Copying, and the menu for that, exports and imports |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
+| `app/exporting.blood` | The window for exports |
+| `app/intake.blood` | The window for imports |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
