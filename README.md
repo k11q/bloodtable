@@ -69,6 +69,8 @@ into the app instead.
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
 | Option-Command-Return | Run without the limit of 10,000 rows |
+| Control-Command-Return | Run the statement at the cursor, and go to the next |
+| Control-Command-Left and Right | Go to the statement before or after |
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
 | Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
@@ -84,7 +86,10 @@ into the app instead.
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
 | Command-/ | Turn lines into comments and back |
-| Command-] and [ | Move the selected lines right or left |
+| Command-] and [ | Move the selected lines right or left. Tab and Shift-Tab do the same if there are several |
+| Shift-Command-D, Shift-Command-K | While you write SQL, duplicate or delete the selected lines |
+| Command-Backspace, Option-Forward Delete | Delete to the start of the line, or the next word |
+| Command-E | Find the selected text |
 | Option-Up and Down | Move the selected lines up or down |
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
@@ -142,8 +147,9 @@ If you run several queries, each has its own result, named after the comment abo
 a result to keep it when you run something else, or right-click on it for more. A long result shows its first
 rows, and a click on **more exist** at the bottom runs the query again for all of them.
 
-If a query fails, what the server said takes the place of the rows. **Show in the editor** selects the part it
-is about, if the server says that.
+If a query fails, what the server said takes the place of the rows. **Show in Editor** selects the part it
+is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
+there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed the file, saving asks first.
 
@@ -178,11 +184,14 @@ gets a scrambled form of the password, so that must be made of English letters, 
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
 conditions from the foreign keys, and after `=` the values of an enum.
 
+Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
+editor for a menu with what you need most.
+
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
 are fields, and Tab goes from one to the next.
 
 Write `:country` for a value that you want to fill in. When you run the query, a field for each name
-appears below the editor. Its menu has text, a number and NULL. The history keeps the
+appears below the editor. Its menu has text, a number, a date, yes or no, and NULL. The history keeps the
 names and not the values.
 
 **Explain** shows how the database would run a statement, without running it: each step, its share of the

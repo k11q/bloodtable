@@ -1,0 +1,109 @@
+/// Brackets and quotes that come in pairs.
+namespace bloodtable.brackets_tests
+
+const FRAME: codeedit.Frame = codeedit.Frame { w: 800.0, h: 180.0, cell_w: 8.0, line_h: 20.0 }
+
+priv fn opened(engine: connections.Engine) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine, place: .Host { host: "db", port: 5432 }, user: "me", safety: .Off, ..connections.at_file("") })
+    w.settings.suggests = false
+    w
+}
+
+/// `text` has `|` at the caret, or at both ends of the selection. `typed` has `<` for Backspace.
+priv fn after(engine: connections.Engine, text: str, typed: str, closes: bool = true) -> str {
+    let w = opened(engine)
+    w.settings.closes = closes
+    let parts = [p.clone() for p in text.split("|")]
+    w.tab.editor = codeedit.Editor.new(std.text.join(parts, ""))
+    w.tab.editor.select(parts[0].len(), if parts.len() == 3 { parts[0].len() + parts[1].len() } else { parts[0].len() })
+    for i in 0..typed.len() { w.on(.Edit(codeedit.Event { action: if typed.byte(i) == '<' { .DeleteBack } else { .Insert(typed[i..i + 1].clone()) }, frame: FRAME })) }
+    let (a, b) = w.tab.editor.selection()
+    let all = w.tab.editor.text()
+    if a == b { "${all[0..a]}|${all[a..all.len()]}" } else { "${all[0..a]}|${all[a..b]}|${all[b..all.len()]}" }
+}
+
+test "an opening one closes itself, and typing the closing one goes past it" {
+    for (text, typed, want) in [
+        ("count|", "(", "count(|)"), ("|", "(a)", "(a)|"), ("|", "((1))", "((1))|"), ("a = |", "'x'", "a = 'x'|"), ("|", "\"a\"", "\"a\"|"), ("é |", "[{", "é [{|}]")
+        // Something follows that it would cut off.
+        ("|a", "(", "(|a"), ("|'a'", "'", "'|'a'"), ("(|)", "'", "('|')"), ("|, b", "(", "(|), b")
+        // Letters and quotes before it say that it is not the start of text.
+        ("E|", "'", "E'|"), ("'a'|", "'", "'a''|")
+    ] { assert after(.Postgres, text, typed) == want }
+}
+
+test "in text and comments, a sign is only a sign" {
+    for (text, typed, want) in [
+        ("'a |'", "(", "'a (|'"), ("'a |)'", ")", "'a )|)'"), ("-- it|", "'", "-- it'|"), ("-- |", "(\"", "-- (\"|"), ("/* | */", "[", "/* [| */"), ("'it|''s'", "'", "'it'|''s'"), ("'a|", "(", "'a(|")
+        ("-- (|)", "<", "-- |)"), ("'(|)'", "<", "'|)'")
+    ] { assert after(.Postgres, text, typed) == want }
+}
+
+test "deleting an empty pair deletes both" {
+    for (text, want) in [("f(|)", "f|"), ("'|'", "|"), ("(|a)", "|a)"), ("(|]", "|]"), ("'a'|'b'", "'a|'b'"), ("'|''b'", "|''b'"), ("(|", "|")] { assert after(.Postgres, text, "<") == want }
+    assert after(.Mssql, "[|]", "<") == "|"
+}
+
+test "a selection is wrapped, and stays selected" {
+    for (text, typed, want) in [("a |b c| d", "(", "a (|b c|) d"), ("|é|", "'", "'|é|'"), ("|a|", "([", "([|a|])"), ("'|a|'", "(", "'(|'"), ("|a|", ")", ")|"), ("|a|", "x", "x|")] { assert after(.Postgres, text, typed) == want }
+}
+
+test "each database has its own signs" {
+    assert after(.Mysql, "|", "`a`") == "`a`|" && after(.Postgres, "|", "`") == "`|"
+    assert after(.Mssql, "|", "[a]") == "[a]|"
+    // Half open ranges.
+    assert after(.Redis, "ZRANGEBYLEX k |", "[a (b") == "ZRANGEBYLEX k [a (b|" && after(.Redis, "GET |", "\"a\"") == "GET \"a\"|"
+    assert after(.Mongo, "db.a.find|", "({a: \"b\"})") == "db.a.find({a: \"b\"})|"
+    assert after(.Elastic, "GET a/_search\n|", "{\"a\": 1}") == "GET a/_search\n{\"a\": 1}|"
+}
+
+test "it can be turned off, and pasting adds only what is pasted" {
+    assert after(.Postgres, "|", "(", false) == "(|" && after(.Postgres, "(|)", "<", false) == "|)"
+    let w = opened(.Postgres)
+    w.paste("(", FRAME)
+    assert w.tab.editor.text() == "("
+    w.tab.editor.select(0, 1)
+    w.paste("'", FRAME)
+    assert w.tab.editor.text() == "'"
+}
+
+test "closing one is one step to undo, and keywords before it still become upper case" {
+    let w = opened(.Postgres)
+    w.settings.upper = true
+    for c in ["i", "n", "(", "n", "u", "l", "l", ")"] { w.on(.Edit(codeedit.Event { action: .Insert(c.clone()), frame: FRAME })) }
+    assert w.tab.editor.text() == "IN(NULL)" && w.tab.editor.selection() == (8, 8)
+    let w = opened(.Postgres)
+    w.on(.Edit(codeedit.Event { action: .Insert("("), frame: FRAME }))
+    w.on(.Edit(codeedit.Event { action: .Undo, frame: FRAME }))
+    assert w.tab.editor.text() == ""
+}
+
+test "a suggestion takes the place of the closed quote too" {
+    let w = opened(.Postgres)
+    w.settings.suggests = true
+    w.receive(.Catalog(sqltext.Catalog { tables: [sqltext.Shape { schema: "public", name: "invoice", columns: [sqltext.Column { name: "status", kind: "state", values: ["paid", "open"] }] }, sqltext.Shape { schema: "public", name: "Odd Name" }] }))
+    for (start, typed, want) in [("select * from invoice where status = ", "'", "select * from invoice where status = 'paid'"), ("select * from ", "\"O", "select * from \"Odd Name\"")] {
+        w.tab.editor = codeedit.Editor.new(start)
+        w.tab.editor.select(start.len(), start.len())
+        for i in 0..typed.len() { w.on(.Edit(codeedit.Event { action: .Insert(typed[i..i + 1].clone()), frame: FRAME })) }
+        assert w.tab.hints is .Some(_)
+        w.on(.Hints(.Pick(0)))
+        assert w.tab.editor.text() == want
+    }
+}
+
+priv fn pair(text: str, at: u64) -> Option<(u64, u64)> {
+    let w = opened(.Postgres)
+    w.tab.editor = codeedit.Editor.new(text)
+    w.tab.editor.select(at, at)
+    w.tab.editor.apply(.Focus(true), FRAME)
+    w.pair([(s.start, s.end) for s in sqltext.statements(text, .Postgres)])
+}
+
+test "the partner of the bracket at the caret is found" {
+    let text = "f(a, (')'), [b]) ("
+    assert pair("a; ${text}", 4) == .Some((4, 18))
+    for (at, want) in [(1u64, (1u64, 15u64)), (2, (1, 15)), (15, (12, 14)), (16, (1, 15)), (5, (5, 9)), (10, (5, 9))] { assert pair(text, at) == .Some(want) }
+    // In text, without a partner, and where there is none.
+    for at in [0u64, 8, 17, 18] { assert pair(text, at) is .None }
+}

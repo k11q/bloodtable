@@ -11,7 +11,18 @@ pub struct Problem {
     /// The part of the editor that it is about, and what was there.
     pub place: Option<(u64, u64)> = .None
     pub sql: str = ""
+    /// What failed, as it was written.
+    pub statement: str = ""
+    /// Only this app does not allow it, because the connection is read-only.
+    pub refused: bool = false
+    /// The rows that did not come. Only reading a table can be tried again.
+    pub again: Option<Wanted> = .None
 }
+
+/// Rows of a table. Its place in the list can change until they are wanted again.
+pub struct Wanted { pub table: bloodtable.session.Table, pub look: bloodtable.look.Look, pub offset: u64 }
+
+@derive(Copy, Eq, Show) pub enum Trouble { Syntax, Unknown, Rule, Right, Connection, Other }
 
 @derive(Copy)
 pub enum ProblemMsg {
@@ -20,6 +31,10 @@ pub enum ProblemMsg {
     /// Selects what it is about in the editor.
     Find
     Copy
+    /// Reads the rows of the table again.
+    Again
+    /// Shows the filter that did not work.
+    Filter
 }
 
 fn Workspace.on_problem(mut w: Workspace, msg: ProblemMsg) {
@@ -29,8 +44,24 @@ fn Workspace.on_problem(mut w: Workspace, msg: ProblemMsg) {
             w.tab.editor.show(from, to, w.tab.frame)
             w.focus = .Some(.Editor)
         }
-        .Copy => w.copied = .Some(if w.tab.shown_problem() is .Some(p) { p.text } else { w.tab.status.clone() })
+        .Copy => w.copied = .Some(if w.tab.shown_problem() is .Some(p) { if p.statement == "" { p.text } else { "${p.text}\n\n${p.statement}" } } else { w.tab.status.clone() })
+        .Again => if w.tab.problem.clone() is .Some(p) && p.again is .Some(a) {
+            for i in 0..w.tables.len() { if w.tables[i] == a.table { w.browse(Page { table: i, offset: a.offset }, a.look); return } }
+            w.warn("This table is not there any more, or has another key now.")
+        }
+        .Filter => if w.failed_filter() is .Some(look) {
+            // What is being changed there stays.
+            if w.tab.filter is .None { w.tab.filter = .Some(Filter { look }) }
+            w.focus = .Some(.Filter)
+        }
     }
+}
+
+/// The filter of the rows that did not come, if its table is the one that is shown.
+fn Workspace.failed_filter(w: Workspace) -> Option<bloodtable.look.Look> {
+    let a = w.tab.problem.clone()?.again?
+    let page = w.tab.page?
+    if a.look.has_filter() && w.tables[page.table] == a.table && w.tab.design is .None && !w.tab.rows.columns.is_empty() { .Some(a.look) } else { .None }
 }
 
 /// The problem, unless an earlier result is shown instead.
@@ -46,11 +77,25 @@ pub fn Tab.problem_place(t: Tab) -> Option<(u64, u64)> {
     if to <= t.editor.text().len() && t.editor.text()[from..to] == p.sql { .Some((from, to)) } else { .None }
 }
 
-/// Remembers why the last request failed, if it was about rows. Call it before the old rows are kept.
-fn Tab.fail(mut t: Tab, message: str) {
+/// Remembers why the last request failed, if it was about rows. Call it before the old rows are kept. `table` is the one that
+/// was to be shown.
+fn Tab.fail(mut t: Tab, message: str, read_only: bool, table: Option<bloodtable.session.Table>) {
     let ran = !t.running.is_empty()
     if message == bloodtable.session.STOPPED || !ran && t.before is .None { return }
-    let p = Problem { title: if ran { "The query failed" } else { "The rows could not be loaded" }, text: message.clone(), full: t.rows.columns.is_empty() || ran && t.page is .None }
+    let p = Problem { title: "", text: message.clone(), full: t.rows.columns.is_empty() || ran && t.page is .None }
+    let said = std.text.ascii_lower_str(message)
+    p.refused = ran && read_only && has_one(said, ["read-only", "read only", "readonly"])
+    p.title = if p.refused { "Read-only refused this statement" } else { match trouble_of(message) {
+        .Syntax => "There is a mistake in the ${if ran { "statement" } else { "filter" }}"
+        .Unknown => "Unknown table or column"
+        .Rule => "This breaks a rule of the table"
+        .Right => "You do not have the right to do this"
+        .Connection => "The server cannot be reached"
+        .Other => if ran { "The query failed" } else { "The rows could not be loaded" }
+    } }
+    // More rows of a result come without `written`.
+    if ran && t.fetching is .None && t.reached < t.written.len() { p.statement = t.written[t.reached].clone() }
+    if !ran && t.page is .Some(page) && table is .Some(table) { p.again = .Some(Wanted { table: table.clone(), look: t.look.clone(), offset: page.offset }) }
     if ran && t.reached < t.starts.len() && t.reached < t.written.len() {
         let (start, sql) = (t.starts[t.reached], t.written[t.reached].clone())
         let end = start + sql.len()
@@ -62,6 +107,23 @@ fn Tab.fail(mut t: Tab, message: str) {
         }
     }
     t.problem = .Some(p)
+}
+
+priv fn has_one(text: str, parts: [str]) -> bool {
+    for part in parts { if text.contains(part) { return true } }
+    false
+}
+
+/// What kind of failure a message is about, by the words that servers use. Only the first line counts, as others can have
+/// values of the user. A server that speaks another language gives `Other`.
+pub fn trouble_of(message: str) -> Trouble {
+    let said = std.text.ascii_lower_str(message.split("\n")[0].clone())
+    if has_one(said, ["syntax error", "error in your sql syntax", "incorrect syntax", "parser error", "parsing_exception", "parse_exception", "unterminated ", "unclosed quotation", "incomplete input", "unrecognized token", "unknown command", "wrong number of arguments for"]) { return .Syntax }
+    if has_one(said, ["does not exist", "doesn't exist", "no such ", "unknown column", "unknown table", "unknown database", "unknown expression", "unknown identifier", "unknown function", "invalid object name", "invalid column name", "not found in from clause"]) { return .Unknown }
+    if has_one(said, ["constraint", "duplicate entry", "duplicate key", "cannot be null", "cannot insert the value null", "doesn't have a default value"]) { return .Rule }
+    if has_one(said, ["permission denied", "permission was denied", "access denied", "command denied", "not authorized", "unauthorized", "not enough privileges", "noperm", "security_exception", "must be owner"]) { return .Right }
+    if has_one(said, ["connection refused", "connection reset", "connection was lost", "closed the connection", "could not connect", "cannot connect", "too many connections", "too many clients", "broken pipe", "no route to host"]) { return .Connection }
+    .Other
 }
 
 /// The part of `sql` that a server's message is about, if it says that: by line and column, by what is near it, or

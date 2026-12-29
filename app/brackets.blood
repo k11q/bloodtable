@@ -1,0 +1,97 @@
+/// Closes brackets and quotes while SQL is typed, and finds the partner of one.
+namespace bloodtable
+
+/// What closes the bracket or quote `c`, if that comes in pairs here.
+priv fn closer_of(c: u8, dialect: sqltext.Dialect) -> Option<u8> {
+    match c {
+        '\'' | '"' => .Some(c)
+        '`' if dialect != .Postgres && dialect != .Mssql && dialect != .Redis => .Some(c)
+        // In Redis, `(5` and `[a` are the ends of a range.
+        '(' if dialect != .Redis => .Some(')')
+        '[' if dialect != .Redis => .Some(']')
+        '{' if dialect != .Redis => .Some('}')
+        _ => .None
+    }
+}
+
+priv fn is_quote(c: u8) -> bool { c == '\'' || c == '"' || c == '`' }
+
+/// Whether `at` is in text, a comment or a quoted name. Then a space there would belong to it.
+priv fn is_inside(sql: str, at: u64, dialect: sqltext.Dialect) -> bool {
+    let all = sqltext.tokens("${sql[0..at]} ", dialect)
+    all[all.len() - 1].kind != .Space
+}
+
+/// What typing does here, instead of only adding a sign or deleting one.
+fn Workspace.with_pair(w: Workspace, move action: codeedit.Action) -> codeedit.Action {
+    let (text, dialect) = (w.tab.editor.text(), w.dialect())
+    let (anchor, caret) = w.tab.editor.selection()
+    if !w.settings.closes { return action }
+    if action is .DeleteBack && anchor == caret && caret > 0 && caret < text.len() {
+        let c = text.byte(caret - 1)
+        if closer_of(c, dialect) != .Some(text.byte(caret)) || is_inside(text, caret - 1, dialect) || is_inside(text, caret + 1, dialect) { return action }
+        // In `'a'|'b'` they are from two texts, and in `'|''b'` the second is a part of it.
+        if is_quote(c) && (!is_inside(text, caret, dialect) || caret + 1 < text.len() && text.byte(caret + 1) == c) { return action }
+        return .DeleteAround
+    }
+    let .Insert(typed) = action else { return action }
+    if typed.len() != 1 { return action }
+    let c = typed.byte(0)
+    let closer = closer_of(c, dialect)
+    if closer is .None && c != ')' && c != ']' && c != '}' { return action }
+    let inside = is_inside(text, std.num.min(anchor, caret), dialect)
+    if anchor != caret { return if closer is .Some(end) && !inside { wrap(c, end) } else { action } }
+    let next: u8 = if caret < text.len() { text.byte(caret) } else { ' ' }
+    if next == c && caret < text.len() {
+        let doubled = caret + 1 < text.len() && text.byte(caret + 1) == c
+        if if inside { !doubled && !is_inside(text, caret + 1, dialect) } else { closer is .None } { return .Move { step: .Right, select: false } }
+    }
+    let .Some(end) = closer else { return action }
+    let room = next == ' ' || next == '\n' || next == '\t' || next == ')' || next == ']' || next == '}' || next == ',' || next == ';'
+    // After a letter it is rather an apostrophe, or the start of something like `E'\n'`.
+    let apart = !is_quote(c) || caret == 0 || !is_word_byte(text.byte(caret - 1)) && text.byte(caret - 1) != c
+    if inside || !room || !apart { action } else { wrap(c, end) }
+}
+
+priv fn wrap(c: u8, end: u8) -> codeedit.Action {
+    let (before, after) = ("", "")
+    before.push_scalar(c.to_u32())
+    after.push_scalar(end.to_u32())
+    .Wrap { before, after }
+}
+
+/// The bracket at the caret and its partner, the first one first. Both are in one of `parts`, which are the statements.
+fn Workspace.pair(w: Workspace, parts: [(u64, u64)]) -> Option<(u64, u64)> {
+    let text = w.tab.editor.text()
+    let (anchor, caret) = w.tab.editor.selection()
+    if anchor != caret || !w.tab.editor.is_focused() { return .None }
+    for at in [caret.saturating_sub(1), caret] {
+        if at >= text.len() || partner_of(text.byte(at)) is .None { continue }
+        for (from, to) in parts {
+            if at < from || at >= to { continue }
+            let sql = text[from..to]
+            let all = [t for t in sqltext.tokens(sql, w.dialect()) if t.kind == .Symbol && t.end == t.start + 1 && partner_of(sql.byte(t.start)) is .Some(_)]
+            if partner_in(sql, all, at - from) is .Some(other) { return .Some((std.num.min(at, from + other), std.num.max(at, from + other))) }
+        }
+    }
+    .None
+}
+
+/// The other bracket, and whether that comes later.
+priv fn partner_of(c: u8) -> Option<(u8, bool)> {
+    match c { '(' => .Some((')', true)), '[' => .Some((']', true)), '{' => .Some(('}', true)), ')' => .Some(('(', false)), ']' => .Some(('[', false)), '}' => .Some(('{', false)), _ => .None }
+}
+
+priv fn partner_in(text: str, all: [sqltext.Token], at: u64) -> Option<u64> {
+    let (other, later) = partner_of(text.byte(at))?
+    let depth: u64 = 0
+    for k in 0..all.len() {
+        let t = all[if later { k } else { all.len() - 1 - k }]
+        if if later { t.start < at } else { t.start > at } { continue }
+        // It is in text or a comment.
+        if depth == 0 && t.start != at { return .None }
+        if text.byte(t.start) == text.byte(at) { depth += 1 }
+        if text.byte(t.start) == other { depth -= 1; if depth == 0 { return .Some(t.start) } }
+    }
+    .None
+}

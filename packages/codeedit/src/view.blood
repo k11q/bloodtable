@@ -27,6 +27,7 @@ pub fn Event.is_tab(e: Event) -> bool { e.action is .Insert(text) && text == " "
 
 /// Draws `e` at a fixed size. `colors` must be in order and not overlap. `marks` get a background, like the places that a search
 /// found. Each of `parts` can `run` by itself, which gets its number. They must be in order. `pt` is the size of the text.
+/// `pair` are the places of two characters that belong together, such as brackets.
 /// If it is `bare`, it has no line numbers, as a field in a form.
 pub fn view<Msg>(
     mut v: ui.View<Msg>,
@@ -43,6 +44,7 @@ pub fn view<Msg>(
     pt: f32 = 13.0,
     bare: bool = false,
     look: Look = Look {},
+    pair: Option<(u64, u64)> = .None,
 ) {
     let font = ui.Font.sized(pt, look.face)
     let cell_w = cell_width(mut v, font)
@@ -58,7 +60,13 @@ pub fn view<Msg>(
         let clip = v.style(ui.Style { clip_children: true })
         v.stack("numbers", ui.Box { w: .Fixed(gutter), h: .Fixed(frame.h), style: clip }) { mut v =>
             if !bare { paint_numbers(mut v, e, gutter, frame, parts, look, theme) }
+            // Counting lines takes long in a large text, so only for those in sight.
+            let (first, last) = visible_lines(e, frame)
+            let top = nth_line(e.doc.text(), first)
+            let bottom = top
+            for _ in first..last { bottom = line_end(e.doc.text(), bottom) + 1 }
             for i in 0..parts.len() {
+                if parts[i].0 < top || parts[i].0 >= bottom { continue }
                 let y = line_of(e, parts[i].0).to_f32() * frame.line_h - e.scroll.y
                 if y < 0.0 || y >= frame.h { continue }
                 v.col("part${i}", ui.Box { w: .Fixed(RUN_W), pad: ui.Insets { top: y } }) { mut v =>
@@ -70,7 +78,7 @@ pub fn view<Msg>(
                 }
             }
         }
-        v.stack("text", ui.Box { w: .Fixed(frame.w), h: .Fixed(frame.h), style: clip }) { mut v => paint_text(mut v, e, frame, colors, marks, font, theme) }
+        v.stack("text", ui.Box { w: .Fixed(frame.w), h: .Fixed(frame.h), style: clip }) { mut v => paint_text(mut v, e, frame, colors, marks, pair, font, theme) }
     }
     v.describe(0, e.doc.text())
     v.on_input { move input =>
@@ -104,11 +112,15 @@ pub fn spot<Msg>(mut v: ui.View<Msg>, e: Editor, at: u64, pt: f32 = 13.0, look: 
 priv fn action_of(e: Editor, gutter: f32, top: f32, tab: u64, input: ui.InputEvent) -> Option<Action> {
     let (x, y) = (input.x - gutter, input.y - top)
     match input.kind {
+        // As everywhere on a Mac, Control makes a click a right click.
+        .Down { button: .Right, .. } => .Some(.Menu { x, y, at: Point { x: input.rect.x + input.x, y: input.rect.y + input.y } })
+        .Down { button: .Left, .. } if input.mods.ctrl => .Some(.Menu { x, y, at: Point { x: input.rect.x + input.x, y: input.rect.y + input.y } })
         .Down { button: .Left, clicks } => .Some(.Press { x, y, clicks, select: input.mods.shift })
         .Move if e.dragging => .Some(.DragTo { x, y })
         .Up { .. } | .Cancel => .Some(.Release)
         .Wheel { dx, dy, .. } => .Some(.Scroll { dx, dy })
         .Text { text } if text.len() > 0 => .Some(.Insert(text.clone()))
+        .Key { key: .Tab, .. } if input.mods == ui.Mods {} && e.has_lines() => .Some(.Indent)
         .Key { key, .. } => action_for(key, input.mods, tab)
         .Focus => .Some(.Focus(true))
         .Blur => .Some(.Focus(false))
@@ -140,11 +152,13 @@ pub fn action_for(key: ui.KeyIn, mods: ui.Mods, tab: u64 = TAB_COLS) -> Option<A
             'v' if only_cmd => .Some(.Paste)
             ']' if only_cmd => .Some(.Indent)
             '[' if only_cmd => .Some(.Outdent)
+            'd' if mods == ui.Mods { cmd: true, shift: true } => .Some(.DuplicateLines)
+            'k' if mods == ui.Mods { cmd: true, shift: true } => .Some(.DeleteLines)
             'z' => .Some(if mods.shift { .Redo } else { .Undo })
             _ => .None
         }
-        .Backspace => return .Some(if mods.opt { .DeleteWordBack } else { .DeleteBack })
-        .Delete => return .Some(.DeleteForward)
+        .Backspace => return .Some(if mods.cmd { .DeleteToLineStart } else if mods.opt { .DeleteWordBack } else { .DeleteBack })
+        .Delete => return .Some(if mods.opt { .DeleteWordForward } else { .DeleteForward })
         .Enter if !mods.cmd => return .Some(.NewLine)
         .Tab if !mods.shift => return .Some(.Insert(" ".repeat(tab)))
         .Space if !mods.cmd && !mods.ctrl => return .Some(.Insert(" "))
@@ -183,7 +197,7 @@ priv fn text_x(e: Editor, frame: Frame, start: u64, at: u64) -> f32 {
     columns(e.doc.text()[start..at], frame.tab).to_f32() * frame.cell_w - e.scroll.x
 }
 
-priv fn paint_text<Msg>(mut v: ui.View<Msg>, e: Editor, frame: Frame, colors: [Highlight], marks: [(u64, u64)], font: ui.Font, theme: ui.Theme) {
+priv fn paint_text<Msg>(mut v: ui.View<Msg>, e: Editor, frame: Frame, colors: [Highlight], marks: [(u64, u64)], pair: Option<(u64, u64)>, font: ui.Font, theme: ui.Theme) {
     let text = e.doc.text()
     let (lo, hi) = (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret))
     let (first, last) = visible_lines(e, frame)
@@ -203,6 +217,13 @@ priv fn paint_text<Msg>(mut v: ui.View<Msg>, e: Editor, frame: Frame, colors: [H
             if m.0 > end || m.1 <= start { continue }
             let (from, to) = (text_x(e, frame, start, std.num.max(m.0, start)), text_x(e, frame, start, std.num.min(m.1, end)))
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, y, to - from, frame.line_h), fill: theme.text.with_alpha(0.13) })
+        }
+        if pair is .Some((a, b)) {
+            for at in [a, b] {
+                if at < start || at >= end { continue }
+                // A frame, so that it does not look like a place that a search found.
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(text_x(e, frame, start, at), y + 1.0, frame.cell_w, frame.line_h - 2.0), fill: ui.Color.clear(), radius: 2.0, border_w: 1.0, border_color: theme.muted })
+            }
         }
         while next < colors.len() && colors[next].end <= start { next += 1 }
         let at = start
