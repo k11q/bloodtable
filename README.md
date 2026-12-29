@@ -78,6 +78,7 @@ into the app instead.
 | Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
 | Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
 | Backspace or Delete | Delete the selected rows when saving. Again keeps them |
+| Click a value in the panel with the whole row | Change it there for all selected rows |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back |
