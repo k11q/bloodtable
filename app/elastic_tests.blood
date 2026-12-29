@@ -276,7 +276,7 @@ priv fn save(url: str, table: bloodtable.session.Table, between: [str], f: |mut 
     f(mut e)
     fill(url, between)?
     let all = ask(url, true, [.Save(e.changes(table, rows, .Elastic)), browse])?
-    (all[0].clone(), [d[(d.find("\"_source\"") ?? 0)..d.len()].clone() for d in found(all[1]).docs])
+    (all[0].clone(), sources(all[1]))
 }
 
 test "a save only changes what was loaded" {
@@ -323,5 +323,50 @@ test "documents behind an alias and in a data stream are changed where they are"
         let (reply, docs) = save(at, t, [], { mut e => e.put(cell(0, 3, "6"), false); e.added = 1; e.put(cell(1, 2, "2"), false); e.put(cell(1, 3, "7"), false) })?
         if reply != .Saved { std.r#test.fail_msg("${reply}") }
         assert docs == ["\"_source\":{\"@timestamp\":1,\"n\":6}}", "\"_source\":{\"@timestamp\":2,\"n\":7}}"]
+    }
+}
+
+/// The documents of a page as they were sent.
+priv fn sources(reply: bloodtable.session.Reply) -> Vec<str> needs { std.r#test.Asserts } { [d[(d.find("\"_source\"") ?? 0)..d.len()].clone() for d in found(reply).docs] }
+
+test "documents go to a file and come back as they were" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = url()
+        let t = index("bt_files")
+        fill(at, ["DELETE /bt_files", "PUT /bt_files\n{\"mappings\": {\"properties\": {\"n\": {\"type\": \"unsigned_long\"}}}}", "POST /bt_files/_bulk?refresh=true\n{\"index\": {\"_id\": \"1\"}}\n{\"n\": 18446744073709551615, \"d\": 1.10, \"o\": {\"b\": [null, \"é\"]}, \"none\": null}\n{\"index\": {\"_id\": \"x/2\"}}\n{\"n\": 7, \"late\": \"a,\\\"b\"}"])?
+        let all_of = bloodtable.look.all_sql(t, bloodtable.look.Look {}, .Elastic)
+        let browse = bloodtable.session.Request.Browse { table: t.clone(), look: bloodtable.look.Look {}, offset: 0 }
+        let before = sources(ask(at, false, [browse.clone()])?[0])
+        assert before.len() == 2
+        for format in [rowtext.Format.Json, .JsonLines, .Csv] {
+            let path = dir.join("a.${format.ending()}")?
+            let into = bloodtable.session.Into { table: bloodtable.look.table_name(t, .Elastic), columns: [], format }
+            let out = ask(at, false, [.Export(bloodtable.session.Export { sql: all_of.clone(), format, table: "", path: path.clone(), by_app: true }), .Peek { path: path.clone(), format: .Some(format) }])?
+            if out[0] != .Exported(2) { std.r#test.fail_msg("${out[0]}") }
+            assert out[1] is .Peeked(p) && p.count == 2 && p.problem == "" && p.columns[0].name == "_id"
+            fill(at, ["DELETE /bt_files", "PUT /bt_files\n{\"mappings\": {\"properties\": {\"n\": {\"type\": \"unsigned_long\"}}}}"])?
+            let import = bloodtable.session.Request.Import(bloodtable.session.Import { path: path.clone(), into: .Some(into) })
+            let back = ask(at, true, [import.clone(), browse.clone(), import])?
+            if back[0] != .Imported(2) { std.r#test.fail_msg("${back[0]}") }
+            // In a table, null and no field are the same.
+            let same = [s.replace(",\"none\":null", "") for s in before]
+            assert sources(back[1]) == if format == .Csv { same } else { before }
+            assert back[2] is .Failed(why) && why.contains("Document 1: ") && why.contains("Nothing was added")
+        }
+        assert ask(at, false, [.Import(bloodtable.session.Import { path: dir.join("a.csv")?, into: .Some(bloodtable.session.Into { table: "bt_files", columns: [], format: .Csv }) })])?[0] is .Failed(_)
+        // What a query finds, also of SQL.
+        let csv = dir.join("b.csv")?
+        for (sql, text) in [("select n, late from bt_files order by n", "n,late\n7,\"a,\"\"b\"\n18446744073709551615,\n"), ("GET /bt_files/_search\n{\"query\": {\"ids\": {\"values\": [\"x/2\"]}}}", "_id,n,late\nx/2,7,\"a,\"\"b\"\n")] {
+            let reply = ask(at, false, [.Export(bloodtable.session.Export { sql: sql.clone(), format: .Csv, table: "", path: csv.clone() })])?[0].clone()
+            if !(reply is .Exported(_)) { std.r#test.fail_msg("${reply}") }
+            assert std.sys.Fs.read_text(csv)? == text
+        }
+        // One that does not fit is named, and the others are there.
+        let path = dir.join("c.json")?
+        std.sys.Fs.write_atomic(path, "[{\"_id\": \"8\", \"n\": 1}, {\"_id\": \"9\", \"n\": \"no\"}]")?
+        let some = ask(at, true, [.Import(bloodtable.session.Import { path, into: .Some(bloodtable.session.Into { table: "bt_files", columns: [], format: .Json }) })])?
+        assert some[0] is .Failed(why) && why.contains("Document 2: ") && why.contains("1 document is there now")
     }
 }

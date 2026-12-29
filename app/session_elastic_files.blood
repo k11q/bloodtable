@@ -1,0 +1,150 @@
+/// Writes documents of Elasticsearch to a file, and adds those of one.
+namespace bloodtable.session
+
+priv fn elastic_export(mut e: Elastic, talk: Talk, x: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    if !x.by_app { return elastic_export_query(mut e, talk, x)? }
+    let wish = try { std.json.decode<bloodtable.elasticlook.Wish>(x.sql)? } catch { _ => fail elastic_said(NO_ROW) }
+    let p = elastic_open(mut e, wish.table.name, wish.look)?
+    let done = try elastic_export_pages(mut e, talk, x, mut p)
+    elastic_close(e, p.point)
+    (move done)?
+}
+
+/// Both times, the documents come from the same moment.
+priv fn elastic_export_pages(mut e: Elastic, talk: Talk, x: Export, mut p: ElasticPages) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let columns: Vec<str> = ["_id"]
+    // Each document can have other fields, so a table has to know all of them first.
+    if x.format != .Json && x.format != .JsonLines {
+        let known = std.Set.new<str>()
+        elastic_each(mut e, mut p, "", std.u64.MAX) { hit => elastic_learn(hit, mut known, mut columns); columns.len() <= MONGO_WIDEST }?
+        if columns.len() > MONGO_WIDEST { return .Failed("These documents have more than ${MONGO_WIDEST} different fields. Export them as JSON.") }
+    }
+    let out = try { bloodtable.files.Out.create(x.path, x.fresh)? } catch { problem => return .Failed(problem.message) }
+    out.talk = .Some(talk)
+    errdefer out.abort()
+    out.start(x.format, columns, x.options(.Elastic))
+    let bare = false
+    elastic_each(mut e, mut p, "", std.u64.MAX) { hit =>
+        if hit.get_view("_source") is .None { bare = true; return false }
+        elastic_put(mut out, hit, columns, x.format)
+        !out.is_broken()
+    }?
+    if bare { out.abort(); return .Failed("This index does not keep its documents as they were sent, so they cannot be exported.") }
+    out.finish()
+}
+
+priv fn elastic_learn(hit: std.json.Value, mut known: std.Set<str>, mut columns: Vec<str>) {
+    if hit.get_view("_source") is .Some(.Object { keys, .. }) { for i in 0..keys.len() { if known.insert(keys[i].clone()) { columns.push(keys[i].clone()) } } }
+}
+
+/// A document as it is, or as a row of a table. What is not text stays JSON there.
+priv fn elastic_put(mut out: bloodtable.files.Out, hit: std.json.Value, columns: [str], format: rowtext.Format) needs { std.sys.Fs } {
+    let source = hit.get("_source") ?? .Null
+    let id = hit.get("_id") ?? .Null
+    if format == .Json || format == .JsonLines {
+        let d = bloodtable.sources.Doc { fields: [("_id", id)] }
+        if source is .Object { keys, values } { for i in 0..keys.len() { d.fields.push((keys[i].clone(), values[i].clone())) } }
+        out.document(d.to_text())
+        return
+    }
+    let row: Vec<rowtext.Value> = []
+    for c in columns {
+        let v: Option<str> = if c == "_id" { bloodtable.sources.shown(id) } else if source.get_view(c) is .Some(v) { bloodtable.sources.shown(v) } else { .None }
+        row.push(if v is .Some(text) { .Text(text.clone()) } else { .Null })
+    }
+    out.row(row)
+}
+
+/// What a query of the user finds. Of several tables in the answer, only the first is written.
+priv fn elastic_export_query(mut e: Elastic, talk: Talk, x: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let (all, other) = elastic_ask(mut e, x.sql, ALL_ROWS)?
+    if all.is_empty() { return if other is .Failed(_) { other } else { .Failed("This request gives no rows.") } }
+    let hits: Vec<std.json.Value> = [std.json.Value.parse(d) ?? .Null for d in all[0].docs]
+    let whole = !hits.is_empty() && ![h is .Null for h in hits].contains(true)
+    let cut = [[c is .Partial(_) for c in row].contains(true) for row in all[0].rows].contains(true)
+    if !whole && cut { return .Failed("This result has values that are too long to export from here. Export the index with a filter, or ask for documents and not for groups.") }
+    let columns: Vec<str> = if whole { ["_id"] } else { all[0].columns.clone() }
+    let known = std.Set.new<str>()
+    if whole { for h in hits { elastic_learn(h, mut known, mut columns) } }
+    let out = try { bloodtable.files.Out.create(x.path, x.fresh)? } catch { problem => return .Failed(problem.message) }
+    out.talk = .Some(talk)
+    out.start(x.format, columns, x.options(.Elastic))
+    if whole { for h in hits { elastic_put(mut out, h, columns, x.format) } } else {
+        for row in all[0].rows {
+            let values: Vec<rowtext.Value> = []
+            for i in 0..row.len() { values.push(if row[i] is .Text(text) { value_of(all[0].kinds[i], text) } else { .Null }) }
+            out.row(values)
+        }
+    }
+    out.finish()
+}
+
+/// Reads the whole file before anything is added. A document whose _id is there already is not replaced.
+priv fn elastic_import(mut e: Elastic, talk: Talk, i: Import) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
+    let .Some(into) = i.into else { return .Failed("Only JSON and CSV files can be imported into Elasticsearch.") }
+    let data = try { bloodtable.files.read(i.path)? } catch { problem => return .Failed(problem.message) }
+    if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { return .Failed(bloodtable.files.CHANGED) }
+    let names: Vec<str> = []
+    let known = std.Set.new<str>()
+    let columns = try { bloodtable.sourcefile.each(into.format, data) { d => for (name, _) in d.fields { if known.insert(name.clone()) { names.push(name.clone()) } }; true }? } catch { problem => return .Failed(problem.message) }
+    // This is the order in which `peek` found them.
+    for name in columns { if known.insert(name.clone()) { names.push(name.clone()) } }
+    let to: Map<str, str> = Map.new()
+    for at in 0..names.len() {
+        if into.takes.is_empty() { let _ = to.insert(names[at].clone(), names[at].clone()) }
+        else if at < into.takes.len() && into.takes[at] is .Some(col) && col < into.columns.len() { let _ = to.insert(names[at].clone(), into.columns[col].clone()) }
+    }
+    let path = "/${elastic.part(into.table)}/_bulk"
+    let (body, waiting, done): (str, u64, u64) = ("", 0, 0)
+    let stopped: Option<Reply> = .None
+    let read = try bloodtable.sourcefile.each(into.format, data) { d =>
+        let (id, fields): (str, Vec<(str, std.json.Value)>) = ("", [])
+        for (name, v) in d.fields {
+            let place: Option<str> = try to.get(name)
+            if place is .Some("_id") { id = bloodtable.sources.shown(v) ?? "" } else if place is .Some(new) { fields.push((new.clone(), v.clone())) }
+        }
+        body.push("{\"create\":${if id == "" { "{}" } else { "{\"_id\":${std.json.encode(id)}}" }}}\n${bloodtable.sources.Doc { fields }.to_text()}\n")
+        waiting += 1
+        if waiting >= MONGO_BATCH || body.len() >= MONGO_BATCH_BYTES {
+            stopped = elastic_add(mut e, path, body, waiting, mut done)
+            body = ""
+            waiting = 0
+            reply(talk, .Moved(done))
+        }
+        stopped is .None
+    }
+    if read is .Err(problem) { return .Failed(problem.message.clone()) }
+    if stopped is .None && waiting > 0 { stopped = elastic_add(mut e, path, body, waiting, mut done) }
+    // Now they can be found. If that is not allowed, the server does it by itself a second later.
+    if done > 0 { let _ = (try elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(into.table)}/_refresh" })) is .Ok(_) }
+    if stopped is .Some(why) { why } else { .Imported(done) }
+}
+
+/// Adds some documents, and says why the import ends if not all of them could be.
+priv fn elastic_add(mut e: Elastic, path: str, body: str, count: u64, mut done: u64) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let before = done
+    let heard = try { elastic_send(mut e, elastic.Request { method: "POST", path: path.clone(), body: body.clone(), lines: true })? } catch {
+        ElasticError.Said { message, .. } => return .Some(.Failed("${message}\n${elastic_so_far(before)}"))
+        ElasticError.Lost(message) => return .Some(.Lost("${message}\n${elastic_so_far(before)} Whether the next ${bloodtable.count(count, "document")} were added is not known."))
+    }
+    let v = heard.value ?? .Null
+    let (bad, reasons): (u64, Vec<str>) = (0, [])
+    if v.get_view("items") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let .Some(o) = items[i].get_view("create") else { continue }
+            let .Some(problem) = o.get_view("error") else { continue }
+            bad += 1
+            if reasons.len() < 5 { reasons.push("Document ${before + i + 1}: ${elastic_reason(problem).0}") }
+        }
+    } else { return .Some(.Failed("The server did not say whether the documents were added.\n${elastic_so_far(before)}")) }
+    done += count - bad
+    if bad == 0 { return .None }
+    .Some(.Failed("${std.text.join(reasons, "\n")}\n${bloodtable.count(bad, "document")} of the file could not be added. ${elastic_so_far(done)}"))
+}
+
+priv fn elastic_so_far(done: u64) -> str { if done == 0 { "Nothing was added." } else { "${bloodtable.count(done, "document")} ${if done == 1 { "is" } else { "are" }} there now." } }
