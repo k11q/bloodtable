@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse and Microsoft SQL Server databases,
+It opens SQLite files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Microsoft SQL Server and MongoDB databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey and ClickHouse (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey and SQL Server cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server and MongoDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -71,7 +71,15 @@ into the app instead.
 | Option-Command-Return | Run without the limit of 10,000 rows |
 | Option-Command-E | Explain the statement at the cursor. With Shift, PostgreSQL runs and measures it |
 | Command-Period | Stop the running statement |
-| Return or double-click | Edit a cell. Return again keeps the change, Escape drops it |
+| Return, double-click, or just typing | Edit a cell. Return keeps the change, Tab and Shift-Tab also go on to the next cell or the one before, Escape drops it. A column that can only have some values, such as true and false, shows them in a menu instead, unless you type |
+| Command-Z, Shift-Command-Z | Undo and redo changes of rows, or of text while you write |
+| Shift-Command-P | See every change of the rows and all SQL that a save will run |
+| Shift-Command-N, Shift-Command-D | Add an empty row, or a copy of the selected ones without the key that the database makes |
+| Command-V | Paste one value into all selected cells, or cells from a spreadsheet from the first selected one on. Rows past the last one are added. An empty cell is NULL, or the default in a new row |
+| Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
+| Backspace or Delete | Delete the selected rows when saving. Again keeps them |
+| Click a value in the panel with the whole row | Change it there for all selected rows |
+| Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
 | Shift-Command-L | Format the selected SQL, or all of it |
@@ -255,6 +263,12 @@ the file has its own `begin` and `commit`, or MySQL and MariaDB change a table, 
   that you trust with **Encryption: Off**. You log in with a user and password, not with Windows or Microsoft Entra. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
   What `print` writes is not shown.
+- MongoDB: a collection has a column for each field of the documents on the page. **No field** is something else than NULL, but a
+  filter for NULL finds both. A typed value finds every type that it can be: `42` finds the number and the text. Queries are written
+  as in `mongosh`, but there is no JavaScript: no variables, functions or `forEach`. Documents can be changed with queries, and not in
+  the grid yet. Files, indexes and new collections are not there yet either. If the user is not in the database of the connection,
+  write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
+  finds the primary by itself, but not through SSH or a proxy.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
@@ -321,6 +335,7 @@ Encrypted files are not supported yet.
 | `app/notices.blood` | When to send a notification |
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |

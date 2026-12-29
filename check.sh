@@ -23,7 +23,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -60,6 +60,10 @@ if docker info >/dev/null 2>&1; then
     clickhouse_tls=$(docker port "$clickhouse" 8443/tcp)
     export BLOODTABLE_TEST_CLICKHOUSE_TLS="clickhouse://default:test@localhost:${clickhouse_tls##*:}"
 
+    mongo=$(docker run -d --rm -p 127.0.0.1::27017 -v "$PWD/app/testdata:/certs:ro" --entrypoint bash mongo:8 /certs/mongo.sh)
+    wait_for "$mongo" logged "$mongo" '^READY'
+    export BLOODTABLE_TEST_MONGO="mongodb://root:te%3Ast%2F%40%C3%A9@$(docker port "$mongo" 27017/tcp)/?tls=false"
+
     # An SSH server that reaches the other containers by addresses that this Mac does not have.
     ssh=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::1080 -v "$PWD/app/testdata:/testdata:ro" alpine:3 sh -c '
         apk add -q openssh-server openssh-server-pam google-authenticator dante-server python3 sqlite
@@ -84,7 +88,7 @@ if docker info >/dev/null 2>&1; then
     proxy_port=$(docker port "$ssh" 1080/tcp)
     export BLOODTABLE_TEST_PROXY="${proxy_port##*:}"
     export BLOODTABLE_TEST_SSH_CODE="${code_port##*:}"
-    export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")" BLOODTABLE_TEST_SSH_CLICKHOUSE="$(inside "$clickhouse")"
+    export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")" BLOODTABLE_TEST_SSH_CLICKHOUSE="$(inside "$clickhouse")" BLOODTABLE_TEST_SSH_MONGO="$(inside "$mongo")"
 
     # Docker cannot share a socket with a Mac, so `ssh` makes one.
     install -m 600 app/testdata/ssh_key "$keys/key"
