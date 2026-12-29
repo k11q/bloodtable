@@ -33,6 +33,10 @@ pub struct Confirm {
     pub destroys: bool
     /// The question, if there is a better one than the usual.
     pub title: str = ""
+    /// What can be lost, as sentences.
+    pub losses: Vec<str> = []
+    /// The statements, to be read. Nobody can change them here.
+    pub sql: codeedit.Editor
     /// What a save does, in full.
     pub review: Option<Review> = .None
 }
@@ -221,6 +225,10 @@ pub struct Workspace {
     /// What can be done with the rows is shown, to choose one.
     pub choosing_action: bool = false
     pub file_wish: Option<FileWish> = .None
+    pub exporting: Option<Exporting> = .None
+    pub intake: Option<Intake> = .None
+    /// How many rows or statements of a file are done.
+    pub moved: u64 = 0
     /// What to do with the file of the shown tab.
     pub sql_step: Option<SqlStep> = .None
     /// What should get the keyboard next.
@@ -296,6 +304,8 @@ pub enum WorkMsg {
     ShowActions
     HideActions
     Act(Action)
+    Exporting(ExportMsg)
+    Intake(IntakeMsg)
     Reconnect
     ShowDatabases
     ShowSafety
@@ -307,6 +317,8 @@ pub enum WorkMsg {
     /// Runs what is in `confirm`.
     Confirm
     CancelConfirm
+    /// Scrolling, selecting and copying in the question.
+    ReadConfirm(codeedit.Event)
     PickTable(u64)
     NextPage
     PrevPage
@@ -400,6 +412,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .ShowActions => w.choosing_action = true
         .HideActions => w.choosing_action = false
         .Act(action) => w.act(action)
+        .Exporting(m) => w.on_export(move m)
+        .Intake(m) => w.on_intake(move m)
         .Reconnect => if w.state is .Lost(_) || w.state == .Closed { w.tries = 0; w.dial_again() }
         .ShowDatabases => if w.is_server() && w.state == .Ready && !w.busy {
             // Not with `send`, which would take away what the tab says about its last query.
@@ -420,6 +434,10 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             if confirmed is .Some(c) && w.can_ask() { w.send(c.request, c.status) }
         }
         .CancelConfirm => w.confirm = .None
+        .ReadConfirm(event) => if w.confirm.clone() is .Some(c) && w.may_read(event, c.sql.selected()) {
+            c.sql.apply(event.action, event.frame)
+            w.confirm = .Some(c)
+        }
         .PickTable(table) => { w.side.let_go(); w.pick(table) }
         .Tabs(m) => w.on_tabs(move m)
         .NextPage => if w.tab.page is .Some(p) && w.tab.rows.more { w.browse(Page { offset: p.offset + w.settings.page_rows, ..p }, w.tab.look.clone()) }
@@ -596,6 +614,8 @@ priv fn Workspace.keep_rows(mut w: Workspace) {
 
 /// The server cannot be reached.
 priv fn Workspace.lose(mut w: Workspace, message: str) {
+    w.export_failed("The connection was lost, so there is no file.")
+    w.import_failed(if w.is_importing() { "The connection was lost. Look at the table before you try again." } else { "The connection was lost." })
     w.keep_rows()
     w.interrupted = w.interrupted || w.busy && w.state == .Ready
     w.pinging = false
@@ -615,16 +635,22 @@ priv fn Workspace.lose(mut w: Workspace, message: str) {
 }
 
 /// Sends `request`, which runs `statements`, or asks first if that is needed.
-fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
+fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) { w.send_warned(move request, status, move statements, []) }
+
+/// The same, but always asks if there are `losses`.
+fn Workspace.send_warned(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>, losses: Vec<str>) {
     let changes = false
-    let destroys = false
+    let destroys = !losses.is_empty()
     for sql in statements {
         let effect = sqltext.effect(sql, w.dialect())
         changes = changes || effect != .Reads
         destroys = destroys || effect == .Destroys
     }
     let ask = match w.safety { .Off => destroys, .AskChanges => changes, .AskAll => true, .ReadOnly => false }
-    if ask { w.confirm = .Some(Confirm { request: move request, status: status.clone(), statements: move statements, destroys }) }
+    if ask {
+        let sql = codeedit.Editor.new("${std.text.join(statements, ";\n")};")
+        w.confirm = .Some(Confirm { request: move request, status: status.clone(), statements: move statements, destroys, losses: losses.clone(), sql })
+    }
     else { w.send(move request, status) }
 }
 
@@ -683,6 +709,7 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
         w.tab.look = look.clone()
     }
     w.doing = job(request)
+    w.moved = 0
     w.calls.push(.Ask { link: w.link, request: move request })
     w.busy = true
     w.asker = w.tab.id
@@ -725,10 +752,16 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         w.ran.push(Ran { ms: w.took, sql: std.text.join(w.tab.written, ";\n"), failed: reply is .Failed(_) || reply is .Lost(_) })
     }
     if reply is .Lost(message) { w.lose(message); return }
+    if reply is .Moved(n) {
+        w.moved = n
+        if !w.stopping { w.tab.status = if w.doing == .Some(EXPORT) { "Exporting, ${count(n, "row")} so far" } else { "Importing, ${n} so far" } }
+        return
+    }
     if reply is .Reached(at) { w.tab.reached = at; return }
     if reply is .Part { at, rows } { w.tab.add_result(at, w.reads(at), rows.clone(), ""); return }
     w.busy = false
     w.stopping = false
+    if reply is .Imported(_) || reply is .RanFile(_) { w.intake = .None }
     if w.state == .Connecting {
         match reply {
             .Tables(tables) => w.connected(tables)
@@ -785,7 +818,11 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         .Whole(value) => w.take_whole(value)
         .Structure { found, sql } => w.take_structure(found, sql)
         .Altered => w.take_altered()
-        .Exported(rows) => w.tab.status = "${count(rows, "row")} exported"
+        .Exported(rows) => {
+            w.tab.status = "${count(rows, "row")} exported"
+            if w.exporting.clone() is .Some(e) { w.exporting = .Some(Exporting { done: .Some(rows), ..e }) }
+        }
+        .Peeked(p) => w.take_peek(p)
         .Imported(rows) => if w.tab.page is .Some(page) {
             w.browse(page, w.tab.look.clone())
             w.tab.note = "${count(rows, "row")} added. "
@@ -797,6 +834,8 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             if w.tab.page is .Some(page) { w.browse(page, w.tab.look.clone()) }
         }
         .Failed(message) => {
+            w.export_failed(message)
+            w.import_failed(message)
             w.tab.fail(message)
             if message != bloodtable.session.STOPPED { w.forget_look() }
             w.tab.fetching = .None
@@ -807,7 +846,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             // Those before the one that failed are done.
             if w.may_have_changed() { w.load_tables() }
         }
-        .Tested { .. } | .Alive | .Lost(_) | .Part { .. } | .Reached(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
+        .Tested { .. } | .Alive | .Lost(_) | .Part { .. } | .Reached(_) | .Moved(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
     }
 }
 
