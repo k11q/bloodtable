@@ -256,6 +256,15 @@ drops tables that are there. All of it is from one moment. Triggers, functions, 
 a table needs of them is named before, and at the top of the file. To bring it back, import the file into an empty
 database. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
+**Compare Structure with…** in the File menu shows what is different between this database and another one of the same
+kind: tables and views that only one has, and for the others each column, key, index, foreign key, check and comment. It
+always says which of the two stays as it is and which one can change, and **Swap** turns that around. Choose what to
+apply, read the SQL, and confirm it. What removes something or can cut values is marked, and not chosen at first. Before
+anything runs, the database is read again, and if it is not as it was compared, nothing happens. It is all or nothing,
+except in MySQL and MariaDB, which stop at the first statement that fails. Triggers, functions, types, users, options of
+tables and the order of columns are not compared or not changed. This works for PostgreSQL, MySQL, MariaDB, SQLite and
+libSQL.
+
 **Import** first reads the whole CSV, TSV or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
 belong and missing keys are named before anything is written. The first row of CSV must have the names of the columns. It
@@ -409,6 +418,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/exporting.blood` | The window for exports |
 | `app/batch.blood` | Exports several tables |
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
+| `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood` | The window for imports |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |

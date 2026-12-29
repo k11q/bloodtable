@@ -1,0 +1,76 @@
+/// Reads the structure of a whole database, to compare it with another one, and changes it only if it is still the same.
+namespace bloodtable.session
+
+/// What a table or view is made of, and how to make it again.
+@derive(Eq, Show) pub struct Shape { pub found: structure.Structure, pub made: bloodtable.dump.Made }
+
+const CHANGED: str = "The structure has changed since it was compared, so nothing was run. Compare again."
+
+/// Without what changes with the rows, so that it is only different after someone changed the structure.
+priv fn shape(found: structure.Structure, made: bloodtable.dump.Made) -> Shape { Shape { found: found.clone(), made: bloodtable.dump.Made { counters: [], ..made.clone() } } }
+
+/// Whether `now` is not what `kind` expects.
+priv fn unlike(kind: Altering, now: [Shape]) -> bool { kind is .Match(expected) && now.to_vec() != expected }
+
+/// Goes on in a transaction if there is one.
+priv fn sqlite_all_shapes(mut db: Lite) -> Vec<Shape>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let out: Vec<Shape> = []
+    for table in sqlite_tables(mut db)? {
+        let .Some(made) = sqlite_made(mut db, table)? else { continue }
+        if !table.is_view && sqlite_structure(mut db, table)? is .Structure { found, .. } { out.push(shape(found, made)) } else { out.push(shape(structure.Structure { name: table.name.clone() }, made)) }
+    }
+    out
+}
+
+priv fn sqlite_compare(mut db: Lite) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if !db.is_alone() { return .Failed(NOT_ALONE) }
+    db.run("begin")?
+    errdefer { let _ = (try db.run("rollback")) is .Ok(_) }
+    let all = sqlite_all_shapes(mut db)?
+    db.run("rollback")?
+    .Shapes(all)
+}
+
+/// Goes on in a transaction, and changes settings until its end.
+priv fn postgres_all_shapes(mut conn: pg.Conn) -> Vec<Shape> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let tables = postgres_tables(mut conn)?
+    let _ = conn.simple_query(PLAIN_NAMES)?
+    let out: Vec<Shape> = []
+    for t in tables { let s = postgres_shape(mut conn, t, tables)?; out.push(shape(s.found, s.made)) }
+    out
+}
+
+priv fn postgres_compare(mut conn: pg.Conn) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if conn.tx_status() != .Idle { return .Failed(NOT_ALONE) }
+    if is_cockroach(conn) { return .Failed("The structure of this database cannot be compared.") }
+    let _ = conn.simple_query("begin isolation level repeatable read")?
+    errdefer { let _ = roll_back(mut conn) }
+    let all = postgres_all_shapes(mut conn)?
+    let _ = roll_back(mut conn)
+    .Shapes(all)
+}
+
+/// MySQL has no snapshot of its structure.
+priv fn mysql_all_shapes(mut conn: mysql.Conn) -> Vec<Shape> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let out: Vec<Shape> = []
+    for table in mysql_tables(mut conn)? {
+        let made = mysql_made(mut conn, table, false)?
+        if !table.is_view && mysql_structure(mut conn, table)? is .Structure { found, .. } {
+            // The one from `made` has no counter.
+            let more = if structure.parse(made.make[0], .Mysql) is .Some(s) { s.more.clone() } else { "" }
+            out.push(shape(structure.Structure { more, ..found.clone() }, made))
+        } else { out.push(shape(structure.Structure { schema: table.schema.clone(), name: table.name.clone() }, made)) }
+    }
+    out
+}
+
+/// Runs `statements`, after which foreign keys are checked as before.
+priv fn mysql_match(mut conn: mysql.Conn, statements: [str], kind: Altering) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    if unlike(kind, mysql_all_shapes(mut conn)?) { return .Failed(CHANGED) }
+    let _ = conn.query("set @bloodtable_links = @@foreign_key_checks", 0)?
+    let r = mysql_alter(mut conn, statements)?
+    if !(r is .Lost(_)) { let _ = conn.query("set foreign_key_checks = @bloodtable_links", 0)? }
+    r
+}
