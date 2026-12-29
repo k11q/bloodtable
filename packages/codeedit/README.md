@@ -27,6 +27,8 @@ codeedit.view(mut v, "sql", editor, 600.0, 300.0, ui.Theme.dark(), colors, [], [
 editor.apply(event.action, event.frame)
 ```
 
+`Menu` comes with a right click, and has the place in the window for a menu that you draw.
+
 The editor does not touch the clipboard. On `Copy` and `Cut`, put `editor.selected()` on it. On
 `Paste`, apply `Insert` with its text.
 
