@@ -24,8 +24,12 @@ pub struct Intake {
     pub keys: Option<Vec<Vec<str>>> = .None
     /// It waits for the columns and keys of the table.
     pub asks: bool = false
-    /// Rows that the server refuses are left out.
-    pub goes_on: bool = false
+    /// What a problem does to the rest of it.
+    pub upset: bloodtable.session.Upset = .Undo
+    /// The rows of the table go first.
+    pub empties: bool = false
+    /// SQL runs without a look at foreign keys.
+    pub unlinked: bool = false
     /// The column of the file that has its menu open.
     pub choosing: Option<u64> = .None
     pub menu: Option<IntakeMenu> = .None
@@ -42,8 +46,8 @@ pub struct Intake {
     pub hidden: bool = false
 }
 
-/// What is being chosen: where the rows go, what happens with those that are there, what finds them, or the type of a new column.
-@derive(Copy, Eq, Show) pub enum IntakeMenu { Table, Mode, By, Kind(u64) }
+/// What is being chosen: where the rows go, what happens with those that are there, what finds them, what a problem does, or the type of a new column.
+@derive(Copy, Eq, Show) pub enum IntakeMenu { Table, Mode, By, Upset, Kind(u64) }
 
 /// What a click changes about a new column.
 @derive(Copy, Eq, Show) pub enum Flip { Take, Key, Empty }
@@ -61,7 +65,13 @@ pub enum IntakeMsg {
     ColumnName { at: u64, text: str }
     ColumnKind { at: u64, text: str }
     Flip { at: u64, what: Flip }
-    GoOn
+    Empties
+    Unlinked
+    /// How values of CSV and Excel are read.
+    Trims
+    Single
+    /// Ends it after the rows that go now, and keeps them.
+    StopSoon
     Read(codeedit.Event)
     /// Chooses how to read the file, which is then looked at again.
     Ask(Detail)
@@ -125,13 +135,28 @@ pub fn Workspace.takers(w: Workspace) -> Vec<bloodtable.session.Table> { [t.clon
 /// Whether nothing stays if it is stopped.
 fn Workspace.undoes(w: Workspace, i: Intake) -> bool {
     let .Some(p) = i.peek else { return false }
-    match w.dialect() { .Clickhouse => i.format is .Some(_), .Elastic => false, .Mongo => !i.goes_on && !w.apart && p.count <= bloodtable.docfile.TOGETHER, _ => i.format is .Some(_) || p.together }
+    match w.dialect() { .Clickhouse => i.format is .Some(_), .Elastic => false, .Mongo => i.upset != .Skip && !w.apart && p.count <= bloodtable.docfile.TOGETHER, _ => i.format is .Some(_) || p.together && i.upset == .Undo }
 }
 
 /// What can happen with rows that are there already.
 pub fn Workspace.modes(w: Workspace, i: Intake) -> Vec<bloodtable.session.Mode> { if i.table is .None || w.dialect() == .Clickhouse { [.Add] } else { [.Add, .Both, .Update, .New] } }
 
 pub fn mode_label(m: bloodtable.session.Mode) -> str { match m { .Add => "Add all", .Both => "Add new ones, update the others", .Update => "Only update those that are there", .New => "Only add new ones" } }
+
+/// What a problem can do here.
+pub fn Workspace.upsets(w: Workspace, i: Intake) -> Vec<bloodtable.session.Upset> {
+    // One that fails would end the transaction that is open.
+    if i.format is .None { return if w.apart || w.transaction != .None { [.Undo] } else { [.Undo, .Keep, .Skip] } }
+    if !w.can_go_on() { [.Undo] } else if w.dialect().has_documents() { [.Undo, .Skip] } else { [.Undo, .Keep, .Skip] }
+}
+
+pub fn upset_label(u: bloodtable.session.Upset, undoes: bool) -> str { match u { .Undo => if undoes { "Undo all of it" } else { "Stop there" }, .Keep => "Stop there, and keep what came before", .Skip => "Leave it out, and go on" } }
+
+/// Whether foreign keys can be left alone while SQL runs.
+pub fn Workspace.can_unlink(w: Workspace) -> bool { w.dialect() == .Mysql || w.dialect() == .Sqlite && w.transaction == .None && !w.apart }
+
+/// Whether what is done so far can stay when the user stops it.
+pub fn Workspace.can_keep(w: Workspace, i: Intake) -> bool { w.is_importing() && w.undoes(i) && w.dialect().has_sql() && (w.dialect() != .Clickhouse) }
 
 /// Whether the server can leave out one row and keep the others.
 pub fn Workspace.can_go_on(w: Workspace) -> bool { w.dialect() != .Clickhouse && w.dialect() != .DuckDb }
@@ -166,7 +191,7 @@ priv fn Workspace.makes(w: Workspace, s: structure.Structure) -> Vec<str> {
 }
 
 /// Whether the file is being imported.
-pub fn Workspace.is_importing(w: Workspace) -> bool { w.busy && w.doing == .Some(IMPORT) }
+pub fn Workspace.is_importing(w: Workspace) -> bool { w.busy && !w.reloading && w.doing == .Some(IMPORT) }
 
 fn Workspace.take_peek(mut w: Workspace, move p: bloodtable.session.Peek) {
     w.tab.status = ""
@@ -245,6 +270,7 @@ fn Workspace.on_intake(mut w: Workspace, move msg: IntakeMsg) {
         if w.may_read(event, i.sql.selected()) { i.sql.apply(event.action, event.frame); w.intake = .Some(i) }
         return
     }
+    if msg is .StopSoon { if w.can_keep(i) && !w.stopping { w.stopping = true; w.calls.push(.Stop { link: w.link, target: w.target(), soon: true }) }; return }
     if msg is .Copy { if i.done is .Some(t) { w.copied = .Some(report_text(i, t)); w.tab.status = "The report is copied" }; return }
     if msg is .Save { if i.done is .Some(t) { w.file_wish = .Some(.Text { name: "${name_for(i.name)} refused.csv", text: refused_file(i, t, w.settings.csv) }) }; return }
     if w.busy { return }
@@ -270,27 +296,31 @@ fn Workspace.on_intake(mut w: Workspace, move msg: IntakeMsg) {
             i.fresh = .Some(f)
             i.problem = ""
         }
-        .GoOn => if w.can_go_on() { i.goes_on = !i.goes_on }
+        .Empties => if i.table is .Some(_) && w.dialect().has_sql() { i.empties = !i.empties }
+        .Unlinked => i.unlinked = !i.unlinked
+        .Trims => { i.how.trims = !i.how.trims; w.intake = .Some(i); w.look_again(); return }
+        .Single => { i.how.single = !i.how.single; w.intake = .Some(i); w.look_again(); return }
         .Ask(detail) => i.detail = .Some(detail)
         .CloseDetail => i.detail = .None
         .PickDetail(k) => if std.mem.replace(mut i.detail, .None) is .Some(detail) { i.how = detail.read_as(i.how, k); w.intake = .Some(i); w.look_again(); return }
         .Header => { i.how.header = !i.how.header; w.intake = .Some(i); w.look_again(); return }
         .Start => {
             if w.stops(i) is .Some(_) || !w.can_ask() { return }
-            let request = bloodtable.session.Import { path: i.path.clone(), mark: p.mark.clone() }
+            let request = bloodtable.session.Import { path: i.path.clone(), mark: p.mark.clone(), upset: i.upset, encoding: i.how.encoding, unlinked: i.unlinked && w.can_unlink() }
             if i.format is .Some(format) { request.into = .Some(w.into(i, format)) }
             i.problem = ""
             w.send(.Import(request), "Importing…")
         }
-        .Read(_) | .Close | .Show | .Save | .Copy => {}
+        .Read(_) | .Close | .Show | .Save | .Copy | .StopSoon => {}
     }
     w.intake = .Some(i)
 }
 
 priv fn Workspace.into(w: Workspace, i: Intake, format: rowtext.Format) -> bloodtable.session.Into {
-    let out = bloodtable.session.Into { table: "", columns: i.columns.clone(), format, how: i.how, takes: i.takes.clone(), goes_on: i.goes_on && w.can_go_on() }
+    let out = bloodtable.session.Into { table: "", columns: i.columns.clone(), format, how: i.how, takes: i.takes.clone() }
     if i.table is .Some(table) {
         out.table = bloodtable.look.table_name(table, w.dialect())
+        out.empties = i.empties
         if i.mode != .Add { out.mode = i.mode; out.by = i.by.clone() }
     }
     if i.fresh is .Some(f) {
@@ -316,6 +346,7 @@ priv fn Workspace.pick_intake(mut w: Workspace, i: Intake, k: u64) {
             if k > all.len() || same || k == 0 && i.table is .None { w.intake = .Some(i); return }
             let documents = w.dialect().has_documents()
             i.mode = .Add
+            i.empties = false
             i.keys = .None
             i.by = []
             if !documents { i.columns = []; i.takes = [] }
@@ -329,6 +360,7 @@ priv fn Workspace.pick_intake(mut w: Workspace, i: Intake, k: u64) {
             i.mode = w.modes(i)[k]
             if i.mode != .Add && i.keys is .None { w.intake = .Some(i); w.ask_keys(); return }
         }
+        .Upset => if k < w.upsets(i).len() { i.upset = w.upsets(i)[k] }
         .By => if i.keys is .Some(keys) && k < keys.len() { i.by = keys[k].clone() }
         .Kind(at) => {
             let kinds = w.kinds(i, at)
@@ -380,14 +412,16 @@ pub fn Workspace.doubts(w: Workspace, i: Intake) -> Vec<str> {
     if i.format is .None {
         if p.destroys > 0 { out.push("${count(p.destroys, "statement")} can drop something, or change every row of a table.") }
         if !p.together || w.dialect() == .Clickhouse { out.push(if w.dialect() == .Clickhouse { "ClickHouse cannot undo anything. If a statement fails, those before it stay." } else { "The file has its own transactions. If a statement fails, those before it can stay." }) }
+        if i.upset != .Undo && p.together { out.push("Without one transaction for all of it, nothing can be taken back.") }
         return out
     }
-    if w.dialect().has_documents() && !i.goes_on && (w.dialect() == .Elastic || w.apart || p.count > bloodtable.docfile.TOGETHER) { out.push("If a document cannot be added, those before it stay.") }
+    if w.dialect().has_documents() && i.upset != .Skip && (w.dialect() == .Elastic || w.apart || p.count > bloodtable.docfile.TOGETHER) { out.push("If a document cannot be added, those before it stay.") }
     if i.fresh is .Some(f) && !w.dialect().has_documents() {
         for c in 0..f.columns.len() { if !f.columns[c].gone && !f.columns[c].nullable && p.columns[c].empty is .Some(row) { out.push("Row ${row} has nothing for ${f.columns[c].name}, which cannot be empty.") } }
         return out
     }
-    if w.dialect() == .Clickhouse { out.push("ClickHouse has no unique keys, so rows that are there already are added again.") }
+    if i.empties { out.push("All rows that are in ${if i.table is .Some(t) { table_label(t) } else { "" }} now are deleted first.${if w.dialect() == .Clickhouse { " ClickHouse cannot bring them back." } else { "" }}") }
+    if w.dialect() == .Clickhouse && !i.empties { out.push("ClickHouse has no unique keys, so rows that are there already are added again.") }
     let skipped = [p.columns[c].name.clone() for c in 0..p.columns.len() if i.takes[c] is .None]
     if !skipped.is_empty() { out.push("Not imported: ${shortened(std.text.join(skipped, ", "), 200)}") }
     for c in 0..p.columns.len() {
@@ -425,14 +459,14 @@ pub fn Workspace.result_of(w: Workspace, i: Intake) -> Option<u64> {
 
 /// The rows are there. The window stays, to say what became of them.
 fn Workspace.take_tally(mut w: Workspace, t: bloodtable.session.Tally) {
-    w.tab.status = "Imported: ${t.text()}"
-    let .Some(i) = w.intake.clone() else { return }
+    let .Some(i) = w.intake.clone() else { w.tab.status = "Imported: ${t.text()}"; return }
+    w.tab.status = if i.format is .None { "${count(t.added, "statement")} run${if t.refused > 0 { ", ${t.refused} refused" } else { "" }}" } else { "Imported: ${t.text()}" }
     i.done = .Some(t.clone())
     i.ms = w.took
     i.hidden = false
     let (made, table) = (i.fresh is .Some(_), i.table.clone())
     w.intake = .Some(i)
-    if made { w.load_tables(); return }
+    if made || w.intake is .Some(own) && own.format is .None { w.load_tables(); return }
     if w.tab.page is .Some(page) && table == .Some(w.tables[page.table].clone()) {
         w.browse(page, w.tab.look.clone())
         w.tab.note = "${t.text()}. "
@@ -440,8 +474,10 @@ fn Workspace.take_tally(mut w: Workspace, t: bloodtable.session.Tally) {
 }
 
 priv fn report_text(i: Intake, t: bloodtable.session.Tally) -> str {
+    let what = if i.format is .None { "Statement" } else { "Row" }
     let lines: Vec<str> = ["${i.name}: ${t.text()}"]
-    for r in t.refusals { lines.push("Row ${r.row}: ${r.why.replace("\n", " ")}") }
+    if t.ended != "" { lines.push(t.ended.replace("\n", " ")) }
+    for r in t.refusals { lines.push("${what} ${r.row}: ${r.why.replace("\n", " ")}") }
     if t.refused > t.refusals.len() { lines.push("and ${t.refused - t.refusals.len()} more") }
     std.text.join(lines, "\n")
 }
@@ -449,6 +485,7 @@ priv fn report_text(i: Intake, t: bloodtable.session.Tally) -> str {
 /// The refused rows as they are in the file, so that they can be corrected and imported again.
 priv fn refused_file(i: Intake, t: bloodtable.session.Tally, csv: rowtext.Csv) -> str {
     let columns: Vec<str> = ["Row", "Reason"]
+    if i.format is .None { columns.push("Statement") }
     if i.peek is .Some(p) { for c in p.columns { columns.push(c.name.clone()) } }
     let rows: Vec<Vec<rowtext.Value>> = []
     for r in t.refusals {

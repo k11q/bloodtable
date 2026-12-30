@@ -6,6 +6,8 @@ const FILL_ROWS: u64 = 500
 const FILL_BYTES: u64 = 1000000
 /// So many refused rows are kept to name them. The others are only counted.
 const REFUSALS: u64 = 10000
+const REFUSED_SQL: u64 = 400
+const STOPPED_SOON: str = "You stopped it here."
 
 /// What a statement did: found so many, or was refused for the values that it has, or has another problem, such as a lock.
 pub enum Ran { Found(i64), Refused(str), Ended(bloodtable.session.Reply) }
@@ -20,25 +22,50 @@ struct Fill { finds: str = "", sql: Vec<str> = [], new: Option<str> = .None }
 struct FileRow { at: u64, values: Vec<rowtext.Value> }
 
 /// Runs all that the file stands for.
-pub fn In.work(move i: In, run: |str| -> Ran) -> bloodtable.session.Reply {
+pub fn In.work(move i: In, run: |str| -> Ran) -> bloodtable.session.Reply needs { sqlite.Sys } {
     if !i.has_rows {
         loop {
             let sql = try { i.next()? } catch { e => return .Failed(e.message) }
-            let .Some(sql) = sql else { return .RanFile(i.count) }
-            if run(sql).problem() is .Some(why) { return i.explain(why) }
+            let .Some(sql) = sql else { return i.ran() }
+            if i.ends_soon() { i.count -= 1; i.tally.ended = STOPPED_SOON; return i.ran() }
+            let .Some(why) = run(sql).problem() else { continue }
+            let .Failed(message) = why else { return i.explain(why) }
+            if i.upset == .Undo || message == bloodtable.session.STOPPED { return i.explain(why) }
+            let row: [rowtext.Value; 1] = [.Text(bloodtable.shortened(sql, REFUSED_SQL))]
+            if i.upset == .Skip { i.tally.refuse(i.count, message, row); continue }
+            i.tally.ended = "Statement ${i.count}: ${message}"
+            i.count -= 1
+            return i.ran()
         }
     }
     for sql in i.makes { if run(sql).problem() is .Some(why) { return why } }
+    if i.empties { if run("delete from ${i.table}").problem() is .Some(why) { return why } }
     loop {
         if i.talk is .Some(talk) && i.count > 0 { bloodtable.session.reply(talk, .Moved(i.count)) }
         let rows = try { i.some_rows()? } catch { e => return .Failed(e.message) }
         if rows.is_empty() { return .Imported(i.tally.clone()) }
-        if i.goes_on { if i.try_rows(rows, { sql => run(sql) }) is .Some(why) { return why }; continue }
+        if i.ends_soon() { i.tally.ended = STOPPED_SOON; return .Imported(i.tally.clone()) }
+        if i.upset != .Undo {
+            if i.try_rows(rows, { sql => run(sql) }) is .Some(why) { return why }
+            if i.tally.ended != "" { return .Imported(i.tally.clone()) }
+            continue
+        }
         i.running = "Rows ${rows[0].at} to ${rows[rows.len() - 1].at}"
         let all = i.fill(rows)
         if i.put(all, rows.len(), { sql => run(sql) }).problem() is .Some(why) { return i.explain(why) }
     }
 }
+
+/// What a file of SQL did.
+priv fn In.ran(i: In) -> bloodtable.session.Reply {
+    if i.tally.refused == 0 && i.tally.ended == "" { return .RanFile(i.count) }
+    let t = i.tally.clone()
+    t.added = i.count - t.refused
+    .Imported(t)
+}
+
+/// Whether the user stopped it, and keeps what is done.
+priv fn In.ends_soon(i: In) -> bool needs { sqlite.Sys } { if i.talk is .Some(talk) { talk.stop.soon.is_stopped() } else { false } }
 
 priv fn Ran.problem(r: Ran) -> Option<bloodtable.session.Reply> { match r { .Found(_) => .None, .Refused(why) => .Some(.Failed(why.clone())), .Ended(why) => .Some(why.clone()) } }
 
@@ -76,13 +103,13 @@ priv fn In.put(mut i: In, f: Fill, rows: u64, run: |str| -> Ran) -> Ran {
     .Found(0)
 }
 
-/// Leaves out the rows that the server refuses. Every other problem ends the import, and is returned.
+/// Leaves out the rows that the server refuses, or ends there. Every other problem ends the import, and is returned.
 priv fn In.try_rows(mut i: In, rows: Vec<FileRow>, run: |str| -> Ran) -> Option<bloodtable.session.Reply> {
     let all = i.fill(rows)
     match i.try_one(all, rows.len(), { sql => run(sql) }) { .Found(_) => return .None, .Ended(why) => return .Some(why), .Refused(_) => {} }
     for row in rows {
         let one = i.fill_one(row)
-        match i.try_one(one, 1, { sql => run(sql) }) { .Found(_) => {}, .Ended(why) => return .Some(why), .Refused(why) => i.tally.refuse(row.at, why, row.values) }
+        match i.try_one(one, 1, { sql => run(sql) }) { .Found(_) => {}, .Ended(why) => return .Some(why), .Refused(why) => { if i.upset == .Keep { i.tally.ended = "Row ${row.at}: ${why}"; return .None }; i.tally.refuse(row.at, why, row.values) } }
     }
     .None
 }
