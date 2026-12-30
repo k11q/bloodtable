@@ -24,6 +24,10 @@ fn shops(dir: std.r#test.TempDir, name: str) -> Vec<Shop>
         bloodtable.dump_tests.renew(.Mysql(bloodtable.session.Address { url: url.clone() }), [name.clone()])?
         out.push(Shop { name: server.clone(), engine, target: .Mysql(bloodtable.dump_tests.at(url, name)), sql: table(("varchar(50)", "decimal(12,2)", "boolean", "datetime")) })
     }
+    if std.sys.Env.var("BLOODTABLE_TEST_MSSQL") is .Some(url) {
+        bloodtable.dump_tests.renew(.Mssql(bloodtable.session.Address { url: url.clone() }), [name.clone()])?
+        out.push(Shop { name: "mssql", engine: .Mssql, target: .Mssql(bloodtable.dump_tests.at(url, name)), schema: "dbo", sql: [for_mssql(sql) for sql in table(("nvarchar(50)", "decimal(12,2)", "boolean", "timestamp"))] })
+    }
     if std.sys.Env.var("BLOODTABLE_TEST_CLICKHOUSE") is .Some(url) {
         bloodtable.dump_tests.renew(.Clickhouse(bloodtable.session.Address { url: url.clone() }), [name.clone()])?
         out.push(Shop { name: "clickhouse", engine: .Clickhouse, target: .Clickhouse(bloodtable.dump_tests.at(url, name)), sql: [
@@ -33,6 +37,9 @@ fn shops(dir: std.r#test.TempDir, name: str) -> Vec<Shop>
     }
     out
 }
+
+/// It has other words for some things.
+fn for_mssql(sql: str) -> str { sql.replace(" boolean", " bit").replace(" timestamp", " datetime2(3)").replace(", true,", ", 1,").replace(", false,", ", 0,") }
 
 fn t(name: str, schema: str) -> bloodtable.session.Table { bloodtable.session.Table { schema: schema.clone(), name: name.clone() } }
 
@@ -55,15 +62,16 @@ priv fn run(p: bloodtable.CopyPlan, from: bloodtable.session.Target, to: bloodta
     out[out.len() - 1].clone()
 }
 
-priv fn Shop.text(p: Shop, c: str) -> str { "coalesce(${if p.engine.speaks() == .Postgres || p.engine == .DuckDb { "${c}::text" } else if p.engine == .Clickhouse { "toString(${c})" } else { c }}, '-')" }
+priv fn Shop.text(p: Shop, c: str) -> str { "coalesce(${if p.engine.speaks() == .Postgres || p.engine == .DuckDb { "${c}::text" } else if p.engine == .Clickhouse { "toString(${c})" } else if p.engine == .Mssql { "convert(nvarchar(30), ${c}, 121)" } else { c }}, '-')" }
 
 /// The values that every one of them writes in the same way.
 priv fn sums(p: Shop, goods: str, parts: str) -> bloodtable.session.Request {
     let sold = if p.engine.speaks() == .Postgres || p.engine == .DuckDb { "sold::int" } else if p.engine == .Clickhouse { "toInt32(sold)" } else { "sold + 0" }
-    .Run(["select id, coalesce(name, '-') as n, coalesce(price * 4, 0) as p, coalesce(${sold}, 9) as s, substr(${p.text("made")}, 1, 10) as m, substr(${p.text(if p.engine == .DuckDb { "make_timestamp(epoch_us(seen))" } else { "seen" })}, 1, 19) as e, (select count(*) from ${parts}) as k from ${goods} order by id"])
+    let sql = "select id, coalesce(name, '-') as n, coalesce(price * 4, 0) as p, coalesce(${sold}, 9) as s, substr(${p.text("made")}, 1, 10) as m, substr(${p.text(if p.engine == .DuckDb { "make_timestamp(epoch_us(seen))" } else { "seen" })}, 1, 19) as e, (select count(*) from ${parts}) as k from ${goods} order by id"
+    .Run([if p.engine == .Mssql { sql.replace("substr(", "substring(") } else { sql }])
 }
 
-@timeout(ms: 400000)
+@timeout(ms: 480000)
 test "tables arrive in every other kind of database with the same values" {
     provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
@@ -76,9 +84,9 @@ test "tables arrive in every other kind of database with the same values" {
             for b in all {
                 let names = ["p_${std.text.lower(a.name)}", "g_${std.text.lower(a.name)}"]
                 let loads = [bloodtable.Load { from: t(["parts", "goods"][i], a.schema), found: .Some(has[i].clone()), name: names[i].clone() } for i in 0..2]
-                let p = bloodtable.copy_plan(loads, a.engine, b.engine, b.schema, .Stop)
+                let p = bloodtable.copy_plan(loads, a.engine, b.engine, b.schema, .Add)
                 let done = run(p, a.target, b.target)?
-                if done != .Imported(5) { wrong.push("${a.name} to ${b.name}: ${done}\n${std.text.join(p.shown(bloodtable.dialect_of(b.engine)), ";\n")}"); continue }
+                if done != .Imported(bloodtable.session.Tally { added: 5 }) { wrong.push("${a.name} to ${b.name}: ${done}\n${std.text.join(p.shown(bloodtable.dialect_of(b.engine)), ";\n")}"); continue }
                 let seen = [r.clone() for r in bloodtable.dump_tests.ask(b.target, [sums(b, names[1], names[0])])? if r is .Rows(x) && x.rows.len() == 3]
                 if seen.is_empty() { wrong.push("${a.name} to ${b.name}: no rows"); continue }
                 let rows = if seen[0] is .Rows(r) { std.text.join([std.text.join([if c is .Text(x) { x.clone() } else { "?" } for c in row], "|") for row in r.rows], "\n") } else { "" }
@@ -115,10 +123,10 @@ test "rows go to a table that is there, and those with the same key stay, change
             // Only one of them has the same name here.
             if l.takes != [.None, .Some(1), .None] { std.r#test.fail_msg("${s.name} ${l.takes} ${there}") }
             l.takes[0] = .Some(0)
-            for (clash, wanted) in [(bloodtable.session.Clash.Skip, "1,old,1 2,2); drop table stock; --,5"), (.Replace, "1,one,1 2,2); drop table stock; --,5"), (.Stop, "1,one,1 2,2); drop table stock; --,5")] {
+            for (clash, wanted) in [(bloodtable.session.Mode.New, "1,old,1 2,2); drop table stock; --,5"), (.Both, "1,one,1 2,2); drop table stock; --,5"), (.Add, "1,one,1 2,2); drop table stock; --,5")] {
                 if !bloodtable.can_clash(s.engine) { continue }
                 let done = run(bloodtable.copy_plan([l.clone()], .Sqlite, s.engine, s.schema, clash), .Sqlite(file.clone()), s.target)?
-                if clash == .Stop { if !(done is .Failed(_)) { std.r#test.fail_msg("${s.name}: ${done}") }; assert done is .Failed(why) && why.ends_with("\nNo rows were written.") == (s.engine.speaks() == .Mysql) && why.ends_with("\nNothing was written.") == (s.engine.speaks() != .Mysql) } else if done != .Imported(2) { std.r#test.fail_msg("${s.name}: ${done}") }
+                if clash == .Add { if !(done is .Failed(_)) { std.r#test.fail_msg("${s.name}: ${done}") }; assert done is .Failed(why) && why.ends_with("\nNo rows were written.") == (s.engine.speaks() == .Mysql) && why.ends_with("\nNothing was written.") == (s.engine.speaks() != .Mysql) } else if done != .Imported(if clash == .New { bloodtable.session.Tally { added: 1, skipped: 1 } } else { bloodtable.session.Tally { changed: 2 } }) { std.r#test.fail_msg("${s.name}: ${done}") }
                 let now = stock(s)?
                 if now != wanted { std.r#test.fail_msg("${s.name} ${clash}: ${now}") }
             }
@@ -136,7 +144,7 @@ test "a copy that is stopped leaves nothing, or says what it left" {
         let _ = bloodtable.dump_tests.ask(.Sqlite(file.clone()), [.Run(["create table many(id integer primary key, a text)", "with recursive n(i) as (select 1 union all select i + 1 from n where i < 1700) insert into many select i, 'a' || i from n"])])?
         let l = bloodtable.Load { from: t("many", ""), found: .Some(found(.Sqlite(file.clone()), [t("many", "")])?[0].clone()), name: "many" }
         for s in shops(dir, "copying_stop")? {
-            let p = bloodtable.copy_plan([l.clone()], .Sqlite, s.engine, s.schema, .Stop)
+            let p = bloodtable.copy_plan([l.clone()], .Sqlite, s.engine, s.schema, .Add)
             let stopped = run(p, .Sqlite(file.clone()), s.target, true)?
             let left = match s.engine.speaks() { .Mysql => "No rows were written. The new tables stay.", .Clickhouse => "The first 1,500 rows were written, and stay.", _ => "Nothing was written." }
             if !(stopped is .Failed(why) && why == "Stopped.\n${left}") { std.r#test.fail_msg("${s.name}: ${stopped}") }
@@ -157,17 +165,46 @@ test "types that only PostgreSQL has, bytes and moments arrive as text or in UTC
         let pg: bloodtable.session.Target = .Postgres(bloodtable.dump_tests.at(url, "copying_pg"))
         let _ = bloodtable.dump_tests.ask(pg, [.Run(["create table odd(id bigint generated always as identity primary key, tags text[], met timestamptz, raw bytea, data jsonb, big numeric(30,4), up odd_none)".replace(", up odd_none", ""), "insert into odd(tags, met, raw, data, big) values ('{a,\"b c\"}', '2024-01-01 00:30:00.5+02', '\\x00ff', '{\"a\": 1}', 12345678901234567890.1200)"])])?
         let l = bloodtable.Load { from: t("odd", "public"), found: .Some(found(pg, [t("odd", "public")])?[0].clone()), name: "odd2" }
-        assert run(bloodtable.copy_plan([l.clone()], .Postgres, .Postgres, "public", .Stop), pg, pg)? == .Imported(1)
+        assert run(bloodtable.copy_plan([l.clone()], .Postgres, .Postgres, "public", .Add), pg, pg)? == .Imported(bloodtable.session.Tally { added: 1 })
         let next = bloodtable.dump_tests.ask(pg, [.Run(["insert into odd2(big) values (1) returning id"]), .Run(["select a.tags = b.tags and a.met = b.met and a.raw = b.raw and a.data = b.data and a.big = b.big from odd a join odd2 b using (id)"])])?
         assert next[0] is .Rows(r) && r.rows == [[.Text("2")]] && next[1] is .Rows(same) && same.rows == [[.Text("t")]]
         for s in shops(dir, "copying_odd")? {
             if s.engine.speaks() == .Postgres { continue }
-            let p = bloodtable.copy_plan([l.clone()], .Postgres, s.engine, s.schema, .Stop)
+            let p = bloodtable.copy_plan([l.clone()], .Postgres, s.engine, s.schema, .Add)
             let done = run(p, pg, s.target)?
-            if done != .Imported(1) { std.r#test.fail_msg("${s.name}: ${done}") }
+            if done != .Imported(bloodtable.session.Tally { added: 1 }) { std.r#test.fail_msg("${s.name}: ${done}") }
             let r = bloodtable.dump_tests.ask(s.target, [.Run(["select tags, met, big from odd2"])])?
             let line = if r[0] is .Rows(all) { std.text.join([if c is .Text(x) { x.clone() } else { "?" } for c in all.rows[0]], "|") } else { "" }
             if !line.starts_with("{a,\"b c\"}|2023-12-31 22:30:00.5") && s.engine != .DuckDb || !line.contains("|12345678901234567890.12") { std.r#test.fail_msg("${s.name}: ${line}") }
+        }
+    }
+}
+
+@timeout(ms: 200000)
+test "SQL Server keeps the numbers that come along, and counts on by itself after that" {
+    provide { bloodtable.session.Machine } {
+        if std.sys.Env.var("BLOODTABLE_TEST_MSSQL") is .None { std.r#test.skip("no test server") }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let all = shops(dir, "copying_numbers")?
+        let server = [s.clone() for s in all if s.engine == .Mssql][0].clone()
+        let _ = bloodtable.dump_tests.ask(server.target, [.Run(["create table n(id int identity(1,1) primary key, name nvarchar(50))"]), .Run(["insert into n(name) values ('a'), ('b'), ('save transaction bloodtable_row')"])])?
+        let has = found(server.target, [t("n", "dbo")])?[0].clone()
+        for s in all {
+            // There and back again, first into new tables and then over the rows that are there.
+            let out = bloodtable.copy_plan([bloodtable.Load { from: t("n", "dbo"), found: .Some(has.clone()), name: "n_out" }], .Mssql, s.engine, s.schema, .Add)
+            let done = run(out, server.target, s.target)?
+            if done != .Imported(bloodtable.session.Tally { added: 3 }) { std.r#test.fail_msg("to ${s.name}: ${done}") }
+            let _ = bloodtable.dump_tests.ask(server.target, [.Run(["drop table if exists n_back"]), .Run(["create table n_back(id int identity(1,1) primary key, name nvarchar(50))"]), .Run(["insert into n_back(name) values ('old')"])])?
+            let l = bloodtable.Load { from: t("n_out", s.schema), found: .Some(found(s.target, [t("n_out", s.schema)])?[0].clone()), name: "n_back", there: .Some(found(server.target, [t("n_back", "dbo")])?[0].clone()) }
+            l.fit(.Mssql)
+            let back = run(bloodtable.copy_plan([l.clone()], s.engine, .Mssql, "dbo", .Both), s.target, server.target)?
+            if back != .Imported(bloodtable.session.Tally { added: 2, changed: 1 }) { std.r#test.fail_msg("from ${s.name}: ${back}") }
+            // A copy that fails leaves the setting off too, in the same connection.
+            let feed = bloodtable.copy_plan([l], s.engine, .Mssql, "dbo", .Add).feed
+            let after = bloodtable.session_tests.ask(.Open { target: server.target.clone(), writable: true }, [.Import(bloodtable.session.Import { path: "", feed: .Some(feed) }), .Flow(.Rows { part: 0, rows: [[.Number("1"), .Text("twice")]] }), .Flow(.End), .Run(["insert into n_back(name) values ('next')"]), .Run(["select id, name from n_back order by id"])])?
+            let names = if after[after.len() - 1] is .Rows(r) { std.text.join([if row[1] is .Text(x) { x.clone() } else { "?" } for row in r.rows], "|") } else { "" }
+            if names != "a|b|save transaction bloodtable_row|next" { std.r#test.fail_msg("after ${s.name}: ${after}") }
         }
     }
 }
@@ -263,7 +300,7 @@ test "nothing runs before the SQL was seen, and rows go over in parts" {
     assert asked(mut app, 0) == [.Flow(.More)]
     answer(mut app, 0, .Exported(1))
     assert asked(mut app, 1) == [.Flow(.End)] && it(app).step == .Run && !app.works[0].busy
-    answer(mut app, 1, .Imported(1))
+    answer(mut app, 1, .Imported(bloodtable.session.Tally { added: 1 }))
     // The new table is in the list then.
     assert it(app).step == .Done("1 row was copied.") && !it(app).failed && asked(mut app, 1) == [.Tables]
 }
@@ -333,9 +370,9 @@ test "columns can go elsewhere, and what cannot work is said before" {
     app.on(.Copying(.Take(3)))
     assert it(app).loads[0].takes == [.Some(2), .None]
     // The key gets no value now.
-    app.on(.Copying(.Clash(.Replace)))
+    app.on(.Copying(.Clash(.Both)))
     assert app.copy_stops(it(app)).contains("primary key")
-    app.on(.Copying(.Clash(.Stop)))
+    app.on(.Copying(.Clash(.Add)))
     app.on(.Copying(.Look(1)))
     app.on(.Copying(.Name("T")))
     assert app.copy_stops(it(app)) == "Two tables cannot both be T."
@@ -348,7 +385,7 @@ test "columns can go elsewhere, and what cannot work is said before" {
 
 test "replacing rows is a loss, and Return does not run it" {
     let app = planned(["t"])
-    app.on(.Copying(.Clash(.Replace)))
+    app.on(.Copying(.Clash(.Both)))
     app.on(.Copying(.Review))
     assert app.works[1].confirm is .Some(c) && c.destroys && c.losses.len() == 1 && c.sql.text().contains("do update set")
 }

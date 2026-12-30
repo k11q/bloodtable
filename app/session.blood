@@ -22,6 +22,8 @@ pub enum Target {
     Sqlite(str)
     DuckDb(DuckFile)
     RemoteFile(RemoteFile)
+    /// A file with rows, such as CSV.
+    Data(DataTarget)
     /// With a `postgres://` URL.
     Postgres(Address)
     /// With a `mysql://` URL.
@@ -39,6 +41,9 @@ pub enum Target {
     /// With an `elasticsearch://` URL.
     Elastic(Address)
 }
+
+/// It is read first, unless it has a private file at `place` already. Then what the user changed since is still there.
+@derive(Eq, Show) pub struct DataTarget { pub path: str, pub how: rowtext.How = rowtext.How {}, pub place: str = "" }
 
 /// With `files`, its SQL can reach other files and the internet.
 @derive(Eq, Show) pub struct DuckFile { pub path: str, pub files: bool = false }
@@ -73,8 +78,9 @@ pub enum Route {
 }
 
 /// `schema` is empty for SQLite. `key` holds the primary key columns, if there are any. `is_stored` is a
-/// view that keeps its rows. `is_system` belongs to the server, and nobody changes it here.
-@derive(Eq, Show, std.Json) pub struct Table { pub schema: str = "", pub name: str, pub is_view: bool = false, pub is_stored: bool = false, pub is_system: bool = false, pub key: Vec<str> = [] }
+/// view that keeps its rows. `is_system` belongs to the server, and nobody changes it here. `numbers` are columns of a file with rows
+/// whose texts are numbers.
+@derive(Eq, Show, std.Json) pub struct Table { pub schema: str = "", pub name: str, pub is_view: bool = false, pub is_stored: bool = false, pub is_system: bool = false, pub key: Vec<str> = [], pub numbers: Vec<str> = [] }
 
 /// Names one worker, so that late replies of one that was given up can be told apart.
 @derive(Copy, Eq, Show) pub struct Link { pub work: u64, pub attempt: u64 }
@@ -108,6 +114,8 @@ pub enum Request {
     Run(Vec<str>)
     /// The same with up to `ALL_ROWS`.
     RunFully(Vec<str>)
+    /// Like `Run`, or like `RunTogether`, with up to so many rows.
+    RunSome { statements: Vec<str>, rows: u64, together: bool = false }
     /// Like `Run`, but in one transaction, so that a failure undoes all of them.
     RunTogether(Vec<str>)
     EndTransaction { commit: bool }
@@ -141,6 +149,10 @@ pub enum Request {
     Import(Import)
     /// For the copy that is running. This has no `Reply`.
     Flow(Flow)
+    /// Writes a file with rows from its private one.
+    Store(Store)
+    /// Reads it again into its private one.
+    Load(DataTarget)
     /// Finds out whether the server still answers.
     Ping
     /// Who is connected to the server, and what runs there.
@@ -166,6 +178,9 @@ pub enum Request {
     Stop
 }
 
+/// The most rows of each statement that it runs.
+fn Request.most(r: Request) -> u64 { match r { .RunFully(_) => ALL_ROWS, .RunSome { rows, .. } => rows, _ => QUERY_ROWS } }
+
 /// What an `Alter` is for. A `Match` only runs while the database is still made of this, and a `Thing` only while the server
 /// still says what it `was`. Then it is `now` this, or gone. `Alone` cannot be in a transaction.
 /// `Duplicate` fills the new database in MySQL, which has no statement for that.
@@ -173,12 +188,12 @@ pub enum Request {
 
 /// Writes all rows of a query to a file. If it is `fresh`, no file may be there yet. With `by_app`, no user wrote it, so `use` does not matter. `table` is what SQL adds them to, quoted if needed.
 /// With `pipe`, there is no file, and each `Batch` waits for a `Flow.More`.
-@derive(Eq, Show) pub struct Export { pub sql: str, pub format: rowtext.Format, pub table: str, pub path: str, pub csv: rowtext.Csv = rowtext.Csv {}, pub by_app: bool = false, pub fresh: bool = false, pub sheet: str = "", pub more: Vec<Sheet> = [], pub pipe: bool = false }
+@derive(Eq, Show) pub struct Export { pub sql: str, pub format: rowtext.Format, pub table: str, pub path: str, pub csv: rowtext.Csv = rowtext.Csv {}, pub by_app: bool = false, pub fresh: bool = false, pub sheet: str = "", pub more: Vec<Sheet> = [], pub ways: rowtext.More = rowtext.More {}, pub key: Vec<str> = [], pub pipe: bool = false }
 
 /// Another query whose rows go into another sheet of the same Excel file.
 @derive(Eq, Show) pub struct Sheet { pub name: str, pub sql: str }
 
-fn Export.options(e: Export, dialect: sqltext.Dialect) -> rowtext.Options { rowtext.Options { csv: e.csv, table: e.table.clone(), dialect, sheet: e.sheet.clone() } }
+fn Export.options(e: Export, dialect: sqltext.Dialect) -> rowtext.Options { rowtext.Options { csv: e.csv, table: e.table.clone(), dialect, sheet: e.sheet.clone(), more: e.ways, key: e.key.clone() } }
 
 /// The queries of the file, with what they are written with.
 fn Export.parts(e: Export, dialect: sqltext.Dialect) -> Vec<(str, rowtext.Options)> {
@@ -194,55 +209,59 @@ fn Export.each(e: Export, talk: Talk, i: u64) { if !e.more.is_empty() { reach(ta
 
 /// Writes several tables to one file of SQL, all as they are at one moment. They come in this order, which is right for their
 /// foreign keys. With `drops`, the file removes them first where it runs.
-@derive(Eq, Show) pub struct Dump { pub path: str, pub tables: Vec<Table>, pub content: bloodtable.dump.Content = .Both, pub drops: bool = false }
+@derive(Eq, Show) pub struct Dump { pub path: str, pub tables: Vec<Table>, pub content: bloodtable.dump.Content = .Both, pub drops: bool = false, pub ways: rowtext.More = rowtext.More {} }
+
+/// `sheet` is the one for a format that has only one. With `anyway`, it replaces what another app wrote.
+@derive(Eq, Show) pub struct Store { pub file: bloodtable.datafile.DataFile, pub sheet: u64 = 0, pub to: str, pub format: rowtext.Format, pub csv: rowtext.Csv, pub anyway: bool = false }
 
 /// Runs the SQL in a file, or adds its rows to a table. With a `mark` from a `Peek`, the file must still be the same.
 @derive(Eq, Show) pub struct Import { pub path: str, pub into: Option<Into> = .None, pub mark: Vec<u8> = [], pub feed: Option<Feed> = .None }
 
 fn Import.is_sql(i: Import) -> bool { i.into is .None && i.feed is .None }
 
+/// What a transaction says that did not begin or end.
+fn Import.undone(i: Import, move r: Reply) -> Reply { match move r { .Failed(why) if i.feed is .Some(_) => .Failed("${why}\nNo rows were written."), other => other } }
+
 /// Rows from another connection. `before` makes the new tables, and `after` runs once all rows are there. With `foreign`, they
 /// are from another kind of database.
-@derive(Eq, Show) pub struct Feed { pub before: Vec<str> = [], pub parts: Vec<Inlet>, pub after: Vec<str> = [], pub clash: Clash = .Stop, pub foreign: bool = false }
+@derive(Eq, Show) pub struct Feed { pub before: Vec<str> = [], pub parts: Vec<Inlet>, pub after: Vec<str> = [], pub mode: Mode = .Add, pub foreign: bool = false }
 
-/// What happens to a row whose key is there already.
-@derive(Copy, Eq, Show) pub enum Clash { Stop, Skip, Replace }
-
-/// Where the rows of one table go. `table` is quoted if needed. With `numbered`, SQL Server would count one of the columns
-/// itself. `kinds` are only for ClickHouse, and `words` stand before `values`.
+/// Where the rows of one table go. `table` is quoted if needed, and `key` tells which row it is. With `numbered`, SQL Server would
+/// count one of the columns itself. `kinds` are only for ClickHouse, and `words` stand before `values`.
 @derive(Eq, Show) pub struct Inlet { pub table: str, pub columns: Vec<str>, pub key: Vec<str> = [], pub numbered: bool = false, pub kinds: Vec<str> = [], pub words: str = "" }
 
 /// How a statement for these rows begins.
-fn Inlet.head(p: Inlet, clash: Clash, dialect: sqltext.Dialect) -> str {
-    let names = p.names(p.columns, dialect)
-    if dialect == .Clickhouse { return "insert into ${p.table} (${names}) ${house_values(p.columns, p.kinds)}" }
-    if dialect == .Mssql && clash != .Stop && !p.key.is_empty() { return "merge into ${p.table} with (holdlock) as t using (values\n" }
-    "insert into ${p.table} (${names}) ${if p.words == "" { "" } else { "${p.words} " }}values\n"
+fn Inlet.head(p: Inlet, dialect: sqltext.Dialect) -> str {
+    let start = "insert into ${p.table} (${std.text.join([sqltext.quote(c, dialect) for c in p.columns], ", ")})"
+    if dialect == .Clickhouse { "${start} ${house_values(p.columns, p.kinds)}" } else { "${start} ${if p.words == "" { "" } else { "${p.words} " }}values\n" }
 }
-
-/// And how it ends.
-fn Inlet.tail(p: Inlet, clash: Clash, dialect: sqltext.Dialect) -> str {
-    if clash == .Stop || p.key.is_empty() { return "" }
-    let others = [c.clone() for c in p.columns if !p.key.contains(c)]
-    let replaces = clash == .Replace && !others.is_empty()
-    match dialect {
-        .Mysql => "\non duplicate key update ${if replaces { p.sets(others, "values(", ")", dialect) } else { p.sets([p.key[0].clone()], "", "", dialect) }}"
-        .Mssql => {
-            let names = p.names(p.columns, dialect)
-            let same = std.text.join(["t.${sqltext.quote(k, dialect)} = s.${sqltext.quote(k, dialect)}" for k in p.key], " and ")
-            ") as s (${names}) on ${same}${if replaces { "\nwhen matched then update set ${p.sets(others, "s.", "", dialect)}" } else { "" }}\nwhen not matched then insert (${names}) values (${std.text.join(["s.${sqltext.quote(c, dialect)}" for c in p.columns], ", ")});"
-        }
-        _ => if replaces { "\non conflict (${p.names(p.key, dialect)}) do update set ${p.sets(others, "excluded.", "", dialect)}" } else { "\non conflict (${p.names(p.key, dialect)}) do nothing" }
-    }
-}
-
-priv fn Inlet.names(p: Inlet, columns: [str], dialect: sqltext.Dialect) -> str { std.text.join([sqltext.quote(c, dialect) for c in columns], ", ") }
-
-priv fn Inlet.sets(p: Inlet, columns: [str], from: str, end: str, dialect: sqltext.Dialect) -> str { std.text.join(["${sqltext.quote(c, dialect)} = ${from}${sqltext.quote(c, dialect)}${end}" for c in columns], ", ") }
 
 /// `table` is quoted if needed, and `columns` are those it has. `takes` has the place of one of them for each column of the
-/// file, or `None` to skip it. If it is empty, the names say where they go.
-@derive(Eq, Show) pub struct Into { pub table: str, pub columns: Vec<str>, pub format: rowtext.Format, pub how: rowtext.How = rowtext.How {}, pub takes: Vec<Option<u64>> = [] }
+/// file, or `None` to skip it. If it is empty, the names say where they go. `by` has the columns that tell which row it is, unless
+/// the `mode` is to add. `makes` makes the table first. If it `goes_on`, rows that the server refuses are left out.
+@derive(Eq, Show) pub struct Into { pub table: str, pub columns: Vec<str>, pub format: rowtext.Format, pub how: rowtext.How = rowtext.How {}, pub takes: Vec<Option<u64>> = [], pub mode: Mode = .Add, pub by: Vec<str> = [], pub makes: Vec<str> = [], pub goes_on: bool = false }
+
+/// What an import does with rows that are there already: adds all and fails for those, or adds the others and changes them,
+/// or changes them and adds none, or leaves them alone.
+@derive(Copy, Eq, Show) pub enum Mode { Add, Both, Update, New }
+
+/// What became of the rows of a file. Not all that were `refused` are named.
+@derive(Eq, Show) pub struct Tally { pub added: u64 = 0, pub changed: u64 = 0, pub skipped: u64 = 0, pub refused: u64 = 0, pub refusals: Vec<Refusal> = [] }
+
+/// How many rows it got to.
+fn Tally.done(t: Tally) -> u64 { t.added + t.changed + t.skipped }
+
+/// Such as `3 added, 1 refused`.
+pub fn Tally.text(t: Tally) -> str {
+    let parts = ["${n} ${what}" for (n, what) in [(t.added, "added"), (t.changed, "changed"), (t.skipped, "skipped"), (t.refused, "refused")] if n > 0]
+    if parts.is_empty() { "Nothing added" } else { std.text.join(parts, ", ") }
+}
+
+/// What stays after a problem, where it cannot be undone.
+pub fn Tally.so_far(t: Tally) -> str { if t.added + t.changed == 0 { "Nothing was added." } else { "Up to then: ${t.text()}. This stays, and the rest of the file is not there." } }
+
+/// A row of a file that the server did not take, with its values if they are known.
+@derive(Eq, Show) pub struct Refusal { pub row: u64, pub why: str, pub values: Vec<rowtext.Value> = [] }
 
 /// What is in a file. `count` is how many rows or statements it has, up to the `problem` if there is one.
 @derive(Eq, Show) pub struct Peek {
@@ -263,8 +282,9 @@ priv fn Inlet.sets(p: Inlet, columns: [str], from: str, end: str, dialect: sqlte
     pub problem: str = ""
 }
 
-/// `empty` is the first row without a value, and `odd` the first with one that is no number.
-@derive(Eq, Show) pub struct FileColumn { pub name: str, pub samples: Vec<str> = [], pub empty: Option<u64> = .None, pub odd: Option<(u64, str)> = .None }
+/// `empty` is the first row without a value, and `odd` the first with one that is no number. In a new table it could have the
+/// type `kind`, and be the `key`.
+@derive(Eq, Show) pub struct FileColumn { pub name: str, pub samples: Vec<str> = [], pub empty: Option<u64> = .None, pub odd: Option<(u64, str)> = .None, pub kind: str = "", pub key: bool = false }
 
 /// A statement that must change exactly one row. `$1` in it is the first of `values`, or in MySQL
 /// the first `?`, and in SQL Server `@p1`.
@@ -314,12 +334,14 @@ pub enum Cell {
 /// The start of a value of bytes, or all of it. `size` is that of the whole value, and `look` is what a whole one shows as a picture.
 @derive(Eq, Show) pub struct Binary { pub bytes: Vec<u8>, pub size: u64, pub look: Option<picture.Look> = .None }
 
-/// What the text of a value means. `Exact` is text that stands for something else, such as a date. Only SQL Server tells.
-@derive(Copy, Eq, Show) pub enum Kind { Text, Number, Bool, Bytes, Exact }
+/// What the text of a value means. `Exact` is text that stands for something else, such as a date. Only SQL Server tells,
+/// and the others have `Date` if they do.
+@derive(Copy, Eq, Show) pub enum Kind { Text, Number, Bool, Bytes, Exact, Date }
 
 /// `more` means that rows were left out. `kinds` are those of the columns. `docs` are the documents of MongoDB as Extended JSON,
-/// which says every type, or the hits of Elasticsearch. One is empty if it is too large to keep.
-@derive(Eq, Show) pub struct Rows { pub columns: Vec<str> = [], pub kinds: Vec<Kind> = [], pub rows: Vec<Vec<Cell>> = [], pub more: bool = false, pub docs: Vec<str> = [], pub plan: Option<Plan> = .None }
+/// which says every type, or the hits of Elasticsearch. One is empty if it is too large to keep. `ids` tell apart the rows of a file
+/// with rows, and are only there for those.
+@derive(Eq, Show) pub struct Rows { pub columns: Vec<str> = [], pub kinds: Vec<Kind> = [], pub rows: Vec<Vec<Cell>> = [], pub more: bool = false, pub docs: Vec<str> = [], pub ids: Vec<str> = [], pub plan: Option<Plan> = .None }
 
 /// The steps of a query plan, and what the server said itself, if it said more.
 @derive(Eq, Show) pub struct Plan { pub steps: Vec<plans.Step>, pub raw: str = "" }
@@ -327,7 +349,7 @@ pub enum Cell {
 /// What a database wrote as `text`.
 pub fn value_of(kind: Kind, text: str) -> rowtext.Value {
     match kind {
-        .Text | .Exact => .Text(text.clone())
+        .Text | .Exact | .Date => .Text(text.clone())
         .Number => .Number(text.clone())
         .Bool => .Bool(text == "t" || text == "true" || text == "1")
         // PostgreSQL has an older way to write bytes, which stays text.
@@ -406,13 +428,14 @@ pub enum Reply {
     Batch { part: u64, rows: Vec<Vec<rowtext.Value>> }
     /// The rows of one `Flow` were taken. So many were written before them.
     Fed(u64)
-    /// How many rows were added.
-    Imported(u64)
+    Imported(Tally)
     /// How many statements a file had.
     RanFile(u64)
     /// What answered a test, such as "PostgreSQL 16.4", and how long that took.
     Tested { server: str, ms: u64 }
     Alive
+    /// It does, but another program made, changed or dropped tables since they were listed. Only for files of SQLite.
+    Stale
     Sessions(Activity)
     /// `false` if that session or its statement was gone already. Then nothing was done.
     Stopped(bool)
@@ -420,6 +443,10 @@ pub enum Reply {
     Grants(Vec<Grant>)
     /// A user was changed.
     Changed
+    /// A file with rows was read, and its tables come next.
+    Loaded(bloodtable.datafile.DataFile)
+    /// It was saved, and is like this now.
+    Stored(bloodtable.datafile.DataFile)
     /// DuckDB's library is there now.
     Installed
     /// DuckDB's library is missing, or it is another one. Nothing was opened.
@@ -514,7 +541,7 @@ const START_CHANGES: str = "The SQL to run after connecting can change something
 priv fn Start.may_change(s: Start, dialect: sqltext.Dialect) -> bool { [sqltext.effect(sql, dialect) == .Reads && !sqltext.controls_transaction(sql, dialect) for sql in s.sql].contains(false) }
 
 priv fn dialect_of(target: Target) -> sqltext.Dialect {
-    match target { .Sqlite(_) | .RemoteFile(_) | .Libsql(_) => .Sqlite, .DuckDb(_) => .DuckDb, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql, .Mongo(_) => .Mongo, .Elastic(_) => .Elastic }
+    match target { .Sqlite(_) | .RemoteFile(_) | .Data(_) | .Libsql(_) => .Sqlite, .DuckDb(_) => .DuckDb, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql, .Mongo(_) => .Mongo, .Elastic(_) => .Elastic }
 }
 
 /// The answer to `Values`, from what its statement gave.
@@ -586,13 +613,15 @@ priv fn answer_one(talk: Talk, request: Request, answer: |Request| -> (Reply, Tr
 const READ_ONLY: str = "This connection is read-only, and that can change something."
 
 /// Whether `request` can change something, as far as its SQL shows. For servers that cannot refuse that themselves.
+const NO_ROW_FILES: str = "This is not a file with rows."
+
 fn may_change(request: Request, dialect: sqltext.Dialect) -> bool {
     match request {
         .Save(_) | .Import(_) | .Alter { .. } | .EndSession { .. } | .ChangeRole { .. } => true
-        .Run(all) | .RunFully(all) | .RunTogether(all) => [sqltext.effect(sql, dialect) == .Reads for sql in all].contains(false)
+        .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => [sqltext.effect(sql, dialect) == .Reads for sql in all].contains(false)
         .Explain { sql, measure } => measure && sqltext.effect(sql, dialect) != .Reads
         .Export(e) => !e.by_app && sqltext.effect(e.sql, dialect) != .Reads
-        .Tables | .Databases | .Browse { .. } | .Count { .. } | .Values { .. } | .EndTransaction { .. } | .Structure(_) | .Things | .Thing(_) | .Dump(_) | .Lacks(_) | .Shapes | .Whole(_) | .Write { .. } | .Put(_) | .Peek { .. } | .Flow(_) | .Ping | .Sessions | .Roles | .Grants(_) => false
+        .Tables | .Databases | .Store(_) | .Load(_) | .Browse { .. } | .Count { .. } | .Values { .. } | .EndTransaction { .. } | .Structure(_) | .Things | .Thing(_) | .Dump(_) | .Lacks(_) | .Shapes | .Whole(_) | .Write { .. } | .Put(_) | .Peek { .. } | .Flow(_) | .Ping | .Sessions | .Roles | .Grants(_) => false
     }
 }
 
@@ -631,5 +660,5 @@ fn plan_rows(steps: [plans.Step], raw: str) -> Reply {
     .Rows(Rows { plan: .Some(Plan { steps: steps.to_vec(), raw: raw.clone() }), kinds: [.Text for _ in t.columns], columns: t.columns.clone(), rows: [[Cell.Text(text.clone()) for text in row] for row in t.rows] })
 }
 
-/// What to answer once `file` is done.
-priv fn imported(i: Import, file: bloodtable.files.In) -> Reply { if !i.is_sql() { .Imported(file.count) } else { .RanFile(file.count) } }
+/// The answer when nothing got into a new table, where making one cannot be undone with the rest.
+priv fn without_table(why: str, gone: bool) -> Reply { .Failed(if gone { why.clone() } else { "${why}\nThe new table is there, and has no rows." }) }

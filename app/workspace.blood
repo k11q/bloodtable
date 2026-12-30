@@ -11,9 +11,6 @@ const FIRST_ROWS: u64 = 100
 /// How often a lost server is tried again before giving up, about 8 minutes in all.
 const TRIES: u64 = 10
 
-/// An idle connection is checked after this many ticks.
-const PING_TICKS: u64 = 3
-
 /// A page of a table: its place in `Workspace.tables`, and the first row.
 @derive(Copy, Eq, Show) pub struct Page { pub table: u64, pub offset: u64 }
 
@@ -74,12 +71,18 @@ pub struct Tab {
     pub file: Option<SqlFile> = .None
     /// Someone else changed that file, so it is not clear what to do.
     pub clash: bool = false
+    /// The text of the editor beside that of the file, for this question.
+    pub sides: Vec<textdiff.Pair> = []
     /// Or it was deleted or moved.
     pub gone: bool = false
+    /// What was wrong with the SQL when nobody wrote for a moment.
+    pub proof: Proof = Proof {}
     /// A table to load once this is shown.
     pub due: Option<Kept> = .None
     /// But not before the user asks, because it was stopped or did not work.
     pub halted: bool = false
+    /// One page has all rows of the table, as far as there can be so many.
+    pub whole: bool = false
     /// `None` while the grid shows the result of a query.
     pub page: Option<Page> = .None
     /// Which rows of that table are shown.
@@ -208,6 +211,16 @@ pub struct Workspace {
     /// Not saved if its `id` is empty.
     pub connection: connections.Connection
     pub secrets: connections.Secrets
+    /// The file, if this is one with rows.
+    pub data: Option<bloodtable.datafile.DataFile> = .None
+    /// Its private file has changes that it has not, and they are on their way there.
+    pub unstored: bool = false
+    pub storing: bool = false
+    /// Another app changed it, so it is not clear what to do.
+    pub overtaken: bool = false
+    pub save_as: Option<SaveAs> = .None
+    /// That window opens once the cells are saved.
+    pub naming_file: bool = false
     /// It took a code to connect, which cannot be used again.
     pub coded: bool = false
     pub state: State = .Connecting
@@ -240,6 +253,9 @@ pub struct Workspace {
     pub schema: str = ""
     /// The databases on the server, as they were when someone last looked.
     pub databases: Vec<str> = []
+    /// What undoes the save that was sent last, and those that worked, the newest at the end.
+    pub saving: Option<Rewind> = .None
+    pub rewinds: Vec<Rewind> = []
     pub confirm: Option<Confirm> = .None
     /// The question before something closes.
     pub closing: Option<Closing> = .None
@@ -372,7 +388,7 @@ pub struct Filter { pub look: bloodtable.look.Look, pub choosing: Option<Choosin
 @derive(Copy) pub enum HintStep { Down, Up, Take, Pick(u64) }
 
 /// What is being chosen, for which condition.
-@derive(Copy, Eq, Show) pub enum Choosing { Column(u64), Compare(u64), Line(u64), More, Forget }
+@derive(Copy, Eq, Show) pub enum Choosing { Column(u64), Field(u64), Compare(u64), Line(u64), More, Forget }
 
 pub enum FilterMsg {
     /// Shows or hides the bar. What it shows goes on.
@@ -385,6 +401,8 @@ pub enum FilterMsg {
     Pick(u64)
     SetValue { at: u64, text: str }
     SetSecond { at: u64, text: str }
+    /// The field inside the JSON of the column.
+    SetPath { at: u64, text: str }
     SetAny(bool)
     /// Goes between the conditions and a written one.
     ToggleSql
@@ -405,6 +423,9 @@ pub enum FilterMsg {
 }
 
 pub enum WorkMsg {
+    /// Offers to put back what the last save of this table replaced.
+    Rewind
+    Filing(FilingMsg)
     Filter(FilterMsg)
     Tabs(TabMsg)
     Grid { action: datagrid.Action, view: datagrid.Size }
@@ -420,15 +441,22 @@ pub enum WorkMsg {
     Hints(HintMsg)
     CloseEditorMenu
     Search(SearchMsg)
+    Fold(FoldMsg)
     Seek { msg: SeekMsg, view: datagrid.Size }
     /// Lays out the SQL.
     Format
     /// Turns lines into comments, or back.
     Comment
+    /// Writes keywords in upper or lower case.
+    Recase { upper: bool }
+    RemoveInvisibles
+    ClearQuery
     ShowActions
     HideActions
     Act(Action)
     Exporting(ExportMsg)
+    /// Writes a file that describes all tables.
+    Dictionary { html: bool }
     Batch(BatchMsg)
     Hunt(HuntMsg)
     Intake(IntakeMsg)
@@ -493,6 +521,7 @@ pub enum WorkMsg {
     /// Stops what is running. A second time gives up on the server.
     Stop
     Cells(CellMsg)
+    Data(DataMsg)
     Viewer(ViewerMsg)
     ShowAs(Option<u64>)
     Chart(ChartMsg)
@@ -512,8 +541,10 @@ pub enum WorkMsg {
 }
 
 /// Starts connecting to `c`. `id` must be new.
-pub fn Workspace.open(id: u64, c: connections.Connection, secrets: connections.Secrets) -> Workspace {
-    let w = Workspace { link: bloodtable.session.Link { work: id, attempt: 0 }, connection: c.clone(), secrets: secrets.clone(), safety: c.safety, manual: c.manual_commit && c.engine.can_wait(), tab: Tab.new(0) }
+pub fn Workspace.open(id: u64, c: connections.Connection, secrets: connections.Secrets, settings: Settings = Settings {}) -> Workspace {
+    let w = Workspace { settings: settings.clone(), link: bloodtable.session.Link { work: id, attempt: 0 }, connection: c.clone(), secrets: secrets.clone(), safety: c.safety, manual: c.manual_commit && c.engine.can_wait(), tab: Tab.new(0) }
+    // Its changes only reach the file when the user saves it.
+    if bloodtable.datafile.is_data(c) { w.safety = .Off }
     w.dial()
     w
 }
@@ -549,6 +580,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         if !(msg is .AddRow(_) || msg is .Seek { .. }) { return }
     }
     match move msg {
+        .Data(msg) => w.on_data(msg)
         .Grid { action, view } => {
             w.tab.view = view
             // As in a spreadsheet.
@@ -579,12 +611,17 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .CloseEditorMenu => { w.editor_menu = false; w.focus = .Some(.Editor) }
         .Search(m) => w.on_search(move m)
         .Seek { msg, view } => w.on_seek(move msg, view)
+        .Fold(m) => w.on_fold(m)
         .Format => w.format()
         .Comment => w.comment()
+        .Recase { upper } => w.recase(upper)
+        .RemoveInvisibles => w.remove_invisibles()
+        .ClearQuery => w.clear_query()
         .ShowActions => w.choosing_action = true
         .HideActions => w.choosing_action = false
         .Act(action) => w.act(action)
         .Exporting(m) => w.on_export(move m)
+        .Dictionary { html } => w.export_dictionary(html)
         .Batch(m) => w.on_batch(move m)
         .Hunt(m) => w.on_hunt(move m)
         .Intake(m) => w.on_intake(move m)
@@ -605,9 +642,12 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Confirm => {
             let confirmed = w.confirm.clone()
             w.confirm = .None
-            if confirmed is .Some(c) && w.can_ask() { w.send(c.request, c.status); if c.goes_on { w.go_on() } }
+            if confirmed is .Some(c) && w.can_ask() { if c.request is .Browse { .. } { w.tab.due = .None; w.tab.halted = false }; w.send(c.request, c.status); if c.goes_on { w.go_on() } }
         }
-        .CancelConfirm => w.confirm = .None
+        .CancelConfirm => {
+            if w.confirm.clone() is .Some(Confirm { request: .Browse { table, look, offset, .. }, .. }) && w.tab.page is .None { w.leave_unread(table, look, offset) }
+            w.confirm = .None
+        }
         .ReadConfirm(event) => if w.confirm.clone() is .Some(c) && w.may_read(event, c.sql.selected()) {
             c.sql.apply(event.action, event.frame)
             w.confirm = .Some(c)
@@ -658,6 +698,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .People(m) => w.on_people(move m)
         .Chore(m) => w.on_chore(move m)
         .Contrast(m) => w.on_contrast(m)
+        .Rewind => w.on_rewind()
+        .Filing(m) => w.on_filing(move m)
         .Review(m) => w.on_review(move m)
         .EditCell(event) => w.edit_cell(event)
         .ApplyCell => w.apply_cell()
@@ -688,7 +730,10 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
 /// Whether it has several databases.
 pub fn Workspace.is_server(w: Workspace) -> bool { w.connection.engine.has_databases() }
 
-pub fn Workspace.target(w: Workspace) -> bloodtable.session.Target { target_of(w.connection, w.secrets) }
+pub fn Workspace.target(w: Workspace) -> bloodtable.session.Target {
+    if w.data is .Some(d) { return .Data(bloodtable.session.DataTarget { path: d.path.clone(), how: d.how, place: d.place.clone() }) }
+    target_of(w.settings.limited(w.connection), w.secrets)
+}
 
 /// Starts a new worker.
 priv fn Workspace.dial(mut w: Workspace) {
@@ -715,7 +760,7 @@ fn Workspace.start(w: Workspace) -> bloodtable.session.Start {
     let sql = w.connection.first_sql
     let all = [sql[s.start..s.end].clone() for s in sqltext.statements(sql, w.dialect())]
     if w.schema != "" { all.push(schema_sql(w.schema, w.dialect())) }
-    bloodtable.session.Start { sql: all, limit: w.connection.statement_limit }
+    bloodtable.session.Start { sql: all, limit: w.settings.limited(w.connection).statement_limit }
 }
 
 /// Extensions of PostgreSQL are mostly in `public`, so that stays in reach.
@@ -818,7 +863,7 @@ pub fn Workspace.leave(mut w: Workspace) {
     w.calls.push(if w.state == .Connecting || w.busy && w.tab.edits.is_empty() { .Cut(w.link) } else { .End(w.link) })
 }
 
-/// Checks the server from time to time, and tries to reach a lost one.
+/// Every ten seconds. Checks a server that has nothing to do, and tries to reach a lost one.
 pub fn Workspace.tick(mut w: Workspace) {
     match w.state {
         .Lost(wait) => if wait > 1 { w.state = .Lost(wait - 1) } else { w.dial_again() }
@@ -828,14 +873,19 @@ pub fn Workspace.tick(mut w: Workspace) {
                 w.lose("The server does not answer.")
                 w.go(shown)
             }
-            else if !w.busy && !w.counting && !w.side.asks {
+            else if w.settings.check_s > 0 && !w.busy && !w.counting && !w.side.asks {
                 w.idle += 1
-                if w.idle >= PING_TICKS {
+                if w.idle * 10 >= w.settings.check_s {
                     w.idle = 0
                     w.pinging = true
                     w.calls.push(.Ask { link: w.link, request: .Ping })
                 }
             }
+        }
+        // A file cannot be lost, but another program can change it.
+        .Ready if w.connection.engine == .Sqlite && !w.pinging && !w.busy && !w.counting && !w.side.asks && w.transaction == .None => {
+            w.pinging = true
+            w.calls.push(.Ask { link: w.link, request: .Ping })
         }
         _ => {}
     }
@@ -937,7 +987,8 @@ pub fn Workspace.warn(mut w: Workspace, message: str) {
 }
 
 fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, status: str) {
-    w.tab.running = match request { .Run(statements) | .RunFully(statements) | .RunTogether(statements) => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
+    if w.data is .Some(_) && bloodtable.session.may_change(request, .Sqlite) { w.unstored = true }
+    w.tab.running = match request { .Run(statements) | .RunFully(statements) | .RunTogether(statements) | .RunSome { statements, .. } => statements.clone(), .Explain { sql, .. } => [sql.clone()], _ => [] }
     w.tab.explains = request is .Explain { .. }
     w.tab.began = false
     w.tab.reached = 0
@@ -962,7 +1013,7 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
     w.doing = job(request)
     w.moved = 0
     w.notes = []
-    w.calls.push(.Ask { link: w.link, request: move request })
+    w.calls.push(.Ask { link: w.link, request: w.as_set(move request) })
     w.busy = true
     w.asker = w.tab.id
     w.tab.failed = false
@@ -971,11 +1022,24 @@ fn Workspace.send(mut w: Workspace, move request: bloodtable.session.Request, st
     w.beats = 0
 }
 
+/// The request with the limit on rows and the order that the user chose for all.
+priv fn Workspace.as_set(w: Workspace, move request: bloodtable.session.Request) -> bloodtable.session.Request {
+    let rows = w.settings.query_rows
+    match move request {
+        .Run(statements) if rows != bloodtable.session.QUERY_ROWS => .RunSome { statements, rows }
+        .RunTogether(statements) if rows != bloodtable.session.QUERY_ROWS => .RunSome { statements, rows, together: true }
+        // Nothing else says how to sort.
+        .Browse { table, look, offset, rows } if !w.settings.by_key && w.dialect().has_sql() => .Browse { table: bloodtable.session.Table { key: [], ..table }, look, offset, rows }
+        other => other
+    }
+}
+
 /// Shows the answer to the last request, in the tab that sent it.
 pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Cause(cause) { w.cause = .Some(cause); return }
     if reply is .Step { step, at } { w.steps.push((step.clone(), at)); return }
     if reply is .Apart { w.apart = true; return }
+    if reply is .Loaded(file) { w.loaded(file); return }
     if reply is .Things(all) { w.take_things(all); return }
     if reply is .NoThings(message) { w.side.asks = false; w.warn(message); return }
     if reply is .Catalog(catalog) { w.catalog = catalog.clone(); w.fit_system(); w.fit_links(); w.renew_diagrams(); return }
@@ -988,10 +1052,12 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
     w.settle_closing()
     w.notice()
     w.fit_height()
+    w.fit_dates()
     w.remember()
     w.load_due()
     w.load_wish()
     w.load_things()
+    w.want_databases()
     w.renew_chart()
     w.renew_json()
     w.seek_again()
@@ -1000,6 +1066,7 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
 
 priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Alive { w.pinging = false; return }
+    if reply is .Stale { w.pinging = false; if !w.busy { w.load_tables() }; return }
     if w.hunts_here() && (reply is .Rows(_) || reply is .Failed(_)) { w.busy = false; w.receive_hunt(move reply); return }
     if reply is .Counted { table, look, total, exact } {
         w.take_total(table, look, total)
@@ -1033,7 +1100,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if w.is_batching() && (reply is .Exported(_) || reply is .Failed(_)) { w.take_job(move reply); return }
     w.busy = false
     w.stopping = false
-    if reply is .Imported(_) || reply is .RanFile(_) { w.intake = .None }
+    if reply is .RanFile(_) { w.intake = .None }
     if w.state == .Connecting {
         match reply {
             .Tables(tables) => w.connected(tables)
@@ -1066,7 +1133,9 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     match move reply {
         .Tables(tables) => w.set_tables(tables)
         .Databases(names) => w.databases = names
-        .Rows(found) => {
+        .Rows(all) => {
+            let found = if w.data is .Some(_) && w.tab.page is .Some(_) { without_key(all) } else { all }
+            if w.tab.saved { w.learn_rewind(found) }
             let rows = w.tab.arrange(found)
             let same = w.tab.before is .Some((.Some(old), _)) && w.tab.page is .Some(new) && old.table == new.table && rows.columns == w.tab.rows.columns
             w.tab.before = .None
@@ -1098,7 +1167,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         .Counted { total, .. } => w.take_count(total)
         .Whole(value) => w.take_whole(value)
         .Bytes(found) => w.take_bytes(move found)
-        .Structure { found, sql } => w.take_structure(found, sql)
+        .Structure { found, sql } => if !w.take_keys(found) { w.take_structure(found, sql) }
         .Thing(found) => w.take_thing(found)
         .Altered => w.take_altered()
         .Exported(rows) => {
@@ -1108,16 +1177,17 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         }
         .Lacks(lacks) => w.take_lacks(move lacks)
         .Peeked(p) => w.take_peek(p)
-        .Imported(rows) => if w.tab.page is .Some(page) {
-            w.browse(page, w.tab.look.clone())
-            w.tab.note = "${count(rows, "row")} added. "
-        }
+        .Imported(t) => w.take_tally(t)
         .Saved => {
+            w.keep_rewind()
             w.tab.edits = bloodtable.edits.Edits {}
             w.tab.forget()
             w.tab.saved = true
+            if w.data is .Some(_) { w.store(); if w.busy { return } }
             if w.tab.page is .Some(page) { w.browse(page, w.tab.look.clone()) }
         }
+        .Stored(file) => w.stored(file)
+        .Failed(message) if w.storing => w.store_failed(message)
         .Failed(message) => if !w.pick_failed(message) {
             w.export_failed(message)
             w.lacks_failed(message)
@@ -1134,7 +1204,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             // Those before the one that failed are done.
             if w.may_have_changed() || w.altering is .Marked(_) { w.altering = .Design; w.load_tables() }
         }
-        .Batch { .. } | .Fed(_) | .Step { .. } | .Cause(_) | .Things(_) | .NoThings(_) | .Shapes(_) | .Tested { .. } | .Alive | .Sessions(_) | .Stopped(_) | .Roles(_) | .Grants(_) | .Changed | .Installed | .NoLibrary | .Said(_) | .Lost(_) | .Part { .. } | .Reached(_) | .Moved(_) | .Noted(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
+        .Batch { .. } | .Fed(_) | .Step { .. } | .Cause(_) | .Loaded(_) | .Things(_) | .NoThings(_) | .Shapes(_) | .Tested { .. } | .Alive | .Stale | .Sessions(_) | .Stopped(_) | .Roles(_) | .Grants(_) | .Changed | .Installed | .NoLibrary | .Said(_) | .Lost(_) | .Part { .. } | .Reached(_) | .Moved(_) | .Noted(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
     }
 }
 
@@ -1188,7 +1258,7 @@ priv fn Workspace.show_again(mut w: Workspace, rows: bloodtable.session.Rows) {
 
 fn count(n: u64, what: str) -> str { "${grouped(n)} ${if n == 1 { what.clone() } else { several(what) }}" }
 
-fn several(what: str) -> str { if what.ends_with("x") { "${what}es" } else { "${what}s" } }
+fn several(what: str) -> str { if what.ends_with("x") { "${what}es" } else if what.ends_with("ry") { "${what[0..what.len() - 1]}ies" } else { "${what}s" } }
 
 /// How a table is named in the sidebar.
 pub fn table_label(table: bloodtable.session.Table) -> str {

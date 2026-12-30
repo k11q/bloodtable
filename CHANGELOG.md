@@ -1,0 +1,11 @@
+# What is new
+
+bloodtable has no numbered releases yet. The newest changes are first.
+
+- Copy tables and rows to another connection, compare rows and results, and make up test rows
+- Several carets, folding and long lines that wrap in the editor
+- Earlier versions of saved queries, folders for queries and tables, and buttons of the toolbar that you choose
+- Import into new tables, update rows that exist, and a report of the rows that were refused
+- Databases and schemas can be made, renamed and dropped; maintenance and stored views
+- Search in the settings, options for each kind of export, and Parquet through DuckDB
+- MongoDB, Elasticsearch, libSQL, CockroachDB, TiDB, DuckDB and ClickHouse beside PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, Redis and Valkey

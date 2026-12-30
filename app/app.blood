@@ -97,13 +97,13 @@ pub enum Wish {
     RemoveQuery(str)
     /// Adds to the history.
     Record(queries.Past)
-    Forget(queries.Past)
+    Forget(Vec<queries.Past>)
     /// Of the connection with this `id`.
     ClearHistory(str)
     SaveDesk(bloodtable.papers.Desk)
     /// Shows a file dialog for the workspace that is shown.
     WorkFile(FileWish)
-    ShowReadme
+    ShowPage(HelpPage)
     Notify { title: str, text: str }
     SaveSettings(Settings)
     /// Saves or loads the file of the shown tab.
@@ -113,6 +113,8 @@ pub enum Wish {
 }
 
 pub struct App {
+    /// The SQL that is checked as soon as nobody writes.
+    pub proofing: Option<(u64, u64, u64)> = .None
     /// The open connections, and which one is shown.
     pub works: Vec<Workspace> = []
     pub current: u64 = 0
@@ -142,9 +144,11 @@ pub struct App {
     pub find: Option<Find> = .None
     /// The other lists of the sidebar.
     pub lists: Lists = Lists {}
+    pub versions: Option<Versions> = .None
     pub saving: Option<Saving> = .None
     /// A file with SQL that waits for a connection.
     pub next_file: Option<str> = .None
+    pub moving: Option<Moving> = .None
     pub question: Option<Question> = .None
     pub newcomer: Option<Meeting> = .None
     pub importing: Option<Importing> = .None
@@ -209,7 +213,7 @@ pub enum Msg {
     /// The menus of the bar at the top.
     Bar(BarMsg)
     ShowKeys(bool)
-    ShowReadme
+    ShowPage(HelpPage)
     /// The user wants to close the window or quit.
     Leave(LeaveMsg)
     Split(SplitMsg)
@@ -217,6 +221,8 @@ pub enum Msg {
     Work(WorkMsg)
     /// Shows the workspace at this place.
     Switch(u64)
+    /// Puts an open connection at another place in the strip. `work` is its `link.work`.
+    MoveWork { work: u64, to: u64 }
     SwitchNext
     SwitchPrev
     CloseWork(u64)
@@ -242,10 +248,14 @@ pub enum Msg {
     Tick
     /// A second went by. It only comes while a tab about the server needs it.
     Beat
+    /// Someone stopped writing this SQL, or went on.
+    Proofread((u64, u64, u64))
     Home(HomeMsg)
     Find(FindMsg)
     /// The saved queries and the history in the sidebar.
     Lists(ListMsg)
+    Versions(VersionMsg)
+    Moving(MovingMsg)
     /// Saves the SQL of the shown tab.
     Save(SaveMsg)
     Form(FormMsg)
@@ -262,21 +272,26 @@ pub fn App.new() -> App {
 /// Reacts to a message, and moves the keyboard if that is needed.
 pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // A menu that opens later with a key would otherwise be where the last one was.
-    if !(msg is .Poll) && !(msg is .Tick) && !(msg is .Beat) && !(msg is .PopTo(_)) && !(msg is .Front(_)) { app.pop = Pop {} }
+    if !(msg is .Poll) && !(msg is .Tick) && !(msg is .Beat) && !(msg is .Proofread(_)) && !(msg is .PopTo(_)) && !(msg is .Front(_)) { app.pop = Pop {} }
     app.on(move msg)
     if app.focus is .Some(focus) { cmds.focus(focus_id(focus)) }
     app.focus = .None
+    if app.next_proof() is .Some(what) { cmds.after(std.time.millis(PROOF_MS), .Proofread(what)) }
     if app.gone { cmds.quit() }
 }
 
 pub fn App.on(mut app: App, move msg: Msg) {
     match move msg {
         .Work(.Save) if app.is_open() && app.works[app.current].tab.saves_query() => app.on_save(.Update)
+        // How many rows a page has is a setting.
+        .Work(.Page(.Go)) if app.is_open() && app.works[app.current].paging is .Some(Paging { sizes: true, .. }) => if app.works[app.current].paging.clone() is .Some(p) { app.keep_page_rows(p.typed ?? "") }
+        // Another database is another connection.
+        .Work(.Side(.Open { .. })) if app.is_open() && app.works[app.current].side.at is .Some(.Database(_)) => if app.works[app.current].side.at is .Some(.Database(i)) { let name = app.works[app.current].databases[i].clone(); app.on(.OpenDatabase(name)) }
         .Work(m) => if app.is_open() {
             if m is .Edit(_) || m is .Hints(_) { app.works[app.current].saved = app.papers.usable(app.works[app.current].connection.id) }
             app.works[app.current].clock = app.clock.clone()
             app.works[app.current].uuid = app.uuid.clone()
-            let arranges = m is .Diagram(.Drop) || m is .Diagram(.Tidy) || m is .Side(.Star(_)) || m is .Menu(.Pick(.Star)) || m is .Menu(.Do(.Star))
+            let arranges = m is .Diagram(.Drop) || m is .Diagram(.Tidy) || m is .Side(.Star(_)) || m is .Filing(_) || m is .Menu(.Pick(.Star)) || m is .Menu(.Do(.Star))
             if m is .Menu(.Do(.Rename)) { app.no_side = false }
             // These are about the list of tables.
             if m is .Menu(.Do(.Rename)) || m is .Side(.Focus) || m is .Side(.Recent) { app.lists.face = .Tables }
@@ -292,11 +307,12 @@ pub fn App.on(mut app: App, move msg: Msg) {
         .Front(on) => { app.front = on; if on && app.is_open() && app.works[app.current].tab.file is .Some(_) { app.wishes.push(.Sql(.Look)) } }
         .Settings(m) => app.on_settings(move m)
         .ShowKeys(on) => app.keys = on
-        .ShowReadme => app.wishes.push(.ShowReadme)
+        .ShowPage(page) => app.wishes.push(.ShowPage(page))
         .Leave(m) => app.on_leave(move m)
         .ToggleSide => app.no_side = !app.no_side
         .Split(m) => app.on_split(m)
         .Switch(i) => app.switch(i)
+        .MoveWork { work, to } => app.move_work(work, to)
         .SwitchNext => if app.is_open() { app.switch((app.current + 1) % app.works.len()) }
         .SwitchPrev => if app.is_open() { app.switch((app.current + app.works.len() - 1) % app.works.len()) }
         .CloseWork(i) => app.close(i)
@@ -325,6 +341,8 @@ pub fn App.on(mut app: App, move msg: Msg) {
         .Home(m) => app.on_home(move m)
         .Find(m) => app.on_find(move m)
         .Lists(m) => app.on_lists(move m)
+        .Versions(m) => app.on_versions(m)
+        .Moving(m) => app.on_moving(m)
         .Save(m) => app.on_save(move m)
         .Form(m) => app.on_form(move m)
         .SaveConnection => if app.is_open() { app.show_form(connections.Draft.from_found(connections.Found { connection: app.works[app.current].connection.clone() })) }
@@ -333,6 +351,7 @@ pub fn App.on(mut app: App, move msg: Msg) {
             app.works[i].tick()
             app.collect(i)
         }
+        .Proofread(what) => app.proofread(what)
         .Beat => for i in 0..app.works.len() {
             app.works[i].beat(i == app.current && !app.home.shown)
             if app.works[i].busy { app.works[i].beats += 1 }
@@ -353,6 +372,7 @@ pub fn App.chose_work_file(mut app: App, wish: FileWish, path: str) {
     match wish {
         .Export(_) => if app.works[app.current].batch is .Some(_) { app.works[app.current].batch_to(path) } else { app.works[app.current].export(path) }
         .Show(_) | .Folder(_) | .Text { .. } | .Bytes { .. } | .LoadBytes => {}
+        .Store(_) => app.works[app.current].store_as(path)
         .Import => app.works[app.current].import(path)
         .Restore => app.works[app.current].restore_from(path)
         .Duplicate(_) => app.works[app.current].duplicate_to(path)
@@ -408,9 +428,8 @@ pub fn App.connect(mut app: App, c: connections.Connection, secrets: connections
     }
     app.cancel_attempt()
     app.made += 1
-    let w = Workspace.open(app.made, c, secrets)
+    let w = Workspace.open(app.made, c, secrets, app.usable_settings())
     w.zone = app.zone.clone()
-    w.settings = app.usable_settings()
     w.hotkeys = app.shown_keys.clone()
     for call in std.mem.take(mut w.calls) { app.calls.push(call.clone()) }
     app.failed = false
@@ -482,7 +501,7 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
             app.ask_code(hop, host, prompt, .Connect { connection: w.connection, secrets: w.secrets })
             return
         }
-        let steps = reply is .Step { .. } || reply is .Cause(_)
+        let steps = reply is .Step { .. } || reply is .Cause(_) || reply is .Loaded(_)
         w.receive(move reply)
         if steps { app.attempt = .Some(w); return }
         if w.state == .Ready {
@@ -500,6 +519,7 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
             if std.mem.replace(mut app.next_file, .None) is .Some(path) { app.wishes.push(.OpenSql(path)) }
             app.settle_compare()
             app.settle_copying()
+            app.settle_move()
         } else {
             app.cancel_attempt()
             app.drop_opening()
@@ -516,12 +536,12 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
         if app.works[i].link == link {
             app.works[i].took = ms
             let batching = app.works[i].is_batching()
-            if !app.front && !batching && !app.works[i].reloading && notice(app.works[i].doing, reply, ms) is .Some(text) { app.wishes.push(.Notify { title: app.works[i].connection.title(), text }) }
+            if !app.front && !batching && !app.works[i].reloading && notice(app.works[i].doing, reply, ms, app.settings) is .Some(text) { app.wishes.push(.Notify { title: app.works[i].connection.title(), text }) }
             if transaction is .Some(state) { app.works[i].transaction = state }
             if app.take_copied(i, reply) || app.take_shapes(i, reply) { continue }
             app.works[i].receive(reply.clone())
             if app.works[i].state == .Ready && app.kept(app.works[i].connection, app.works[i].secrets) is .Some(wish) { app.wishes.push(wish); app.works[i].secrets.remember = .None }
-            if !app.front && batching && !app.works[i].is_batching() && app.works[i].batch_ms >= LONG_MS { app.wishes.push(.Notify { title: app.works[i].connection.title(), text: app.works[i].tab.status.clone() }) }
+            if !app.front && batching && !app.works[i].is_batching() && app.settings.is_long(app.works[i].batch_ms) { app.wishes.push(.Notify { title: app.works[i].connection.title(), text: app.works[i].tab.status.clone() }) }
             if reply is .AsksCode { hop, host, prompt } { app.ask_code(hop, host, prompt, .Again(link.work)) }
             app.collect(i)
         }
@@ -564,6 +584,7 @@ pub fn target_of(c: connections.Connection, secrets: connections.Secrets) -> blo
     }
     let address = bloodtable.session.Address { url: connections.driver_url(c, secrets.password), route, login: if c.password == .Keychain || c.password == .Ask { .None } else { .Some(c.clone()) } }
     match c.engine.speaks() {
+        .Sqlite if bloodtable.datafile.is_data(c) => .Data(bloodtable.session.DataTarget { path: address.url })
         .Sqlite => if c.route == .Direct { .Sqlite(address.url) } else { .RemoteFile(bloodtable.session.RemoteFile { path: address.url, copied: c.copied, route: address.route }) }
         .DuckDb => .DuckDb(bloodtable.session.DuckFile { path: address.url, files: c.files })
         .Postgres => .Postgres(address)

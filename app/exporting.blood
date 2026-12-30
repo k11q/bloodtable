@@ -64,6 +64,24 @@ priv fn Workspace.rows_of(w: Workspace, which: Which) -> Vec<u64> {
     if which == .Selected { each_row(picked_rows(w.tab.grid)) } else { [row for row in 0..w.tab.rows.rows.len()] }
 }
 
+/// The formats that these rows can be written in.
+pub fn Workspace.formats_for(w: Workspace, which: Which) -> Vec<rowtext.Format> {
+    let out = [f for f in rowtext.file_formats() if f != .Sql || w.dialect().has_sql()]
+    if w.dialect() == .Mongo { out.push(.Mql) }
+    // It can only write files if the connection allows it.
+    if w.dialect() == .DuckDb && w.connection.files && which == .All { out.push(.Parquet) }
+    out
+}
+
+/// How a file ends in this format, as it is set now.
+pub fn Workspace.ending(w: Workspace, f: rowtext.Format) -> str { "${f.ending()}${if w.settings.ways.gzip && can_zip(f) { ".gz" } else { "" }}" }
+
+/// The other two are packed already.
+fn can_zip(f: rowtext.Format) -> bool { f != .Excel && f != .Parquet }
+
+/// The columns that tell which row of the shown table is which.
+fn Workspace.export_key(w: Workspace) -> Vec<str> { if w.tab.page is .Some(p) { w.tables[p.table].key.clone() } else { [] } }
+
 /// Whether the file is being written.
 pub fn Workspace.is_exporting(w: Workspace) -> bool { w.busy && w.doing == .Some(EXPORT) }
 
@@ -98,15 +116,16 @@ fn Workspace.on_export(mut w: Workspace, move msg: ExportMsg) {
     if w.busy { return }
     e.problem = ""
     match move msg {
-        .Which(which) => { e.which = which; w.exporting = .Some(e); w.look_for_formulas(); return }
+        .Which(which) => { e.which = which; if !w.formats_for(which).contains(e.format) { e.format = .Csv }; w.exporting = .Some(e); w.look_for_formulas(); return }
         .Format(format) => e.format = format
         .Table(text) => e.table = text
         .Name(text) => e.name = text
         .Start => {
             let name = std.text.trim(e.name).replace("/", "-")
             if name == "" { e.problem = "The file has no name." }
-            else if e.format == .Sql && std.text.trim(e.table) == "" { e.problem = "Type the name of the table for the SQL." }
-            else { w.file_wish = .Some(.Export("${name}.${e.format.ending()}")) }
+            else if (e.format == .Sql || e.format == .Mql) && std.text.trim(e.table) == "" { e.problem = "Type where to add the rows." }
+            else if e.format == .Mql && e.which != .All && !w.keeps_types(.Mql) { e.problem = "A document is too large to be here as a whole. Export the whole collection instead." }
+            else { w.file_wish = .Some(.Export("${name}.${w.ending(e.format)}")) }
         }
         .Close | .Show => {}
     }
@@ -123,15 +142,15 @@ pub fn Workspace.export(mut w: Workspace, path: str) {
     if e.which != .All {
         let rows = w.rows_of(e.which)
         let cols = [col for col in 0..w.tab.rows.columns.len()]
-        let request: bloodtable.session.Request = try { if w.keeps_types(e.format) { .Write { path: path.clone(), text: w.documents_text(rows, cols, e.format == .JsonLines)?, rows: rows.len() } }
+        let request: bloodtable.session.Request = try { if w.keeps_types(e.format) { .Write { path: path.clone(), text: w.documents_text(rows, cols, e.format == .JsonLines, if e.format == .Mql { e.table } else { "" })?, rows: rows.len() } }
             else { .Put(bloodtable.session.Put { path: path.clone(), format: e.format, columns: w.tab.rows.columns.clone(), rows: w.values(rows, cols)?, options: w.export_options(e) }) } }
             catch { bloodtable.store.Error { .. } => { w.exporting = .Some(Exporting { path: "", problem: "A value is too long to be here as a whole, or is not text. Export ${if w.tab.page is .Some(_) { "the whole table" } else { "the whole query" }} instead.", ..e }); return } }
         w.send(request, status)
         return
     }
-    let request = bloodtable.session.Export { sql: "", format: e.format, table: e.table.clone(), path: path.clone(), csv: w.settings.csv, sheet: std.text.trim(e.name) }
+    let request = bloodtable.session.Export { sql: "", format: e.format, table: e.table.clone(), path: path.clone(), csv: w.settings.csv, sheet: std.text.trim(e.name), ways: w.settings.ways, key: w.export_key() }
     if w.tab.page is .Some(p) {
-        let columns: Vec<str> = if w.tab.columns.order.is_empty() { [] } else { w.tab.rows.columns.clone() }
+        let columns: Vec<str> = if w.tab.columns.order.is_empty() { if w.data is .Some(_) { w.tab.order.clone() } else { [] } } else { w.tab.rows.columns.clone() }
         w.send(.Export(bloodtable.session.Export { sql: bloodtable.look.all_sql(w.tables[p.table], w.tab.look, w.dialect(), columns), by_app: w.dialect().has_documents(), ..request }), status)
     } else if w.tab.query() is .Some(sql) {
         // The rows were not kept, so the query has to run again.
@@ -142,7 +161,7 @@ pub fn Workspace.export(mut w: Workspace, path: str) {
 priv fn Workspace.export_options(w: Workspace, e: Exporting) -> rowtext.Options {
     // Where a table is shown, the types are known. SQLite does not check its own.
     let dates: Vec<bool> = if e.format == .Excel && w.tab.page is .Some(p) && w.dialect() != .Sqlite { [is_date_kind(w.kind_of(w.tables[p.table], c)) for c in w.tab.rows.columns] } else { [] }
-    rowtext.Options { csv: w.settings.csv, table: e.table.clone(), dialect: w.dialect(), sheet: std.text.trim(e.name), dates }
+    rowtext.Options { csv: w.settings.csv, table: e.table.clone(), dialect: w.dialect(), sheet: std.text.trim(e.name), dates, more: w.settings.ways, key: w.export_key() }
 }
 
 /// What has a zone does not count, because Excel has none.
@@ -157,15 +176,16 @@ pub fn Workspace.export_preview(w: Workspace, e: Exporting) -> Vec<str> {
     let rows = w.rows_of(e.which)
     if w.keeps_types(e.format) {
         let first = rows[0..std.num.min(rows.len(), PREVIEW_ROWS)]
-        let text = try { w.documents_text(first, [col for col in 0..w.tab.rows.columns.len()], e.format == .JsonLines)? } catch { problem => return [problem.message] }
+        let text = try { w.documents_text(first, [col for col in 0..w.tab.rows.columns.len()], e.format == .JsonLines, if e.format == .Mql { e.table } else { "" })? } catch { problem => return [problem.message] }
         return [shortened(line, PREVIEW_BYTES) for line in std.text.trim(text).split("\n")]
     }
     let values: Vec<Vec<rowtext.Value>> = []
     for row in rows[0..std.num.min(rows.len(), PREVIEW_ROWS)] {
         values.push([match w.cell_at(datagrid.Cell { row, col }) { .Null | .Missing => rowtext.Value.Null, .Text(text) | .Partial(text) => bloodtable.session.value_of(w.tab.rows.kinds[col], text), .Blob { start, .. } => .Bytes(start) } for col in 0..w.tab.rows.columns.len()])
     }
-    // Excel files are no text, so this only shows the rows.
-    let lines = rowtext.write(if e.format == .Excel { .Csv } else { e.format }, w.tab.rows.columns, values, rowtext.Options { csv: if e.format == .Excel { rowtext.Csv { header: w.settings.csv.header } } else { rowtext.Csv { mark: false, ..w.settings.csv } }, ..w.export_options(e) }).split("\n")
+    // Excel and Parquet files are no text, so this only shows the rows.
+    let packed = e.format == .Excel || e.format == .Parquet
+    let lines = rowtext.write(if packed { .Csv } else { e.format }, w.tab.rows.columns, values, rowtext.Options { csv: if packed { rowtext.Csv { header: w.settings.csv.header || e.format == .Parquet, null: if w.settings.ways.null_word { .Word } else { .Empty } } } else { rowtext.Csv { mark: false, encoding: .Utf8, ..w.settings.csv } }, ..w.export_options(e) }).split("\n")
     // The last line is empty.
     [shortened(lines[i], PREVIEW_BYTES) for i in 0..std.num.min(lines.len() - 1, PREVIEW_LINES)]
 }

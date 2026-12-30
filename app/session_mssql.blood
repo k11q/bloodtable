@@ -75,10 +75,10 @@ priv fn mssql_do(mut conn: tds.Conn, talk: Talk, request: Request) -> Reply need
                 try { mssql_run(mut conn, talk, 0, mssql_scoped(text, []), 1, false)? } catch { e => mssql_failure(e, true) }
             }
             .Explain { sql, .. } => mssql_explain(mut conn, sql)?
-            .Run(statements) | .RunTogether(statements) => mssql_run_all(mut conn, talk, statements, QUERY_ROWS)?
-            .RunFully(statements) => mssql_run_all(mut conn, talk, statements, ALL_ROWS)?
+            .Run(statements) | .RunFully(statements) | .RunTogether(statements) | .RunSome { statements, .. } => mssql_run_all(mut conn, talk, statements, request.most())?
             .Save(changes) => mssql_save(mut conn, stop, changes)?
             .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Store(_) | .Load(_) => .Failed(NO_ROW_FILES)
             .Put(p) => bloodtable.files.put(talk, p)
             .Export(e) => mssql_export(mut conn, stop, talk, e)?
             .Dump(d) => mssql_dump(mut conn, stop, talk, d)?
@@ -255,7 +255,7 @@ priv fn mssql_dump(mut conn: tds.Conn, stop: sqlite.Stopper, talk: Talk, d: Dump
     let made = [bloodtable.dump.plain(t, .Mssql) for t in d.tables]
     let out = try { dump_out(d, made, talk, .Mssql)? } catch { problem => return .Failed(problem.message) }
     errdefer out.abort()
-    for i in 0..made.len() { reach(talk, i); mssql_write(mut conn, stop, made[i].select, .Sql, Dump.options(made[i], .Mssql), mut out)? }
+    for i in 0..made.len() { reach(talk, i); mssql_write(mut conn, stop, made[i].select, .Sql, d.options(made[i], .Mssql), mut out)? }
     out.finish()
 }
 
@@ -281,51 +281,51 @@ priv fn mssql_import(mut conn: tds.Conn, stop: sqlite.Stopper, talk: Talk, i: Im
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Mssql)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
-    let reply = try { mssql_run_file(mut conn, stop, i, mut file)? } catch { e => mssql_failure(e, true) }
-    file.explain(reply)
+    try { mssql_run_file(mut conn, stop, i, move file)? } catch { e => mssql_failure(e, true) }
 }
 
-priv fn mssql_run_file(mut conn: tds.Conn, stop: sqlite.Stopper, i: Import, mut file: bloodtable.files.In) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+priv fn mssql_run_file(mut conn: tds.Conn, stop: sqlite.Stopper, i: Import, move file: bloodtable.files.In) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     if !file.together {
         let alone = !conn.in_transaction()
-        errdefer { if alone { mssql_undo(mut conn, true) } }
-        mssql_all_of(mut conn, stop, mut file, false)?
-        return imported(i, file)
+        let r = mssql_all_of(mut conn, stop, move file, false)
+        if alone && !(r is .RanFile(_)) { mssql_undo(mut conn, true) }
+        return r
     }
-    if i.feed is .Some(_) {
-        let done = try mssql_in_one(mut conn, stop, mut file, true)
-        if done is .Err(_) && file.undo() is .Some(sql) { let _ = (try mssql_step(mut conn, sql)) is .Ok(_) }
-        (move done)?
-        return imported(i, file)
-    }
-    let numbered = if i.into is .Some(into) { mssql_numbers(mut conn, into, file)? } else { "" }
-    if numbered != "" { mssql_step(mut conn, "set identity_insert ${numbered} on")? }
-    let done = try mssql_in_one(mut conn, stop, mut file, i.into is .Some(_))
-    // Only one table can have this at a time.
-    if numbered != "" { let _ = (try mssql_step(mut conn, "set identity_insert ${numbered} off")) is .Ok(_) }
-    (move done)?
-    imported(i, file)
+    if i.into is .Some(into) { file.numbered = mssql_numbers(mut conn, into, file)? }
+    let counted = file.counted()
+    let done = try mssql_in_one(mut conn, stop, move file, true)
+    if !(done is .Ok(.Imported(_))) { for table in counted { let _ = (try mssql_step(mut conn, "set identity_insert ${table} off")) is .Ok(_) } }
+    match move done { .Ok(r) => r, .Err(e) => i.undone(mssql_failure(e, true)) }
 }
 
-priv fn mssql_in_one(mut conn: tds.Conn, stop: sqlite.Stopper, mut file: bloodtable.files.In, scoped: bool) needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+priv fn mssql_in_one(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodtable.files.In, scoped: bool) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     let alone = mssql_begin(mut conn)?
     errdefer mssql_undo(mut conn, alone)
-    mssql_all_of(mut conn, stop, mut file, scoped)?
+    let r = mssql_all_of(mut conn, stop, move file, scoped)
+    if r is .Failed(_) || r is .Lost(_) { mssql_undo(mut conn, alone); return r }
     if alone && conn.in_transaction() { mssql_step(mut conn, "commit")? }
+    r
 }
 
-priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, mut file: bloodtable.files.In, scoped: bool) needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
-    loop {
-        let sql = try { file.next()? } catch { e => fail tds.Error.Config(e.message) }
-        let .Some(sql) = sql else { return }
-        let _ = mssql_read(mut conn, stop, if scoped && !sql.starts_with("set identity_insert ") { mssql_scoped(sql, []) } else { sql }) { _ => true }?
-    }
+/// The values of a row do not fit, or break a rule. Triggers have numbers from 50000 on.
+priv fn mssql_refuses(number: i32) -> bool { number is 220 | 241 | 242 | 245 | 248 | 295 | 515 | 547 | 2601 | 2627 | 2628 | 8114 | 8115 | 8152 | 8169 || number >= 50000 }
+
+priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodtable.files.In, scoped: bool) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    (move file).work({ sql =>
+        let first = ""
+        // A savepoint and this setting must not be in a statement of its own scope.
+        let text = if scoped && !(sql.starts_with("save transaction ") || sql.starts_with("rollback transaction ") || sql.starts_with("set identity_insert ")) { mssql_scoped(sql, []) } else { sql.clone() }
+        let ran = try mssql_read(mut conn, stop, text) { event => if event is .Row(row) && first == "" && !row.is_empty() && row[0] is .Text(n) { first = n.clone() }; true }
+        if ran is .Err(e) {
+            if e is .Server { number, message, .. } && mssql_refuses(number) { bloodtable.files.Ran.Refused(message.clone()) } else { bloodtable.files.Ran.Ended(mssql_failure(e, true)) }
+        } else { bloodtable.files.found(first) }
+    })
 }
 
-/// The table, if the file brings the numbers that the server would count itself.
-priv fn mssql_numbers(mut conn: tds.Conn, into: Into, file: bloodtable.files.In) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+/// Whether the file brings the numbers that the server would count itself.
+priv fn mssql_numbers(mut conn: tds.Conn, into: Into, file: bloodtable.files.In) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     let found = mssql_look(mut conn, "select name from sys.identity_columns where object_id = object_id(${tds.quoted(into.table)})")?
-    if !found.is_empty() && file.columns.contains(found[0][0]) { into.table.clone() } else { "" }
+    !found.is_empty() && file.columns.contains(found[0][0])
 }
 
 /// `connected` tells whether it worked before. Then a broken encryption means a broken connection.

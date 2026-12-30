@@ -8,8 +8,19 @@ const KEYS_TAKEN: u64 = 30
 /// The answer has room for so many of those.
 const TIES_TAKEN: u64 = 6
 
+/// What a column gets: something that fits, something made up as if the column had this name, always the same, or nothing.
+@derive(Eq, Show) pub enum Filler { Auto, Like(str), Fixed(str), Null, Server }
+
+/// Texts that can be asked for by name.
+const LIKES: [(str, str); 6] = [("", "Words"), ("name", "Name"), ("email", "E-mail address"), ("phone", "Phone number"), ("city", "City"), ("url", "Web address")]
+
 /// What a table needs before rows can be made up. `known` has values that are there: keys of other tables, and the largest number of a column.
-@derive(Eq, Show) pub struct Mould { pub made: structure.Structure, pub known: Option<Vec<(u64, str)>> = .None, pub seed: u64 = 1 }
+@derive(Eq, Show) pub struct Mould { pub made: structure.Structure, pub known: Option<Vec<(u64, str)>> = .None, pub seed: u64 = 1, pub fills: Vec<(str, Filler)> = [] }
+
+fn Mould.filler(m: Mould, column: str) -> Filler {
+    for (name, f) in m.fills { if name == column { return f.clone() } }
+    .Auto
+}
 
 /// The columns that get a value, and those values. `why` says why it cannot be done.
 pub struct Batchful { pub columns: Vec<str> = [], pub rows: Vec<Vec<rowtext.Value>> = [], pub why: str = "" }
@@ -54,9 +65,17 @@ pub fn Mould.rows(m: Mould, shape: Option<sqltext.Shape>, n: u64, d: sqltext.Dia
     let known = m.known.clone() ?? []
     // For each column that gets a value: its place, the values to take one of, whether each is different, and where to count from.
     let takes: Vec<(u64, Vec<str>, bool, u64)> = []
+    let likes: Vec<structure.Column> = m.made.columns.clone()
     for i in 0..m.made.columns.len() {
         let c = m.made.columns[i].clone()
         if fills_itself(m, i, d) { continue }
+        let filler = m.filler(c.name)
+        match filler {
+            .Server => continue
+            .Null | .Fixed(_) => { takes.push((i, [], false, 0)); continue }
+            .Like(name) => likes[i].name = name.clone()
+            .Auto => {}
+        }
         let unique = m.made.is_unique(c.name, d)
         let from: Vec<str> = [v.clone() for (at, v) in known if at == i]
         let tie = tie_at(m, i, d)
@@ -69,7 +88,7 @@ pub fn Mould.rows(m: Mould, shape: Option<sqltext.Shape>, n: u64, d: sqltext.Dia
         if tie is .Some(_) { takes.push((i, from, false, 0)); continue }
         let listed: Vec<str> = []
         if shape is .Some(s) { for x in s.columns { if x.name == c.name { listed = x.values.clone() } } }
-        if !listed.is_empty() { takes.push((i, listed, false, 0)); continue }
+        if !listed.is_empty() && filler == .Auto { takes.push((i, listed, false, 0)); continue }
         let start = if from.is_empty() || !unique { m.seed % 1000 * 1000 } else { std.num.parse_u64(from[0].split(".")[0]) ?? 0 }
         if structure.sort_of(c.kind, d) == .Number && unique && from.is_empty() { start = 0 }
         if structure.sample(c, d, 0, .None) is .None {
@@ -86,13 +105,45 @@ pub fn Mould.rows(m: Mould, shape: Option<sqltext.Shape>, n: u64, d: sqltext.Dia
         let values: Vec<rowtext.Value> = []
         for (i, some, unique, start) in takes {
             r = structure.stir(r)
+            match m.filler(m.made.columns[i].name) { .Null => { values.push(.Null); continue }, .Fixed(text) => { values.push(.Text(text)); continue }, _ => {} }
             // Each key in turn, so that a table with one row for each still works.
             if !some.is_empty() { values.push(.Text(some[if m.made.is_unique(m.made.columns[i].name, d) { row % some.len() } else { r / 65536 % some.len() }].clone())); continue }
-            values.push(match structure.sample(m.made.columns[i], d, r, if unique { .Some(start + row) } else { .None }) { .Some(.Number(text)) => .Number(text), .Some(.Text(text)) => .Text(text), .Some(.Bool(yes)) => .Bool(yes), .None => .Null })
+            values.push(match structure.sample(likes[i], d, r, if unique { .Some(start + row) } else { .None }) { .Some(.Number(text)) => .Number(text), .Some(.Text(text)) => .Text(text), .Some(.Bool(yes)) => .Bool(yes), .None => .Null })
         }
         out.rows.push(values)
     }
     out
+}
+
+/// What can be chosen for a column. Nothing if the server counts or computes it.
+fn Mould.choices(m: Mould, i: u64, d: sqltext.Dialect) -> Vec<(Filler, str)> {
+    if fills_itself(m, i, d) { return [] }
+    let c = m.made.columns[i].clone()
+    let tie = tie_at(m, i, d)
+    let out: Vec<(Filler, str)> = [(.Auto, if tie is .Some(t) { "A row of ${t.table}" } else { "Made up to fit" })]
+    // Only for a column of text does the name matter.
+    if tie is .None && structure.sample(structure.Column { name: "city", ..c.clone() }, d, 0, .None) != structure.sample(structure.Column { name: "email", ..c.clone() }, d, 0, .None) { for (name, label) in LIKES { out.push((.Like(name.clone()), label.clone())) } }
+    out.push((.Fixed(""), "One value for all"))
+    if c.nullable && !c.key { out.push((.Null, "NULL")) }
+    if c.nullable && !c.key || c.default != "" { out.push((.Server, "Leave it to the server")) }
+    out
+}
+
+/// What the column gets now, and the place of that in `all`.
+fn Mould.chosen(m: Mould, i: u64, all: [(Filler, str)]) -> u64 {
+    let now = m.filler(m.made.columns[i].name)
+    for k in 0..all.len { if all[k].0 == now || now is .Fixed(_) && all[k].0 is .Fixed(_) { return k } }
+    0
+}
+
+/// Sets what a column gets.
+fn Chore.fill(mut c: Chore, i: u64, move filler: Filler) {
+    let .Some(m) = c.mould.clone() else { return }
+    let name = m.made.columns[i].name.clone()
+    m.fills = [f.clone() for f in m.fills if f.0 != name]
+    if filler != .Auto { m.fills.push((name, filler)) }
+    c.fills = m.fills.clone()
+    c.mould = .Some(m)
 }
 
 pub fn Workspace.can_generate(w: Workspace, table: bloodtable.session.Table) -> bool { w.dialect().has_sql() && w.safety != .ReadOnly && !table.is_view && !table.is_system }
@@ -107,7 +158,9 @@ priv fn Chore.wanted_rows(c: Chore) -> Option<u64> {
 fn Workspace.begin_generate(mut w: Workspace, table: bloodtable.session.Table) {
     if !w.can_generate(table) || !w.can_ask() { return }
     if w.transaction != .None { w.warn("Commit or roll back first."); return }
-    w.chore = .Some(Chore { duty: .Generate, table: table.clone(), name: FIRST_MADE, busy: true, sql: codeedit.Editor.new("") })
+    // Another round gets the same as the one before.
+    let (name, fills): (str, Vec<(str, Filler)>) = if w.chore.clone() is .Some(c) && c.duty == .Generate && c.table == table { (c.name, c.fills) } else { (FIRST_MADE, []) }
+    w.chore = .Some(Chore { duty: .Generate, table: table.clone(), name, fills, busy: true, sql: codeedit.Editor.new("") })
     w.send(.Structure(table.clone()), "Reading what ${table_label(table)} is made of…")
 }
 
@@ -116,7 +169,7 @@ fn Workspace.take_mould(mut w: Workspace, move c: Chore, reply: bloodtable.sessi
     if reply is .Structure { found, .. } {
         let seed = 1u64
         if w.uuid.len() > 8 { seed = std.num.parse_u64_radix(w.uuid[w.uuid.len() - 6..], 16) ?? 1 }
-        let m = Mould { made: found.clone(), seed }
+        let m = Mould { made: found.clone(), seed, fills: [f.clone() for f in c.fills if [x.name == f.0 for x in found.columns].contains(true)] }
         let sql = mould_sql(m, c.table, w.dialect())
         if sql != "" { c.mould = .Some(m); w.chore = .Some(c); w.send(.Values { column: "", sql }, "Looking for keys…"); return true }
         c.mould = .Some(Mould { known: .Some([]), ..m })

@@ -129,11 +129,11 @@ priv fn duck_do(db: duckdb.Db, talk: Talk, request: Request) -> Reply needs { du
             .Browse { table, look, offset, rows } => duck_run(db, bloodtable.look.page_sql(table, look, .DuckDb, rows + 1, offset), rows)?
             .Values { column, sql } => values_of(column, duck_run(db, sql, bloodtable.MOST_VALUES)?)
             .Count { table, look, exact } => count_rows(table, look, exact, .DuckDb) { sql => try { duck_run(db, sql, 1)? } catch { e => duck_failure(e) } }
-            .Run(statements) | .RunFully(statements) | .RunTogether(statements) => {
+            .Run(statements) | .RunFully(statements) | .RunTogether(statements) | .RunSome { statements, .. } => {
                 let last = Reply.Done(0)
                 for i in 0..statements.len() {
                     send_part(talk, i, last)
-                    last = duck_run(db, statements[i], if request is .RunFully(_) { ALL_ROWS } else { QUERY_ROWS })?
+                    last = duck_run(db, statements[i], request.most())?
                 }
                 last
             }
@@ -155,6 +155,7 @@ priv fn duck_do(db: duckdb.Db, talk: Talk, request: Request) -> Reply needs { du
             .Shapes => .Failed("The structure of this database cannot be compared.")
             .Alter { statements, .. } => { for sql in statements { db.run(sql)? }; .Altered }
             .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Store(_) | .Load(_) => .Failed(NO_ROW_FILES)
             .Put(p) => bloodtable.files.put(talk, p)
             .Export(e) => duck_export(db, talk, e)?
             .Dump(d) | .Lacks(d) => duck_dump(db, talk, d, request is .Dump(_))?
@@ -198,7 +199,7 @@ priv fn duck_run(db: duckdb.Db, sql: str, limit: u64) -> Reply needs { duckdb.Sy
     stmt.finish()?
     if columns.is_empty() { columns = stmt.columns() }
     if columns.is_empty() { return .Done(db.changes()) }
-    .Rows(Rows { columns: [c.name.clone() for c in columns], kinds: [match c.kind { .Number => .Number, .Bool => .Bool, _ => .Text } for c in columns], rows, more })
+    .Rows(Rows { columns: [c.name.clone() for c in columns], kinds: [match c.kind { .Number => .Number, .Bool => .Bool, .Time => .Date, _ => .Text } for c in columns], rows, more })
 }
 
 priv fn duck_cell(stmt: duckdb.Stmt, col: i32, kind: duckdb.Kind) -> Cell needs { duckdb.Sys } {
@@ -300,12 +301,20 @@ priv fn duck_structure(db: duckdb.Db, table: Table) -> Reply needs { duckdb.Sys 
 }
 
 priv fn duck_export(db: duckdb.Db, talk: Talk, e: Export) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
+    if e.format == .Parquet { return duck_parquet(db, talk, e)? }
     let out = try { bloodtable.files.Out.create(e.path, e.fresh, e.pipe)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
     let parts = e.parts(.DuckDb)
     for i in 0..parts.len() { e.each(talk, i); duck_write(db, parts[i].0, e.format, parts[i].1, mut out)? }
     out.finish()
+}
+
+/// DuckDB writes it itself, and only puts it in its place once it is whole.
+priv fn duck_parquet(db: duckdb.Db, talk: Talk, e: Export) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
+    if e.fresh && bloodtable.files.is_there(e.path) { return .Failed(bloodtable.files.taken(e.path)) }
+    db.run("copy (${e.sql}\n) to ${sqltext.literal(e.path, .DuckDb)} (format parquet, use_tmp_file true)")?
+    .Exported(std.num.max(db.changes(), 0).to_u64())
 }
 
 priv fn duck_write(db: duckdb.Db, sql: str, format: rowtext.Format, options: rowtext.Options, mut out: bloodtable.files.Out) needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
@@ -329,19 +338,15 @@ priv fn duck_value(stmt: duckdb.Stmt, col: i32, kind: duckdb.Kind) -> rowtext.Va
 priv fn duck_import(db: duckdb.Db, talk: Talk, i: Import) -> Reply needs { duckdb.Sys, std.sys.Fs } fails { duckdb.Error } {
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .DuckDb)? } catch { e => return .Failed(e.message) }
+    if i.into is .Some(into) && into.goes_on { return .Failed("DuckDB cannot undo a part of a transaction, so no row can be left out.") }
     file.talk = .Some(talk)
     let alone = duck_transaction(db) == .None
-    let began = file.together && duck_begin(db)?
-    let r = duck_run_file(db, i, mut file)
+    let together = file.together
+    let began = together && duck_begin(db)?
+    let has_rows = !i.is_sql()
+    let r = (move file).work({ sql => try {
+        if !has_rows { db.run(sql)?; bloodtable.files.Ran.Found(0) } else { let found = duck_texts(db, sql)?; bloodtable.files.found(if found.is_empty() || found[0].is_empty() { "" } else { found[0][0] }) }
+    } catch { e => .Ended(duck_failure(e)) } })
     // A file that began a transaction itself leaves it open when it fails.
-    r = if file.together || alone && r is .Failed(_) { duck_end(db, talk, began || alone, r) } else { r }
-    file.explain(r)
-}
-
-priv fn duck_run_file(db: duckdb.Db, i: Import, mut file: bloodtable.files.In) -> Reply needs { duckdb.Sys } {
-    loop {
-        let sql = try { file.next()? } catch { e => return .Failed(e.message) }
-        let .Some(sql) = sql else { return imported(i, file) }
-        if (try db.run(sql)) is .Err(e) { return duck_failure(e) }
-    }
+    if together || alone && r is .Failed(_) { duck_end(db, talk, began || alone, r) } else { r }
 }

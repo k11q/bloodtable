@@ -1,16 +1,25 @@
 /// Lays out SQL. Only spaces, line breaks and the case of keywords change.
 namespace sqltext
 
-const STEP: u64 = 2
+/// How SQL is laid out.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Layout {
+    /// Keywords in small letters.
+    pub lower: bool = false
+    /// How many spaces a line goes further in.
+    pub step: u64 = 2
+    /// Commas start a line, and do not end one.
+    pub commas_first: bool = false
+}
 
 /// `sql` with a line for each clause. Statements that this does not know stay as they are.
-pub fn format(sql: str, dialect: Dialect) -> str {
+pub fn format(sql: str, dialect: Dialect, layout: Layout = Layout {}) -> str {
     if !dialect.has_sql() { return sql.clone() }
     let out = ""
     let at: u64 = 0
     for span in statements(sql, dialect) {
         out.push(between(sql[at..span.start], dialect, at == 0, false))
-        out.push(format_one(sql[span.start..span.end].clone(), dialect))
+        out.push(format_one(sql[span.start..span.end].clone(), dialect, layout))
         at = span.end
     }
     if at == 0 { return sql.clone() }
@@ -66,6 +75,7 @@ priv struct Part { text: str, word: str, kind: Kind, spaced: bool, breaks: u64 }
 
 priv struct Printer {
     parts: Vec<Part>
+    layout: Layout
     out: str = ""
     levels: Vec<Level> = [Level { holds: .Query, base: 0, item: 0, outer: 0 }]
     /// Nothing is on this line yet, or an opening bracket was just written.
@@ -78,8 +88,8 @@ priv struct Printer {
     binary: bool = false
 }
 
-priv fn format_one(move sql: str, dialect: Dialect) -> str {
-    let p = Printer { parts: [] }
+priv fn format_one(move sql: str, dialect: Dialect, layout: Layout) -> str {
+    let p = Printer { parts: [], layout }
     let gap = ""
     for t in tokens(sql, dialect) {
         let text = sql[t.start..t.end].clone()
@@ -131,12 +141,16 @@ priv fn Printer.put(mut p: Printer, i: u64) {
         let _ = (try p.levels.pop()) is .Ok(_)
         if level.holds != .Line { p.line(level.outer) }
     }
+    let item = if p.word(0) == "with" && level.item == 0 { level.base } else { level.item }
+    let leads = word == "," && level.holds != .Line && p.layout.commas_first
+    // The things after the commas stay below each other.
+    if leads { p.line(item.saturating_sub(2)) }
     if p.wanted is .Some(indent) { p.line(indent) }
     if !p.joined && p.needs_space(i) { p.out.push(" ") }
     let now = p.levels.len() - 1
     if p.listing { p.levels[now].item = column(p.out); p.listing = false }
     p.binary = is_sign(word) && (p.binary && is_sign(p.before(i)) && !p.parts[i].spaced || p.ends_value(i))
-    p.out.push(if keyword { std.text.upper(word) } else { p.parts[i].text.clone() })
+    p.out.push(if keyword && !p.layout.lower { std.text.upper(word) } else if keyword { word.clone() } else { p.parts[i].text.clone() })
     p.joined = word == "("
     if keyword {
         if word == "case" { p.levels[now].cases += 1 }
@@ -146,7 +160,7 @@ priv fn Printer.put(mut p: Printer, i: u64) {
         p.listing = is_one(word, ["select", "from", "by", "set", "values", "returning"])
     }
     if word == "(" { p.open(i) }
-    if word == "," && level.holds != .Line { p.wanted = .Some(if p.word(0) == "with" && level.item == 0 { level.base } else { level.item }) }
+    if word == "," && level.holds != .Line && !leads { p.wanted = .Some(item) }
 }
 
 /// Whether the word at `i` is a keyword, and not a name that looks like one.
@@ -173,6 +187,21 @@ pub fn keyword_before(sql: str, at: u64, dialect: Dialect) -> Option<u64> {
     .None
 }
 
+priv fn small_word(sql: str, t: Token) -> str { std.text.ascii_lower_str(sql[t.start..t.end].clone()) }
+
+/// The keywords that are not in this case yet, and how they are written then.
+pub fn recased(sql: str, dialect: Dialect, upper: bool) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    if !dialect.has_sql() { return out }
+    let all = [t for t in tokens(sql, dialect) if t.kind != .Space && t.kind != .Comment]
+    for i in 0..all.len() {
+        if all[i].kind != .Keyword || is_name_there(if i > 0 { small_word(sql, all[i - 1]) } else { "" }, small_word(sql, all[i]), if i + 1 < all.len() { small_word(sql, all[i + 1]) } else { "" }) { continue }
+        let new = if upper { std.text.ascii_upper_str(small_word(sql, all[i])) } else { small_word(sql, all[i]) }
+        if new != sql[all[i].start..all[i].end] { out.push((all[i].start, all[i].end, new)) }
+    }
+    out
+}
+
 /// Starts a line if the word at `i` is the first of a clause.
 priv fn Printer.start_clause(mut p: Printer, i: u64, level: Level) {
     let (last, next) = (p.before(i), p.word(i + 1))
@@ -189,14 +218,14 @@ priv fn Printer.start_clause(mut p: Printer, i: u64, level: Level) {
         _ => false
     }
     if clause { p.line(level.base); p.levels[p.levels.len() - 1].item = level.base }
-    else if word == "on" && last != "distinct" || word == "or" || word == "and" && !level.between { p.line(level.base + STEP) }
+    else if word == "on" && last != "distinct" || word == "or" || word == "and" && !level.between { p.line(level.base + p.layout.step) }
 }
 
 /// Starts what is in the bracket at `i`.
 priv fn Printer.open(mut p: Printer, i: u64) {
     let outer = indent(p.out)
     let holds: Holds = if is_one(p.word(i + 1), ["select", "with"]) { .Query } else if p.levels.len() == 1 && p.makes_table() && !p.has_bracket(i) { .List } else { .Line }
-    let base = if holds == .Line { column(p.out) } else { outer + STEP }
+    let base = if holds == .Line { column(p.out) } else { outer + p.layout.step }
     p.levels.push(Level { holds, base, item: base, outer })
     if holds != .Line { p.wanted = .Some(base) }
 }

@@ -1,0 +1,188 @@
+/// Adds the rows of a file to a table that may have some of them already, and keeps count.
+namespace bloodtable.files
+
+/// So many rows, or bytes of them, go to the server at once.
+const FILL_ROWS: u64 = 500
+const FILL_BYTES: u64 = 1000000
+/// So many refused rows are kept to name them. The others are only counted.
+const REFUSALS: u64 = 10000
+
+/// What a statement did: found so many, or was refused for the values that it has, or has another problem, such as a lock.
+pub enum Ran { Found(i64), Refused(str), Ended(bloodtable.session.Reply) }
+
+/// `Found` with the number that a result has as text.
+pub fn found(text: str) -> Ran { .Found(std.num.parse_i64(text) ?? 0) }
+
+/// What some rows need. `finds` counts those that are there already, and `new` runs instead of `sql` if there are none.
+struct Fill { finds: str = "", sql: Vec<str> = [], new: Option<str> = .None }
+
+/// A row with its place in the file.
+struct FileRow { at: u64, values: Vec<rowtext.Value>, part: u64 = 0 }
+
+/// Runs all that the file stands for.
+pub fn In.work(move i: In, run: |str| -> Ran) -> bloodtable.session.Reply {
+    if !i.has_rows {
+        loop {
+            let sql = try { i.next()? } catch { e => return .Failed(e.message) }
+            let .Some(sql) = sql else { return .RanFile(i.count) }
+            if run(sql).problem() is .Some(why) { return i.explain(why) }
+        }
+    }
+    for sql in i.makes { if run(sql).problem() is .Some(why) { return i.explain(why) } }
+    i.stage = .Rows
+    loop {
+        if i.talk is .Some(talk) && i.count > 0 && i.feed is .None { bloodtable.session.reply(talk, .Moved(i.count)) }
+        i.running = ""
+        let rows = try { i.some_rows()? } catch { e => return i.explain(.Failed(e.message)) }
+        for sql in i.counting(!rows.is_empty()) { if run(sql).problem() is .Some(why) { return i.explain(why) } }
+        if rows.is_empty() { break }
+        if i.goes_on { if i.try_rows(rows, { sql => run(sql) }) is .Some(why) { return why }; continue }
+        i.running = "Rows ${rows[0].at} to ${rows[rows.len() - 1].at}"
+        let all = i.fill(rows)
+        if i.put(all, rows.len(), { sql => run(sql) }).problem() is .Some(why) { return i.explain(why) }
+    }
+    i.stage = .After
+    if i.feed.clone() is .Some(feed) { for sql in feed.after { if run(sql).problem() is .Some(why) { return i.explain(why) } } }
+    .Imported(i.tally.clone())
+}
+
+/// Tells SQL Server whether the numbers come along. Only one table at a time can have that.
+priv fn In.counting(mut i: In, more: bool) -> Vec<str> {
+    let wanted = if more && i.numbered { i.table.clone() } else { "" }
+    if wanted == i.counts { return [] }
+    let old = std.mem.replace(mut i.counts, wanted.clone())
+    ["set identity_insert ${t} ${how}" for (t, how) in [(old, "off"), (wanted, "on")] if t != ""]
+}
+
+priv fn Ran.problem(r: Ran) -> Option<bloodtable.session.Reply> { match r { .Found(_) => .None, .Refused(why) => .Some(.Failed(why.clone())), .Ended(why) => .Some(why.clone()) } }
+
+/// The next rows. Two with the same key never come together, so that the last one wins everywhere.
+priv fn In.some_rows(mut i: In) -> Vec<FileRow> fails { bloodtable.store.Error } {
+    let out: Vec<FileRow> = []
+    let size: u64 = 0
+    let keys = std.Set.new<str>()
+    loop {
+        let row = if std.mem.replace(mut i.held, .None) is .Some(held) { held } else {
+            let .Some(values) = i.row()? else { return out }
+            i.count += 1
+            FileRow { at: i.count, values, part: i.part }
+        }
+        if out.is_empty() { i.turn_to(row.part) }
+        else if row.part != out[0].part { i.held = .Some(row); return out }
+        for v in row.values { size += rowtext.plain(v).len() }
+        let twice = i.mode != .Add && !keys.insert(std.text.lower(std.text.join([rowtext.plain(row.values[i.picks[k]]) for k in i.by], "\u{0}")))
+        if !out.is_empty() && (twice || size > FILL_BYTES || out.len() == FILL_ROWS || !i.at_once) { i.held = .Some(row); return out }
+        out.push(row)
+    }
+}
+
+/// Does all of it, or stops at the first problem.
+priv fn In.put(mut i: In, f: Fill, rows: u64, run: |str| -> Ran) -> Ran {
+    let there: u64 = 0
+    if f.finds != "" {
+        let r = run(f.finds)
+        let .Found(n) = r else { return r }
+        there = std.num.min(n.to_u64(), rows)
+    }
+    let all: Vec<str> = if there == 0 && f.new is .Some(sql) { [sql.clone()] } else { f.sql.clone() }
+    for sql in all { let r = run(sql); if !(r is .Found(_)) { return r } }
+    if i.mode == .Update { i.tally.skipped += rows - there } else { i.tally.added += rows - there }
+    if i.mode == .New { i.tally.skipped += there } else { i.tally.changed += there }
+    .Found(0)
+}
+
+/// Leaves out the rows that the server refuses. Every other problem ends the import, and is returned.
+priv fn In.try_rows(mut i: In, rows: Vec<FileRow>, run: |str| -> Ran) -> Option<bloodtable.session.Reply> {
+    let all = i.fill(rows)
+    match i.try_one(all, rows.len(), { sql => run(sql) }) { .Found(_) => return .None, .Ended(why) => return .Some(why), .Refused(_) => {} }
+    for row in rows {
+        let one = i.fill_one(row)
+        match i.try_one(one, 1, { sql => run(sql) }) { .Found(_) => {}, .Ended(why) => return .Some(why), .Refused(why) => i.tally.refuse(row.at, why, row.values) }
+    }
+    .None
+}
+
+/// Undoes what was done if it is refused, so that others can come after it.
+priv fn In.try_one(mut i: In, f: Fill, rows: u64, run: |str| -> Ran) -> Ran {
+    let server = i.dialect == .Mssql
+    let begun = run(if server { "save transaction bloodtable_row" } else { "savepoint bloodtable_row" })
+    if !(begun is .Found(_)) { return begun }
+    let did = i.put(f, rows, { sql => run(sql) })
+    if did is .Ended(_) { return did }
+    if did is .Refused(why) {
+        // Some problems end the whole transaction. What comes next would then not belong to it.
+        if !(run(if server { "rollback transaction bloodtable_row" } else { "rollback to bloodtable_row" }) is .Found(_)) { return .Ended(.Failed("${why}\nThis ended the whole transaction, so the import could not go on.")) }
+    }
+    if !server {
+        let r = run(if i.dialect == .Mysql { "release savepoint bloodtable_row" } else { "release bloodtable_row" })
+        if !(r is .Found(_)) { return r }
+    }
+    did
+}
+
+pub fn bloodtable.session.Tally.refuse(mut t: bloodtable.session.Tally, at: u64, why: str, values: [rowtext.Value]) {
+    t.refused += 1
+    if t.refusals.len() < REFUSALS { t.refusals.push(bloodtable.session.Refusal { row: at, why: why.clone(), values: values.to_vec() }) }
+}
+
+/// Several rows at once, as far as the database can do that.
+priv fn In.fill(i: In, rows: [FileRow]) -> Fill {
+    if !i.at_once { return i.fill_one(rows[0]) }
+    if i.mode == .Add { return Fill { sql: i.inserts(rows, "") } }
+    let finds = i.finds(rows)
+    if i.mode != .Update && i.dialect != .Mssql { return Fill { finds, sql: i.inserts(rows, i.meeting()) } }
+    let all: Vec<str> = []
+    for row in rows {
+        let there = "select 1 from ${i.table} where ${i.fits(row)}"
+        all.push(if i.mode == .Update { i.update(row) } else if i.mode == .New || i.sets().is_empty() { "if not exists (${there}) ${i.insert(row)}" } else { "if exists (${there}) ${i.update(row)} else ${i.insert(row)}" })
+    }
+    // These two take several statements as one text.
+    Fill { finds, sql: if i.dialect == .Postgres || i.dialect == .Mssql { [std.text.join(all, ";\n")] } else { all } }
+}
+
+/// The same for one row, in words that every database knows.
+priv fn In.fill_one(i: In, row: FileRow) -> Fill {
+    if i.mode == .Add { return Fill { sql: [i.insert(row)] } }
+    let sql: Vec<str> = if i.mode == .New || i.sets().is_empty() { [] } else { [i.update(row)] }
+    Fill { finds: i.finds([row.clone()]), sql, new: if i.mode == .Update { .None } else { .Some(i.insert(row)) } }
+}
+
+/// What an `insert` does with rows that are there.
+priv fn In.meeting(i: In) -> str {
+    let sets = if i.mode == .New { [] } else { i.sets() }
+    rowtext.on_meeting([i.name(k) for k in i.by], [i.name(c) for c in sets], i.dialect)
+}
+
+priv fn In.name(i: In, c: u64) -> str { sqltext.quote(i.columns[c], i.dialect) }
+
+/// The columns that do not tell which row it is.
+priv fn In.sets(i: In) -> Vec<u64> { [c for c in 0..i.columns.len() if !i.by.contains(c)] }
+
+priv fn In.inserts(i: In, rows: [FileRow], tail: str) -> Vec<str> {
+    let all = if i.head != "" { rowtext.Inserts.with_head(i.head, i.dialect) } else { rowtext.Inserts.new(i.columns, rowtext.Options { table: i.table.clone(), dialect: i.dialect }) }
+    let out: Vec<str> = []
+    for row in rows { if all.add([row.values[at].clone() for at in i.picks]) is .Some(sql) { out.push("${sql}${tail}") } }
+    if all.finish() is .Some(sql) { out.push("${sql}${tail}") }
+    out
+}
+
+priv fn In.insert(i: In, row: FileRow) -> str { i.inserts([row.clone()], "")[0].clone() }
+
+priv fn In.update(i: In, row: FileRow) -> str {
+    "update ${i.table} set ${std.text.join(["${i.name(c)} = ${rowtext.value_sql(row.values[i.picks[c]], i.dialect)}" for c in i.sets()], ", ")} where ${i.fits(row)}"
+}
+
+priv fn In.finds(i: In, rows: [FileRow]) -> str { "select count(*) from ${i.table} where ${std.text.join([i.fits(row) for row in rows], " or ")}" }
+
+/// What is true for the row in the table that a row of the file is about.
+priv fn In.fits(i: In, row: FileRow) -> str {
+    let parts: Vec<str> = []
+    for c in i.by {
+        let v = row.values[i.picks[c]].clone()
+        // NULL is never the same as another one, also not in a unique index.
+        if v == .Null { return "(1 = 0)" }
+        // MySQL finds 5 also in the text 5a. SQLite does not take the text 5 for the number in every column.
+        parts.push("${i.name(c)} = ${if v is .Number(text) && i.dialect != .Sqlite { sqltext.literal(text, i.dialect) } else { rowtext.value_sql(v, i.dialect) }}")
+    }
+    "(${std.text.join(parts, " and ")})"
+}

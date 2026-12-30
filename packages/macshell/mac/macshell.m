@@ -1,6 +1,7 @@
 // Puts the menus of `ui.Menu` (its wire format is in Blood's pkg/ui/menu.blood) into the menu bar that the toolkit made.
 #import <AppKit/AppKit.h>
 #include <fcntl.h>
+#include <objc/runtime.h>
 #include <unistd.h>
 
 static int g_pipe[2] = {-1, -1};
@@ -80,7 +81,21 @@ uint32_t blood_macshell_take(void) {
     return read(g_pipe[0], &id, sizeof id) == (ssize_t)sizeof id ? id : 0;
 }
 
+static NSMenu *g_dock;
+
+static NSMenu *dock_menu(id self, SEL name, NSApplication *app) {
+    (void)self, (void)name, (void)app;
+    return g_dock;
+}
+
+// The toolkit's delegate has no menu for the Dock, so it learns to answer.
+static void add_dock_menu(void) {
+    g_dock = [[BloodMenu alloc] initWithTitle:@"Dock"];
+    if (NSApp.delegate) class_addMethod([NSApp.delegate class], @selector(applicationDockMenu:), (IMP)dock_menu, "@@:@");
+}
+
 static NSMenu *menu_named(NSString *title) {
+    if ([title isEqualToString:@"Dock"]) return g_dock;
     NSMenu *bar = NSApp.mainMenu;
     if ([title isEqualToString:@"App"]) return bar.itemArray.firstObject.submenu;
     for (NSMenuItem *top in bar.itemArray) if (!top.hidden && [top.submenu.title isEqualToString:title]) return top.submenu;
@@ -140,7 +155,7 @@ static void replace_menus(void) {
 void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     @autoreleasepool {
         if (!NSApp.mainMenu) return;
-        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); }
+        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); add_dock_menu(); }
         for (NSMenuItem *item in g_added) [item.menu removeItem:item];
         [g_added removeAllObjects];
         // `outer` is the menu around `menu`, if that is in another one.

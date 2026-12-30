@@ -1,0 +1,123 @@
+/// Puts back what the last save of a table replaced. It is kept only while the connection is open.
+namespace bloodtable
+
+/// The changes that undo a save, on the rows as that save left them.
+pub struct Rewind {
+    pub table: bloodtable.session.Table
+    pub edits: bloodtable.edits.Edits
+    pub rows: bloodtable.session.Rows
+    /// What it cannot bring back, as sentences.
+    pub lost: Vec<str> = []
+}
+
+/// How many tables have one.
+const MOST_REWINDS: u64 = 20
+
+/// What undoes `edits` on `rows`, or nothing if there is no SQL for that.
+fn rewind_of(table: bloodtable.session.Table, edits: bloodtable.edits.Edits, rows: bloodtable.session.Rows, dialect: sqltext.Dialect) -> Option<Rewind> {
+    if !dialect.has_sql() { return .None }
+    let (loaded, cols) = (rows.rows.len(), rows.columns.len())
+    let after: Vec<Vec<bloodtable.session.Cell>> = []
+    let undo = bloodtable.edits.Edits {}
+    let (parts, cut, nameless): (u64, u64, u64) = (0, 0, 0)
+    for row in 0..loaded {
+        let mine = edits.of_row(row)
+        if mine.is_empty() || edits.is_deleted(row) { continue }
+        let new = rows.rows[row].clone()
+        for edit in mine {
+            new[edit.col] = saved_cell(edit)
+            if old_edit(rows.rows[row][edit.col], after.len(), edit.col) is .Some(back) { undo.cells.push(back) } else { parts += 1 }
+        }
+        after.push(new)
+    }
+    for row in loaded..loaded + edits.added {
+        if edits.is_deleted(row) { continue }
+        let new: Vec<bloodtable.session.Cell> = [bloodtable.session.Cell.Partial("") for _ in 0..cols]
+        for edit in edits.of_row(row) { new[edit.col] = saved_cell(edit) }
+        // Otherwise it could be any row.
+        let named = !table.key.is_empty() && [true for col in 0..cols if table.key.contains(rows.columns[col]) && new[col] is .Text(_)].len() == table.key.len()
+        if named { undo.deleted.push(after.len()); after.push(new) } else { nameless += 1 }
+    }
+    for row in edits.deleted {
+        if row >= loaded { continue }
+        let back = [old_edit(rows.rows[row][col], after.len() + undo.added, col) for col in 0..cols]
+        if back.contains(.None) { cut += 1; continue }
+        for edit in back { if edit is .Some(e) { undo.cells.push(e.clone()) } }
+        undo.added += 1
+    }
+    let lost: Vec<str> = []
+    if parts > 0 { lost.push("${count(parts, "value")} cannot come back, because only a part was loaded.") }
+    if cut > 0 { lost.push("${count(cut, "deleted row")} cannot come back, because only a part of a value was loaded.") }
+    if nameless > 0 { lost.push("${count(nameless, "row")} that the save added stays, because its key is not known here.") }
+    if undo.is_empty() && lost.is_empty() { return .None }
+    .Some(Rewind { table: table.clone(), edits: undo, rows: bloodtable.session.Rows { columns: rows.columns.clone(), kinds: rows.kinds.clone(), rows: after }, lost })
+}
+
+/// A cell after a save. The server knows what a default is, but the app does not.
+priv fn saved_cell(edit: bloodtable.edits.Edit) -> bloodtable.session.Cell {
+    if edit.is_default || edit.is_bytes { return .Partial("") }
+    if edit.value is .Some(text) { .Text(text.clone()) } else { .Null }
+}
+
+/// What writes the value of `cell` again, if all of it is here.
+priv fn old_edit(cell: bloodtable.session.Cell, row: u64, col: u64) -> Option<bloodtable.edits.Edit> {
+    match cell {
+        .Null | .Missing => .Some(bloodtable.edits.Edit { row, col, value: .None })
+        .Text(text) => .Some(bloodtable.edits.Edit { row, col, value: .Some(text.clone()) })
+        .Blob { start, size } if start.len() == size => .Some(bloodtable.edits.Edit { row, col, value: .Some(std.enc.hex_str(start)), is_bytes: true })
+        .Blob { .. } | .Partial(_) => .None
+    }
+}
+
+/// Takes the values as the server wrote them, such as 5.00 for 5. Otherwise they would look like changed ones.
+fn Rewind.learn(mut r: Rewind, found: bloodtable.session.Rows) {
+    if found.columns != r.rows.columns || r.table.key.is_empty() { return }
+    let keys = [col for col in 0..found.columns.len() if r.table.key.contains(found.columns[col])]
+    let places = std.Map.new<str, u64>()
+    for i in 0..found.rows.len() { places.insert(key_values(found.rows[i], keys), i) }
+    for row in 0..r.rows.rows.len() { let at: Option<u64> = try { .Some(places.get(key_values(r.rows.rows[row], keys))?) } catch { std.NotFound { .. } => .None }; if at is .Some(i) { r.rows.rows[row] = found.rows[i].clone() } }
+}
+
+priv fn key_values(row: [bloodtable.session.Cell], keys: [u64]) -> str { std.text.join([if row[col] is .Text(text) { text.clone() } else { "NULL" } for col in keys], ", ") }
+
+priv fn is_table(a: bloodtable.session.Table, b: bloodtable.session.Table) -> bool { a.schema == b.schema && a.name == b.name }
+
+/// The save worked, so what it replaced takes the place of what the one before it did.
+fn Workspace.keep_rewind(mut w: Workspace) {
+    let .Some(new) = std.mem.replace(mut w.saving, .None) else { return }
+    w.rewinds = [r.clone() for r in w.rewinds if !is_table(r.table, new.table)]
+    if w.rewinds.len() == MOST_REWINDS { let _ = (try w.rewinds.remove(0)) is .Ok(_) }
+    w.rewinds.push(new)
+}
+
+/// The rows were loaded again after a save.
+fn Workspace.learn_rewind(mut w: Workspace, found: bloodtable.session.Rows) {
+    let .Some(page) = w.tab.page else { return }
+    for i in 0..w.rewinds.len() { if is_table(w.rewinds[i].table, w.tables[page.table]) { w.rewinds[i].learn(found) } }
+}
+
+/// What the last save of the table in this tab replaced.
+pub fn Workspace.rewind(w: Workspace) -> Option<Rewind> {
+    let .Some(page) = w.tab.page else { return .None }
+    for r in w.rewinds { if is_table(r.table, w.tables[page.table]) { return .Some(r.clone()) } }
+    .None
+}
+
+/// Shows what would be put back, and asks.
+fn Workspace.on_rewind(mut w: Workspace) {
+    if !w.tab.is_saved() { w.warn("Save or discard your changes first."); return }
+    if !w.can_ask() { return }
+    let .Some(r) = w.rewind() else { w.warn("Nothing was saved to this table since the connection was opened."); return }
+    if r.edits.is_empty() { w.warn(std.text.join(r.lost, " ")); return }
+    if w.safety == .ReadOnly { w.warn("This connection is read-only."); return }
+    let changes = r.edits.changes(r.table, r.rows, w.dialect())
+    let sql = codeedit.Editor.new(std.text.join([whole_sql(c, w.dialect()) for c in changes], ";\n"))
+    let keys = [col for col in 0..r.rows.columns.len() if r.table.key.contains(r.rows.columns[col])]
+    let names = [key_values(row, keys) for row in r.rows.rows]
+    let review = Review.new(lines_of(r.edits, r.rows, 1, names, w.dialect()), sql, ["", "Key", "Column", "Now", "After"])
+    review.counts = counts_text(r.edits.counts(r.rows.rows.len()))
+    review.verb = "Restore"
+    // So that it can be taken back too.
+    w.saving = rewind_of(r.table, r.edits, r.rows, w.dialect())
+    w.confirm = .Some(Confirm { request: .Save(changes.clone()), status: "Restoring…", statements: [c.sql.clone() for c in changes], destroys: r.edits.counts(r.rows.rows.len()).2 > 0, title: "Restore ${table_label(r.table)} as before the last save?", losses: r.lost.clone(), sql: codeedit.Editor.new(""), review: .Some(review) })
+}

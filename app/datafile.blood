@@ -1,0 +1,227 @@
+/// Files with rows, such as CSV and Excel, that open without a database. Each is read into a SQLite file of this app, with a table for
+/// every sheet. Its cells are texts as they were in the file, so that `007` and `1.10` stay.
+namespace bloodtable.datafile
+
+/// The column with the place of each row, which tells rows apart. It is never shown or written to the file.
+pub const KEY: str = "#"
+/// The type of columns whose texts are all numbers. SQLite keeps the texts as they are, because `TEXT` is in it.
+pub const NUMBER: str = "NUMBER TEXT"
+const BOOL: str = "BOOL TEXT"
+/// Its cells are JSON, because their types differ.
+const JSON: str = "JSON TEXT"
+/// How many uneven lines are remembered.
+const MOST_UNEVEN: u64 = 1000
+
+/// A column in the private table, and its name in the file. SQLite takes `A` and `a` for the same name.
+@derive(Eq, Show, std.Json) pub struct Field { pub column: str, pub name: str }
+
+/// `uneven` has the places of the first lines with more or fewer values than the header, and `odd` how many there are.
+@derive(Eq, Show) pub struct Sheet { pub table: str, pub fields: Vec<Field> = [], pub rows: u64 = 0, pub odd: u64 = 0, pub uneven: Vec<u64> = [] }
+
+/// `mark` tells whether the file is still the same, and `place` is the private one. `csv` is how it is written. With `short`, JSON has
+/// no fields for what is NULL.
+@derive(Eq, Show)
+pub struct DataFile { pub path: str, pub place: str = "", pub format: rowtext.Format, pub how: rowtext.How, pub csv: rowtext.Csv = rowtext.Csv {}, pub short: bool = false, pub mark: Vec<u8>, pub sheets: Vec<Sheet> }
+
+/// Whether it can be written over. Excel files would lose their formulas and looks.
+pub fn DataFile.can_save(f: DataFile) -> bool { f.format != .Excel && f.path == bloodtable.files.unzipped(f.path) }
+
+/// Whether a connection is such a file, which its name says.
+pub fn is_data(c: connections.Connection) -> bool { c.engine == .Sqlite && c.route == .Direct && c.place is .File(path) && rowtext.readable(bloodtable.files.unzipped(path)) is .Some(_) }
+
+pub fn name_of(path: str) -> str {
+    let slash: Option<u64> = try path.rfind("/")
+    if slash is .Some(at) { path[at + 1..path.len()].clone() } else { path.clone() }
+}
+
+/// `names`, each different from all others and from `taken` in more than upper and lower case.
+priv fn different(names: [str], taken: [str]) -> Vec<str> {
+    let known = std.Set.new<str>()
+    for t in taken { let _ = known.insert(std.text.lower(t)) }
+    let out: Vec<str> = []
+    for i in 0..names.len {
+        let base = if std.text.trim(names[i]) == "" { "Column ${i + 1}" } else { names[i].clone() }
+        let (name, n): (str, u64) = (base.clone(), 2)
+        while !known.insert(std.text.lower(name)) { name = "${base} ${n}"; n += 1 }
+        out.push(name)
+    }
+    out
+}
+
+/// Where a private file with this name is.
+pub fn place_of(name: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/bloodtable/files/${name}.db" }
+
+/// What the values of a column have been so far.
+priv struct Kinds { numbers: bool = false, bools: bool = false, texts: bool = false, nested: bool = false }
+
+priv fn Kinds.add(mut k: Kinds, v: rowtext.Value, nested: bool) { match v { .Null => {}, .Number(_) => k.numbers = true, .Bool(_) => k.bools = true, _ => if nested { k.nested = true } else { k.texts = true } } }
+
+priv fn Kinds.kind(k: Kinds) -> str {
+    match (k.numbers, k.bools, k.texts, k.nested) { (true, false, false, false) => NUMBER, (false, true, false, false) => BOOL, (false, false, _, false) => "TEXT", _ => JSON }
+}
+
+/// A value as JSON.
+priv fn as_json(v: rowtext.Value, nested: bool) -> str { match v { .Null => "null", .Text(text) if !nested => std.json.encode(text), _ => rowtext.plain(v) } }
+
+/// How the CSV in `data` is written, as far as that can be seen.
+priv fn way_of(data: [u8], how: rowtext.How) -> rowtext.Csv {
+    let end: u64 = 0
+    while end < data.len && data[end] != '\n' { end += 1 }
+    let windows = end > 0 && end < data.len && data[end - 1] == '\r'
+    let mark = data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+    let (first, last) = (if mark { 3u64 } else { 0 }, if windows { end - 1 } else { end })
+    let quotes = if last > first + 1 && data[first] == '"' && data[last - 1] == '"' { rowtext.Quotes.All } else { rowtext.Quotes.Needed }
+    rowtext.Csv { header: how.header, separator: how.separator ?? .Comma, null: how.null, encoding: how.encoding ?? .Utf8, quotes, windows, mark }
+}
+
+/// Reads the file at `path` into the database at `into`, in place of what is there.
+pub fn load(path: str, into: str, how: rowtext.How) -> DataFile needs { sqlite.Sys, std.sys.Fs } fails { bloodtable.store.Error } {
+    let .Some(format) = rowtext.readable(bloodtable.files.unzipped(path)) else { fail bloodtable.store.Error { message: "This kind of file has no rows that can be read." } }
+    let data = bloodtable.files.read(path)?
+    if data.is_empty() { fail bloodtable.store.Error { message: "The file is empty." } }
+    let out = DataFile { path: path.clone(), place: into.clone(), format, how, mark: std.crypto.sha256(data).to_vec(), sheets: [] }
+    if into != ":memory:" { try {
+        std.sys.Fs.make_dir_all(std.path.parent(into) ?? ".")?
+    } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not write to the folder of this app." } } }
+    try {
+        let db = sqlite.Db.open(into, .Create)?
+        defer db.close()
+        db.run("begin immediate")?
+        for old in tables_in(db)? { db.run("drop table ${sqlite.quote_name(old)}")? }
+        let titles: Vec<str> = [name_of(path)]
+        let at: u64 = 0
+        while at < titles.len() {
+            let r = rowtext.Reader.new(format, data, rowtext.How { sheet: at, loose: true, ..how })?
+            if at == 0 {
+                out.how = r.how
+                out.csv = way_of(data, r.how)
+                if !r.sheets.is_empty() { titles = different(r.sheets, []) }
+            }
+            let (sheet, short) = fill(db, titles[at], move r, format)?
+            out.sheets.push(sheet)
+            out.short = short
+            at += 1
+        }
+        db.run("commit")?
+    } catch {
+        rowtext.Bad { message } => fail bloodtable.store.Error { message }
+        sqlite.Error { message, .. } => fail bloodtable.store.Error { message: "Could not open ${name_of(path)}: ${message}" }
+    }
+    out
+}
+
+priv fn tables_in(db: sqlite.Db) -> Vec<str> needs { sqlite.Sys } fails { sqlite.Error } {
+    let stmt = db.prepare("select name from sqlite_schema where type = 'table' and name not like 'sqlite%'")?
+    defer stmt.finalize()
+    let out: Vec<str> = []
+    while stmt.step()? { out.push(stmt.preview(0, 1000)) }
+    out
+}
+
+priv fn fill(db: sqlite.Db, table: str, move reader: rowtext.Reader, format: rowtext.Format) -> (Sheet, bool) needs { sqlite.Sys } fails { rowtext.Bad, sqlite.Error } {
+    let r = move reader
+    let columns = different(r.columns, [KEY])
+    let sheet = Sheet { table: table.clone(), fields: [Field { column: columns[i].clone(), name: r.columns[i].clone() } for i in 0..columns.len()] }
+    let is_json = format is .Json | .JsonLines
+    let guesses = [rowtext.Guess.new() for _ in columns]
+    let kinds = [Kinds {} for _ in columns]
+    let short = false
+    let all: Vec<str> = [KEY]
+    for c in columns { all.push(c.clone()) }
+    // The types are only known at the end, and SQLite cannot change them later. Until then, the cells of JSON are all JSON.
+    let first = "${table} (reading)"
+    db.run(create(first, [(c.clone(), "TEXT") for c in columns]))?
+    let inserts = rowtext.Inserts.new(all, rowtext.Options { table: sqlite.quote_name(first), dialect: .Sqlite })
+    while r.next()? is .Some(values) {
+        sheet.rows += 1
+        if r.uneven { sheet.odd += 1; if sheet.uneven.len() < MOST_UNEVEN { sheet.uneven.push(sheet.rows) } }
+        let row: Vec<rowtext.Value> = [.Number("${sheet.rows}")]
+        for i in 0..columns.len() {
+            let v = if i < values.len() { values[i].clone() } else { rowtext.Value.Null }
+            let nested = i < r.nested.len() && r.nested[i]
+            if is_json { kinds[i].add(v, nested) } else { guesses[i].add(v, format == .Excel) }
+            row.push(if v == .Null { v } else { .Text(if is_json { as_json(v, nested) } else { rowtext.plain(v) }) })
+        }
+        if is_json && r.lacks { short = true }
+        if inserts.add(row) is .Some(sql) { db.run(sql)? }
+    }
+    if inserts.finish() is .Some(sql) { db.run(sql)? }
+    db.run(create(table, [(columns[i].clone(), if is_json { kinds[i].kind() } else { if guesses[i].kind(.Sqlite) is "integer" | "numeric" | "real" { NUMBER } else { "TEXT" } }) for i in 0..columns.len()]))?
+    let picks: Vec<str> = [sqlite.quote_name(KEY)]
+    // In a column of texts, they are the texts themselves.
+    for i in 0..columns.len() { let name = sqlite.quote_name(columns[i]); picks.push(if is_json && kinds[i].kind() == "TEXT" { "${name} ->> '$$'" } else { name }) }
+    db.run("insert into ${sqlite.quote_name(table)} ${"select ${std.text.join(picks, ", ")}"} from ${sqlite.quote_name(first)}")?
+    db.run("drop table ${sqlite.quote_name(first)}")?
+    (sheet, short)
+}
+
+pub const CHANGED: str = "Another app changed this file since it was opened."
+
+/// Writes what the private file has to `to`, and returns the file as it is now. If that is where it came from and someone else changed
+/// it since, that only happens with `anyway`.
+pub fn store(f: DataFile, sheet: u64, to: str, format: rowtext.Format, csv: rowtext.Csv, anyway: bool) -> DataFile needs { sqlite.Sys, std.sys.Fs } fails { bloodtable.store.Error } {
+    if to == f.path && !anyway {
+        let now = try bloodtable.files.read(to)
+        // One that is gone cannot be lost.
+        if now is .Ok(data) && std.crypto.sha256(data).to_vec() != f.mark { fail bloodtable.store.Error { message: CHANGED } }
+    }
+    let out = bloodtable.files.Out.create(to)?
+    out.strict = true
+    let fails: Option<str> = try { write_sheets(f, sheet, format, csv, mut out)?; .None } catch { e => .Some("Could not save ${name_of(to)}: ${e.message}") }
+    if fails is .Some(message) { out.abort(); fail bloodtable.store.Error { message } }
+    if out.finish() is .Failed(message) { fail bloodtable.store.Error { message } }
+    DataFile { path: to.clone(), format, csv, how: rowtext.How { header: csv.header, separator: .Some(csv.separator), encoding: .Some(csv.encoding), null: csv.null, ..f.how }, mark: std.crypto.sha256(bloodtable.files.read(to)?).to_vec(), ..f.clone() }
+}
+
+/// Excel files have all sheets, and the others only the shown one.
+priv fn write_sheets(f: DataFile, sheet: u64, format: rowtext.Format, csv: rowtext.Csv, mut out: bloodtable.files.Out) needs { sqlite.Sys, std.sys.Fs } fails { sqlite.Error } {
+    let db = sqlite.Db.open(f.place, .ReadWrite)?
+    defer db.close()
+    for i in 0..f.sheets.len() {
+        if format != .Excel && i != sheet { continue }
+        let s = f.sheets[i].clone()
+        let names = [x.name.clone() for x in s.fields]
+        let kinds = kinds_in(db, s.table)?
+        out.start(format, names, rowtext.Options { csv, sheet: s.table.clone() })
+        let stmt = db.prepare("select ${std.text.join([sqlite.quote_name(x.column) for x in s.fields], ", ")} from ${sqlite.quote_name(s.table)} order by ${sqlite.quote_name(KEY)}")?
+        defer stmt.finalize()
+        while stmt.step()? && !out.is_broken() {
+            let row: Vec<rowtext.Value> = []
+            for c in 0..names.len() { row.push(if stmt.value(c.to_i32()) is .Text(text) { typed(text, kinds[c], format) } else { .Null }) }
+            if format is .Json | .JsonLines { out.document(object(names, kinds, row, f.short)) } else { out.row(row) }
+        }
+    }
+}
+
+priv fn kinds_in(db: sqlite.Db, table: str) -> Vec<str> needs { sqlite.Sys } fails { sqlite.Error } {
+    let stmt = db.prepare("select type from pragma_table_info(${sqltext.literal(table, .Sqlite)}) where pk = 0 order by cid")?
+    defer stmt.finalize()
+    let out: Vec<str> = []
+    while stmt.step()? { out.push(stmt.preview(0, 40)) }
+    out
+}
+
+/// What a cell is in the file. CSV has only texts, and what does not fit the type of its column stays one.
+priv fn typed(text: str, kind: str, format: rowtext.Format) -> rowtext.Value {
+    if format is .Csv | .Tsv { return .Text(text.clone()) }
+    if kind == NUMBER && (try std.json.decode<std.json.Value>(text)) is .Ok(.Number(_)) { return .Number(text.clone()) }
+    if kind == BOOL && text is "true" | "false" { return .Bool(text == "true") }
+    .Text(text.clone())
+}
+
+priv fn object(names: [str], kinds: [str], row: [rowtext.Value], short: bool) -> str {
+    let parts: Vec<str> = []
+    for i in 0..row.len {
+        if row[i] == .Null && short { continue }
+        // What someone typed there may be no JSON.
+        let raw = kinds[i] == JSON && row[i] is .Text(text) && (try std.json.decode<std.json.Value>(text)) is .Ok(_)
+        parts.push("${std.json.encode(names[i])}: ${as_json(row[i], raw)}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn create(table: str, columns: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = ["${sqlite.quote_name(KEY)} REAL PRIMARY KEY NOT NULL"]
+    for (name, kind) in columns { parts.push("${sqlite.quote_name(name)} ${kind}") }
+    "create table ${sqlite.quote_name(table)} (${std.text.join(parts, ", ")})"
+}

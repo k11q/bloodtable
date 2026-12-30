@@ -1,6 +1,9 @@
 /// Writes rows to a file, and reads statements from one.
 namespace bloodtable.files
 
+/// A small file can become endless.
+const MOST_UNZIPPED: u64 = 4_000_000_000
+
 /// Written once this much is waiting.
 const CHUNK: u64 = 65536
 
@@ -14,6 +17,8 @@ pub linear struct Out {
     priv fresh: bool
     /// Who wants to know how far it is.
     talk: Option<bloodtable.session.Talk>
+    /// Nothing is written if the encoding lacks a character of it.
+    strict: bool = false
     /// Why it cannot be written.
     problem: Option<str>
     /// The rows that go on next without a file, and how many bytes they have.
@@ -69,6 +74,9 @@ pub fn Out.row(mut o: Out, values: [rowtext.Value]) needs { std.sys.Fs } {
     o.writer.row(values)
     o.rows += 1
     if o.writer.problem() is .Some(message) { o.problem = .Some(message); return }
+    // Only what is written is encoded.
+    if o.strict && o.writer.is_encoded() { o.flush() }
+    if o.strict && o.writer.has_lost() { o.problem = .Some("Row ${o.rows} has a character that this encoding cannot store. Use Save As, and choose UTF-8."); return }
     if o.writer.waiting() >= CHUNK { o.flush() }
 }
 
@@ -133,7 +141,9 @@ pub fn Out.abort(move o: Out) needs { std.sys.Fs } {
 
 priv fn Out.flush(mut o: Out) needs { std.sys.Fs } {
     let text = o.writer.take()
-    if o.file is .File(file) { try { file.write_all(text.view_of())? } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) } }
+    if o.file is .File(file) {
+        try { if is_zipped(o.path) { if text.len() > 0 { file.write_all(std.compress.gzip.compress(text.view_of()))? } } else { file.write_all(text.view_of())? } } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
+    }
     if o.talk is .Some(talk) { bloodtable.session.reply(talk, .Moved(o.rows)) }
 }
 
@@ -146,8 +156,15 @@ pub fn put(talk: bloodtable.session.Talk, p: bloodtable.session.Put) -> bloodtab
     out.finish()
 }
 
+/// The name says it. Several parts one after another are one file to gzip.
+fn is_zipped(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".gz") }
+
+/// `path` without the ending of gzip.
+pub fn unzipped(path: str) -> str { if is_zipped(path) { path[0..path.len() - 3].clone() } else { path.clone() } }
+
 /// Puts `text` into a file, all of it or nothing.
 pub fn write(path: str, text: str, rows: u64) -> bloodtable.session.Reply needs { std.sys.Fs } {
+    if is_zipped(path) { return if write_bytes(path, std.compress.gzip.compress(std.bytes.of_str(text))) is .Failed(why) { .Failed(why) } else { .Exported(rows) } }
     try { std.sys.Fs.write_atomic(path, text)?; .Exported(rows) } catch { std.sys.IoError { .. } => .Failed(not_written(path)) }
 }
 
@@ -162,9 +179,9 @@ pub fn write_bytes(path: str, bytes: [u8]) -> bloodtable.session.Reply needs { s
 }
 
 /// Also if that is not certain.
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true } }
+fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true } }
 
-priv fn taken(path: str) -> str { "There is a file at ${path} already, so it was left as it is." }
+fn taken(path: str) -> str { "There is a file at ${path} already, so it was left as it is." }
 
 priv fn not_written(path: str) -> str { "Could not write ${path}. Is there enough room, and may you write there?" }
 
@@ -177,8 +194,20 @@ pub struct In {
     talk: Option<bloodtable.session.Talk> = .None
     priv statements: Vec<str> = []
     priv has_rows: bool = false
-    /// The places of the columns of the file that are taken.
+    /// The places of the columns of the file that are taken, and which of `columns` tell what row it is.
     priv picks: Vec<u64> = []
+    priv by: Vec<u64> = []
+    priv mode: bloodtable.session.Mode = .Add
+    priv table: str = ""
+    priv dialect: sqltext.Dialect = .Sqlite
+    priv goes_on: bool = false
+    /// Makes the table first.
+    pub makes: Vec<str> = []
+    /// Several rows can go together. Not where MySQL could take another unique index than the one that is meant.
+    pub at_once: bool = true
+    /// The row that did not fit any more belongs to the next statement.
+    priv held: Option<FileRow> = .None
+    pub tally: bloodtable.session.Tally = bloodtable.session.Tally {}
     /// Those of the table that the rows have.
     pub columns: Vec<str> = []
     priv as_text: bool = false
@@ -189,28 +218,34 @@ pub struct In {
     priv first_row: u64 = 1
     /// Rows from another connection, instead of a file.
     priv feed: Option<bloodtable.session.Feed> = .None
-    priv dialect: sqltext.Dialect = .Sqlite
-    /// Statements that are ready to run.
-    priv ready: Vec<str> = []
-    /// The rows that came last, and the next one of them.
+    /// Those that came last, the next one of them, and where they go.
     priv rows: Vec<Vec<rowtext.Value>> = []
     priv at: u64 = 0
-    /// Where they go.
-    priv part: Option<u64> = .None
+    priv part: u64 = 0
+    /// No more of them come.
+    priv ended: bool = false
+    /// Which part the settings here are for.
+    priv set_for: Option<u64> = .None
+    /// How each statement begins, instead of the usual start.
+    priv head: str = ""
+    /// Tables of a copy whose rows cannot go together.
+    pub singles: Vec<str> = []
+    /// SQL Server would count one of the columns itself, and this is the table where it was told not to.
+    pub numbered: bool = false
+    priv counts: str = ""
     priv stage: Stage = .Before
-    /// So many rows are in finished statements, and in those that were given out.
-    priv kept: u64 = 0
-    priv given: u64 = 0
 }
 
-/// How far a copy is.
-@derive(Copy, Eq) priv enum Stage { Before, Rows, Last, After }
+/// How far it is: the new tables, the rows, or what comes after them.
+@derive(Copy, Eq) priv enum Stage { Before, Rows, After }
 
 /// shortcut: the whole file is in memory, read it in parts when files of many gigabytes matter.
 pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodtable.store.Error } {
     // A copy from another connection has no file.
     if path == "" { return [] }
-    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
+    if !is_zipped(path) { return data }
+    try { std.compress.gzip.decompress(data, MOST_UNZIPPED)? } catch { why => fail bloodtable.store.Error { message: if why == .OutputTooLarge { "${path} is too large once it is unpacked." } else { "${path} is damaged, or was not made with gzip." } } }
 }
 
 /// All of a file, unless it has more than `most` bytes.
@@ -228,6 +263,9 @@ pub const SAMPLE_BYTES: u64 = 40
 const PEEK_STATEMENTS: u64 = 100
 const PEEK_BYTES: u64 = 400
 
+/// With more columns, MySQL has no space for the longest texts in a row.
+const WIDE: u64 = 60
+
 /// Reads all of a file without doing anything with it.
 pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect: sqltext.Dialect) -> bloodtable.session.Reply needs { std.sys.Fs } {
     let data = try { read(path)? } catch { e => return .Failed(e.message) }
@@ -244,17 +282,27 @@ pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect
     p.how = reader.how
     p.sheets = reader.sheets.clone()
     p.columns = [bloodtable.session.FileColumn { name: name.clone() } for name in reader.columns]
+    let guesses = [rowtext.Guess.new() for _ in p.columns]
+    let id: Option<u64> = .None
+    for i in 0..p.columns.len() { if id is .None && std.text.lower(p.columns[i].name) is "id" | "_id" { id = .Some(i) } }
+    let ids = std.Set.new<str>()
     loop {
         let row = try { reader.next()? } catch { e => { p.problem = e.message; return .Peeked(p) } }
-        let .Some(values) = row else { return .Peeked(p) }
+        let .Some(values) = row else { break }
         p.count += 1
+        if id is .Some(i) && !ids.insert(std.text.lower(rowtext.plain(values[i]))) { id = .None }
         for i in 0..values.len() {
+            guesses[i].add(values[i], !(format is .Csv | .Tsv))
             let text = if values[i] == .Null { "NULL" } else { rowtext.plain(values[i]) }
             if p.count <= SAMPLES { p.columns[i].samples.push(bloodtable.shortened(text, SAMPLE_BYTES)) }
             if values[i] == .Null { if p.columns[i].empty is .None { p.columns[i].empty = .Some(p.count) } }
             else if p.columns[i].odd is .None && !(values[i] is .Bool(_)) && !is_number(text) { p.columns[i].odd = .Some((p.count, bloodtable.shortened(text, SAMPLE_BYTES))) }
         }
     }
+    for i in 0..p.columns.len() { p.columns[i].kind = guesses[i].kind(dialect, p.columns.len() > WIDE) }
+    // MySQL and SQL Server have no keys that are long texts.
+    if id is .Some(i) && p.count > 0 && p.columns[i].empty is .None && !(dialect is .Mysql | .Mssql && (p.columns[i].kind.ends_with("text") || p.columns[i].kind.ends_with("(max)"))) { p.columns[i].key = true }
+    .Peeked(p)
 }
 
 /// Whether it looks like a number to most databases.
@@ -269,7 +317,7 @@ priv fn is_number(text: str) -> bool {
 /// Prepares the statements for `data`, which is what `i.path` has in it.
 pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect) -> In fails { bloodtable.store.Error } {
     if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { fail bloodtable.store.Error { message: CHANGED } }
-    if i.feed is .Some(feed) { return In { feed: .Some(feed.clone()), dialect, ready: feed.before.clone(), reader: rowtext.Reader.none(data), inserts: rowtext.Inserts.new([], rowtext.Options {}) } }
+    if i.feed is .Some(feed) { return In { has_rows: true, feed: .Some(feed.clone()), dialect, makes: feed.before.clone(), reader: rowtext.Reader.none(data), inserts: rowtext.Inserts.new([], rowtext.Options {}) } }
     let .Some(into) = i.into else {
         let statements = statements(std.text.from_utf8_lossy(data), dialect)?
         let together = ![sqltext.controls_transaction(sql, dialect) for sql in statements].contains(true)
@@ -285,7 +333,17 @@ pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect
         picks.push(at)
     }
     if columns.is_empty() { fail bloodtable.store.Error { message: "No column of the file goes to the table." } }
-    In { has_rows: true, picks, columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
+    let by: Vec<u64> = []
+    if into.mode != .Add {
+        for k in into.by {
+            let found: Option<u64> = try columns.index_of(k)
+            let .Some(c) = found else { fail bloodtable.store.Error { message: "No column of the file goes to ${k}, which tells what row it is." } }
+            by.push(c)
+        }
+        if by.is_empty() { fail bloodtable.store.Error { message: "Nothing tells which rows are there already." } }
+        if into.mode == .Update && by.len() == columns.len() { fail bloodtable.store.Error { message: "There is no column to update." } }
+    }
+    In { has_rows: true, picks, by, mode: into.mode, table: into.table.clone(), dialect, goes_on: into.goes_on, makes: into.makes.clone(), columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
 }
 
 /// Writes each value as text after `head`, for a server that reads them itself.
@@ -296,7 +354,6 @@ pub fn In.write_after(mut i: In, head: str, dialect: sqltext.Dialect) {
 
 /// The next statement to run, or `None` after the last.
 pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
-    if i.feed is .Some(_) { return i.next_fed()? }
     i.running = ""
     if i.talk is .Some(talk) && i.count > 0 { bloodtable.session.reply(talk, .Moved(i.count)) }
     if !i.has_rows {
@@ -322,65 +379,48 @@ pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
     full
 }
 
-/// What must run before a transaction begins, because MySQL ends that with each new table.
-pub fn In.early(mut i: In) -> Vec<str> { if i.dialect == .Mysql { std.mem.take(mut i.ready) } else { [] } }
-
-/// The same for a copy, which waits for the rows.
-priv fn In.next_fed(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
-    i.kept = i.given
-    loop {
-        if !i.ready.is_empty() { let sql = i.ready[0].clone(); i.ready = i.ready[1..i.ready.len()].to_vec(); return .Some(sql) }
-        if i.stage == .After { return .None }
-        let .Some(feed) = i.feed.clone() else { return .None }
-        // The last rows are written now.
-        if i.stage == .Last { i.stage = .After; i.ready = feed.after.clone(); continue }
-        if i.at < i.rows.len() {
-            let row = i.rows[i.at].clone()
-            i.at += 1
-            i.count += 1
-            if i.inserts.add([fed_value(v, i.dialect, feed.foreign) for v in row]) is .Some(sql) { i.given = i.count - 1; i.push_rows(sql) }
-            continue
-        }
+/// The next row, or `None` after the last.
+fn In.row(mut i: In) -> Option<Vec<rowtext.Value>> fails { bloodtable.store.Error } {
+    let .Some(feed) = i.feed.clone() else { return try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } } }
+    while i.at == i.rows.len() {
+        if i.ended { return .None }
         match order(i.talk) {
             .Some(.Flow(.Rows { part, rows })) => {
-                if i.talk is .Some(talk) { bloodtable.session.reply(talk, .Fed(i.count)) }
-                if i.part != .Some(part) {
-                    i.end_part()
-                    if part >= feed.parts.len() { fail bloodtable.store.Error { message: "These rows have no table." } }
-                    i.stage = .Rows
-                    i.part = .Some(part)
-                    let p = feed.parts[part].clone()
-                    i.inserts = rowtext.Inserts.with_head(p.head(feed.clash, i.dialect), i.dialect)
-                    if p.numbered { i.ready.push("set identity_insert ${p.table} on") }
-                }
+                if part >= feed.parts.len() { fail bloodtable.store.Error { message: "These rows have no table." } }
+                if i.talk is .Some(talk) { bloodtable.session.reply(talk, .Fed(i.tally.done())) }
+                i.part = part
                 i.rows = rows
                 i.at = 0
             }
-            .Some(.Flow(.End)) => { i.end_part(); i.stage = .Last }
+            .Some(.Flow(.End)) => i.ended = true
             .None | .Some(.Flow(.Stop)) => fail bloodtable.store.Error { message: bloodtable.session.STOPPED }
             .Some(_) => {}
         }
     }
+    i.at += 1
+    .Some([fed_value(v, i.dialect, feed.foreign) for v in i.rows[i.at - 1]])
 }
 
-/// Finishes the last statement for a table.
-priv fn In.end_part(mut i: In) {
-    let (.Some(at), .Some(feed)) = (i.part, i.feed.clone()) else { return }
-    if i.inserts.finish() is .Some(sql) { i.given = i.count; i.push_rows(sql) }
-    if feed.parts[at].numbered { i.ready.push("set identity_insert ${feed.parts[at].table} off") }
-    i.part = .None
+/// Goes on with the rows of this part of a copy.
+fn In.turn_to(mut i: In, part: u64) {
+    let .Some(feed) = i.feed.clone() else { return }
+    if i.set_for != .Some(part) {
+        let p = feed.parts[part].clone()
+        i.set_for = .Some(part)
+        i.table = p.table.clone()
+        i.columns = p.columns.clone()
+        i.picks = [c for c in 0..p.columns.len()]
+        i.by = [c for c in 0..p.columns.len() if p.key.contains(p.columns[c])]
+        // Without a key, nothing tells which rows are there.
+        i.mode = if p.key.is_empty() { .Add } else { feed.mode }
+        i.at_once = !i.singles.contains(p.table)
+        i.numbered = p.numbered
+        i.head = p.head(i.dialect)
+    }
 }
 
-priv fn In.push_rows(mut i: In, sql: str) {
-    let (.Some(at), .Some(feed)) = (i.part, i.feed.clone()) else { return }
-    i.ready.push("${sql}${feed.parts[at].tail(feed.clash, i.dialect)}")
-}
-
-/// Turns `set identity_insert` off again after a failure, which goes on otherwise.
-pub fn In.undo(i: In) -> Option<str> {
-    let (.Some(at), .Some(feed)) = (i.part, i.feed.clone()) else { return .None }
-    if feed.parts[at].numbered { .Some("set identity_insert ${feed.parts[at].table} off") } else { .None }
-}
+/// The tables where SQL Server may still not count itself after a failure.
+pub fn In.counted(i: In) -> Vec<str> { if i.feed is .Some(feed) { [p.table.clone() for p in feed.parts if p.numbered] } else if i.numbered { [i.table.clone()] } else { [] } }
 
 /// With `foreign`, a number can go to a column that has no numbers, and must keep all its digits there.
 priv fn fed_value(v: rowtext.Value, dialect: sqltext.Dialect, foreign: bool) -> rowtext.Value {
@@ -394,11 +434,11 @@ priv fn fed_value(v: rowtext.Value, dialect: sqltext.Dialect, foreign: bool) -> 
 
 /// What a copy left behind when it failed.
 priv fn In.left(i: In) -> str {
-    let made = i.feed is .Some(feed) && !feed.before.is_empty()
+    let (made, done) = (i.feed is .Some(feed) && !feed.before.is_empty(), i.tally.done())
     match (i.dialect, i.stage) {
         (.Clickhouse, .Before) | (.Mysql, .Before) => if made { "No rows were written, but some of the new tables can be there." } else { "Nothing was written." }
-        (.Clickhouse, _) => if i.kept == 0 { "No rows were written.${if made { " The new tables stay." } else { "" }}" } else { "The first ${bloodtable.count(i.kept, "row")} were written, and stay." }
-        (.Mysql, .Rows) | (.Mysql, .Last) => "No rows were written.${if made { " The new tables stay." } else { "" }}"
+        (.Clickhouse, _) => if done == 0 { "No rows were written.${if made { " The new tables stay." } else { "" }}" } else { "The first ${bloodtable.count(done, "row")} were written, and stay." }
+        (.Mysql, .Rows) => "No rows were written.${if made { " The new tables stay." } else { "" }}"
         (.Mysql, .After) => "All rows were written, and stay."
         _ => "Nothing was written."
     }
