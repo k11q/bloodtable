@@ -637,6 +637,9 @@ with a copy in `~/Library/Application Support/bloodtable/files`, which it delete
 
 ## Themes
 
+**Icon in the Dock** in Settings, Appearance, puts the icon on white or black while the app is open. Only the usual one follows the icon
+style of macOS.
+
 **Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
 like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
 A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
@@ -842,7 +845,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
-| `packages/macshell/` | The menu bar of macOS, and whether it is light or dark, with a little Objective-C |
+| `packages/macshell/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |

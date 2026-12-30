@@ -253,6 +253,34 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     }
 }
 
+// Rows of a table in a drop, on a square with round corners as macOS has them.
+static void draw_icon(NSColor *back) {
+    [back setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(100, 100, 824, 824) xRadius:185 yRadius:185] fill];
+    NSBezierPath *drop = [NSBezierPath bezierPath];
+    [drop moveToPoint:NSMakePoint(512, 812)];
+    [drop curveToPoint:NSMakePoint(732, 432) controlPoint1:NSMakePoint(572, 692) controlPoint2:NSMakePoint(732, 572)];
+    [drop appendBezierPathWithArcWithCenter:NSMakePoint(512, 432) radius:220 startAngle:0 endAngle:180 clockwise:YES];
+    [drop curveToPoint:NSMakePoint(512, 812) controlPoint1:NSMakePoint(292, 572) controlPoint2:NSMakePoint(452, 692)];
+    [[NSColor colorWithSRGBRed:0.84 green:0.12 blue:0.18 alpha:1] setFill];
+    [drop fill];
+    [drop addClip];
+    [back setFill];
+    for (int i = 0; i < 3; i++) NSRectFill(NSMakeRect(100, 312 + i * 110, 824, 26));
+    NSRectFill(NSMakeRect(424, 100, 26, 824));
+}
+
+void blood_macshell_icon(uint32_t which) {
+    @autoreleasepool {
+        NSColor *back = which == 1 ? NSColor.whiteColor : [NSColor colorWithSRGBRed:0.09 green:0.09 blue:0.10 alpha:1];
+        NSApp.applicationIconImage = which == 0 ? nil : [NSImage imageWithSize:NSMakeSize(1024, 1024) flipped:NO drawingHandler:^BOOL(NSRect all) {
+            (void)all;
+            draw_icon(back);
+            return YES;
+        }];
+    }
+}
+
 static NSEvent *mouse_event(NSEventType type, NSWindow *window, NSPoint at) {
     return [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0];
 }
