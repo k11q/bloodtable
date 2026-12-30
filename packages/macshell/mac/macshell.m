@@ -253,3 +253,13 @@ int32_t blood_macshell_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint6
     memcpy(out, &w, 4); memcpy(out + 4, &h, 4); memcpy(out + 8, pixels.bytes, pixels.length);
     return 1;
 }
+
+// Quitting and closing arrive as the same event, but only one of them comes from the frame of the window or from Shift-Command-W.
+int32_t blood_macshell_closing(void) {
+    NSEvent *e = NSApp.currentEvent;
+    if (e == nil) return 0;
+    if (e.type == NSEventTypeKeyDown) return [e.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"];
+    if (e.type != NSEventTypeLeftMouseDown && e.type != NSEventTypeLeftMouseUp) return 0;
+    NSWindow *window = e.window;
+    return window != nil && (window.styleMask & NSWindowStyleMaskClosable) && e.locationInWindow.y > window.contentLayoutRect.size.height - 40;
+}
