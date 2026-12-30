@@ -1,0 +1,122 @@
+namespace bloodtable.pile_tests
+
+priv fn on(mut w: bloodtable.Workspace, move msg: bloodtable.PileMsg) { w.on(.Pile(move msg)) }
+
+/// What the server is asked now, in short.
+priv fn asked(mut w: bloodtable.Workspace) -> str {
+    let all = bloodtable.workspace_tests.asked(w)
+    w.calls = []
+    if all.is_empty() { return "" }
+    match all[0] { .Peek { path, .. } => "look ${path}", .Import(i) => "import ${i.path} into ${if i.into is .Some(to) { to.table.clone() } else { "" }}", .Structure(t) => "columns ${t.name}", .Tables => "tables", .Browse { .. } => "rows", _ => "other" }
+}
+
+priv fn found(names: [str]) -> bloodtable.session.Reply { .Peeked(bloodtable.session.Peek { mark: [7], count: 2, columns: [bloodtable.session.FileColumn { name: n.clone(), kind: "text" } for n in names] }) }
+
+/// Three files, of which the last cannot be read, and one without rows.
+priv fn looked() -> bloodtable.Workspace needs { std.r#test.Asserts } {
+    let w = bloodtable.actions_tests.people()
+    w.tab.page = .None
+    w.calls = []
+    w.import_all(["/x/cities.csv", "/x/notes.txt.png", "/x/lands.json", "/x/bad.csv", "/x/run.sql"])
+    assert asked(mut w) == "look /x/cities.csv"
+    w.receive(found(["id", "city"]))
+    assert asked(mut w) == "look /x/lands.json"
+    w.receive(found(["id"]))
+    assert asked(mut w) == "look /x/bad.csv"
+    w.receive(.Failed("A quote in line 2 is never closed."))
+    assert !w.busy && w.intake is .None
+    w
+}
+
+test "several files are looked at one after another, and a broken one does not stop the others" {
+    let w = looked()
+    assert w.pile is .Some(p) && p.step == .Choose && p.left_out == ["notes.txt.png", "run.sql"] && p.items[2].problem != "" && w.pile_stops(p) is .None
+    on(mut w, .Again(2))
+    assert asked(mut w) == "look /x/bad.csv"
+    w.receive(found(["id"]))
+    assert w.pile is .Some(p) && p.items[2].problem == ""
+}
+
+test "each file goes to its table, and all is told at the end" {
+    let w = looked()
+    on(mut w, .Start)
+    assert asked(mut w) == "import /x/cities.csv into \"cities\""
+    w.receive(.Imported(bloodtable.session.Tally { added: 2 }))
+    assert asked(mut w) == "tables"
+    w.receive(.Tables(w.tables.clone()))
+    assert asked(mut w) == "import /x/lands.json into \"lands\""
+    w.receive(.Failed("no room"))
+    assert w.pile is .Some(p) && p.step == .Told && p.summary() == "2 rows from 1 file" && bloodtable.told(p.items[1]) == "no room"
+    on(mut w, .Copy)
+    assert w.copied is .Some(text) && text.contains("lands.json: no room") && text.contains("run.sql")
+    on(mut w, .Back)
+    assert w.pile is .Some(p) && p.step == .Choose && p.items.len() == 2 && p.items[0].name == "lands.json"
+}
+
+test "one file is changed in the window of an import, or stays as it was" {
+    let w = looked()
+    on(mut w, .Edit(0))
+    w.on(.Intake(.Name("towns")))
+    w.on(.Intake(.Close))
+    assert w.pile is .Some(p) && p.step == .Choose && p.items[0].fresh is .Some(f) && f.name == "cities"
+    on(mut w, .Edit(0))
+    w.on(.Intake(.Name("lands")))
+    w.on(.Intake(.Start))
+    assert asked(mut w) == "" && w.intake is .None
+    assert w.pile is .Some(p) && w.pile_stops(p) == .Some("Two files make a table named lands.")
+    on(mut w, .Start)
+    assert asked(mut w) == ""
+    on(mut w, .Leave(1))
+    assert w.pile is .Some(p) && w.pile_stops(p) is .None
+    on(mut w, .Upset(2))
+    assert w.pile is .Some(p) && ![i.upset == .Skip for i in p.items].contains(false)
+}
+
+test "Stop ends all of it, and what is done stays" {
+    let w = looked()
+    on(mut w, .Start)
+    w.stop()
+    w.receive(.Failed(bloodtable.session.STOPPED))
+    w.calls = []
+    assert !w.busy && w.pile is .Some(p) && p.step == .Told && p.summary() == "0 rows from 0 files"
+    on(mut w, .Close)
+    assert w.pile is .None && w.intake is .None
+}
+
+test "the kind of a file can be chosen, whatever it is called" {
+    let w = bloodtable.actions_tests.people()
+    w.on(.ImportFrom(.Some(.Csv)))
+    assert w.file_wish == .Some(.Import(.Kind(.Some(.Csv))))
+    w.calls = []
+    w.import_all(["/x/data.export"], .Some(.Csv))
+    assert w.intake is .Some(i) && i.format == .Some(.Csv)
+    let other = bloodtable.actions_tests.people()
+    other.import_all(["/x/data.export"], .None, true)
+    assert other.intake is .Some(i) && i.format is .None
+    let last = bloodtable.actions_tests.people()
+    last.import_all(["/x/data.export"])
+    assert last.intake is .None && last.tab.status.contains("choose its kind")
+}
+
+test "a folder stands for the files in it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.join("")?
+        for name in ["b.csv", "a.json", ".hidden.csv", "c.png"] { std.sys.Fs.write_atomic(dir.join(name)?, "x")? }
+        assert [std.path.file_name(p) ?? "" for p in bloodtable.files.unfolded([folder])?] == ["a.json", "b.csv"]
+    }
+}
+
+test "the window of several files works with the mouse" {
+    let app = bloodtable.app_tests.opened()
+    app.works[0] = looked()
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 800.0)
+    let panel = bloodtable.dialog_id("pile")
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("frame").child("files").child("0").child("edit"))
+    assert app.works[0].pile is .Some(p) && p.step == .Edits
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("intake").child("buttons").child("start"))
+    assert app.works[0].pile is .Some(p) && p.step == .Choose
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("buttons").child("start"))
+    assert app.works[0].pile is .Some(p) && p.step == .Runs
+}
