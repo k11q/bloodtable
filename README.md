@@ -98,7 +98,7 @@ Through an SSH tunnel or a SOCKS proxy, the menu of the connection also has how 
 and got, without what SSH adds. Each new connection starts again from zero.
 
 Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
-search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
+search finds all of these. Right-click a tag beside the list to rename it, give it a colour, or take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
 Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
 connections to the favourites. A **project** is for all that belongs together: choose one above the list to see only that. The menu of a connection moves
@@ -563,10 +563,10 @@ numbers can have a decimal comma. Copies are written the same way, but always as
 begin with `=`, `+`, `-` or `@` can run as formulas in Excel. bloodtable says when there are some, and only changes them
 if you turn that on.
 
-The other formats have choices too: JSON without spaces or without the fields that are NULL, the name of the table above
-Markdown, the word NULL in Excel, and for SQL how many rows each `insert` has and what happens to rows that exist: it fails,
+The other formats have choices too: JSON without spaces, without the fields that are NULL, or with all values as texts, the name of the table above
+Markdown and nothing for its NULL, the word NULL in Excel, and for SQL how many rows each `insert` has and what happens to rows that exist: it fails,
 skips or updates them. That last one is for PostgreSQL, MySQL, MariaDB, TiDB, SQLite, libSQL and DuckDB, and updating needs a
-primary key. DuckDB also writes Parquet files if the connection may use other files, and MongoDB commands with `insertMany`. **Compress**
+primary key. DuckDB also writes Parquet files if the connection may use other files, packed as you choose, and MongoDB commands with `insertMany`. **Compress**
 packs a text file with gzip, and importing and restoring read such files. All of this is remembered, and **Usual options** sets it back.
 
 **Export Description as Markdown…** and **as HTML…** in the File menu write a file for people about all tables: their
@@ -627,7 +627,7 @@ and also the rows so far in ClickHouse, and the window says so. It works between
 database of the same server, open that database first.
 
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
-one goes in the open table or in another one, or skip it. Without an open table, the rows go to a new one: its types are guessed from
+one goes in the open table or in another one, or skip it. They can also all go by name, by position or as the last time. Without an open table, the rows go to a new one: its types are guessed from
 all values, where any doubt gives text, and you can change names, types and the key before it is made. Rows that are there already are
 found by the primary key or another unique index, and can be updated or left alone. Documents are found by their `_id`. If you want that,
 rows that the server refuses are left out. The report at the end counts the rows and names the refused ones, and can be saved. Lines that cannot be read, columns that go to the same place, words where numbers
