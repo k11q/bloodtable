@@ -1,0 +1,85 @@
+/// What goes along when rows are deleted.
+namespace bloodtable.reach_tests
+
+priv fn texts(all: Vec<Vec<str>>) -> bloodtable.session.Rows { bloodtable.session.Rows { columns: if all.is_empty() { [] } else { ["c" for _ in all[0]] }, rows: [[bloodtable.session.Cell.Text(c.clone()) for c in row] for row in all] } }
+
+/// `orders` is open, and its first two rows are to be deleted.
+priv fn deleting() -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine: .Postgres, place: .Host { host: "db", port: 1 }, safety: .Off, ..connections.at_file("") })
+    w.tables = [bloodtable.session.Table { schema: "public", name: "orders", key: ["id"] }]
+    w.tab.page = .Some(bloodtable.Page { table: 0, offset: 0 })
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["id", "code"], kinds: [.Number, .Text], rows: [[.Text("1"), .Text("a")], [.Text("2"), .Null], [.Text("3"), .Text("c")]] }))
+    w.tab.edits.toggle_deleted(0)
+    w.tab.edits.toggle_deleted(1)
+    w.calls = []
+    w
+}
+
+priv fn asked(mut w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> { [request.clone() for c in std.mem.take(mut w.calls) if c is .Ask { request, .. }] }
+
+test "a save that deletes first says which rows go along, change or stand in the way" {
+    let w = deleting()
+    w.on(.Save)
+    let first = asked(mut w)
+    assert first.len() == 1 && first[0] is .Values { sql, .. } && sql.contains("r.relname = 'orders' and s.nspname = 'public'") && w.busy
+    w.receive(.Values { column: "", rows: texts([["public", "items", "f", "order_id", "id", "c"], ["public", "invoices", "g", "code", "code", "a"], ["public", "invoices", "g", "o", "id", "a"], ["public", "pays", "h", "order_id", "id", "n"], ["public", "empty", "i", "o", "id", "c"]]) })
+    let second = asked(mut w)
+    assert second.len() == 1 && second[0] is .Values { sql, .. } && sql.replace("\"", "") == "select 0 as tether, count(*) as reached from public.items where order_id in (1, 2) union all select 1 as tether, count(*) as reached from public.invoices where ((code = 'a' and o = 1)) union all select 2 as tether, count(*) as reached from public.pays where order_id in (1, 2) union all select 3 as tether, count(*) as reached from public.empty where o in (1, 2)"
+    w.receive(.Values { column: "", rows: texts([["0", "14"], ["2", "3"], ["1", "1"], ["3", "0"]]) })
+    assert asked(mut w).is_empty() && w.confirm is .Some(c) && c.destroys && c.losses == ["14 rows of items are deleted too, and what depends on them.", "3 rows of pays stay, and lose their value in order_id.", "1 row of invoices still needs these, so the server will refuse to delete them."]
+    // Looking at them saves nothing and keeps the changes.
+    w.on(.Review(.Show(1)))
+    assert w.confirm is .None && w.tab.editor.text().to_owned().replace("\"", "").contains("select * from public.pays where order_id in (1, 2)") && asked(mut w).is_empty() && !w.is_saved()
+}
+
+test "without such rows a save goes on as before, and it asks again the next time" {
+    let w = deleting()
+    w.safety = .Off
+    w.on(.Save)
+    w.receive(.Values { column: "", rows: texts([]) })
+    let sent = asked(mut w)
+    assert sent.len() == 2 && sent[1] is .Save(changes) && changes.len() == 2 && w.confirm is .None && w.reach is .None
+}
+
+test "what cannot be counted is still said, and Stop saves nothing" {
+    let w = deleting()
+    w.on(.Save)
+    w.receive(.Values { column: "", rows: texts([["public", "items", "f", "order_id", "id", "c"], ["public", "odd", "g", "x", "gone", "a"]]) })
+    w.receive(.Failed("permission denied"))
+    assert w.confirm is .Some(c) && c.losses == ["Rows of odd that belong to these, if there are any, still need these, so the server will refuse to delete them.", "Rows of items that belong to these, if there are any, are deleted too, and what depends on them."]
+    let w = deleting()
+    w.on(.Save)
+    w.receive(.Failed("Stopped."))
+    assert w.confirm is .None && w.reach is .None && w.tab.status == "Stopped. Nothing was saved." && !w.tab.is_saved()
+}
+
+@timeout(ms: 200000)
+test "every server says which foreign keys lead to a table, and how many rows" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let wrong: Vec<str> = []
+        for s in bloodtable.copying_tests.shops(dir, "reach_all")? {
+            if s.engine == .Clickhouse { continue }
+            let rules = if s.engine == .DuckDb { ["", ""] } else { [" on delete cascade", " on delete set null"] }
+            let make = ["create table p(id int not null primary key, a int not null, b int not null, unique (a, b))", "create table k(p int, foreign key (p) references p(id)${rules[0]})", "create table two(x int, y int, foreign key (x, y) references p(a, b)${rules[1]})", "create table stays(p int, foreign key (p) references p(id))", "insert into p values (1, 10, 20), (2, 11, 21), (3, 12, 22)", "insert into k values (1), (1), (2), (3), (null)", "insert into two values (10, 20), (12, 22)", "insert into stays values (3)"]
+            let table = bloodtable.session.Table { schema: s.schema.clone(), name: "p", key: ["id"] }
+            let first = bloodtable.dump_tests.ask(s.target, [.Run([sql.clone()]) for sql in make])?
+            if first[7] is .Failed(why) { wrong.push("${s.name}: ${why}"); continue }
+            let on = if s.engine == .Sqlite { "pragma foreign_keys = on" } else { "select 1" }
+            let found = bloodtable.dump_tests.ask(s.target, [.Run([on]), .Values { column: "", sql: bloodtable.tethers_sql(table, s.engine) }])?[1].clone()
+            let .Values { rows, .. } = found else { wrong.push("${s.name}: ${found}"); continue }
+            let here = bloodtable.session.Rows { columns: ["id", "a", "b"], kinds: [.Number, .Number, .Number], rows: [[.Text("1"), .Text("10"), .Text("20")], [.Text("2"), .Text("11"), .Text("21")]] }
+            let lines: Vec<str> = []
+            for t in bloodtable.tethers_of(rows, table) {
+                let only = t.condition(here, [0, 1], bloodtable.dialect_of(s.engine)) ?? "none"
+                let n = bloodtable.dump_tests.ask(s.target, [.Values { column: "", sql: "select 0 as tether, count(*) as reached from ${bloodtable.look.table_name(t.table, bloodtable.dialect_of(s.engine))} where ${only}" }])?[0].clone()
+                lines.push("${t.table.name} ${std.text.join(t.columns, ",")} ${if t.rule == "restrict" || t.rule == "a" || t.rule == "r" { "no action" } else { t.rule }} ${if n is .Values { rows, .. } && rows.rows[0][1] is .Text(x) { x.clone() } else { "${n}" }}")
+            }
+            lines.sort_by({ a, b => a.cmp(b) })
+            let wanted = if s.engine == .DuckDb { "k p no action 3|stays p no action 0|two x,y no action 1" } else { "k p cascade 3|stays p no action 0|two x,y set null 1" }
+            if std.text.join(lines, "|") != wanted { wrong.push("${s.name}: ${lines}") }
+        }
+        if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n")) }
+    }
+}

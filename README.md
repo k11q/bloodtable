@@ -406,6 +406,9 @@ In **Excel** files (.xlsx), numbers with more digits than Excel keeps are texts,
 March 1900 or finer than a millisecond. SQLite does not check its types, so its dates are texts too. After 1,048,576 rows
 the rest goes on in another sheet, and texts are cut after 32,767 characters. The window says so whenever that happened.
 
+Before a save deletes rows, the window says how many rows of other tables go along, lose their value or stand in the way, as the
+foreign keys say, and **Show** opens them. This looks only at tables that refer to the rows directly.
+
 **Export Tables…** in the File menu, or in the menu of the tables that are selected in the list, exports several whole
 tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. Excel
 gets one file with a sheet for each table. The other formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
