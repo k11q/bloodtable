@@ -1,0 +1,274 @@
+/// Values in windows of their own. Each window is a small workspace with only that one cell, so that everything works there as it
+/// does above the rows. What is changed there goes to the grid that it is from, which saves it like any other change.
+namespace bloodtable
+
+/// The toolkit has room for sixteen windows.
+const PANES: u64 = 12
+
+/// Which window something is for: the main one, or that of a value.
+@derive(Copy, Eq, Show) pub enum Screen { Main, Value(u64) }
+
+pub struct ValuePane {
+    pub id: u64
+    /// Such as "notes, orders row 3".
+    pub title: str
+    /// Has only the row of the value, and never asks a server.
+    pub work: Workspace
+    /// The workspace and the tab with the grid.
+    pub from: u64
+    pub tab: u64
+    pub col: u64
+    /// The row as it was loaded, and the places of the values that tell which one it is.
+    pub row: Vec<bloodtable.session.Cell>
+    pub keys: Vec<u64>
+    /// What the grid has from here.
+    pub sent: Option<bloodtable.edits.Edit> = .None
+    pub pop: Pop = Pop {}
+}
+
+pub enum PaneMsg {
+    /// What the parts of the window say, which are those of the main one.
+    Inner(Vec<Msg>)
+    /// Gives the change to the grid.
+    Save
+    /// The same, and closes the window.
+    Close
+    /// Closes it without the change.
+    Leave
+    Copy
+    Front(bool)
+}
+
+/// Asks for a window with this value. All of it is loaded first.
+fn Workspace.want_window(mut w: Workspace, cell: datagrid.Cell) {
+    if w.tab.design is .Some(_) || w.tab.diagram is .Some(_) || w.tab.thing is .Some(_) { return }
+    w.apply_cell()
+    if w.tab.cell is .Some(_) { return }
+    if w.hides(cell) is .Some(_) { w.warn(HIDDEN); return }
+    if cell.row >= w.tab.rows.rows.len() { w.warn("Save this row first. Then its values can have windows of their own."); return }
+    if w.cell_at(cell) is .Partial(_) { w.load_whole(cell, .Some(.Window)); return }
+    if w.bytes_at(cell) is .Some(b) && b.bytes.len() != b.size { w.load_whole(cell, .Some(.Window)); return }
+    w.window_wish = .Some((cell, .None))
+}
+
+/// Opens the window that workspace `i` asked for. `bytes` are there if they are more than the grid has.
+fn App.open_pane(mut app: App, i: u64, cell: datagrid.Cell, move bytes: Option<bloodtable.session.Binary>) {
+    let title = ""
+    let made: Option<ValuePane> = {
+        let w = app.works[i]
+        let row = w.tab.rows.rows[cell.row].clone()
+        let table: Option<bloodtable.session.Table> = if w.tab.page is .Some(p) { .Some(w.tables[p.table].clone()) } else { .None }
+        title = "${w.tab.rows.columns[cell.col]}, ${if table is .Some(t) { "${table_label(t)} " } else { "" }}row ${cell.row + 1 + if w.tab.page is .Some(p) { p.offset } else { 0 }}"
+        let keys: Vec<u64> = if table is .Some(t) { [col for col in 0..row.len() if t.key.contains(w.tab.rows.columns[col])] } else { [] }
+        if keys.is_empty() { keys = [col for col in 0..row.len() if col != cell.col] }
+        let only = Workspace.open(0, connections.Connection { hides: false, ..w.connection.clone() }, connections.Secrets {}, w.settings)
+        only.calls = []
+        only.state = .Ready
+        only.busy = false
+        only.tab.status = ""
+        only.safety = w.safety
+        only.hotkeys = w.hotkeys.clone()
+        only.uuid = w.uuid.clone()
+        only.clock = w.clock.clone()
+        if table is .Some(t) {
+            only.catalog = sqltext.Catalog { tables: [s.clone() for s in w.catalog.tables if s.name == t.name && s.schema == t.schema] }
+            only.tables = [t.clone()]
+            only.tab.page = .Some(Page { table: 0, offset: 0 })
+        }
+        only.tab.rows = bloodtable.session.Rows {
+            columns: w.tab.rows.columns.clone(), kinds: w.tab.rows.kinds.clone(), rows: [row.clone()]
+            docs: if cell.row < w.tab.rows.docs.len() { [w.tab.rows.docs[cell.row].clone()] } else { [] }
+            ids: if cell.row < w.tab.rows.ids.len() { [w.tab.rows.ids[cell.row].clone()] } else { [] }
+        }
+        only.tab.columns = w.tab.columns.clone()
+        only.tab.grid = datagrid.Grid.new(datagrid.Layout.new([100.0 for _ in only.tab.rows.columns], 1, ROW_H))
+        only.tab.grid.cursor = datagrid.Cell { row: 0, col: cell.col }
+        only.tab.grid.anchor = only.tab.grid.cursor
+        // What was changed in the row is there as well.
+        for edit in w.tab.edits.of_row(cell.row) { only.tab.edits.put(bloodtable.edits.Edit { row: 0, ..edit.clone() }, false) }
+        .Some(ValuePane { id: 0, title: title.clone(), from: w.link.work, tab: w.tab.id, col: cell.col, row, keys, sent: only.tab.edits.get(0, cell.col), work: move only })
+    }
+    let .Some(p) = move made else { return }
+    if app.panes.len() >= PANES { app.works[i].warn("${PANES} values have windows. Close one of them first."); return }
+    for old in app.panes { if old.from == p.from && old.tab == p.tab && old.col == p.col && old.row == p.row { app.works[i].tab.status = "This value has a window: ${title}"; return } }
+    app.pane_count += 1
+    p.id = app.pane_count
+    if bytes is .Some(b) { p.work.show_bytes(p.cell(), move b) } else { p.show() }
+    app.panes.push(move p)
+}
+
+fn ValuePane.cell(p: ValuePane) -> datagrid.Cell { datagrid.Cell { row: 0, col: p.col } }
+
+/// Shows the value again in the way that suits it, ready to be changed if it can be.
+fn ValuePane.show(mut p: ValuePane) {
+    let (cell, was, failed) = (p.cell(), p.work.tab.status.clone(), p.work.tab.failed)
+    p.work.view_value(cell)
+    if p.work.tab.cell is .None && p.work.tab.viewer is .None { p.work.show_text(cell, if p.work.cell_at(cell) is .Text(text) { text.clone() } else { "" }) }
+    p.work.calls = []
+    p.work.busy = false
+    if was != "" { p.work.tab.status = was; p.work.tab.failed = failed }
+}
+
+/// Whether something was typed that is not in the grid.
+pub fn ValuePane.is_changed(p: ValuePane) -> bool { p.work.tab.cell is .Some(c) && c.editor.text() != c.was || p.work.tab.edits.get(0, p.col) != p.sent }
+
+/// Where the row of the value is in the grid now, if it is there.
+pub fn App.pane_row(app: App, p: ValuePane) -> Option<u64> {
+    for w in app.works {
+        if w.link.work != p.from { continue }
+        if w.tab.id == p.tab { return p.row_in(w.tab.rows) }
+        for t in w.left { if t.id == p.tab { return p.row_in(t.rows) } }
+        for t in w.right { if t.id == p.tab { return p.row_in(t.rows) } }
+    }
+    .None
+}
+
+priv fn ValuePane.row_in(p: ValuePane, rows: bloodtable.session.Rows) -> Option<u64> {
+    if rows.columns != p.work.tab.rows.columns { return .None }
+    for i in 0..rows.rows.len() { if ![rows.rows[i][col] == p.row[col] for col in p.keys].contains(false) { return .Some(i) } }
+    .None
+}
+
+fn App.on_pane(mut app: App, id: u64, move msg: PaneMsg) {
+    let i: u64 = 0
+    while i < app.panes.len() && app.panes[i].id != id { i += 1 }
+    if i == app.panes.len() { return }
+    match move msg {
+        .Front(on) => { if on { app.pane_front = .Some(id) } else if app.pane_front == .Some(id) { app.pane_front = .None }; return }
+        .Leave => { app.close_pane(i); return }
+        .Copy => app.copied = .Some(app.panes[i].text())
+        .Save => { let _ = app.save_pane(i) }
+        .Close => { if !app.panes[i].is_changed() || app.save_pane(i) { app.close_pane(i) }; return }
+        .Inner(all) => for m in all {
+            match m {
+                .At { spot, then } => {
+                    app.panes[i].pop = Pop { spot: .Some(spot) }
+                    app.on_pane(id, .Inner(then.clone()))
+                    return
+                }
+                .PopTo(at) => app.panes[i].pop.at = .Some(at)
+                // Its own buttons for that.
+                .Work(.CancelCell) | .Work(.Viewer(.Close)) => { app.on_pane(id, .Leave); return }
+                .Work(.ApplyCell) => { app.on_pane(id, .Save); return }
+                .Work(inner) => app.panes[i].work.on(inner.clone())
+                _ => {}
+            }
+        }
+    }
+    app.collect_pane(i)
+}
+
+/// All of the value as text.
+priv fn ValuePane.text(p: ValuePane) -> str {
+    if p.work.tab.cell is .Some(c) { return c.editor.text().to_owned() }
+    if p.work.tab.viewer is .Some(x) { return if x.text is .Some(e) { e.text().to_owned() } else { std.enc.hex_str(x.bytes) } }
+    ""
+}
+
+/// Takes over what the small workspace asks for. It has no server to ask.
+priv fn App.collect_pane(mut app: App, i: u64) {
+    app.panes[i].work.calls = []
+    app.panes[i].work.busy = false
+    if std.mem.replace(mut app.panes[i].work.copied, .None) is .Some(text) { app.copied = .Some(text) }
+    if std.mem.replace(mut app.panes[i].work.file_wish, .None) is .Some(wish) { app.wishes.push(.PaneFile { id: app.panes[i].id, wish }) }
+    // A list, a file or bytes that were typed are changes at once.
+    if app.panes[i].work.tab.cell is .None && app.panes[i].work.tab.edits.get(0, app.panes[i].col) != app.panes[i].sent { let _ = app.give_back(i) }
+    if app.panes[i].work.tab.cell is .None && app.panes[i].work.tab.viewer is .None { app.panes[i].show() }
+}
+
+/// Gives what was typed to the grid. If that is not possible, the window says why, and nothing is lost.
+priv fn App.save_pane(mut app: App, i: u64) -> bool {
+    app.panes[i].work.apply_cell()
+    app.panes[i].work.calls = []
+    // Such as JSON that is not right.
+    if app.panes[i].work.tab.cell is .Some(_) { return false }
+    let done = app.give_back(i)
+    app.panes[i].show()
+    done
+}
+
+priv fn App.give_back(mut app: App, i: u64) -> bool {
+    let (from, tab, col) = (app.panes[i].from, app.panes[i].tab, app.panes[i].col)
+    let edit = app.panes[i].work.tab.edits.get(0, col)
+    if edit == app.panes[i].sent { return true }
+    let at = app.pane_row(app.panes[i])
+    let problem = "This row is no longer on the page. Copy the value to keep it."
+    if at is .Some(row) {
+        for k in 0..app.works.len() {
+            if app.works[k].link.work != from { continue }
+            // The same tab as before is shown afterwards.
+            let shown = app.works[k].place()
+            app.works[k].show_id(tab)
+            problem = app.works[k].take_from_pane(row, col, edit)
+            app.works[k].go(shown)
+            app.collect(k)
+        }
+    }
+    let p = std.mem.replace(mut app.panes[i].work.tab.status, if problem == "" { "Kept in the grid. Save the changes there." } else { problem.clone() })
+    let _ = p
+    app.panes[i].work.tab.failed = problem != ""
+    if problem == "" { app.panes[i].sent = edit }
+    problem == ""
+}
+
+/// Changes a cell as its window says. Returns why not, if so.
+priv fn Workspace.take_from_pane(mut w: Workspace, row: u64, col: u64, edit: Option<bloodtable.edits.Edit>) -> str {
+    if w.busy { return "The grid waits for the server. Try it again in a moment." }
+    if w.safety == .ReadOnly { return "This connection is read-only." }
+    if w.refusal(one_row(row), col) is .Some(reason) { return reason }
+    // What is open in the same cell gives way to this.
+    if w.tab.cell is .Some(c) && c.cell == (datagrid.Cell { row, col }) { w.tab.cell = .None }
+    let e = edit ?? bloodtable.edits.Edit { row, col, value: if w.tab.rows.rows[row][col] is .Text(text) { .Some(text.clone()) } else { .None } }
+    if w.dialect().has_documents() { return if w.set_fields([bloodtable.edits.Edit { row, ..e.clone() }]) { "" } else { w.tab.status.clone() } }
+    w.change { mut all, loaded => if e.is_bytes || e.is_default { all.put(bloodtable.edits.Edit { row, ..e.clone() }, false) } else { all.set(loaded, row, col, e.value.clone()) } }
+    w.tab.failed = false
+    ""
+}
+
+priv fn App.close_pane(mut app: App, i: u64) {
+    if app.pane_front == .Some(app.panes[i].id) { app.pane_front = .None }
+    let _ = (try app.panes.remove(i)) is .Ok(_)
+}
+
+/// Before the app closes: gives all changes to their grids, which then ask about them. Returns false if one cannot be kept.
+fn App.settle_panes(mut app: App) -> bool {
+    for i in 0..app.panes.len() {
+        if app.panes[i].is_changed() && !app.save_pane(i) {
+            let title = app.panes[i].title.clone()
+            if app.is_open() { app.works[app.current].warn("“${title}” has a change that the grid cannot take. Look at its window.") }
+            return false
+        }
+    }
+    true
+}
+
+/// Puts the bytes of a file into the value of a window.
+pub fn App.load_pane(mut app: App, id: u64, move bytes: Vec<u8>) {
+    for i in 0..app.panes.len() { if app.panes[i].id == id { app.panes[i].work.load_value(bytes.clone()); app.collect_pane(i); return } }
+}
+
+/// What the menu bar has while such a window is in front.
+fn App.pane_commands(app: App, id: u64) -> Vec<Command> {
+    let edits = [true for p in app.panes if p.id == id && p.work.tab.cell is .Some(_)].contains(true)
+    [
+        Command { menu: "File", label: "Keep Value in the Grid", key: letter('s', CMD), msg: Msg.Pane { id, msg: .Save }, enabled: edits }
+        Command { menu: "File", label: "Close Window", key: letter('w', CMD), msg: Msg.Pane { id, msg: .Close }, enabled: true }
+        Command { menu: "Edit", label: "Copy Value", key: letter('c', SHIFT_CMD), msg: Msg.Pane { id, msg: .Copy }, enabled: true }
+    ]
+}
+
+/// Where the keyboard should go in this window, if that is new.
+fn App.pane_focus(mut app: App, id: u64) -> Option<ui.Id> {
+    for i in 0..app.panes.len() { if app.panes[i].id == id { if std.mem.replace(mut app.panes[i].work.focus, .None) is .Some(focus) { return own_focus(focus) } } }
+    .None
+}
+
+/// The window that wants the text of the clipboard, and for which place.
+pub fn App.take_pane_paste(mut app: App) -> Option<(u64, codeedit.Frame)> {
+    for i in 0..app.panes.len() { if std.mem.replace(mut app.panes[i].work.pasting, .None) is .Some(frame) { return .Some((app.panes[i].id, frame)) } }
+    .None
+}
+
+pub fn App.paste_pane(mut app: App, id: u64, text: str, frame: codeedit.Frame) {
+    for i in 0..app.panes.len() { if app.panes[i].id == id { app.panes[i].work.paste(text, frame); app.collect_pane(i); return } }
+}

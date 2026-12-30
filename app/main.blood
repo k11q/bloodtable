@@ -4,6 +4,8 @@ namespace bloodtable
 const POLL_MS: i64 = 10
 /// While there is nothing to wait for but messages of others.
 const LISTEN_POLL_MS: i64 = 200
+/// How long after the app came to the front a click on a notification can still arrive.
+const NOTE_CLICK_MS: u64 = 3000
 const TICK_MS: i64 = 10_000
 const BEAT_MS: i64 = 1000
 /// The toolkit offers the system's font only upright. This one is on every Mac and looks close to it.
@@ -38,6 +40,7 @@ pub fn main() -> u8 {
         defer folded.release()
         let app = App.new()
         let args = std.os.args()
+        app.user_folder = std.sys.Env.var("HOME") ?? ""
         let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
         read_connections(mut app, file)
         try { app.use_settings(bloodtable.papers.load_settings(std.path.parent(file) ?? ".")?) } catch { e => app.warn(e.message) }
@@ -86,7 +89,7 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs
     let menus = macshell.Bar.new<Msg>()
     let chosen = macshell.chosen_fd()
     app.light_mac = !macshell.is_dark()
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let r = ui.app.Runner.open<Screen, Msg>()
     r.font(FACE_ITALIC, ITALIC_FONT)
     app.fonts = macshell.fixed_fonts()
     app.use_settings(app.settings.clone())
@@ -94,7 +97,9 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs
     let caret = false
     defer r.close()
     let pictures: Vec<ui.ImageId> = []
-    while r.next(mut app, { app, mut shell => declare(app, mut shell, chosen) }, { _, app, mut v => draw(app, mut v) }, { mut app, move msg, mut cmds =>
+    // Each window has its own.
+    let own_pictures: Vec<ui.ImageId> = []
+    while r.next(mut app, { app, mut shell => declare(app, mut shell, chosen) }, { screen, app, mut v => match screen { .Main => draw(app, mut v), .Value(id) => draw_own(app, id, mut v) } }, { mut app, move msg, mut cmds =>
         if msg is .MenuBar {
             app.light_mac = !macshell.is_dark()
             while menus.chosen() is .Some(wanted) { handle(mut app, mut board, mut programs, move wanted, mut cmds, links) }
@@ -102,12 +107,13 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs
     }) {
         menus.show(app.menus())
         let is_new = false
-        let _ = r.with_window(ui.app.MAIN) { mut window => is_new = app.show_pictures(mut pictures, mut window) }
+        let _ = r.with_window(Screen.Main) { mut window => is_new = app.show_pictures(mut pictures, mut window) }
+        for id in [p.id for p in app.panes] { let _ = r.with_window(Screen.Value(id)) { mut window => if app.show_own_picture(id, mut own_pictures, mut window) { is_new = true } } }
         if is_new { r.invalidate_all() }
         let now = app.usable_settings()
         if now.font != font { if now.font != "" { r.font(FACE_OWN, now.font) }; font = now.font.clone() }
         if now.data_font != data_font { if now.data_font != "" { r.font(FACE_DATA, now.data_font) }; data_font = now.data_font.clone() }
-        let window = r.window_handle(ui.app.MAIN)
+        let window = r.window_handle(Screen.Main)
         if app.rings { macshell.beep(); app.rings = false }
         if app.copied is .Some(text) { let _ = ui.engine.host_clipboard_write(window, text) }
         app.copied = .None
@@ -115,8 +121,8 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs
         if app.settings.terminal {
             app.clock_ns = std.sys.Clock.now()
             let changed = false
-            let info = r.window(ui.app.MAIN) ?? ui.WindowInfo {}
-            let _ = r.with_window(ui.app.MAIN) { mut window =>
+            let info = r.window(Screen.Main) ?? ui.WindowInfo {}
+            let _ = r.with_window(Screen.Main) { mut window =>
                 changed = app.fit_terminal(window, info)
                 if app.terminal_caret() is .Some(rect) { let _ = window.set_ime_cursor(ui.ImeCursor.at(rect, 0u32, 0u32)); caret = true }
                 else if caret { let _ = window.set_ime_cursor(ui.ImeCursor.inactive()); caret = false }
@@ -127,6 +133,10 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs
                 changed = true
             }
             if changed { r.invalidate_all() }
+        }
+        if app.take_pane_paste() is .Some((id, frame)) {
+            if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste_pane(id, text, frame) }
+            r.invalidate_all()
         }
         if app.take_paste() is .Some(frame) {
             if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste(text, frame) }
@@ -140,12 +150,18 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs
 }
 
 /// The window, and timers that look for answers and check the connections.
-priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>, chosen: i32) {
+priv fn declare(app: App, mut shell: ui.app.Shell<Screen, Msg>, chosen: i32) {
     // Command-W is for tabs, and Shift-Command-W for the window.
-    shell.window_with(ui.app.MAIN, "bloodtable", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 700.0 }, min: .Some(ui.app.Size { w: 760.0, h: 480.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
+    shell.window_with(Screen.Main, app.window_title(), ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 700.0 }, min: .Some(ui.app.Size { w: 760.0, h: 480.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
     // Command-Q comes here too.
     shell.on_close(.Leave(.Ask))
     shell.on_change { info => Msg.Front(info.focused) }
+    for p in app.panes {
+        let id = p.id
+        shell.window_with(Screen.Value(id), p.title, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: OWN_W, h: OWN_H }, min: .Some(ui.app.Size { w: 420.0, h: 260.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
+        shell.on_close(.Pane { id, msg: .Close })
+        shell.on_change { info => Msg.Pane { id, msg: .Front(info.focused) } }
+    }
     shell.fd(chosen, .MenuBar)
     if app.is_waiting() || app.focus is .Some(_) { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
     else if app.is_listening() { shell.every("poll", std.time.millis(LISTEN_POLL_MS), .Poll) }
@@ -153,6 +169,8 @@ priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>, chosen: i32
     for fd in app.fds { shell.fd(fd, .Programs) }
     if app.programs_wait { shell.every("programs", std.time.millis(POLL_MS), .Programs) }
     if app.terminal_deadline() is .Some(at) { shell.at("terminal", at, .Programs) }
+    // A click on a notification brings the app to the front first.
+    if app.front && !app.notes.is_empty() && app.ticks < app.fronted + NOTE_CLICK_MS { shell.every("notes", std.time.millis(LISTEN_POLL_MS), .Programs) }
     if app.is_watching() { shell.every("beat", std.time.millis(BEAT_MS), .Beat) }
     if !app.works.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
 }
@@ -175,6 +193,7 @@ priv fn handle(mut app: App, mut board: bloodtable.lines.Board, mut programs: bl
     // Command-Q comes the same way.
     let msg = if msg is .Leave(.Ask) && macshell.closes_window() { Msg.Leave(.Window) } else { move msg }
     app.update(move msg, mut cmds)
+    if app.front && !app.notes.is_empty() { while (try ui.desktop.poll_notification_click()) is .Ok(.Some(id)) { app.show_note(id) } }
     if app.note_open() { app.wishes.push(.SaveSettings(app.settings.clone())) }
     let wishes = std.mem.take(mut app.wishes)
     for wish in wishes { grant(mut app, wish, links) }
@@ -271,7 +290,7 @@ priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.d
             }
             .SaveSettings(s) => bloodtable.papers.save_settings(folder, s)?
             // macOS lets only a bundled app notify. The window says the same, so a failure is no news.
-            .Notify { title, text } => { let _ = (try ui.desktop.notify(ui.desktop.Notification { title: title.clone(), body: text.clone() })) is .Ok(_) }
+            .Notify { id, title, text } => { let _ = (try ui.desktop.notify(ui.desktop.Notification { title: title.clone(), body: text.clone(), identifier: .Some(id.clone()) })) is .Ok(_) }
             .ShowPage(page) => try { ui.desktop.open_url(page.url())? } catch { e => fail bloodtable.store.Error { message: "Could not open ${page.url()}: ${e}" } }
             .ChoosePath(field) => {
                 let (title, folder) = path_place(field, std.sys.Env.var("HOME") ?? "")
@@ -315,6 +334,8 @@ priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.d
                 app.take_themes(bloodtable.themes.load(themes))
             }
             .WriteHead { path, head } => { write_head(path, head)?; app.linked.head = .None; app.after_files() }
+            .PaneFile { id, wish: .LoadBytes } => if choose_file("Choose a file for the value")? is .Some(path) { app.load_pane(id, bloodtable.files.read_small(path, LOADED_BYTES)?) }
+            .PaneFile { wish: wanted, .. } => grant(mut app, .WorkFile(wanted.clone()), links)
             .WorkFile(wanted) => {
                 let chosen: Option<str> = match wanted { .Export(name) => choose_place("Export", name)?, .Store(name) => choose_place("Save as", name)?, .Show(path) => { show_file(path)?; .None }, .Text { name, text, side } => {
                     if choose_place("Export", name)? is .Some(path) {
