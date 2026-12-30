@@ -28,10 +28,12 @@ pub enum CellMsg {
     CloseChoices
     /// Lays out the JSON that is being changed, or takes its lines and gaps away.
     LayOut { compact: bool }
+    /// Takes what was JSON and is not any more.
+    KeepText
 }
 
 /// Values that are not written.
-@derive(Copy, Eq, Show) pub enum Fill { Null, Empty, Default, Now, Uuid }
+@derive(Copy, Eq, Show) pub enum Fill { Null, Empty, Default, Now, Uuid, Uuid7 }
 
 /// More steps than this cannot be undone, nor steps that have more cells together.
 const UNDO_STEPS: u64 = 200
@@ -64,6 +66,8 @@ fn Tab.forget(mut t: Tab) {
     t.pick = .None
     t.glance = .None
     t.date = .None
+    // Other rows are in their place.
+    t.revealed = [r.clone() for r in t.revealed if !(r is .Cell(_))]
 }
 
 priv fn Workspace.undo(mut w: Workspace, again: bool) {
@@ -93,10 +97,12 @@ fn Workspace.on_cells(mut w: Workspace, msg: CellMsg) {
         .Set(fill) => w.set_value(fill)
         .Choose(i) => w.choose(i)
         .LayOut { compact } => w.lay_out(compact)
+        .KeepText => if w.tab.cell.clone() is .Some(c) && c.loose { if w.set_bands(w.targets(), .Some(c.editor.text().to_owned())) { w.close_cell() } }
         .CloseChoices => { w.tab.choosing = .None; w.focus = .Some(.Grid) }
         .Paste => { w.pasting = .Some(w.tab.frame); w.pastes_cells = true }
         .Go(step) => {
             if w.tab.cell is .Some(c) && c.place == .Panel { let col = c.cell.col; w.go_in_panel(step, col); return }
+            if w.tab.cell is .Some(c) && c.place is .Item(i) { w.go_in_list(step, i); return }
             w.apply_cell()
             if w.tab.cell is .Some(_) { return }
             let from = w.tab.grid.cursor
@@ -105,6 +111,7 @@ fn Workspace.on_cells(mut w: Workspace, msg: CellMsg) {
             if to != from && w.fits_cell(to) { w.open_cell(to, .Cell) }
         }
         .Large => if w.tab.cell.clone() is .Some(c) {
+            if c.place is .Item(_) { return }
             w.tab.cell = .Some(CellEditor { place: .Large, ..c })
             w.focus = .Some(.Cell)
         } else if w.tab.grid.layout.rows() > 0 { let cell = w.tab.grid.cursor; w.view_value(cell) }
@@ -115,6 +122,7 @@ fn Workspace.edit_cell(mut w: Workspace, event: codeedit.Event) {
     if w.tab.cell.clone() is .Some(c) {
         w.use_clipboard(event, c.editor.selected())
         c.editor.apply(event.action, event.frame)
+        c.loose = false
         w.tab.cell = .Some(c)
     }
 }
@@ -157,12 +165,15 @@ fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell, place: Place) {
     w.apply_cell()
     if !w.can_change(cell.row) { return }
     if w.refusal(one_row(cell.row), cell.col) is .Some(reason) { w.warn(reason); return }
-    let text = match w.cell_at(cell) {
+    let is_hidden = w.hides(cell) is .Some(_)
+    if is_hidden && w.stored_at(cell) is .Blob { .. } { w.warn(HIDDEN); return }
+    // What is hidden is not in the editor either.
+    let text = if is_hidden { "" } else { match w.cell_at(cell) {
         .Null | .Missing => ""
         .Text(text) => text
         .Partial(_) => { w.load_whole(cell, .Some(.Cell)); return }
         .Blob { .. } => { w.view_value(cell); return }
-    }
+    } }
     let c = CellEditor { cell, editor: codeedit.Editor.new(text), place: if text.contains("\n") || text.len() > LONG { .Large } else { place } }
     c.was = c.editor.text().to_owned()
     if c.place == .Cell { c.editor.select(0, text.len()) }
@@ -200,12 +211,13 @@ fn Workspace.open_choices(mut w: Workspace, cell: datagrid.Cell) {
     w.tab.choosing = .Some(cell)
 }
 
-/// The one after the last is NULL.
+/// The one after the last is NULL, and then comes any other value.
 priv fn Workspace.choose(mut w: Workspace, i: u64) {
     let .Some(cell) = std.mem.replace(mut w.tab.choosing, .None) else { return }
     w.focus = .Some(.Grid)
     if !w.can_change(cell.row) { return }
     let all = w.choices(cell.col)
+    if i > all.len() { w.open_cell(cell, .Cell); return }
     if i < all.len() && w.is_set(cell.col) {
         // It stays open, because several of these can be chosen.
         w.tab.choosing = .Some(cell)
@@ -228,8 +240,11 @@ fn Workspace.type_cell(mut w: Workspace, text: str) {
     if w.tab.cell is .Some(c) && c.place == .Cell { w.edit_cell(codeedit.Event { action: .Insert(text.clone()), frame: w.tab.frame }) }
 }
 
-/// What a cell shows, with any unsaved change.
-pub fn Workspace.cell_at(w: Workspace, cell: datagrid.Cell) -> bloodtable.session.Cell {
+/// What a cell shows, with any unsaved change. A hidden value has dots.
+pub fn Workspace.cell_at(w: Workspace, cell: datagrid.Cell) -> bloodtable.session.Cell { if w.hides(cell) is .Some(how) { hidden_cell(w.stored_at(cell), how) } else { w.stored_at(cell) } }
+
+/// The same with what is hidden, for work that nobody sees.
+fn Workspace.stored_at(w: Workspace, cell: datagrid.Cell) -> bloodtable.session.Cell {
     if w.tab.edits.get(cell.row, cell.col) is .Some(edit) { return if edit.value is .Some(hex) && edit.is_bytes { bloodtable.session.blob_cell(std.enc.hex_decode_vec(hex[0..std.num.min(hex.len(), 2 * bloodtable.session.MAX_VALUE_BYTES)]) ?? [], hex.len() / 2) } else if edit.value is .Some(text) { .Text(text) } else if edit.is_default && w.dialect().has_documents() { .Missing } else { .Null } }
     if cell.row < w.tab.rows.rows.len() { w.tab.rows.rows[cell.row][cell.col].clone() } else if w.dialect().has_documents() { .Missing } else { .Null }
 }
@@ -243,11 +258,24 @@ fn Workspace.apply_cell(mut w: Workspace) {
         if text == c.was || w.set_document(c.cell.row, text) { w.close_cell() }
         return
     }
+    if c.place is .Item(i) { if text == c.was || w.set_item(i, .Some(text)) { w.close_cell() }; return }
+    if c.hex { if text == c.was { w.close_cell() } else { let _ = w.take_hex(c.cell, text) }; return }
     let number = c.cell.col < w.tab.rows.kinds.len() && w.tab.rows.kinds[c.cell.col] == .Number
     if text != c.was && w.json_problem(c.cell.col, text) is .Some(problem) { w.warn(problem); return }
+    if text != c.was && text != "" && w.list_problem(c.cell.col, text) is .Some(problem) { w.warn(problem); return }
+    if text != c.was && is_json(c.was) && c.has_json() && !is_json(text) {
+        // Its button is only there.
+        w.tab.cell = .Some(CellEditor { place: .Large, loose: true, ..c })
+        w.focus = .Some(.Cell)
+        w.warn("This is not JSON any more. Correct it, or keep it as text.")
+        return
+    }
     // Opening a value and leaving it as it was is not a change, also if it was NULL.
     if text == c.was || w.set_bands(w.targets(), if text == "" && number { .None } else { .Some(text) }) { w.close_cell() }
 }
+
+/// Whether it is an object or an array.
+priv fn is_json(text: str) -> bool { let t = std.text.trim(text); (t.starts_with("{") || t.starts_with("[")) && (try std.json.format_pretty(t)) is .Ok(_) }
 
 /// Why a column that only takes JSON refuses `text`. SQLite takes everything.
 priv fn Workspace.json_problem(w: Workspace, col: u64, text: str) -> Option<str> {
@@ -264,15 +292,17 @@ fn Workspace.set_cells(mut w: Workspace, rows: datagrid.Span, col: u64, value: O
 /// The same for all of these cells.
 fn Workspace.set_bands(mut w: Workspace, bands: Vec<datagrid.Band>, value: Option<str>) -> bool {
     for b in bands { for col in cols_of(b) { if w.refusal(b.rows, col) is .Some(reason) { w.warn(reason); return false } } }
+    for b in bands { for col in cols_of(b) { if w.is_only_dots(col, value) { w.warn(ONLY_DOTS); return false } } }
     if w.dialect().has_documents() { return w.set_fields([bloodtable.edits.Edit { row: c.row, col: c.col, value: value.clone() } for c in cells_in(bands)]) }
-    w.change { mut e, loaded => for c in cells_in(bands) { e.set(loaded, c.row, c.col, value) } }
+    let values: Vec<Option<str>> = [if value is .Some(text) { Option.Some(w.as_stored(col, text)) } else { .None } for col in 0..w.tab.rows.columns.len()]
+    w.change { mut e, loaded => for c in cells_in(bands) { e.set(loaded, c.row, c.col, values[c.col]) } }
     true
 }
 
 /// Space turns the selected cells on, or off if all of them are. Only where each column is yes or no.
 priv fn Workspace.turn_cells(mut w: Workspace) -> bool {
     let bands = w.tab.grid.bands()
-    if bands.is_empty() || w.tab.page is .None { return false }
+    if bands.is_empty() || w.tab.page is .None || w.hides_some() { return false }
     for b in bands { for col in cols_of(b) { if col >= w.tab.rows.kinds.len() || w.tab.rows.kinds[col] != .Bool { return false } } }
     if !w.can_change(bands[0].rows.first) { return true }
     let values = w.choices(bands[0].cols[0].first)
@@ -305,7 +335,7 @@ pub fn Workspace.cannot_set(w: Workspace, fill: Fill) -> Option<str> {
     for col in picked_cols(bands, w.tab.rows.columns.len()) {
         let kind = if w.tab.page is .Some(p) { w.kind_of(w.tables[p.table], w.tab.rows.columns[col]) } else { "" }
         if fill == .Now && (date_kind(kind) is .None || w.clock.len() != 19) { return .Some("${w.tab.rows.columns[col]} is not a date.") }
-        if fill == .Uuid && (!holds_uuid(kind) || w.uuid == "") { return .Some("${w.tab.rows.columns[col]} is not for UUIDs.") }
+        if (fill == .Uuid || fill == .Uuid7) && (!holds_uuid(kind) || (if fill == .Uuid7 { w.uuid7 == "" } else { w.uuid == "" })) { return .Some("${w.tab.rows.columns[col]} is not for UUIDs.") }
         if fill == .Empty && col < w.tab.rows.kinds.len() && w.tab.rows.kinds[col] == .Number { return .Some("${w.tab.rows.columns[col]} is a number, so it cannot be an empty text.") }
     }
     .None
@@ -313,6 +343,7 @@ pub fn Workspace.cannot_set(w: Workspace, fill: Fill) -> Option<str> {
 
 fn Workspace.set_value(mut w: Workspace, fill: Fill) {
     if w.busy || w.tab.design is .Some(_) || w.tab.cell is .Some(c) && c.document { return }
+    if w.tab.cell is .Some(c) && c.place is .Item(_) { w.close_cell(); w.on_element(if fill == .Null { .Null } else { .Empty }); return }
     if w.cannot_set(fill) is .Some(reason) { w.warn(reason); return }
     let bands = w.targets()
     // What was typed in the cell gives way to this.
@@ -323,12 +354,12 @@ fn Workspace.set_value(mut w: Workspace, fill: Fill) {
         w.tab.failed = !w.set_fields(all)
         return
     }
-    let uuid = w.uuid.clone()
+    let uuid = if fill == .Uuid7 { w.uuid7.clone() } else { w.uuid.clone() }
     let nows = [if fill == .Now && w.tab.page is .Some(p) && date_kind(w.kind_of(w.tables[p.table], w.tab.rows.columns[col])) == .Some(false) { w.clock[0..10].clone() } else { w.clock.clone() } for col in 0..w.tab.rows.columns.len()]
     w.change { mut e, loaded =>
         let n: u64 = 0
         for datagrid.Cell { row, col } in cells_in(bands) {
-            match fill { .Null => e.set(loaded, row, col, .None), .Empty => e.set(loaded, row, col, .Some("")), .Default => e.set_default(loaded, row, col), .Now => e.set(loaded, row, col, .Some(nows[col].clone())), .Uuid => e.set(loaded, row, col, .Some(uuid_after(uuid, n))) }
+            match fill { .Null => e.set(loaded, row, col, .None), .Empty => e.set(loaded, row, col, .Some("")), .Default => e.set_default(loaded, row, col), .Now => e.set(loaded, row, col, .Some(nows[col].clone())), .Uuid | .Uuid7 => e.set(loaded, row, col, .Some(uuid_after(uuid, n))) }
             n += 1
         }
     }
@@ -394,8 +425,8 @@ priv fn Workspace.fits_cell(w: Workspace, cell: datagrid.Cell) -> bool {
 }
 
 fn Workspace.close_cell(mut w: Workspace) {
+    w.focus = .Some(if w.tab.cell is .Some(c) && c.place is .Item(_) { .Viewer } else { .Grid })
     w.tab.cell = .None
-    w.focus = .Some(.Grid)
 }
 
 /// Marks the selected rows to be deleted, or keeps them again.
@@ -424,9 +455,9 @@ priv fn Workspace.repeat_rows(mut w: Workspace) {
             // What an added row leaves to the database, its copy does too.
             let edit = w.tab.edits.get(row, col)
             if !kept[col] || row >= w.tab.rows.rows.len() && edit is .None || edit is .Some(e) && e.is_default { continue }
-            match w.cell_at(datagrid.Cell { row, col }) {
+            match w.stored_at(datagrid.Cell { row, col }) {
                 .Null | .Missing => copies.push((from + i, col, .None))
-                .Text(text) => copies.push((from + i, col, .Some(text)))
+                .Text(text) => copies.push((from + i, col, .Some(w.as_stored(col, text))))
                 .Blob { .. } => { w.warn("${columns[col]} has bytes, which a copy of the row cannot take over."); return }
                 .Partial(_) => { w.warn("Only the start of ${columns[col]} is here. Open it once to load all of it, then copy the row."); return }
             }
@@ -451,7 +482,7 @@ priv fn Workspace.is_made(w: Workspace, row: u64, col: u64) -> bool {
     // SQLite would take any other key as NULL.
     if w.dialect() == .Sqlite { return kind == "integer" }
     if kind == "" {
-        let .Text(text) = w.cell_at(datagrid.Cell { row, col }) else { return false }
+        let .Text(text) = w.stored_at(datagrid.Cell { row, col }) else { return false }
         let number: Option<u64> = try std.num.parse_u64(text)
         return number is .Some(_)
     }

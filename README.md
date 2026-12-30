@@ -313,7 +313,8 @@ its values. bloodtable remembers this for each table of a saved connection.
 
 Click the name of a column in a query result to sort the rows that are here. **Choose columns** in the menu of a header
 hides several at once, and **⇧⌘J** goes to a column by its name.
-**Filter by value** in that menu narrows a query result to some values, without running the query again.
+**Filter by value** in that menu narrows a query result to some values, without running the query again. **Clear value filter** takes that back, and
+**Add a condition…** begins one on that column in the filter of a table.
 
 Drag the name of a column to move it: a line shows where it lands. **Move left**, **Move right** and **Reset the order of
 columns** in its menu do the same. The order is remembered for each table, and copies and exports of its rows use it. An export of
@@ -333,29 +334,40 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, only what is changed, or facts about the table, such as its size.
+at once. It can also show the row as JSON, a tree to search and to copy parts from, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
-Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON. In a text of
+Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON; in
+other columns, text that was JSON and is not any more is kept only with **Keep as text**. In a text of
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
-time now or a new UUID.
+time now or a new UUID, random or by time (v7). **Custom…** below the values of an enum takes any other text.
 
 **Restore Previous Values…** in the Data menu puts back what the last save of a table replaced, also deleted rows. It shows
 all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
 
 ## Look at whole values
 
-**⌥↩** shows the selected value above the rows. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
+**⌥↩** shows the selected value above the rows. Invisible characters in it, such as a no-break space, have a red line below them. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
 longer, the bar says so. PNG, JPEG, GIF, WebP and BMP are shown as pictures, up to 32 megapixels; an animation shows only its first
-picture. TIFF, HEIC and AVIF are recognised, but only shown as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
+picture. An SVG is drawn by macOS, which loads nothing that it links to; one that takes longer than two seconds stays text. TIFF, HEIC
+and AVIF are recognised, but only shown as hex. A picture can be copied. **Edit** changes bytes as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
 is saved like every other change. ClickHouse, MongoDB, Elasticsearch and Redis cannot take files.
 
 JSON is shown as a tree. Return or a click on an arrow opens and closes a part, the search leaves only what fits and where it is, and
-a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
+a right click copies a value, all of the JSON, a name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
-**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, a UUID (also one that MySQL's
+A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays of plain values.
+Return changes an element, Delete removes it, and the buttons add one, move it or set it to NULL. A vector shows its dimensions and
+takes no other number of them.
+
+A web address in a value is opened or copied from the menu of its cell.
+
+Serialized PHP, MessagePack and Avro files are recognised and shown as a tree too. Protobuf is not, because nothing marks it: choose it with
+**Show as…**, and its fields have their numbers. Snappy and other packings of Avro are not read, nor is a schema for Protobuf.
+
+**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, PHP, MessagePack, Protobuf, Avro, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
 values are blue, and the name says how they are shown. Only what you see changes: editing, copying, finding, filters and
 exports use the stored value. bloodtable remembers this for each table.
@@ -376,7 +388,7 @@ be typed too. Yes and no turn around at once. Under **More** are the parts of a 
 
 Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
 to go to the table of a foreign key. MySQL and SQLite can also move columns up and down. **Review** shows every change and
-all SQL before anything runs, and says what gets lost. If something is missing, it says what, and a click goes there.
+all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
 SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
 
 **Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
@@ -432,6 +444,17 @@ be undone, such as `vacuum`, or `create table` in MySQL and MariaDB.
 
 With **Wait for Commit**, beside the levels of Safe Mode, your first change begins a transaction by itself.
 MySQL and MariaDB do not have this, because they commit some statements on their own.
+
+## Hidden values
+
+**Hide values** in the options of a connection shows dots instead of the values in some columns. It is off at first, and starts with
+rules for columns such as `*email*`, `*phone*`, `*iban*` and `*password*`, which you can change. A rule has a column, a table if it is for one
+only, and what stays: nothing, the last 4 signs, or what follows the @ of an address. The rows, the panel beside them, the review of
+changes, copies and exports all have the dots. **Reveal** in the menu of a cell or column name shows a value, its column or everything until
+you close the tab. You can change a hidden value without seeing the old one. The error messages of the server are not kept in the history.
+
+This guards against looks over your shoulder and careless copies, not against someone who writes queries: in the result of a query, a rule only knows the name that
+the column has there, so `select email as x` shows it. The server's own messages can also have a value.
 
 ## Copy, export and import
 
@@ -681,8 +704,10 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/designmenu.blood`, `app/about.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
+| `app/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/chart.blood` | A chart of the loaded rows |
+| `app/elements.blood` | The elements of a list in a cell |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
@@ -697,6 +722,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
 | `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
+| `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
@@ -709,7 +735,9 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
 | `packages/textdiff/` | Compares two texts line by line |
+| `packages/lists/` | Reads and writes lists as each database does |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
+| `packages/packed/` | Reads serialized PHP, MessagePack, Protobuf and Avro as JSON |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |

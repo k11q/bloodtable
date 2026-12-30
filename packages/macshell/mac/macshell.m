@@ -216,3 +216,40 @@ int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
         return p != nil && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:p] resultingItemURL:nil error:nil];
     }
 }
+
+// Draws an SVG with `side` as its longer side: four bytes each for the width and the height, then the pixels, whose colours
+// are multiplied with their alpha. Zero if it is damaged, and -1 if it takes too long. macOS loads nothing that it links to.
+// shortcut: one that takes too long goes on in the background until the app ends. Draw in another process if that is a problem.
+int32_t blood_macshell_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint64_t out_len, uint64_t side) {
+    NSData *data = [NSData dataWithBytes:svg length:len];
+    __block NSData *pixels = nil;
+    __block uint32_t w = 0, h = 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSImage *image = [[NSImage alloc] initWithData:data];
+            NSSize size = image.size;
+            if (size.width >= 1 && size.height >= 1) {
+                double scale = side / MAX(size.width, size.height);
+                size_t pw = (size_t)MAX(size.width * scale, 1), ph = (size_t)MAX(size.height * scale, 1);
+                NSMutableData *made = [NSMutableData dataWithLength:pw * ph * 4];
+                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGContextRef to = CGBitmapContextCreate(made.mutableBytes, pw, ph, 8, pw * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+                CGColorSpaceRelease(space);
+                if (to) {
+                    [NSGraphicsContext saveGraphicsState];
+                    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:to flipped:NO];
+                    [image drawInRect:NSMakeRect(0, 0, pw, ph)];
+                    [NSGraphicsContext restoreGraphicsState];
+                    CGContextRelease(to);
+                    w = (uint32_t)pw; h = (uint32_t)ph; pixels = made;
+                }
+            }
+        }
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) return -1;
+    if (!pixels || pixels.length + 8 > out_len) return 0;
+    memcpy(out, &w, 4); memcpy(out + 4, &h, 4); memcpy(out + 8, pixels.bytes, pixels.length);
+    return 1;
+}

@@ -1,0 +1,104 @@
+/// MessagePack, and Protobuf without its schema.
+namespace packed
+
+fn message(mut i: In) -> str fails { Bad } {
+    i.note()?
+    let c = i.byte()?
+    let n = c.to_u64()
+    if c < 0x80 { return "${n}" }
+    if c < 0x90 { return message_map(mut i, n & 15)? }
+    if c < 0xa0 { return message_list(mut i, n & 15)? }
+    if c < 0xc0 { return message_text(mut i, n & 31)? }
+    if c >= 0xe0 { return signed(n, 8) }
+    match n {
+        0xc0 => "null", 0xc2 => "false", 0xc3 => "true"
+        0xc4 | 0xc5 | 0xc6 => { let len = i.big(1u64 << (n - 0xc4))?; let (from, to) = i.take(len)?; hex_of(i.bytes[from..to]) }
+        0xc7 | 0xc8 | 0xc9 => { let len = i.big(1u64 << (n - 0xc7))?; extension(mut i, len)? }
+        0xca => number(std.f32.from_bits(i.big(4)?.to_u32()).to_f64())
+        0xcb => number(std.f64.from_bits(i.big(8)?))
+        0xcc | 0xcd | 0xce | 0xcf => "${i.big(1u64 << (n - 0xcc))?}"
+        0xd0 | 0xd1 | 0xd2 | 0xd3 => { let size = 1u64 << (n - 0xd0); signed(i.big(size)?, size * 8) }
+        0xd4 | 0xd5 | 0xd6 | 0xd7 | 0xd8 => extension(mut i, 1u64 << (n - 0xd4))?
+        0xd9 | 0xda | 0xdb => { let len = i.big(1u64 << (n - 0xd9))?; message_text(mut i, len)? }
+        0xdc | 0xdd => { let len = i.big(2u64 << (n - 0xdc))?; message_list(mut i, len)? }
+        0xde | 0xdf => { let len = i.big(2u64 << (n - 0xde))?; message_map(mut i, len)? }
+        _ => fail Bad {}
+    }
+}
+
+priv fn message_text(mut i: In, len: u64) -> str fails { Bad } { let (from, to) = i.take(len)?; text_of(i.bytes[from..to]) }
+
+priv fn message_list(mut i: In, count: u64) -> str fails { Bad } {
+    i.enter()?
+    let out: Vec<str> = []
+    for _ in 0..count { out.push(message(mut i)?) }
+    i.leave()
+    list(out)
+}
+
+priv fn message_map(mut i: In, count: u64) -> str fails { Bad } {
+    i.enter()?
+    let out: Vec<(str, str)> = []
+    for _ in 0..count { let key = name_of(message(mut i)?); out.push((key, message(mut i)?)) }
+    i.leave()
+    object(out)
+}
+
+/// The number -1 is for a time.
+priv fn extension(mut i: In, len: u64) -> str fails { Bad } {
+    let kind = i.byte()?.to_u64()
+    let start = i.at
+    let (from, to) = i.take(len)?
+    if kind == 255 && (len == 4 || len == 8 || len == 12) {
+        i.at = start
+        let nanos: u64 = 0
+        let seconds: u64 = 0
+        if len == 4 { seconds = i.big(4)? }
+        else if len == 8 { let both = i.big(8)?; nanos = both >> 34; seconds = both & 0x3_ffff_ffff }
+        else { nanos = i.big(4)?; seconds = i.big(8)? }
+        // Until the year 9999, and only times that std can count.
+        if nanos < 1_000_000_000 && seconds < 9_000_000_000 { return "\"${std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 + nanos.to_i64() })}\"" }
+    }
+    object([("\"type\"", signed(kind, 8)), ("\"data\"", hex_of(i.bytes[from..to]))])
+}
+
+/// The fields of a Protobuf message by their numbers. One that is there several times is a list.
+fn fields(mut i: In) -> str fails { Bad } {
+    let found: Vec<(u64, Vec<str>)> = []
+    while i.at < i.end {
+        i.note()?
+        let tag = i.varint()?
+        let field = tag >> 3
+        if field == 0 || field > 536_870_911 { fail Bad {} }
+        let value = match tag & 7 {
+            0 => "${i.varint()?}"
+            1 => number(std.f64.from_bits(i.little(8)?))
+            2 => { let len = i.varint()?; let (from, to) = i.take(len)?; inner(mut i, from, to) }
+            5 => number(std.f32.from_bits(i.little(4)?.to_u32()).to_f64())
+            _ => fail Bad {}
+        }
+        let known = false
+        for k in 0..found.len() { if found[k].0 == field { found[k].1.push(value.clone()); known = true } }
+        // A real message has few fields. This also keeps the search above short.
+        if !known { if found.len() == 1000 { fail Bad {} }; found.push((field, [value])) }
+    }
+    object([("\"${field}\"", if all.len() == 1 { all[0].clone() } else { list(all) }) for (field, all) in found])
+}
+
+/// Text, a message or bytes: nothing says which.
+priv fn inner(mut i: In, from: u64, to: u64) -> str {
+    let bytes = i.bytes[from..to].to_vec()
+    if is_readable(bytes) { return text_of(bytes) }
+    let sub = In { end: bytes.len(), bytes: bytes.clone(), depth: i.depth, values: i.values }
+    let read: Option<str> = try { sub.enter()?; .Some(fields(mut sub)?) } catch { Bad {} => .None }
+    // Also what was in vain, so that damaged input cannot take long.
+    i.values = sub.values
+    read ?? hex_of(bytes)
+}
+
+priv fn is_readable(bytes: [u8]) -> bool {
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    let .Some(all) = text else { return false }
+    for c in std.bytes.of_str(all) { if c < 32 && c != '\n' && c != '\t' && c != '\r' || c == 127 { return false } }
+    true
+}
