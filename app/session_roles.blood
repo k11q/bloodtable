@@ -20,7 +20,15 @@ pub const DOTS: str = "••••••••"
     pub member_of: str = ""
     /// It is the user of this connection.
     pub own: bool = false
+    pub facts: RoleFacts = RoleFacts {}
 }
+
+/// What can be changed about a role itself. `powers` are words of PostgreSQL such as `CREATEDB`. `limit` is how many connections it
+/// can have at once, or 0 for any number. `until` is the last day of its password, or empty.
+@derive(Eq, Show) pub struct RoleFacts { pub powers: Vec<str> = [], pub limit: u64 = 0, pub until: str = "" }
+
+/// What PostgreSQL lets a role do on the whole server.
+pub const POWERS: [str; 5] = ["SUPERUSER", "CREATEDB", "CREATEROLE", "REPLICATION", "BYPASSRLS"]
 
 /// `Server` is only for MySQL.
 @derive(Copy, Eq, Show) pub enum Level { Server, Database, Schema, Table }
@@ -41,6 +49,13 @@ pub const DOTS: str = "••••••••"
     Grant { place: Place, rights: Vec<str> }
     Revoke { place: Place, rights: Vec<str> }
     Drop
+    /// The same, after `heir` got what it owns in this database, and everybody took back what it may do.
+    DropFor(Role)
+    /// Only what is there is changed. `off` are powers that go.
+    Set { login: Option<bool> = .None, on: Vec<str> = [], off: Vec<str> = [], limit: Option<u64> = .None, until: Option<str> = .None }
+    /// It gets another role, or loses it.
+    Join(Role)
+    Leave(Role)
 }
 
 /// shortcut: someone with more rights than this does not see all of them, load them in parts if that ever happens.
@@ -50,9 +65,7 @@ const NO_ROLES: str = "The users of this server cannot be shown here."
 /// The statement for `change`. `secret` is how the password is written in it.
 pub fn role_sql(role: Role, change: RoleChange, dialect: sqltext.Dialect, secret: str) -> str {
     let mysql = dialect == .Mysql
-    let who = sqltext.quote(role.name, dialect)
-    // A role of MariaDB has no host.
-    if mysql && role.host != "" { who = "${who}@${sqltext.quote(role.host, dialect)}" }
+    let who = role_name(role, dialect)
     let user = if mysql && role.host == "" { "role" } else if mysql { "user" } else { "role" }
     match change {
         .Create { login: false } => "create role ${sqltext.quote(role.name, dialect)}"
@@ -62,7 +75,31 @@ pub fn role_sql(role: Role, change: RoleChange, dialect: sqltext.Dialect, secret
         .Grant { place, rights } => "grant ${rights_text(rights)} on ${place_sql(place, dialect)} to ${who}"
         .Revoke { place, rights } => "revoke ${rights_text(rights)} on ${place_sql(place, dialect)} from ${who}"
         .Drop => "drop ${user} ${who}"
+        // Together they are one transaction.
+        .DropFor(heir) => "reassign owned by ${who} to ${role_name(heir, dialect)};\ndrop owned by ${who};\ndrop role ${who}"
+        .Set { login, on, off, limit, until } => {
+            let words: Vec<str> = []
+            if mysql {
+                if limit is .Some(n) { words.push("with max_user_connections ${n}") }
+                if login is .Some(yes) { words.push(if yes { "account unlock" } else { "account lock" }) }
+                return "alter user ${who} ${std.text.join(words, " ")}"
+            }
+            if login is .Some(yes) { words.push(if yes { "login" } else { "nologin" }) }
+            for p in on { if is_right(p) { words.push(std.text.lower(p)) } }
+            for p in off { if is_right(p) { words.push("no${std.text.lower(p)}") } }
+            if limit is .Some(n) { words.push("connection limit ${if n == 0 { "-1" } else { "${n}" }}") }
+            if until is .Some(day) { words.push("valid until ${sqltext.literal(if day == "" { "infinity" } else { day.clone() }, dialect)}") }
+            "alter role ${who} with ${std.text.join(words, " ")}"
+        }
+        .Join(other) => "grant ${role_name(other, dialect)} to ${who}"
+        .Leave(other) => "revoke ${role_name(other, dialect)} from ${who}"
     }
+}
+
+/// A role of MariaDB has no host.
+priv fn role_name(role: Role, dialect: sqltext.Dialect) -> str {
+    let name = sqltext.quote(role.name, dialect)
+    if dialect == .Mysql && role.host != "" { "${name}@${sqltext.quote(role.host, dialect)}" } else { name }
 }
 
 /// The names of rights cannot be quoted, so nothing else may be in them.
@@ -97,7 +134,16 @@ fn grants_of(rows: [Vec<str>]) -> Vec<Grant> {
 }
 
 priv fn roles_of(rows: [Vec<str>]) -> Vec<Role> {
-    [Role { name: r[0].clone(), host: r[1].clone(), login: is_yes(r[2]), powers: r[3].clone(), member_of: r[4].clone(), own: is_yes(r[5]) } for r in rows if r.len() == 6]
+    let out: Vec<Role> = []
+    for r in rows {
+        if r.len() != 9 { continue }
+        let limit: Option<u64> = try std.num.parse_u64(r[7])
+        out.push(Role {
+            name: r[0].clone(), host: r[1].clone(), login: is_yes(r[2]), powers: r[3].clone(), member_of: r[4].clone(), own: is_yes(r[5])
+            facts: RoleFacts { powers: [p.clone() for p in POWERS if r[6].split(",").contains(p)], limit: limit ?? 0, until: r[8].clone() }
+        })
+    }
+    out
 }
 
 /// An error can have a part of the statement in it.
@@ -105,7 +151,7 @@ fn without_secret(message: str, secret: str) -> str { if secret != "" && message
 
 // PostgreSQL
 
-const POSTGRES_ROLES: str = "select r.rolname, '', r.rolcanlogin, concat_ws(', ', case when r.rolsuper then 'Everything' end, case when r.rolcreatedb and not r.rolsuper then 'Create databases' end, case when r.rolcreaterole and not r.rolsuper then 'Create roles' end, case when r.rolreplication and not r.rolsuper then 'Replicate' end, case when r.rolbypassrls and not r.rolsuper then 'See all rows' end), array_to_string(array(select g.rolname::text from pg_auth_members m join pg_roles g on g.oid = m.roleid where m.member = r.oid order by 1), ', '), r.rolname = current_user from pg_roles r where r.rolname !~ '^pg_' order by r.rolcanlogin desc, r.rolname"
+const POSTGRES_ROLES: str = "select r.rolname, '', r.rolcanlogin, concat_ws(', ', case when r.rolsuper then 'Everything' end, case when r.rolcreatedb and not r.rolsuper then 'Create databases' end, case when r.rolcreaterole and not r.rolsuper then 'Create roles' end, case when r.rolreplication and not r.rolsuper then 'Replicate' end, case when r.rolbypassrls and not r.rolsuper then 'See all rows' end), array_to_string(array(select g.rolname::text from pg_auth_members m join pg_roles g on g.oid = m.roleid where m.member = r.oid order by 1), ', '), r.rolname = current_user, concat_ws(',', case when r.rolsuper then 'SUPERUSER' end, case when r.rolcreatedb then 'CREATEDB' end, case when r.rolcreaterole then 'CREATEROLE' end, case when r.rolreplication then 'REPLICATION' end, case when r.rolbypassrls then 'BYPASSRLS' end), greatest(r.rolconnlimit, 0), case when isfinite(r.rolvaliduntil) then r.rolvaliduntil::date::text else '' end from pg_roles r where r.rolname !~ '^pg_' order by r.rolcanlogin desc, r.rolname"
 
 /// Rights on databases, and on what is in this one.
 fn postgres_grants_sql(role: Role) -> str {
@@ -166,7 +212,7 @@ fn mysql_roles_sql(brand: Maria) -> str {
         .OldMysql => ("u.account_locked = 'N'", "''")
         _ => ("u.account_locked = 'N'", "coalesce((select group_concat(e.from_user order by 1 separator ', ') from mysql.role_edges e where e.to_user = u.user and e.to_host = u.host), '')")
     }
-    "select u.user, u.host, if(${login}, 1, 0), ${powers}, ${member}, if(concat(u.user, '@', u.host) = current_user(), 1, 0) from mysql.user u where u.user not in ('mysql.sys', 'mysql.session', 'mysql.infoschema', 'mariadb.sys', 'PUBLIC') order by 1, 2"
+    "select u.user, u.host, if(${login}, 1, 0), ${powers}, ${member}, if(concat(u.user, '@', u.host) = current_user(), 1, 0), '', u.max_user_connections, '' from mysql.user u where u.user not in ('mysql.sys', 'mysql.session', 'mysql.infoschema', 'mariadb.sys', 'PUBLIC') order by 1, 2"
 }
 
 fn mysql_grants_sql(role: Role) -> str {
@@ -184,7 +230,7 @@ priv fn mysql_roles(mut conn: mysql.Conn) -> Reply needs { std.sys.Net, std.sys.
         .Ok(rows) => .Roles(Roles { all: roles_of(rows), databases, wild })
         .Err(e) => {
             if !(e is .Server { .. }) { fail e }
-            let me = mysql_texts(mut conn, "select substring_index(current_user(), '@', char_length(current_user()) - char_length(replace(current_user(), '@', ''))), substring_index(current_user(), '@', -1), 1, '', '', 1")?
+            let me = mysql_texts(mut conn, "select substring_index(current_user(), '@', char_length(current_user()) - char_length(replace(current_user(), '@', ''))), substring_index(current_user(), '@', -1), 1, '', '', 1, '', 0, ''")?
             .Roles(Roles { all: roles_of(me), databases, wild, missing: "This user only sees itself. The right to select from mysql.user shows all." })
         }
     }
