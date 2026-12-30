@@ -1,0 +1,72 @@
+/// How much goes through an SSH tunnel or a proxy.
+namespace bloodtable.traffic
+
+/// What the shown connection has sent and received so far, in bytes.
+@derive(Copy, Eq, Show) pub struct Passed { pub sent: u64 = 0, pub received: u64 = 0 }
+
+/// Counts for the worker of one line, and is read by the window.
+pub struct Meter {
+    /// The socket that counts.
+    priv socket: std.sync.Atomic<i32>
+    priv sent: std.sync.Atomic<u64>
+    priv received: std.sync.Atomic<u64>
+}
+
+pub fn Meter.new() -> Meter { Meter { socket: std.sync.Atomic.new(-1i32), sent: std.sync.Atomic.new(0u64), received: std.sync.Atomic.new(0u64) } }
+
+pub fn Meter.reset(m: Meter) {
+    m.socket.store(-1, .Relaxed)
+    m.sent.store(0, .Relaxed)
+    m.received.store(0, .Relaxed)
+}
+
+pub fn Meter.passed(m: Meter) -> Passed { Passed { sent: m.sent.load(.Relaxed), received: m.received.load(.Relaxed) } }
+
+/// Whether what goes to `target` is counted.
+pub fn is_counted(target: bloodtable.session.Target) -> bool {
+    match target {
+        .RemoteFile(_) => true
+        .Postgres(a) | .Mysql(a) | .Redis(a) | .Clickhouse(a) | .Mssql(a) | .Mongo(a) | .Libsql(a) | .Elastic(a) => a.route is .Ssh { .. } || a.route is .Socks { .. }
+        .Sqlite(_) | .SqliteWith(_) | .Data(_) | .DuckDb(_) => false
+    }
+}
+
+/// Counts what the database gets and gives, and not what SSH makes of it. Its socket is opened last. A tunnel listens once it is logged in, so
+/// what came before was for the servers on the way.
+pub layer std.sys.Net.Metered(move meter: std.sync.Shared<Meter>): std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        meter.with { m => m.reset() }
+        std.sys.Net.listen(addr, options)?
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        meter.with { m => m.socket.store(fd.borrow().raw_fd(), .Relaxed) }
+        fd
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+        meter.with { m => m.count(fd, bytes.len, 0) }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        meter.with { m => m.count(fd, n, 0) }
+        n
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_vectored2(fd, a, b)?
+        meter.with { m => m.count(fd, n, 0) }
+        n
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        meter.with { m => m.count(fd, 0, n) }
+        n
+    }
+    ..
+}
+
+priv fn Meter.count(m: Meter, fd: std.os.Fd, sent: u64, received: u64) {
+    if m.socket.load(.Relaxed) != fd.borrow().raw_fd() { return }
+    let _ = m.sent.fetch_add(sent, .Relaxed)
+    let _ = m.received.fetch_add(received, .Relaxed)
+}

@@ -2,6 +2,15 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- Several windows, for tabs, connections and single values
+- Drop files on the window, and drag rows to other apps
+- Terminal tabs with a shell, the client of the database, or a shell on its SSH server
+- Numbers of the server, slow queries and tiles beside its sessions, and live messages of PostgreSQL, Redis and Valkey
+- Change tables in the diagram, and export it as a picture, Mermaid or DOT
+- Save several databases at once
+- Projects, linked folders and encrypted exports for connections, and passwords of other apps
+- Hide values until they are revealed
+- Keys like those of TablePlus, and other icons for the Dock
 - Themes, also those of VS Code
 - Folders of SQL files in the list of queries, with Git
 - Join tables without writing SQL

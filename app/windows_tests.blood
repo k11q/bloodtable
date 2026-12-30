@@ -1,0 +1,215 @@
+/// Several windows: what goes to a new one, what all of them know, and how they close.
+namespace bloodtable.windows_tests
+
+priv fn saved(id: str) -> connections.Connection { connections.Connection { id: id.clone(), name: id.clone(), ..connections.at_file("/${id}.db") } }
+
+priv fn answer(mut ws: bloodtable.Windows, i: u64, reply: bloodtable.session.Reply) {
+    let link = if ws.all[i].attempt is .Some(w) { w.link } else { ws.all[i].works[ws.all[i].current].link }
+    ws.receive(bloodtable.session.Answer { link, reply: reply.clone() })
+}
+
+/// One window with `a` and `b`, where `b` is shown.
+priv fn two() -> bloodtable.Windows {
+    let app = bloodtable.App.new()
+    app.connections = [saved("a"), saved("b"), saved("c")]
+    let ws = bloodtable.Windows.new(move app)
+    for id in ["a", "b"] {
+        ws.all[0].connect(saved(id), connections.Secrets {})
+        answer(mut ws, 0, .Tables([bloodtable.session.Table { name: "users", key: ["id"] }]))
+    }
+    ws
+}
+
+/// What the main loop does with a message.
+priv fn say(mut ws: bloodtable.Windows, i: u64, move msg: bloodtable.Msg) {
+    ws.enter(i)
+    ws.all[i].on(move msg)
+    let k = ws.all.len()
+    while k > 0 { k -= 1; if k < ws.all.len() { ws.settle(k) } }
+}
+
+/// Two windows: the first with `a`, the second with `b`.
+priv fn apart() -> bloodtable.Windows {
+    let ws = two()
+    say(mut ws, 0, .Apart(.Work(1)))
+    ws
+}
+
+priv fn titles(ws: bloodtable.Windows) -> Vec<Vec<str>> { [[w.connection.title() for w in app.works] for app in ws.all] }
+
+priv fn type_sql(mut ws: bloodtable.Windows, i: u64, sql: str) { let at = ws.all[i].current; ws.all[i].works[at].tab.editor = codeedit.Editor.new(sql) }
+
+/// Gives a window something that would be lost.
+priv fn dirty(mut ws: bloodtable.Windows, i: u64) { let at = ws.all[i].current; ws.all[i].works[at].transaction = .Open }
+
+test "an open connection goes to a new window as it is, and its answers find it there" {
+    let ws = two()
+    type_sql(mut ws, 0, "select 1")
+    let link = ws.all[0].works[1].link
+    say(mut ws, 0, .Apart(.Work(1)))
+    assert titles(ws) == [["a"], ["b"]] && ws.front == ws.all[1].id && !ws.all[1].home.shown
+    assert ws.all[1].works[0].link == link && ws.all[1].works[0].tab.editor.text() == "select 1" && ws.all[1].calls.is_empty()
+    ws.receive(bloodtable.session.Answer { link, reply: .Lost("gone") })
+    assert ws.all[1].works[0].state != .Ready && ws.all[0].works[0].state == .Ready
+}
+
+test "the only connection of a window stays there" {
+    let ws = apart()
+    say(mut ws, 0, .Apart(.Work(0)))
+    assert titles(ws) == [["a"], ["b"]]
+}
+
+test "a tab goes to a new window with a connection of its own" {
+    let ws = two()
+    type_sql(mut ws, 0, "select 1")
+    let first = ws.all[0].works[1].tab.id
+    say(mut ws, 0, .Work(.Tabs(.New)))
+    type_sql(mut ws, 0, "select 2")
+    say(mut ws, 0, .Apart(.Tab(first)))
+    assert ws.all.len() == 2 && ws.all[0].works[1].count() == 1 && ws.all[0].works[1].tab.editor.text() == "select 2"
+    answer(mut ws, 1, .Tables([]))
+    assert titles(ws) == [["a", "b"], ["b"]] && ws.all[1].works[0].count() == 1 && ws.all[1].works[0].tab.editor.text() == "select 1"
+    assert ws.all[1].works[0].link.work != ws.all[0].works[1].link.work
+}
+
+test "a tab with unsaved changes stays" {
+    let w = bloodtable.workspace_tests.editing()
+    let ws = bloodtable.Windows.new(bloodtable.app_tests.showing(w))
+    let id = ws.all[0].works[0].tab.id
+    assert ws.all[0].works[0].can_part(id)
+    ws.all[0].works[0].tab.edits.added = 1
+    say(mut ws, 0, .Apart(.Tab(id)))
+    assert ws.all.len() == 1 && ws.all[0].works[0].count() == 1 && ws.all[0].works[0].tab.status.contains("unsaved")
+}
+
+test "a saved connection opens in a new window, or brings the one forward that has it" {
+    let ws = two()
+    say(mut ws, 0, .Home(.Apart("c")))
+    assert ws.all[1].wishes.len() == 1 && ws.all[1].wishes[0] is .Open { connection, .. } && connection.id == "c"
+    ws.all[1].connect(saved("c"), connections.Secrets {})
+    answer(mut ws, 1, .Tables([]))
+    assert titles(ws) == [["a", "b"], ["c"]]
+    say(mut ws, 0, .Home(.Open("c")))
+    assert ws.raise == .Some(ws.all[1].id) && titles(ws) == [["a", "b"], ["c"]]
+    ws.raise = .None
+    say(mut ws, 1, .Home(.Apart("a")))
+    assert ws.raise == .Some(0) && ws.all.len() == 2
+}
+
+test "the numbers of two windows are never the same" {
+    let ws = apart()
+    for i in 0..2 { ws.all[i].connect(saved("c"), connections.Secrets {}) }
+    assert ws.all[0].attempt is .Some(a) && ws.all[1].attempt is .Some(b) && a.link.work != b.link.work
+    assert ws.all[0].trials != ws.all[1].trials
+}
+
+test "what one window keeps, the others know" {
+    let ws = apart()
+    ws.all[1].connections.push(saved("d"))
+    ws.all[1].settings.reopens = false
+    ws.share(1)
+    assert [c.id.clone() for c in ws.all[0].connections] == ["a", "b", "c", "d"] && !ws.all[0].settings.reopens
+}
+
+test "all windows are remembered, and the one in front is shown" {
+    let ws = apart()
+    assert ws.note_open()
+    assert [o.id.clone() for o in ws.all[0].settings.last.open] == ["a", "b"] && ws.all[0].settings.last.shown == 1
+    assert ws.all[1].settings.last == ws.all[0].settings.last && !ws.note_open()
+}
+
+test "the tabs of a connection in two windows are kept together" {
+    let ws = two()
+    type_sql(mut ws, 0, "select 1")
+    let first = ws.all[0].works[1].tab.id
+    say(mut ws, 0, .Work(.Tabs(.New)))
+    type_sql(mut ws, 0, "select 2")
+    say(mut ws, 0, .Apart(.Tab(first)))
+    answer(mut ws, 1, .Tables([]))
+    let key = bloodtable.desk_key(ws.all[1].works[0].connection)
+    let whole = ws.whole_desk(1, ws.all[1].works[0].desk(key))
+    assert [t.sql.clone() for t in whole.tabs] == ["select 1", "select 2"]
+}
+
+test "closing a window with others open closes only that one" {
+    for i in 0..2 {
+        let ws = apart()
+        say(mut ws, i, .Leave(.Window))
+        assert ws.all.len() == 1 && ws.all[0].works[0].connection.title() == ["b", "a"][i] && !ws.ended && ws.left.len() == 1 && !ws.left[0].calls.is_empty()
+        assert ws.front == ws.all[0].id
+        say(mut ws, 0, .Leave(.Window))
+        assert !ws.ended && ws.all.len() == 1 && ws.all[0].home.shown
+        say(mut ws, 0, .Leave(.Window))
+        assert ws.ended
+    }
+}
+
+test "a window that would lose something asks first" {
+    let ws = apart()
+    dirty(mut ws, 1)
+    say(mut ws, 1, .Leave(.Window))
+    assert ws.all.len() == 2 && ws.all[1].leaving
+    say(mut ws, 1, .Leave(.Anyway))
+    assert titles(ws) == [["a"]]
+}
+
+test "quitting with nothing to lose ends at once" {
+    let ws = apart()
+    ws.quit()
+    assert ws.ended
+}
+
+test "quitting asks in the one window that would lose something" {
+    let ws = apart()
+    dirty(mut ws, 1)
+    ws.quit()
+    assert !ws.ended && ws.all[1].leaving && ws.all[1].quits == 0 && ws.raise == .Some(ws.all[1].id)
+    say(mut ws, 1, .Leave(.Cancel))
+    assert !ws.ended && !ws.quitting && ![app.gone for app in ws.all].contains(true)
+    ws.quit()
+    say(mut ws, 1, .Leave(.Anyway))
+    assert ws.ended
+}
+
+test "several windows with something to lose are asked about together, and then one after the other" {
+    let ws = apart()
+    for i in 0..2 { dirty(mut ws, i) }
+    ws.quit()
+    let i = ws.in_front()
+    assert ws.all[i].quits == 2 && ws.all[i].has_dialog() && !ws.all[0].leaving && !ws.all[1].leaving
+    say(mut ws, i, .Apart(.Quit(.Review)))
+    assert ws.all[0].leaving && !ws.all[1].leaving && ws.raise == .Some(0)
+    say(mut ws, 0, .Leave(.Anyway))
+    assert !ws.ended && ws.all[1].leaving && ws.raise == .Some(ws.all[1].id)
+    say(mut ws, 1, .Leave(.Cancel))
+    assert !ws.ended && !ws.quitting && ws.all.len() == 2 && !ws.all[0].gone
+}
+
+test "the question for several windows can be overruled or cancelled" {
+    for step in [bloodtable.QuitStep.Discard, bloodtable.QuitStep.Cancel] {
+        let ws = apart()
+        for i in 0..2 { dirty(mut ws, i) }
+        ws.quit()
+        let i = ws.in_front()
+        say(mut ws, i, .Apart(.Quit(step)))
+        assert ws.ended == (step == .Discard) && ws.all[i].quits == 0 && ws.quitting == (step == .Discard)
+    }
+}
+
+test "messages of other windows have their number, and titles are different" {
+    assert bloodtable.sent_by(0, .Poll) is .Poll
+    assert bloodtable.sent_by(3, .Poll) is .In { window, then } && window == 3 && then.len() == 1
+    let ws = apart()
+    assert ws.all[0].own_title() != ws.all[1].own_title() && ws.screens() == [bloodtable.Screen.Main(0), bloodtable.Screen.Main(ws.all[1].id)]
+    ws.front = 0
+    assert ws.titled(ws.all[1].own_title()) == ws.all[1].id && ws.titled("a value") == 0
+    ws.enter(0)
+    assert ws.all[0].other_windows() == [(ws.all[1].id, "b")]
+}
+
+test "a tab is pulled off its bar downwards and upwards, but not along it" {
+    let e = ui.DragEvent { kind: .End, x: 900.0, y: 60.0, start_x: 10.0, start_y: 60.0, dx: 890.0, dy: 0.0, rect: ui.Rect { x: 0.0, y: 50.0, w: 100.0, h: 24.0 } }
+    assert !bloodtable.is_pulled_off(e)
+    assert bloodtable.is_pulled_off(ui.DragEvent { y: 200.0, ..e }) && bloodtable.is_pulled_off(ui.DragEvent { y: -40.0, ..e })
+    assert !bloodtable.is_pulled_off(ui.DragEvent { kind: .Move, y: 200.0, ..e })
+}
