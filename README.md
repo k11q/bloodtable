@@ -340,7 +340,10 @@ takes no other number of them.
 
 A web address in a value is opened or copied from the menu of its cell.
 
-**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, a UUID (also one that MySQL's
+Serialized PHP, MessagePack and Avro files are recognised and shown as a tree too. Protobuf is not, because nothing marks it: choose it with
+**Show as…**, and its fields have their numbers. Snappy and other packings of Avro are not read, nor is a schema for Protobuf.
+
+**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, PHP, MessagePack, Protobuf, Avro, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
 values are blue, and the name says how they are shown. Only what you see changes: editing, copying, finding, filters and
 exports use the stored value. bloodtable remembers this for each table.
@@ -684,6 +687,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/textdiff/` | Compares two texts line by line |
 | `packages/lists/` | Reads and writes lists as each database does |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
+| `packages/packed/` | Reads serialized PHP, MessagePack, Protobuf and Avro as JSON |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
