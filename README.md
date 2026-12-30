@@ -44,6 +44,9 @@ For PostgreSQL, MySQL and SQL Server in Azure, choose **Entra** to log in with M
 browser, and then it connects, always encrypted. The login is kept in the Keychain, so that the code is only needed again once it has ended. The user is your
 name in the database, such as `me@example.com`. Some organizations do not allow logins with a code. Azure in China and for the US government is left out.
 
+For PostgreSQL, **Kerberos** uses the ticket that `kinit` or the network of your company gave you, and never a password. The host has to be the name that the
+ticket is for, and the service has to be called `postgres`, as usual. Kerberos only logs you in: what is encrypted is up to **Encryption**.
+
 The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. **Same as another connection** in
 the form uses what the other one has, so that you change a password or an
@@ -834,6 +837,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
 | `app/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
+| `app/kerberos.blood`, `packages/gss/` | Logs in to PostgreSQL with a Kerberos ticket |
 | `app/entra.blood` | Logs in to Microsoft Entra |
 | `app/aws.blood`, `app/cloud.blood`, `app/web.blood` | Finds the databases of an AWS account, asks for that, and speaks with services on the internet |
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |

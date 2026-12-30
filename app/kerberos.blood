@@ -1,0 +1,311 @@
+/// Logs in to PostgreSQL with Kerberos. The client `pg` does not know that, so it talks to a socket on this Mac. Here, the messages
+/// for Kerberos are answered, and all others are passed on.
+namespace bloodtable.kerberos
+
+linear enum Link { Plain(std.os.Fd), Tls(tls.io.Stream) }
+
+/// The way to the server. Its socket does not block.
+linear struct Wire { priv link: Link, priv poll: std.sys.Poller }
+
+@derive(Eq) pub struct Problem { pub message: str }
+
+const SERVER: std.sys.Token = std.sys.Token { raw: 1 }
+const CLIENT: std.sys.Token = std.sys.Token { raw: 2 }
+/// For each step until the user is logged in.
+const WAIT_NS: u64 = 30_000_000_000
+/// No message is longer before that.
+const MOST_BYTES: u64 = 1_000_000
+const GONE: str = "The server closed the connection."
+
+/// Does `errand` on the server of `c`.
+pub fn errand(c: connections.Connection, door: bloodtable.route.Door, errand: bloodtable.session.Errand) -> Option<bloodtable.session.Reply>
+    needs { std.tasks.Tasks, sqlite.Sys, gss.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let server = bloodtable.server.server(connections.driver_url(c, ""), door)
+    let config = try { pg.Config.from_url(server.url)? } catch { e => return .Some(.Failed("${e}")) }
+    let encrypted = config.sslmode != .Disable
+    // The certificates come first, because nothing may fail while a socket is open.
+    let roots = if server.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => return .Some(.Failed("${e}")) } }
+        else if encrypted { try { tls.TrustStore.system()? } catch { e => return .Some(.Failed("The certificates of this Mac could not be read: ${e}")) } }
+        else { tls.TrustStore.new() }
+    let socket = try { bloodtable.route.reach(door, config.host, config.port, config.connect_timeout_ms, encrypted, errand)? } catch { e => return .Some(.Lost("${e}")) }
+    let wire = try { open(move socket)? } catch { e => return .Some(.Lost(e.message)) }
+    if encrypted {
+        let secured = try secure(move wire, config.host, move roots)
+        match move secured { .Ok(w) => wire = move w, .Err(e) => { errand.blame(.Some(.Encryption)); return .Some(.Failed(e.message)) } }
+    }
+    // Only this user can open it, and only one connection is taken.
+    let path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "bloodtable-${std.sys.Clock.now()}.sock")
+    let listener = try { std.sys.Unix.listen_with_mode(path, 1, 0o600u32)? } catch { e => { wire.close(); return .Some(.Failed("Could not make a socket: ${e}")) } }
+    let url = connections.driver_url(connections.Connection { tls: .Off, ca_file: "", ..c.clone() }, "")
+    scope {
+        let working = fork { bloodtable.session.postgres_errand(url, .Path(path.clone()), errand) }
+        relay(move wire, move listener, path, config.host)
+        working.join_ok()
+    }
+}
+
+/// Passes on what comes from the one client at `listener`, until one side ends.
+priv fn relay(move wire: Wire, move listener: std.os.Fd, path: str, host: str) needs { gss.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    defer wire.close()
+    let came = try accepted(listener)
+    std.sys.Net.close_quiet(move listener)
+    let _ = (try std.sys.Fs.remove(path)) is .Ok(_)
+    let .Ok(client) = move came else { return }
+    defer std.sys.Net.close_quiet(move client)
+    if (try log_in(mut wire, client, host)) is .Err(e) {
+        // As a server would say it.
+        let body = std.bytes.of_str("SFATAL\0C28000\0M${e.message}\0\0")
+        let _ = (try send_client(client, message(69, body))) is .Ok(_)
+        return
+    }
+    let _ = (try pump(mut wire, client)) is .Ok(_)
+}
+
+priv fn accepted(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), CLIENT, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Net.set_nonblocking(listener, true)?
+    // The client comes at once, or never.
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(WAIT_NS))?
+    let fd = std.sys.Unix.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Passes on the messages until the server lets the user in, and answers those that ask for Kerberos.
+priv fn log_in(mut w: Wire, client: std.os.Fd, host: str) needs { gss.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    std.sys.Poll.register_fd(mut w.poll, client.borrow(), CLIENT, std.sys.Interest.of(.Readable)) ?? ()
+    // The first message has no letter.
+    let hello = std.bytes.Bytes.new()
+    while hello.len() < 4 || hello.len() < number_at(hello, 0) {
+        if hello.len() > MOST_BYTES { fail Problem { message: "The client sent nonsense." } }
+        match receive_client(client, mut hello)? { .Some(0) => fail Problem { message: "The client is gone." }, .Some(_) => {}, .None => w.wait(false, .Some(std.sys.Clock.now() + WAIT_NS))? }
+    }
+    w.send(hello)?
+    let login = try { gss.Login.new("postgres", host)? } catch { e => fail Problem { message: e.message } }
+    defer login.close()
+    let got = std.bytes.Bytes.new()
+    let asked = false
+    loop {
+        while got.len() < 5 || got.len() < 1 + number_at(got, 1) {
+            if got.len() >= 5 && number_at(got, 1) > MOST_BYTES { fail Problem { message: "The server sent nonsense." } }
+            if w.receive_some(mut got)? == 0 { fail Problem { message: GONE } }
+        }
+        let size = 1 + number_at(got, 1)
+        let kind = if got.byte(0) == 82 && size >= 9 { Option.Some(number_at(got, 5)) } else { Option<u64>.None }
+        match kind {
+            // The server wants a ticket, or goes on with that.
+            .Some(7) | .Some(8) => {
+                asked = true
+                let token = try { login.step(got.view_range(if kind == .Some(8) { 9 } else { size }, size))? } catch { e => fail Problem { message: "Kerberos: ${e.message}. Run kinit in Terminal if you have no ticket." } }
+                if !token.is_empty() { w.send(message(112, token))? }
+            }
+            .Some(n) if n != 0 => fail Problem { message: "The server does not ask for Kerberos, but for another login. Choose a password in the connection." }
+            _ => {
+                if kind == .Some(0) && asked && !login.is_done() { fail Problem { message: "The server did not prove who it is." } }
+                let done = kind == .Some(0) || got.byte(0) == 69
+                send_client(client, if done { got.clone() } else { part(got, 0, size) })?
+                if done { return }
+            }
+        }
+        got = part(got, size, got.len())
+    }
+}
+
+/// Passes on everything, both ways.
+priv fn pump(mut w: Wire, client: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let (up, down) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (up_at, down_at): (u64, u64) = (0, 0)
+    loop {
+        let moved = false
+        if up_at == up.len() {
+            up = std.bytes.Bytes.new()
+            up_at = 0
+            if receive_client(client, mut up)? is .Some(n) { if n == 0 { return }; moved = true }
+        }
+        if down_at == down.len() {
+            down = std.bytes.Bytes.new()
+            down_at = 0
+            if receive(mut w.link, mut down)? is .Some(n) { if n == 0 { return }; moved = true }
+        }
+        if push(mut w.link, up, up_at)? is .Some(n) { up_at += n; moved = moved || n > 0 }
+        if down_at < down.len() && push_client(client, down, down_at)? is .Some(n) { down_at += n; moved = moved || n > 0 }
+        if !moved { w.wait_both(client, up_at < up.len(), down_at < down.len())? }
+    }
+}
+
+priv fn number_at(b: std.bytes.Bytes, at: u64) -> u64 { b.byte(at).to_u64() << 24 | b.byte(at + 1).to_u64() << 16 | b.byte(at + 2).to_u64() << 8 | b.byte(at + 3).to_u64() }
+
+priv fn part(b: std.bytes.Bytes, from: u64, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b.view_range(from, to))
+    out
+}
+
+/// A message of PostgreSQL. `kind` is its letter.
+priv fn message(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let size = body.len + 4
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([kind, (size >> 24 & 255).to_u8(), (size >> 16 & 255).to_u8(), (size >> 8 & 255).to_u8(), (size & 255).to_u8()])
+    out.push_bytes(body)
+    out
+}
+
+priv fn trouble(e: std.sys.IoError) -> Problem { Problem { message: "${e}" } }
+
+/// `None` if nothing is there yet, and 0 at the end.
+priv fn receive_client(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Problem } {
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, 65536)?) } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail trouble(e) } }
+}
+
+priv fn push_client(fd: std.os.Fd, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Problem } {
+    try { .Some(std.sys.Net.send_from(fd, data, at)?) } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail trouble(e) } }
+}
+
+/// Only for little, which the socket always has room for.
+priv fn send_client(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net } fails { Problem } {
+    let at: u64 = 0
+    while at < data.len() { at += push_client(fd, data, at)? ?? fail Problem { message: "The client does not listen." } }
+}
+
+priv fn open(move fd: std.os.Fd) -> Wire needs { std.sys.Net, std.sys.Poll } fails { Problem } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), SERVER, std.sys.Interest.of(.Readable))?
+        Wire { link: .Plain(move fd), poll }
+    } catch { e => fail trouble(e) }
+}
+
+/// Goes on with TLS, if the server can do that. Checks that it is `host`, by a certificate in `roots`.
+priv fn secure(move w: Wire, host: str, move roots: tls.TrustStore) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let ready: Result<(tls.ServerName, [u8; 32]), Problem> = try {
+        let ask = std.bytes.Bytes.new()
+        ask.push_bytes([0u8, 0, 0, 8, 4, 210, 22, 47])
+        w.send(ask)?
+        let said = std.bytes.Bytes.new()
+        let _ = w.receive_some(mut said)?
+        // More than this letter would come from someone in between.
+        if said.view_of() != [83u8] { fail Problem { message: "The server does not encrypt connections, so nothing was sent." } }
+        let seed: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut seed, std.sys.Random.bytes(32)?)
+        .Ok((tls.ServerName.parse(host)?, seed))
+    } catch {
+        Problem { message } => .Err(Problem { message })
+        tls.BadServerName {} => .Err(Problem { message: "${host} cannot be checked with TLS." })
+        _ => .Err(Problem { message: "There are no random numbers." })
+    }
+    let (name, seed) = match move ready { .Ok(r) => r, .Err(e) => { w.close(); fail e } }
+    let Wire { link, poll } = move w
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    let fd = match move link { .Plain(fd) => fd, .Tls(stream) => stream.into_fd() }
+    let until = std.sys.Clock.now() + WAIT_NS
+    loop (hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall())) {
+        // This closes the socket when it fails.
+        let step = try { hs.advance()? } catch { e => fail Problem { message: "${e}" } }
+        match move step {
+            .Open { stream } => break Wire { link: .Tls(stream), poll }
+            .Waiting { hs: next } => {
+                let waited: Result<(), Problem> = try { wait_for(mut poll, next.borrow_fd(), next.wants_write(), .Some(until))?; .Ok(()) } catch { e => .Err(e) }
+                if waited is .Err(e) { next.close(); fail e }
+                continue(next)
+            }
+        }
+    }
+}
+
+/// Waits until the server may be ready.
+priv fn wait_for(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, writing: bool, until: Option<u64>) needs { std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let left: Option<u64> = .None
+    if until is .Some(until) {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Problem { message: "The server did not answer in time." } }
+        left = .Some(until - now)
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        std.sys.Poll.modify_fd(mut poll, fd, SERVER, interest(writing))?
+        let _ = std.sys.Poll.wait(mut poll, mut events, left)?
+    } catch { e => if !e.is_interrupted() { fail trouble(e) } }
+}
+
+priv fn interest(writing: bool) -> std.sys.Interest { let want = std.sys.Interest.of(.Readable); if writing { want.with(.Writable) } else { want } }
+
+priv fn Wire.wait(mut w: Wire, writing: bool, until: Option<u64>) needs { std.sys.Poll, std.sys.Clock } fails { Problem } {
+    match w.link {
+        .Plain(fd) => wait_for(mut w.poll, fd.borrow(), writing, until)?
+        .Tls(stream) => wait_for(mut w.poll, stream.borrow_fd(), writing || stream.wants_write(), until)?
+    }
+}
+
+/// Waits for the client too. One side is not read while the other one has not taken what came before.
+priv fn Wire.wait_both(mut w: Wire, client: std.os.Fd, up: bool, down: bool) needs { std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let want = if down { std.sys.Interest.of(.Writable) } else { std.sys.Interest.empty() }
+    if !up { want = want.with(.Readable) }
+    try { std.sys.Poll.modify_fd(mut w.poll, client.borrow(), CLIENT, want)? } catch { e => fail trouble(e) }
+    w.wait(up, .None)?
+}
+
+/// Encrypts and sends some of it. `None` if the socket is full.
+priv fn push(mut link: Link, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Problem } {
+    let current = move link
+    match move current {
+        .Plain(fd) => {
+            link = .Plain(move fd)
+            if at == data.len() { return .Some(0) }
+            let .Plain(fd) = link else { return .None }
+            push_client(fd, data, at)?
+        }
+        .Tls(stream) => {
+            if at == data.len() {
+                let flushed = stream.flush()
+                link = .Tls(stream)
+                return match flushed { .Done => .Some(0), .Pending => .None, .Failed { error } => fail Problem { message: "${error}" } }
+            }
+            let (next, flow) = stream.write(data.view_range(at, std.num.min(data.len(), at + 16384)))
+            link = .Tls(next)
+            match flow { .Moved { n } => .Some(n), .Blocked => .None, .Ended => fail Problem { message: GONE }, .Failed { error } => fail Problem { message: "${error}" } }
+        }
+    }
+}
+
+priv fn Wire.send(mut w: Wire, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let until = std.sys.Clock.now() + WAIT_NS
+    let at: u64 = 0
+    loop {
+        match push(mut w.link, data, at)? { .Some(n) => { if n == 0 && at == data.len() { return }; at += n }, .None => w.wait(true, .Some(until))? }
+    }
+}
+
+/// `None` if nothing is there yet, and 0 at the end.
+priv fn receive(mut link: Link, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Problem } {
+    let current = move link
+    match move current {
+        .Plain(fd) => {
+            let got = try receive_client(fd, mut into)
+            link = .Plain(move fd)
+            got?
+        }
+        .Tls(stream) => {
+            let (next, flow) = stream.read(mut into)
+            link = .Tls(next)
+            match flow { .Moved { n } => .Some(n), .Blocked => .None, .Ended => .Some(0), .Failed { error } => fail Problem { message: "${error}" } }
+        }
+    }
+}
+
+priv fn Wire.receive_some(mut w: Wire, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let until = std.sys.Clock.now() + WAIT_NS
+    loop { match receive(mut w.link, mut into)? { .Some(n) => return n, .None => w.wait(false, .Some(until))? } }
+}
+
+priv fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let Wire { link, poll } = move w
+    std.sys.Poll.close(mut poll) ?? ()
+    match move link { .Plain(fd) => std.sys.Net.close_quiet(move fd), .Tls(stream) => stream.close() }
+}

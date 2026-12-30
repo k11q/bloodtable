@@ -1,0 +1,78 @@
+/// Logging in with Kerberos. `app/testdata/kerberos.sh` starts the servers for the live test.
+namespace bloodtable.kerberos_tests
+
+priv fn target(port: u16, user: str = "me", tls: connections.Tls = .Off) -> bloodtable.session.Target {
+    bloodtable.target_of(connections.Connection { id: "1", engine: .Postgres, place: .Host { host: "localhost", port }, database: "postgres", user: user.clone(), tls, ca_file: if tls == .Off { "" } else { "app/testdata/ca.pem" }, password: .Kerberos }, connections.Secrets {})
+}
+
+/// Without the servers, the test is skipped.
+priv fn live_port() -> u16 needs { std.r#test.Asserts, std.sys.Env } {
+    let port = std.sys.Env.var("BLOODTABLE_TEST_KERBEROS")
+    if port is .None { std.r#test.skip("no Kerberos server") }
+    std.num.parse_u16(port ?? "") ?? 0
+}
+
+test "a ticket lets the user in, with and without encryption, and much data comes through" {
+    provide { bloodtable.session.Machine } {
+        let port = live_port()
+        for tls in [connections.Tls.Off, .Required] {
+            let big = "select string_agg(repeat(md5(i::text), 100), '') from generate_series(1, 2000) i"
+            let sql = "select gss_authenticated::text, (select ssl::text from pg_stat_ssl where pid = pg_backend_pid()) from pg_stat_gssapi where pid = pg_backend_pid()"
+            let said = bloodtable.session_tests.ask(.Open { target: target(port, "me", tls), writable: true }, [.Run([sql]), .Run(["select length(x) from (${big}) y(x)"]), .Whole(big), .Run(["select length('${"a".repeat(3_000_000)}')"])])?
+            assert said[0] is .Tables(_)
+            assert said[1] is .Rows(r) && r.rows == [[.Text("true"), .Text(if tls == .Off { "false" } else { "true" })]]
+            assert said[2] is .Rows(r) && r.rows == [[.Text("6400000")]]
+            assert said[4] is .Rows(r) && r.rows == [[.Text("3000000")]]
+            assert bloodtable.session_tests.ask(.Test(target(port, "me", tls)), [])?[0] is .Tested { server, .. } && server.starts_with("PostgreSQL")
+        }
+        // The ticket is of someone else.
+        assert bloodtable.session_tests.ask(.Test(target(port, "postgres")), [])?[0] is .Failed(why) && why.contains("GSSAPI authentication failed")
+        assert bloodtable.session_tests.ask(.Test(target(port, "other", .Required)), [])?[0] is .Failed(why) && why.contains("does not ask for Kerberos")
+    }
+}
+
+/// What a client hears from a server that says `words` once it heard something, and what the server heard.
+priv fn met(words: [u8], tls: connections.Tls) -> (Vec<bloodtable.session.Reply>, str)
+    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, sqlite.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let heard = std.bytes.Bytes.new()
+    let said = scope {
+        let client = fork { bloodtable.session_tests.ask(.Test(target(port, "me", tls)), []) ?? [] }
+        let _ = (try {
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let _ = std.sys.Net.recv_upto(peer, mut heard, 4096)?
+            std.sys.Net.send(peer, words)?
+            while std.sys.Net.recv_upto(peer, mut heard, 4096)? > 0 {}
+        }) is .Ok(_)
+        client.join_ok()
+    }
+    (said, std.text.from_utf8_lossy(heard.view_of()))
+}
+
+test "a server that wants something else, or does not encrypt, gets nothing" {
+    provide { bloodtable.session.Machine } {
+        // It asks for the password itself.
+        let (said, heard) = met([82, 0, 0, 0, 8, 0, 0, 0, 3], .Off)?
+        assert said[0] is .Failed(why) && why.contains("does not ask for Kerberos") && heard.contains("user\0me\0")
+        // It has no TLS, so it does not even hear the name.
+        let (said, heard) = met([78], .Required)?
+        assert said[0] is .Failed(why) && why.contains("does not encrypt") && !heard.contains("user") && !heard.contains("me")
+        // Something after the answer about TLS comes from someone in between.
+        let (said, _) = met([83, 82, 0, 0, 0, 8, 0, 0, 0, 0], .Required)?
+        assert said[0] is .Failed(_)
+        let (said, _) = met([82, 255, 255, 255, 255, 0, 0, 0, 0], .Off)?
+        assert said[0] is .Failed(why) && why.contains("nonsense")
+    }
+}
+
+test "Kerberos needs no password, and only PostgreSQL has it" {
+    let t = target(1)
+    assert !bloodtable.passwords.is_elsewhere(t) && t is .Postgres(a) && a.login is .Some(_)
+    let d = connections.Draft { source: .Kerberos, engine: .Postgres, host: "db", user: "me" }
+    assert d.problems().is_empty() && d.connection("1").password == .Kerberos && connections.Draft.edit(d.connection("1")).source == .Kerberos && d.changed_to(.Mysql).source == .Keychain
+    d.others = "db-2"
+    assert d.problems()[0].field == .Others
+}
