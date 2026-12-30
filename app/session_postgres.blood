@@ -1,12 +1,24 @@
 /// Answers requests from a PostgreSQL server.
 namespace bloodtable.session
 
-fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+/// `others` are more hosts, for when the one in `url` does not answer.
+fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand, others: [str] = []) -> Option<Reply>
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     // `Halt` looks for the name that `Serve` has.
     let name = match errand { .Serve { talk, .. } => app_name(talk.stop), .Version | .Halt(_) => "bloodtable" }
+    // It is not known which of them has the statement, and the others do nothing about it.
+    if errand is .Halt(_) && others.len > 0 {
+        for i in 0..others.len + 1 { let _ = postgres_visit(url, door, name, errand, others, i..i + 1) }
+        return .None
+    }
+    postgres_visit(url, door, name, errand, others, 0..others.len + 1)
+}
+
+/// Does `errand` on one of these servers. 0 is the one in `url`.
+priv fn postgres_visit(url: str, door: bloodtable.route.Door, name: str, errand: Errand, others: [str], from: std.Range) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
-        let conn = postgres_connect(url, door, name, errand)?
+        let conn = postgres_find(url, door, name, errand, others, from)?
         defer conn.close()
         match errand {
             .Serve { talk, writable, manual, start } => {
@@ -63,10 +75,41 @@ priv fn postgres_start(mut conn: pg.Conn, statements: [str], writable: bool) nee
 /// Whether `sql` is only a setting, which can run again without harm.
 priv fn is_setting(sql: str) -> bool { let words = sqltext.tokens(sql, .Postgres); !words.is_empty() && one_of(sql[words[0].start..words[0].end], ["set"]) }
 
-priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str, errand: Errand) -> pg.Conn
+/// The first server that answers. For changes, one that only copies another is the last choice.
+priv fn postgres_find(url: str, door: bloodtable.route.Door, name: str, errand: Errand, others: [str], from: std.Range) -> pg.Conn
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    if others.len == 0 { return postgres_connect(url, door, name, errand)? }
+    let changes = errand is .Serve { writable, .. } && writable
+    let copy: Option<u64> = .None
+    let last = pg.Error.Config("There is no host to connect to.")
+    for i in from {
+        let host: Option<(str, u16)> = if i == 0 { .None } else { connections.read_host(others[i - 1], 5432) }
+        let reached = try postgres_connect(url, door, name, errand, host)
+        match move reached {
+            .Ok(conn) => {
+                if !changes || !postgres_is_copy(mut conn) { return conn }
+                conn.close()
+                if copy is .None { copy = .Some(i) }
+            }
+            // A wrong password is wrong everywhere, and must not go to all of them.
+            .Err(e) => { if !(postgres_failure(e, false) is .Lost(_)) { fail e }; last = e }
+        }
+    }
+    if copy is .Some(i) { return postgres_connect(url, door, name, errand, if i == 0 { .None } else { connections.read_host(others[i - 1], 5432) })? }
+    fail last
+}
+
+priv fn postgres_is_copy(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if is_cockroach(conn) { return false }
+    let found: Option<Vec<pg.QueryResult>> = try conn.simple_query("select pg_is_in_recovery()")
+    found is .Some(all) && last_result(all, 1) is .Rows(r) && r.rows == [[Cell.Text("t")]]
+}
+
+priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str, errand: Errand, other: Option<(str, u16)> = .None) -> pg.Conn
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
     let server = bloodtable.server.server(url, door)
     let config = pg.Config { application_name: name.clone(), ..pg.Config.from_url(server.url)? }
+    if other is .Some(place) { config = pg.Config { host: place.0.clone(), port: place.1, ..config } }
     // The certificates come first, because nothing may fail while a socket is open.
     let roots: Option<tls.TrustStore> = if server.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { e => fail pg.Error.Config("${e}") }) } else { .None }
     let socket = try { bloodtable.route.reach(door, config.host, config.port, config.connect_timeout_ms, config.sslmode != .Disable, errand)? } catch { e => fail pg.Error.Io("${e}") }
