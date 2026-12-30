@@ -2,6 +2,8 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- Controls are beside what they change: Run is below the editor, and filters are above their lists
+- Buttons that are only a symbol say what they do when the pointer rests on them
 - AI apps such as OpenCode can use your connections over MCP, as far as you let them
 - Log in with Microsoft Entra, AWS IAM or Kerberos, and find the databases of an AWS account
 - Several windows, for tabs, connections and single values

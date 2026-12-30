@@ -68,6 +68,82 @@ static BOOL files_dropped(id self, SEL name, id<NSDraggingInfo> info) {
 static BloodMenuTarget *g_target;
 static NSMutableArray<NSMenuItem *> *g_added;
 
+// A button this narrow is only a symbol, and nobody can read what it does.
+static const CGFloat SYMBOL_W = 44;
+static const NSTimeInterval TIP_AFTER = 0.6;
+static NSPanel *g_tip;
+static NSTimer *g_tip_wait;
+
+// What VoiceOver would say about the symbol at this point of the screen.
+static NSString *symbol_at(NSWindow *window, NSPoint at, NSRect *frame) {
+    id part = [window.contentView accessibilityHitTest:at];
+    if (![part respondsToSelector:@selector(accessibilityValue)] || ![part respondsToSelector:@selector(accessibilityFrame)]) return nil;
+    *frame = [part accessibilityFrame];
+    BOOL small = frame->size.width > 0 && frame->size.width <= SYMBOL_W && frame->size.height <= SYMBOL_W;
+    if (!small || !NSPointInRect(at, *frame)) return nil;
+    // The toolkit keeps there what `describe` says.
+    id text = [[part accessibilityRole] isEqualToString:NSAccessibilityButtonRole] ? [part accessibilityValue] : nil;
+    return [text isKindOfClass:NSString.class] ? [text stringByReplacingOccurrencesOfString:@"  " withString:@" "] : nil;
+}
+
+static void hide_tip(void) {
+    [g_tip_wait invalidate];
+    g_tip_wait = nil;
+    [g_tip orderOut:nil];
+}
+
+static void show_tip(NSWindow *window, NSPoint at) {
+    NSRect frame;
+    NSString *text = window.isVisible ? symbol_at(window, at, &frame) : nil;
+    if (text.length == 0) return;
+    if (!g_tip) {
+        g_tip = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:YES];
+        g_tip.level = NSStatusWindowLevel;
+        g_tip.ignoresMouseEvents = YES;
+        g_tip.opaque = NO;
+        g_tip.backgroundColor = NSColor.clearColor;
+        g_tip.hasShadow = YES;
+        g_tip.releasedWhenClosed = NO;
+    }
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = [NSFont toolTipsFontOfSize:0];
+    NSSize size = label.fittingSize;
+    CGFloat w = ceil(size.width) + 16, h = ceil(size.height) + 8;
+    NSVisualEffectView *back = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    back.material = NSVisualEffectMaterialToolTip;
+    back.state = NSVisualEffectStateActive;
+    back.wantsLayer = YES;
+    back.layer.cornerRadius = 5;
+    label.frame = NSMakeRect(8, 4, ceil(size.width), ceil(size.height));
+    [back addSubview:label];
+    g_tip.appearance = window.effectiveAppearance;
+    NSRect screen = window.screen.visibleFrame;
+    CGFloat x = MAX(NSMinX(screen), MIN(NSMidX(frame) - w / 2, NSMaxX(screen) - w));
+    CGFloat y = NSMinY(frame) - h - 4;
+    if (y < NSMinY(screen)) y = NSMaxY(frame) + 4;
+    [g_tip setFrame:NSMakeRect(x, y, w, h) display:NO];
+    g_tip.contentView = back;
+    [g_tip orderFrontRegardless];
+}
+
+// The names of symbols appear once the pointer rests on them.
+static void watch_pointer(void) {
+    NSEventMask all = NSEventMaskMouseMoved | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskScrollWheel | NSEventMaskKeyDown | NSEventMaskMouseExited;
+    [NSEvent addLocalMonitorForEventsMatchingMask:all handler:^NSEvent *(NSEvent *event) {
+        hide_tip();
+        NSWindow *window = event.window;
+        if (event.type != NSEventTypeMouseMoved || !window || window == g_tip) return event;
+        NSPoint at = [window convertPointToScreen:event.locationInWindow];
+        g_tip_wait = [NSTimer scheduledTimerWithTimeInterval:TIP_AFTER repeats:NO block:^(NSTimer *timer) {
+            (void)timer;
+            g_tip_wait = nil;
+            show_tip(window, at);
+        }];
+        return event;
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; hide_tip(); }];
+}
+
 int32_t blood_macshell_fd(void) {
     if (g_pipe[0] < 0 && pipe(g_pipe) == 0) {
         for (int i = 0; i < 2; i++) {
@@ -77,6 +153,7 @@ int32_t blood_macshell_fd(void) {
         g_target = [BloodMenuTarget new];
         [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(colorsChanged:) name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         [NSNotificationCenter.defaultCenter addObserver:g_target selector:@selector(windowShown:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
+        watch_pointer();
     }
     return g_pipe[0];
 }
