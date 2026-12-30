@@ -239,6 +239,7 @@ its values. bloodtable remembers this for each table of a saved connection.
 
 Click the name of a column in a query result to sort the rows that are here. **Choose columns** in the menu of a header
 hides several at once, and **⇧⌘J** goes to a column by its name.
+**Filter by value** in that menu narrows a query result to some values, without running the query again.
 
 At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
 count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
