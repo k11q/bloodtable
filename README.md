@@ -83,6 +83,9 @@ SQL and unsaved changes, and tries to connect again for about 8 minutes, or at o
 a statement that was running. If a statement does not react to **Stop**, press it again to connect anew. **Disconnect**, in
 the Database menu and in the list, lets go of the server and leaves everything on screen, and **Connect** brings it back.
 
+Through an SSH tunnel or a SOCKS proxy, the menu of the connection also has how much was received and sent. That is what the database gave
+and got, without what SSH adds. Each new connection starts again from zero.
+
 Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
@@ -831,6 +834,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/elements.blood` | The elements of a list in a cell |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
+| `app/traffic.blood` | Counts what goes through an SSH tunnel or a proxy |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/link.blood` | The steps while connecting, why it failed, and disconnecting |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
