@@ -1,0 +1,103 @@
+/// Finds the databases of an AWS account. The keys stay in the worker that does this.
+namespace bloodtable.aws
+
+/// With `iam`, AWS gives the password of each database that allows it.
+@derive(Eq, Show) pub struct Search { pub profile: str, pub areas: Vec<str>, pub iam: bool = true }
+
+/// How long someone has to log in with the browser.
+const LOGIN_SECONDS: u64 = 600
+const MOST_PAGES: u64 = 100
+
+/// Where the certificates are that AWS signs its databases with. macOS does not know them.
+pub fn certificates_in(home: str) -> str { "${home}/Library/Application Support/bloodtable/aws-rds.pem" }
+
+/// The profiles on this Mac.
+pub fn profiles(home: str) -> Vec<imports.AwsProfile> needs { std.sys.Fs } { imports.aws_profiles(text("${home}/.aws/config"), text("${home}/.aws/credentials")) }
+
+priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Looks in one region after the other. `only` takes the place of all sites of AWS, for tests.
+pub fn find(s: Search, only: Option<bloodtable.web.Site> = .None) -> bloodtable.session.Reply
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let keys = match try keys_of(s.profile, home) { .Ok(keys) => keys, .Err(e) => return failure(s.profile, e.message) }
+    let found: Vec<imports.Found> = []
+    let missed: Vec<str> = []
+    for area in s.areas {
+        match try look_in(s, keys, area, only) {
+            .Ok(all) => for f in all { found.push(f.clone()) }
+            .Err(e) => missed.push("${area}: ${e.message}")
+        }
+    }
+    if missed.len() == s.areas.len() { return .Failed(std.text.join(missed, "\n")) }
+    if !found.is_empty() {
+        let file = certificates_in(home)
+        // Those of last time still work.
+        if (try get_certificates(file, only)) is .Err(e) && !(std.sys.Fs.exists(file) ?? false) { missed.push("The certificates of AWS are missing, so these will not connect yet. ${e.message}") } else {
+            for i in 0..found.len() { if found[i].problem == "" { found[i].connection.ca_file = file.clone() } }
+        }
+    }
+    .AwsFound { found, missed }
+}
+
+/// Lets the user log in with the browser, while `going` says so.
+pub fn sign_in(profile: str, going: || -> bool) -> bloodtable.session.Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try { bloodtable.commands.follow(command("sso login", profile), "The AWS CLI", LOGIN_SECONDS) { => going() }?; .SignedIn } catch { e => .Failed(without_cli(e.message)) }
+}
+
+priv fn command(what: str, profile: str) -> str { "aws ${what}${if profile == "" { "" } else { " --profile ${connections.quoted_word(profile)}" }}" }
+
+priv fn without_cli(message: str) -> str { if message.contains("env: aws:") { "This profile needs the AWS CLI, which is not on this Mac. Install it with: brew install awscli" } else { message.clone() } }
+
+/// The reply for something that did not work with the keys of `profile`.
+pub fn failure(profile: str, why: str) -> bloodtable.session.Reply { if std.text.lower(why).contains("sso") { .NeedsSso { profile: profile.clone(), why: why.clone() } } else { .Failed(why.clone()) } }
+
+/// The profile that `command` uses, if it is one of AWS. An empty one is the usual one.
+pub fn profile_in(command: str) -> Option<str> {
+    let words = connections.words(command)?
+    if (std.path.file_name(words[0]) ?? "") != "aws" { return .None }
+    for i in 1..words.len() {
+        if words[i] == "--profile" && i + 1 < words.len() { return .Some(words[i + 1].clone()) }
+        if words[i].starts_with("--profile=") { return .Some(words[i]["--profile=".len()..words[i].len()].clone()) }
+    }
+    .Some("")
+}
+
+priv fn keys_of(profile: str, home: str) -> imports.AwsKeys needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodtable.commands.Problem } {
+    if imports.aws_keys(profile, text("${home}/.aws/config"), text("${home}/.aws/credentials")) is .Some(keys) { return keys }
+    // It knows every other way to get some.
+    let printed = try { bloodtable.commands.output(command("configure export-credentials --format process", profile), "The AWS CLI")? } catch { e => fail bloodtable.commands.Problem { message: without_cli(e.message) } }
+    imports.aws_exported(printed) ?? fail bloodtable.commands.Problem { message: "The AWS CLI gave no keys for ${profile}." }
+}
+
+priv fn look_in(s: Search, keys: imports.AwsKeys, area: str, only: Option<bloodtable.web.Site>) -> Vec<imports.Found>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodtable.store.Error } {
+    let out: Vec<imports.Found> = []
+    let site = only ?? bloodtable.web.Site { host: "rds.${area}.amazonaws.com" }
+    let host = if site.port == 443 { site.host.clone() } else { "${site.host}:${site.port}" }
+    for action in imports.AWS_ACTIONS {
+        let marker = ""
+        for _ in 0..MOST_PAGES {
+            let body = imports.aws_body(action, marker)
+            let at = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+            let (status, answer) = bloodtable.web.ask(site, httpwire.Request { path: "/", headers: imports.aws_headers(keys, area, "rds", host, body, at), body })?
+            if status != 200 { fail bloodtable.store.Error { message: imports.aws_refusal(answer, status) } }
+            let page = imports.aws_page(answer, area, s.profile, s.iam) ?? fail bloodtable.store.Error { message: "The answer of AWS cannot be read." }
+            for f in page.found { out.push(f.clone()) }
+            marker = page.marker.clone()
+            if marker == "" { break }
+        }
+    }
+    out
+}
+
+priv fn get_certificates(file: str, only: Option<bloodtable.web.Site>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodtable.store.Error } {
+    let (status, pem) = bloodtable.web.ask(only ?? bloodtable.web.Site { host: "truststore.pki.rds.amazonaws.com" }, httpwire.Request { method: "GET", path: "/global/global-bundle.pem" })?
+    let count = try { tls.TrustStore.from_pem(std.bytes.of_str(pem))?.len() } catch { _ => 0u64 }
+    if status != 200 || count == 0 { fail bloodtable.store.Error { message: "They could not be downloaded." } }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+        std.sys.Fs.write_atomic(file, pem)?
+    } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not write ${file}." } }
+}

@@ -51,6 +51,11 @@ keep before anything is saved. With **Passwords too**, those of the app come alo
 each one. Saved queries come along from Beekeeper Studio and DBeaver. SSH keys that TablePlus copied have to be chosen again.
 What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
 
+**Amazon Web Services** in that menu lists the RDS and Aurora databases of an account. Choose a profile of `~/.aws` and some regions. The app
+reads the keys of the profile for each search and never keeps them. A profile that logs in with SSO or a role needs the AWS CLI, and if its login has ended, the app
+offers to log in with the browser, also when you connect. With **AWS IAM**, the AWS CLI gets a new password each time you connect. The app
+also downloads the certificates that AWS signs its databases with, because macOS does not know them. Regions in China and those for the US government are left out.
+
 **Export…** in the menu of a connection, or **Export Connections…** for all in the list, writes a file for another Mac or a colleague, which **Import…**
 reads. Saved queries can go along. With a password for the file, all of it is encrypted, and only then are saved passwords in it. Without that password
 nobody can open it, also not you. When such a file would run something, the app shows it and asks.
@@ -823,6 +828,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
 | `app/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
+| `app/aws.blood`, `app/cloud.blood`, `app/web.blood` | Finds the databases of an AWS account, asks for that, and speaks with services on the internet |
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |

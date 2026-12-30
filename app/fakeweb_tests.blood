@@ -1,0 +1,67 @@
+/// A service on this Mac that speaks HTTP over TLS, and says what a test wants.
+namespace bloodtable.fakeweb_tests
+
+/// Runs `client` with a site that gives each request the next of `answers`, a status and a body. Returns the requests.
+@inline
+pub fn with_site(answers: Vec<(u16, str)>, client: |bloodtable.web.Site| -> ()) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = bloodtable.web.Site { host: "localhost", port: std.sys.Net.local_port(listener)?, trusts: std.sys.Fs.read("app/testdata/ca.pem")? }
+    let heard = std.sync.Channel.unbounded<str>()
+    scope {
+        let playing = fork { play(listener, answers, heard) }
+        client(site)
+        // Those that never came.
+        playing.cancel()
+    }
+    heard.close()
+    heard.into_vec()
+}
+
+priv fn play(listener: std.os.Fd, answers: [(u16, str)], heard: std.sync.Channel<str>) needs { std.sys.Net, std.sys.Fs } {
+    let made: Option<tls.TlsServer> = try {
+        let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read("app/testdata/server.pem")?, std.sys.Fs.read("app/testdata/server.key")?, ["localhost"])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    }
+    let server = match move made { .Some(s) => s, .None => return }
+    defer server.close()
+    for (status, body) in answers {
+        let _: Option<()> = try {
+            let first = tls.io.Handshake.server_manual(server, std.sys.Net.accept(listener)?, [7; 32])
+            let stream = loop (hs = first) { match move hs.advance()? { .Open { stream } => break stream, .Waiting { hs: next } => continue(next) } }
+            let got = std.bytes.Bytes.new()
+            let last = loop (s = stream) {
+                if is_whole(got) { break s }
+                let (next, flow) = s.read(mut got)
+                if !(flow is .Moved { .. }) { break next }
+                continue(next)
+            }
+            let _ = heard.send(std.text.from_utf8_lossy(got.view_of()))
+            let (last, _) = last.write(std.bytes.of_str("HTTP/1.1 ${status} X\r\nContent-Length: ${body.len()}\r\nLocation: https://elsewhere.example/\r\n\r\n${body}"))
+            last.close()
+        }
+    }
+}
+
+/// Whether the body is there, which has the length that the request says.
+priv fn is_whole(got: std.bytes.Bytes) -> bool {
+    let parts = std.text.from_utf8_lossy(got.view_of()).split("\r\n\r\n")
+    if parts.len() < 2 { return false }
+    for line in parts[0].split("\r\n") { if line.starts_with("Content-Length: ") { return parts[1].len() >= (std.num.parse_u64(line["Content-Length: ".len()..line.len()]) ?? 0) } }
+    true
+}
+
+test "a service has to prove who it is, and a redirect is not followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let said = ""
+        let heard = with_site([(302, "moved")]) { site =>
+            said = try { let (status, body) = bloodtable.web.ask(site, httpwire.Request { path: "/a", body: "b=c" })?; "${status} ${body}" } catch { e => e.message }
+        }?
+        assert said == "302 moved" && heard.len() == 1 && heard[0].starts_with("POST /a HTTP/1.1") && heard[0].ends_with("b=c")
+        // This Mac does not trust it, so it hears nothing.
+        let heard = with_site([(200, "")]) { site =>
+            said = try { "${bloodtable.web.ask(bloodtable.web.Site { trusts: [], ..site.clone() }, httpwire.Request { path: "/", body: "secret" })?.0}" } catch { e => e.message }
+        }?
+        assert said.contains("could not be asked") && !said.contains("secret") && [h.contains("secret") for h in heard] != [true]
+    }
+}

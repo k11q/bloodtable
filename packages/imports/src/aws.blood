@@ -1,0 +1,162 @@
+/// The databases of an AWS account: whose keys to use, how to ask, and what the answers say. Nothing here goes to the network.
+namespace imports
+
+/// The regions that this can look in. Those of China and of the US government are apart from the others.
+pub fn aws_regions() -> Vec<str> {
+    [
+        "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "ca-west-1", "mx-central-1", "sa-east-1"
+        "eu-central-1", "eu-central-2", "eu-north-1", "eu-south-1", "eu-south-2", "eu-west-1", "eu-west-2", "eu-west-3"
+        "af-south-1", "il-central-1", "me-central-1", "me-south-1", "ap-east-1", "ap-east-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3"
+        "ap-south-1", "ap-south-2", "ap-southeast-1", "ap-southeast-2", "ap-southeast-3", "ap-southeast-4", "ap-southeast-5", "ap-southeast-7"
+    ]
+}
+
+/// `area` is its region, and empty if the profile has none.
+@derive(Eq, Show) pub struct AwsProfile { pub name: str, pub area: str = "" }
+
+/// They cannot be shown by accident, because this has no `Show`. `token` is for those that end soon.
+pub struct AwsKeys { pub id: str, pub secret: str, pub token: str = "" }
+
+/// The profiles in `~/.aws/config` and `~/.aws/credentials`, with `default` first.
+pub fn aws_profiles(config: str, credentials: str) -> Vec<AwsProfile> {
+    let out: Vec<AwsProfile> = []
+    for (name, settings) in sections(config, credentials) {
+        let at = [i for i in 0..out.len() if out[i].name == name]
+        let area = setting(settings, "region")
+        if at.is_empty() { out.push(AwsProfile { name: name.clone(), area }) } else if area != "" { out[at[0]].area = area }
+    }
+    let first = [p.clone() for p in out if p.name == "default"]
+    for p in out { if p.name != "default" { first.push(p.clone()) } }
+    first
+}
+
+/// The keys of the profile called `name`, if they are in the files. Others come from somewhere else, such as a login in the browser.
+pub fn aws_keys(name: str, config: str, credentials: str) -> Option<AwsKeys> {
+    let found: Option<AwsKeys> = .None
+    // Those in `credentials` come last, and count more.
+    for (own, settings) in sections(config, credentials) {
+        if own != name { continue }
+        if setting(settings, "role_arn") != "" { return .None }
+        let (id, secret) = (setting(settings, "aws_access_key_id"), setting(settings, "aws_secret_access_key"))
+        if id != "" && secret != "" { found = .Some(AwsKeys { id, secret, token: setting(settings, "aws_session_token") }) }
+    }
+    found
+}
+
+/// The keys in what `aws configure export-credentials` prints.
+pub fn aws_exported(text: str) -> Option<AwsKeys> {
+    let all: Option<std.json.Value> = try std.json.Value.parse(text)
+    let all = all?
+    let keys = AwsKeys { id: text_of(all, "AccessKeyId"), secret: text_of(all, "SecretAccessKey"), token: text_of(all, "SessionToken") }
+    if keys.id == "" || keys.secret == "" { .None } else { .Some(keys) }
+}
+
+priv fn text_of(all: std.json.Value, name: str) -> str { if (try all.get(name)) is .Ok(.Str(t)) { t.clone() } else { "" } }
+
+/// Every profile with its settings, first those of `config`.
+priv fn sections(config: str, credentials: str) -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    for (text, mark) in [(config.clone(), "profile "), (credentials.clone(), "")] {
+        // Other sections are no profiles, such as `[sso-session x]`.
+        let open = false
+        for line in text.split("\n") {
+            let line = std.text.trim(line).clone()
+            if line.starts_with("#") || line.starts_with(";") { continue }
+            if line.starts_with("[") {
+                let name = std.text.trim(line[1..line.find("]") ?? line.len()]).clone()
+                open = name == "default" || name.starts_with(mark) && name != ""
+                if open { out.push((if name == "default" { name } else { std.text.trim(name[mark.len()..name.len()]).clone() }, [])) }
+            } else if open && (try line.find("=")) is .Ok(at) { out[out.len() - 1].1.push((std.text.trim(line[0..at]).clone(), std.text.trim(line[at + 1..line.len()]).clone())) }
+        }
+    }
+    out
+}
+
+priv fn setting(all: [(str, str)], name: str) -> str {
+    for (key, value) in all { if std.text.lower(key) == name { return value.clone() } }
+    ""
+}
+
+const FORM: str = "application/x-www-form-urlencoded"
+
+/// The headers for a `POST` of the form `body` to `/` on `host`, with Signature Version 4. `at` is the time, such as `20150830T123600Z`.
+pub fn aws_headers(keys: AwsKeys, area: str, service: str, host: str, body: str, at: str) -> Vec<(str, str)> {
+    let signed: Vec<(str, str)> = [("content-type", FORM), ("host", host.clone()), ("x-amz-date", at.clone())]
+    if keys.token != "" { signed.push(("x-amz-security-token", keys.token.clone())) }
+    let names = std.text.join([name.clone() for (name, _) in signed], ";")
+    let lines = std.text.join(["${name}:${value}\n" for (name, value) in signed], "")
+    let scope_text = "${at[0..std.num.min(8, at.len())]}/${area}/${service}/aws4_request"
+    let request = "POST\n/\n\n${lines}\n${names}\n${sum_of(body)}"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${keys.secret}"), std.bytes.of_str(at[0..std.num.min(8, at.len())]))
+    for part in [area.clone(), service.clone(), "aws4_request", "AWS4-HMAC-SHA256\n${at}\n${scope_text}\n${sum_of(request)}"] { key = std.crypto.hmac_sha256(key, std.bytes.of_str(part)) }
+    let out = [(name.clone(), value.clone()) for (name, value) in signed if name != "host"]
+    out.push(("authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/${scope_text}, SignedHeaders=${names}, Signature=${std.enc.hex_32(key)}"))
+    out
+}
+
+priv fn sum_of(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// What to ask for. The first is for clusters, whose servers are left out of the second.
+pub const AWS_ACTIONS: [str; 2] = ["DescribeDBClusters", "DescribeDBInstances"]
+
+/// `marker` is what the page before ended with.
+pub fn aws_body(action: str, marker: str) -> str {
+    let out = "Action=${action}&Version=2014-10-31&MaxRecords=100"
+    if marker != "" { out.push("&Marker="); std.url.encode_component(mut out, marker) }
+    out
+}
+
+/// What one page has, and the marker for the next one if there is more.
+pub struct AwsPage { pub found: Vec<Found>, pub marker: str = "" }
+
+/// Reads a page. With `iam`, a database that allows it gets a new password from AWS each time, with the keys of `profile`.
+pub fn aws_page(text: str, area: str, profile: str, iam: bool) -> Option<AwsPage> {
+    let top = parse_xml(text)?
+    if !top.name.starts_with("DescribeDB") { return .None }
+    let out: Vec<Found> = []
+    for e in top.all("DBCluster") {
+        let name = e.child_text("DBClusterIdentifier")
+        // The element of an instance that says which cluster it is in has the same name.
+        if name == "" || e.child_text("Engine") == "" { continue }
+        out.push(database(e, name, e.child_text("Endpoint"), e.child_text("Port"), e.child_text("DatabaseName"), area, profile, iam))
+        let reader = e.child_text("ReaderEndpoint")
+        if reader != "" { out.push(Found { spare: true, ..database(e, "${name} (reader)", reader, e.child_text("Port"), e.child_text("DatabaseName"), area, profile, iam) }) }
+    }
+    for e in top.all("DBInstance") {
+        if e.child_text("DBClusterIdentifier") != "" { continue }
+        let (host, port) = match [c.clone() for c in e.children if c.name == "Endpoint"] { all if all.is_empty() => ("", ""), all => (all[0].child_text("Address"), all[0].child_text("Port")) }
+        out.push(database(e, e.child_text("DBInstanceIdentifier"), host, port, e.child_text("DBName"), area, profile, iam))
+    }
+    let markers = top.all("Marker")
+    .Some(AwsPage { found: out, marker: if markers.is_empty() { "" } else { std.text.trim(markers[0].text).clone() } })
+}
+
+priv fn database(e: Element, name: str, host: str, port: str, base: str, area: str, profile: str, iam: bool) -> Found {
+    let out = Raw { name: name.clone(), engine: e.child_text("Engine"), host: host.clone(), port: port.clone(), database: base.clone(), user: e.child_text("MasterUsername"), needs_tls: true }.found()
+    if out.problem != "" { return out }
+    // It gets one when it is ready.
+    if host == "" { return Found { problem: "It has no address yet.", ..out } }
+    let speaks = out.connection.engine.speaks()
+    if iam && e.child_text("IAMDatabaseAuthenticationEnabled") == "true" && (speaks == .Postgres || speaks == .Mysql) { out.connection.password = .Command(aws_password(area, profile)) }
+    out
+}
+
+/// The command that prints a password for a database in this region.
+fn aws_password(area: str, profile: str) -> str {
+    let all = [e.command.clone() for e in connections.password_examples() if e.label == "AWS RDS"]
+    "${all[0]} --region ${area} --profile ${connections.quoted_word(profile)}"
+}
+
+/// Why AWS said no, without what it was asked.
+pub fn aws_refusal(text: str, status: u16) -> str {
+    let top = parse_xml(text)
+    let (code, message) = if top is .Some(e) && !e.all("Error").is_empty() { let first = e.all("Error")[0].clone(); (first.child_text("Code"), first.child_text("Message")) } else { ("", "") }
+    match code {
+        "" => "AWS answered with the status ${status}."
+        // Its message repeats the request, also the token in it.
+        "SignatureDoesNotMatch" => "AWS does not accept the secret key of this profile."
+        "InvalidClientTokenId" => "AWS does not know the keys of this profile."
+        "ExpiredToken" | "ExpiredTokenException" | "RequestExpired" => "The keys of this profile have expired."
+        _ => if message == "" { code } else { message.split("\n")[0].clone() }
+    }
+}

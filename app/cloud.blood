@@ -1,0 +1,125 @@
+/// Databases of an AWS account, and logging in to it with the browser.
+namespace bloodtable
+
+/// What to look for, and how that went.
+pub struct AwsSearch {
+    pub profiles: Vec<imports.AwsProfile>
+    pub at: u64 = 0
+    pub choosing: bool = false
+    pub filter: str = ""
+    pub areas: Vec<str> = []
+    pub iam: bool = true
+    pub step: AwsStep = .Choosing
+}
+
+/// `Nothing` has the regions that could not be looked in.
+@derive(Eq, Show) pub enum AwsStep { Choosing, Searching, Nothing(Vec<str>), Failed(str) }
+
+pub enum AwsMsg {
+    /// Offers the profiles, or stops that.
+    Profiles(bool)
+    Profile(u64)
+    Filter(str)
+    Toggle(str)
+    Iam(bool)
+    Search
+    /// To the regions again.
+    Back
+}
+
+/// An account whose login has ended, why, and what goes on after a new one.
+pub struct SsoLogin { pub profile: str, pub why: str, pub running: bool = false, pub next: Next }
+
+@derive(Copy, Eq, Show) pub enum SsoMsg { Start, Cancel }
+
+/// The `work` of a link that asks AWS.
+const CLOUD: u64 = std.u64.MAX - 1
+
+/// Asks where to look.
+pub fn App.ask_aws(mut app: App, profiles: Vec<imports.AwsProfile>) {
+    app.importing = .Some(.Aws(AwsSearch { areas: if profiles[0].area == "" { [] } else { [profiles[0].area.clone()] }, profiles: profiles.clone() }))
+    app.focus = .Some(.Areas)
+}
+
+/// The regions that have what is typed in their name, and that the user chose.
+pub fn AwsSearch.shown(s: AwsSearch) -> Vec<str> {
+    let typed = std.text.lower(std.text.trim(s.filter))
+    [a.clone() for a in imports.aws_regions() if a.contains(typed) || s.areas.contains(a)]
+}
+
+pub fn App.on_aws(mut app: App, move msg: AwsMsg) {
+    let .Some(.Aws(s)) = app.importing.clone() else { return }
+    if s.step == .Searching { return }
+    match move msg {
+        .Profiles(on) => s.choosing = on
+        .Profile(i) => if i < s.profiles.len() {
+            s.at = i
+            s.choosing = false
+            s.step = .Choosing
+            if s.profiles[i].area != "" { s.areas = [s.profiles[i].area.clone()] }
+        }
+        .Filter(text) => s.filter = text
+        .Toggle(area) => s.areas = if s.areas.contains(area) { [a.clone() for a in s.areas if a != area] } else { s.areas.push(area); s.areas }
+        .Iam(on) => s.iam = on
+        .Back => { s.step = .Choosing; app.focus = .Some(.Areas) }
+        .Search => if !s.areas.is_empty() {
+            s.step = .Searching
+            app.ask_cloud(.FindAws(bloodtable.aws.Search { profile: s.profiles[s.at].name.clone(), areas: s.areas.clone(), iam: s.iam }))
+        }
+    }
+    app.importing = .Some(.Aws(s))
+}
+
+priv fn App.ask_cloud(mut app: App, job: bloodtable.session.Job) {
+    app.cloud_tries += 1
+    app.calls.push(.Start { link: app.cloud_link(), job: job.clone() })
+}
+
+priv fn App.cloud_link(app: App) -> bloodtable.session.Link { bloodtable.session.Link { work: CLOUD, attempt: app.cloud_tries } }
+
+/// Whether AWS, or the user in the browser, is still to answer.
+pub fn App.is_asking_cloud(app: App) -> bool { app.importing is .Some(.Aws(AwsSearch { step: .Searching, .. })) || app.sso is .Some(SsoLogin { running: true, .. }) }
+
+/// Gives up what runs, if something does.
+fn App.stop_cloud(mut app: App) {
+    if app.is_asking_cloud() { app.calls.push(.Cut(app.cloud_link())) }
+    if app.importing.clone() is .Some(.Aws(s)) && s.step == .Searching { app.importing = .Some(.Aws(AwsSearch { step: .Choosing, ..s })) }
+    app.sso = .None
+}
+
+/// Offers a new login for `profile`, and then does what is `next`.
+fn App.needs_sso(mut app: App, profile: str, why: str, move next: Next) { app.sso = .Some(SsoLogin { profile: profile.clone(), why: why.clone(), next }) }
+
+pub fn App.on_sso(mut app: App, msg: SsoMsg) {
+    let .Some(s) = app.sso.clone() else { return }
+    match msg {
+        .Start => if !s.running {
+            app.ask_cloud(.SignInAws(s.profile.clone()))
+            app.sso = .Some(SsoLogin { running: true, why: "", ..s })
+        }
+        .Cancel => { app.stop_cloud(); app.drop_opening() }
+    }
+}
+
+fn App.got_cloud(mut app: App, attempt: u64, reply: bloodtable.session.Reply) {
+    if attempt != app.cloud_tries || !app.is_asking_cloud() { return }
+    app.calls.push(.End(app.cloud_link()))
+    if app.sso.clone() is .Some(s) {
+        if !(reply is .SignedIn) { app.sso = .Some(SsoLogin { running: false, why: if reply is .Failed(why) { why.clone() } else { "" }, ..s }); return }
+        app.sso = .None
+        app.go_on(s.next)
+        return
+    }
+    let .Some(.Aws(s)) = app.importing.clone() else { return }
+    s.step = .Choosing
+    match reply {
+        .AwsFound { found, missed } => {
+            if !found.is_empty() { app.offer(found, [], true, missed); return }
+            s.step = .Nothing(missed.clone())
+        }
+        .NeedsSso { profile, why } => app.needs_sso(profile, why, .Search)
+        .Failed(why) | .Lost(why) => s.step = .Failed(why.clone())
+        _ => {}
+    }
+    app.importing = .Some(.Aws(s))
+}
