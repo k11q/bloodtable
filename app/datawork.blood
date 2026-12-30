@@ -16,6 +16,8 @@ pub enum Work {
     Cells { column: str, change: CellWork }
     /// Leaves only the first of the rows that are the same in these columns.
     Unique { columns: Vec<str>, any_case: bool, trimmed: bool }
+    /// Adds an empty row beside the one with this key.
+    Row { beside: str, below: bool }
 }
 
 @derive(Copy, Eq, Show) pub enum Type { Text, Number, Bool }
@@ -106,6 +108,7 @@ priv fn work_on(db: sqlite.Db, s: Sheet, work: Work, look: bloodtable.look.Look)
     taken.push(KEY.clone())
     match work {
         .Cells { column, change } => return (s.fields.clone(), change_cells(db, s, kinds[place(s, column)?], column, change, look)?)
+        .Row { beside, below } => { add_beside(db, s, beside, below)?; return (s.fields.clone(), 1) }
         .Unique { columns, any_case, trimmed } => return (s.fields.clone(), only_once(db, s, columns, any_case, trimmed, look)?)
         .Add { name, at } => {
             let title = if std.text.trim(name) == "" { "Column ${all.len() + 1}" } else { name.clone() }
@@ -147,6 +150,58 @@ priv fn work_on(db: sqlite.Db, s: Sheet, work: Work, look: bloodtable.look.Look)
 priv fn place(s: Sheet, column: str) -> u64 fails { bloodtable.store.Error } {
     for i in 0..s.fields.len() { if s.fields[i].column == column { return i } }
     fail bloodtable.store.Error { message: "There is no column ${column}." }
+}
+
+priv fn add_beside(db: sqlite.Db, s: Sheet, beside: str, below: bool) needs { sqlite.Sys } fails { sqlite.Error, bloodtable.store.Error } {
+    let (table, key) = (sqlite.quote_name(s.table), sqlite.quote_name(KEY))
+    let at: Option<f64> = try std.num.parse_f64(beside)
+    let .Some(place) = at else { fail bloodtable.store.Error { message: "This row is gone. Reload the rows." } }
+    let next = "select ${if below { "min" } else { "max" }}(${key}) from ${table} where ${key} ${if below { ">" } else { "<" }} ${place}"
+    let between = "(${place} + coalesce((${next}), ${place} ${if below { "+ 2" } else { "- 2" }})) / 2"
+    // After about fifty rows at the same place, there is no number left between two others.
+    if texts(db, "select 'full' where (${between}) = ${place} or (${between}) = (${next})")?.is_empty() { db.run("insert into ${table} (${key}) values (${between})")?; return }
+    fail bloodtable.store.Error { message: "There is no room for more rows here. Save the file and read it again." }
+}
+
+/// Figures about a column, in the rows that `look` shows.
+@derive(Eq, Show) pub struct FiguresOf { pub file: DataFile, pub sheet: u64, pub column: str, pub look: bloodtable.look.Look = bloodtable.look.Look {} }
+
+/// `top` has the values that most rows have, and `rows` how many rows were looked at.
+@derive(Eq, Show) pub struct Figures { pub column: str, pub facts: Vec<(str, str)>, pub top: Vec<(str, u64)>, pub rows: u64 }
+
+pub fn figures(f: FiguresOf) -> Figures needs { sqlite.Sys } fails { bloodtable.store.Error } {
+    try {
+        let db = sqlite.Db.open(f.file.place, .ReadWrite)?
+        defer db.close()
+        let s = f.file.sheets[f.sheet].clone()
+        let is_number = kinds_in(db, s.table)?[place(s, f.column)?] == NUMBER
+        let name = sqlite.quote_name(f.column)
+        let value = if is_number { "cast(${name} as real)" } else { name.clone() }
+        let from = "from ${sqlite.quote_name(s.table)} where true${shown(s, f.look)}"
+        let there = "${from} and coalesce(${name}, '') <> ''"
+        let rows = number(db, "select count(*) ${from}")?
+        let filled = number(db, "select count(*) ${there}")?
+        let facts: Vec<(str, str)> = [("Values", bloodtable.grouped(filled)), ("Empty", bloodtable.grouped(rows - filled)), ("Different", bloodtable.grouped(number(db, "select count(distinct ${name}) ${there}")?))]
+        let more: Vec<(str, str)> = [("Least", "select ${name} ${there} order by ${value} limit 1"), ("Greatest", "select ${name} ${there} order by ${value} desc limit 1")]
+        if is_number {
+            for x in [("Sum", "select round(sum(${value}), 6) ${there}"), ("Average", "select round(avg(${value}), 6) ${there}"), ("Middle", "select round(avg(v), 6) from (select ${value} as v ${there} order by v limit ${2 - filled % 2} offset ${filled.saturating_sub(1) / 2})")] { more.push(x.clone()) }
+        }
+        for (label, sql) in more { let found = texts(db, "select cast((${sql}) as text)")?; if !found.is_empty() { facts.push((label.clone(), found[0].clone())) } }
+        let top: Vec<(str, u64)> = []
+        let stmt = db.prepare("select ${name}, count(*) as n ${there} group by ${name} order by n desc, ${name} limit 10")?
+        defer stmt.finalize()
+        while stmt.step()? { if stmt.value(0) is .Text(text) && stmt.value(1) is .Int(n) { top.push((text, n.to_u64())) } }
+        Figures { column: f.column.clone(), facts, top, rows }
+    } catch {
+        sqlite.Error { message, .. } => fail bloodtable.store.Error { message }
+        bloodtable.store.Error { message } => fail bloodtable.store.Error { message }
+    }
+}
+
+priv fn number(db: sqlite.Db, sql: str) -> u64 needs { sqlite.Sys } fails { sqlite.Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if stmt.step()? && stmt.value(0) is .Int(n) { n.to_u64() } else { 0 }
 }
 
 /// Makes the table again with these columns. The rows keep their places.
