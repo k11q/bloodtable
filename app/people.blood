@@ -4,7 +4,11 @@ namespace bloodtable
 pub struct People {
     pub found: bloodtable.session.Roles = bloodtable.session.Roles {}
     pub loaded: bool = false
+    /// What the list is filtered by, and the places of those in it.
+    pub find: str = ""
+    pub listed: Vec<u64> = []
     pub grid: datagrid.Grid
+    pub menu: Option<PeopleMenu> = .None
     /// The chosen one, by name and host.
     pub chosen: Option<(str, str)> = .None
     /// What that one may do. `None` until the server said it.
@@ -16,6 +20,9 @@ pub struct People {
     /// That list before each time something was taken out of it.
     pub taken: Vec<Vec<Unsent>> = []
 }
+
+/// What is rare, or all that can be done with the one that was clicked.
+@derive(Copy, Eq, Show) pub enum PeopleMenu { More, Role }
 
 /// A change that nobody sent yet.
 pub struct Unsent { pub role: bloodtable.session.Role, pub change: bloodtable.session.RoleChange, pub password: bloodtable.session.Secret = bloodtable.session.Secret { text: "" } }
@@ -45,7 +52,7 @@ pub struct RoleForm {
     pub rights: Vec<str> = []
     /// Where to take rights from.
     pub from: Option<bloodtable.session.Place> = .None
-    /// The question with the SQL, once everything is filled in.
+    /// The SQL for it, while nothing is missing.
     pub sql: Option<codeedit.Editor> = .None
     /// The server is doing it.
     pub busy: bool = false
@@ -55,6 +62,9 @@ pub struct RoleForm {
 pub enum PeopleMsg {
     Open
     Refresh
+    Find(str)
+    Menu(Option<PeopleMenu>)
+    CopyName
     Grid { action: datagrid.Action, view: datagrid.Size }
     Grants { action: datagrid.Action, view: datagrid.Size }
     Do(RoleAction)
@@ -65,11 +75,7 @@ pub enum PeopleMsg {
     Level(bloodtable.session.Level)
     Place(str)
     Right(str)
-    /// Shows the SQL, and asks.
-    Ask
     Read(codeedit.Event)
-    /// Back to the fields.
-    Back
     Confirm
     Close
     ShowPassword
@@ -269,8 +275,12 @@ pub fn Workspace.role_actions(w: Workspace) -> Vec<RoleAction> {
 fn Workspace.on_people(mut w: Workspace, move msg: PeopleMsg) {
     if msg is .Open { w.open_people(); return }
     let .Some(x) = w.tab.people.clone() else { return }
+    if x.menu is .Some(_) { x.menu = .None; w.tab.people = .Some(x.clone()) }
     match move msg {
         .Open => {}
+        .Menu(menu) => x.menu = menu
+        .CopyName => if x.role() is .Some(r) { w.copied = .Some(r.name.clone()) }
+        .Find(text) => { x.find = text; x.lay(w.dialect(), w.tab.view) }
         .Refresh => { w.look_at_people(); return }
         .Grid { action, view } => {
             w.tab.view = view
@@ -278,9 +288,10 @@ fn Workspace.on_people(mut w: Workspace, move msg: PeopleMsg) {
             x.grid.whole_rows = true
             x.grid.others = []
             x.grid.anchor = x.grid.cursor
-            let row = x.grid.cursor.row
             if action is .Copy && x.role() is .Some(r) { w.copied = .Some(if x.grid.cursor.col == 0 { r.name.clone() } else { people_cell(r, people_columns(w.dialect())[x.grid.cursor.col]) }) }
-            if row < x.found.all.len() && x.place() != .Some(row) && !(action is .Scroll { .. }) {
+            let at: Option<u64> = if x.grid.cursor.row < x.listed.len() { .Some(x.listed[x.grid.cursor.row]) } else { .None }
+            if action is .Menu { on: .Cell(_) | .Row(_), .. } && at is .Some(_) { x.menu = .Some(.Role) }
+            if at is .Some(row) && x.place() != at && !(action is .Scroll { .. }) {
                 x.chosen = .Some((x.found.all[row].name.clone(), x.found.all[row].host.clone()))
                 x.grants = .None
                 w.tab.people = .Some(x)
@@ -302,19 +313,21 @@ fn Workspace.on_people(mut w: Workspace, move msg: PeopleMsg) {
                 let f = RoleForm { action, role: r.clone(), offered: rights_for(.Database, w.dialect()), login: r.login, powers: r.facts.powers.clone(), limit: if r.facts.limit == 0 { "" } else { "${r.facts.limit}" }, until: r.facts.until.clone(), roles: [(o.name.clone(), o.host.clone()) for o in x.found.all if has_role(r, o)] }
                 if action == .Review { x.form = .Some(x.reviewed(w.dialect())); w.tab.people = .Some(x); return }
                 if action == .Revoke && x.grant() is .Some(g) { f.from = .Some(g.place.clone()); f.offered = g.rights.clone(); f.rights = g.rights.clone() }
-                x.form = .Some(f)
-                // Nothing to fill in.
-                if action == .Drop { w.tab.people = .Some(x); w.on_people(.Ask); return }
-                w.focus = if action == .New { .Some(.RoleName) } else if action == .Password { .Some(.RolePassword) } else { w.focus }
+                x.form = .Some(w.with_sql(f))
+                w.focus = match action {
+                    .New => .Some(.RoleName), .Password => .Some(.RolePassword), .Edit => .Some(.RoleLimit), .Grant | .Same | .Roles => .Some(.RolePlace)
+                    .Drop => if w.dialect() == .Postgres { .Some(.RolePlace) } else { w.focus }, .Revoke | .Review => w.focus
+                }
             }
         }
         .Later => {
             let .Some(f) = x.form.clone() else { return }
-            if f.busy || f.sql is .None || f.action == .Review || w.safety == .ReadOnly { return }
-            let .Ready(changes) = w.role_changes(f) else { return }
+            if f.busy || f.action == .Review || w.safety == .ReadOnly { return }
+            let .Ready(changes) = w.role_changes(f) else { f.problem = w.role_lack(f); x.form = .Some(f); w.tab.people = .Some(x); return }
             for change in changes { x.list.push(w.unsent(f, change)) }
             x.form = .None
             x.taken = []
+            w.focus = .Some(.Grid)
         }
         .Forget(i) => if i < x.list.len() && !(x.form is .Some(f) && f.busy) {
             x.taken.push(x.list.clone())
@@ -324,13 +337,13 @@ fn Workspace.on_people(mut w: Workspace, move msg: PeopleMsg) {
         .ForgetAll => if !(x.form is .Some(f) && f.busy) { x.taken.push(std.mem.take(mut x.list)); x.form = .None }
         .Undo => if !(x.form is .Some(f) && f.busy) && (try x.taken.pop()) is .Ok(list) { x.list = list; if x.form is .Some(f) && f.action == .Review { x.form = .Some(x.reviewed(w.dialect())) } }
         // What was sent goes on, and its answer comes below the list.
-        .Close => x.form = .None
+        .Close => { x.form = .None; w.focus = .Some(.Grid) }
         .Confirm => {
             let .Some(f) = x.form.clone() else { return }
             // The connection can have become read-only since the question.
-            if f.busy || f.sql is .None || w.safety == .ReadOnly { return }
+            if f.busy || w.safety == .ReadOnly { return }
             if f.action == .Review { w.tab.people = .Some(x); w.send_waiting(); return }
-            let .Ready(changes) = w.role_changes(f) else { return }
+            let .Ready(changes) = w.role_changes(f) else { f.problem = w.role_lack(f); x.form = .Some(f); w.tab.people = .Some(x); return }
             if changes.len() > 1 {
                 // They go one after the other, and those that could not be sent stay in the list.
                 let all = [w.unsent(f, change) for change in changes]
@@ -414,15 +427,32 @@ priv fn Workspace.fill_role_form(mut w: Workspace, form: RoleForm, move msg: Peo
             if f.action == .Same && w.role_named(f.place) is .Some(r) && r.name != f.role.name { w.ask_aside(.Grants { name: r.name.clone(), host: r.host.clone() }, .Grants(r)) }
         }
         .Right(right) => f.rights = if f.rights.contains(right) { [r.clone() for r in f.rights if r != right] } else { [r.clone() for r in f.offered if r == right || f.rights.contains(r)] }
-        .Ask => match w.role_changes(f) {
-            .Ready(changes) => f.sql = .Some(codeedit.Editor.new(std.text.join([w.unsent(f, change).sql(w.dialect()) for change in changes], ";\n")))
-            .Missing(why) => f.problem = why.clone()
-        }
         .Read(event) => if f.sql.clone() is .Some(sql) && w.may_read(event, sql.selected()) { sql.apply(event.action, event.frame); f.sql = .Some(sql) }
-        .Back => f.sql = .None
-        .Open | .Refresh | .Grid { .. } | .Grants { .. } | .Do(_) | .Confirm | .Close | .Later | .Forget(_) | .ForgetAll | .Undo => {}
+        .Open | .Refresh | .Find(_) | .Menu(_) | .CopyName | .Grid { .. } | .Grants { .. } | .Do(_) | .Confirm | .Close | .Later | .Forget(_) | .ForgetAll | .Undo => {}
     }
+    w.with_sql(f)
+}
+
+/// What is missing before it can be done, or nothing.
+fn Workspace.role_lack(w: Workspace, f: RoleForm) -> str { if w.role_changes(f) is .Missing(why) { why.clone() } else { "" } }
+
+/// The SQL follows the fields. The editor stays while the text does, so that a selection in it stays too.
+priv fn Workspace.with_sql(w: Workspace, move f: RoleForm) -> RoleForm {
+    if f.action == .Review { return f }
+    let sql: Option<str> = if w.role_changes(f) is .Ready(changes) { .Some(std.text.join([w.unsent(f, change).sql(w.dialect()) for change in changes], ";\n")) } else { .None }
+    f.sql = if sql is .Some(text) { if f.sql is .Some(old) && old.text() == text { .Some(old.clone()) } else { .Some(codeedit.Editor.new(text)) } } else { .None }
     f
+}
+
+/// Fills the list again. Whoever is not in it is not chosen any more.
+priv fn People.lay(mut x: People, dialect: sqltext.Dialect, view: datagrid.Size) {
+    let part = std.text.lower(std.text.trim(x.find))
+    let columns = people_columns(dialect)
+    x.listed = [i for i in 0..x.found.all.len() if std.text.lower(std.text.join([people_cell(x.found.all[i], c) for c in columns], "\n")).contains(part)]
+    let at: Option<u64> = .None
+    if x.place() is .Some(i) { for k in 0..x.listed.len() { if x.listed[k] == i { at = .Some(k) } } }
+    if at is .None { x.chosen = .None; x.grants = .None }
+    x.grid = list_grid(columns, [[people_cell(x.found.all[i], c) for c in columns] for i in x.listed], x.grid, at, view)
 }
 
 priv fn Workspace.open_people(mut w: Workspace) {
@@ -453,10 +483,7 @@ fn Workspace.take_people(mut w: Workspace, found: bloodtable.session.Roles) {
     if !x.loaded || w.tab.failed { w.tab.status = ""; w.tab.failed = false }
     x.loaded = true
     x.found = found.clone()
-    if x.place() is .None { x.chosen = .None; x.grants = .None }
-    let columns = people_columns(w.dialect())
-    let rows = [[people_cell(r, c) for c in columns] for r in found.all]
-    x.grid = list_grid(columns, rows, x.grid, x.place(), w.tab.view)
+    x.lay(w.dialect(), w.tab.view)
     w.tab.people = .Some(x)
     w.ask_grants()
 }
@@ -465,7 +492,7 @@ fn Workspace.take_grants(mut w: Workspace, name: str, host: str, all: Vec<bloodt
     let .Some(x) = w.tab.people.clone() else { return }
     if x.form.clone() is .Some(f) && f.action == .Same && w.role_named(f.place) is .Some(r) && r.name == name && r.host == host {
         f.same = .Some(all.clone())
-        x.form = .Some(f)
+        x.form = .Some(w.with_sql(f))
         w.tab.people = .Some(x.clone())
     }
     // Someone else was chosen since.
