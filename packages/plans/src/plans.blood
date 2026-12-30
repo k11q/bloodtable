@@ -2,7 +2,7 @@
 namespace plans
 
 /// `cost` and `ms` are of this step alone, without those below it. What is not known is zero.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Step {
     pub depth: u64
     pub name: str
@@ -12,6 +12,12 @@ pub struct Step {
     pub real_rows: f64 = 0.0
     pub ms: f64 = 0.0
     pub details: str = ""
+    /// `real_rows` and `ms` are known.
+    pub measured: bool = false
+    /// It reads all of `table`, and leaves out what does not fit `filter`. Only PostgreSQL says that here.
+    pub whole: bool = false
+    pub table: str = ""
+    pub filter: str = ""
 }
 
 /// The answer of `explain query plan`: the number of each step, of the one it belongs to, and its text.
@@ -38,7 +44,7 @@ priv fn postgres_step(v: std.json.Value, depth: u64, mut out: Vec<Step>) -> (f64
     let name = text(v, "Node Type")
     if text(v, "Join Type") != "" && text(v, "Join Type") != "Inner" { name = "${text(v, "Join Type")} ${name}" }
     let table = text(v, "Relation Name")
-    let on = if table != "" { table } else { text(v, "CTE Name") }
+    let on = if table != "" { table.clone() } else { text(v, "CTE Name") }
     if on != "" { name.push(" on ${on}") }
     let alias = text(v, "Alias")
     if on != "" && alias != "" && alias != on { name.push(" ${alias}") }
@@ -49,7 +55,7 @@ priv fn postgres_step(v: std.json.Value, depth: u64, mut out: Vec<Step>) -> (f64
     if loops > 1.0 { details.push("${short(loops)} times") }
     let at = out.len()
     let (cost, ms) = (number(v, "Total Cost"), number(v, "Actual Total Time") * loops)
-    out.push(Step { depth, name, cost, ms, rows: number(v, "Plan Rows"), real_rows: number(v, "Actual Rows") * loops, details: std.text.join(details, "; ") })
+    out.push(Step { depth, name, cost, ms, rows: number(v, "Plan Rows"), real_rows: number(v, "Actual Rows") * loops, measured: field(v, "Actual Loops") is .Some(_), whole: text(v, "Node Type").ends_with("Seq Scan"), table, filter: text(v, "Filter"), details: std.text.join(details, "; ") })
     if field(v, "Plans") is .Some(below) {
         for child in items(below) {
             let (c, t) = postgres_step(child, depth + 1, mut out)
@@ -137,8 +143,40 @@ priv fn mysql_table(v: std.json.Value, depth: u64, mut out: Vec<Step>) {
     let cost = number(v, "cost")
     if field(v, "cost_info") is .Some(info) { cost = number(info, "read_cost") + number(info, "eval_cost") }
     let rows = number(v, "rows_examined_per_scan")
-    out.push(Step { depth, name, cost, rows: if rows > 0.0 { rows } else { number(v, "rows") }, details: text(v, "attached_condition") })
+    out.push(Step { depth, name, cost, rows: if rows > 0.0 { rows } else { number(v, "rows") }, details: text(v, "attached_condition")
+        // MariaDB, when it measured.
+        real_rows: number(v, "r_rows") * number(v, "r_loops"), ms: number(v, "r_table_time_ms") + number(v, "r_other_time_ms"), measured: field(v, "r_loops") is .Some(_)
+    })
     mysql_parts(v, depth + 1, mut out)
+}
+
+/// The answer of `explain analyze` from MySQL: a line for each step, with four spaces for each step above it.
+pub fn mysql_tree(tree: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for line in tree.split("\n") {
+        let start = line.find("-> ") ?? continue
+        let whole = line[start + 3..].clone()
+        let end = whole.find("  (cost=") ?? whole.find("  (actual") ?? whole.find("  (never") ?? whole.len()
+        let (said, real) = if (try whole.find("(actual ")) is .Ok(at) { (whole[end..at].clone(), whole[at..].clone()) } else { (whole[end..].clone(), "") }
+        let loops = after(real, "loops=")
+        out.push(Step { depth: start / 4, name: whole[0..end].clone(), cost: after(said, "cost="), rows: after(said, "rows="), real_rows: after(real, "rows=") * loops, ms: after(real, "..") * loops, measured: real != "" })
+    }
+    // MySQL counts the steps below with each step.
+    let own = out.clone()
+    for i in 0..out.len() {
+        for j in below_of(out, i) { own[i].cost -= out[j].cost; own[i].ms -= out[j].ms }
+        own[i].cost = std.f64.max(own[i].cost, 0.0)
+        own[i].ms = std.f64.max(own[i].ms, 0.0)
+    }
+    own
+}
+
+/// The number that stands behind `mark`, or zero.
+priv fn after(text: str, mark: str) -> f64 {
+    let at = (text.find(mark) ?? return 0.0) + mark.len()
+    let end = at
+    while end < text.len() && (text.byte(end) >= '0' && text.byte(end) <= '9' || text.byte(end) == '.' && !text[end..].starts_with("..") || text.byte(end) == 'e' || text.byte(end) == '+') { end += 1 }
+    std.num.parse_f64(text[at..end]) ?? 0.0
 }
 
 /// The answer of `explain (format json)` from DuckDB, also with `analyze`.
@@ -163,7 +201,7 @@ priv fn duckdb_step(v: std.json.Value, depth: u64, mut out: Vec<Step>) {
     if table != "" { name.push(" on ${table[(if (try table.find(".")) is .Ok(dot) { dot + 1 } else { 0 })..table.len()]}") }
     let details: Vec<str> = []
     for key in ["Join Type", "Conditions", "Filters", "Expression", "Groups", "Aggregates", "Order By"] { if text(more, key) != "" { details.push("${key}: ${text(more, key)}") } }
-    out.push(Step { depth, name, rows: number(more, "Estimated Cardinality"), real_rows: number(v, "intermediate_rows"), ms: number(v, "timing") * 1000.0, details: std.text.join(details, "; ") })
+    out.push(Step { depth, name, rows: number(more, "Estimated Cardinality"), real_rows: number(v, "intermediate_rows"), ms: number(v, "timing") * 1000.0, measured: field(v, "timing") is .Some(_), details: std.text.join(details, "; ") })
     for b in below { duckdb_step(b, depth + 1, mut out) }
 }
 
@@ -180,6 +218,8 @@ pub fn table(steps: [Step]) -> Table {
     if cost > 0.0 { out.add("Cost", [short(s.cost) for s in steps]) }
     if rows { out.add("Rows", [short(s.rows) for s in steps]) }
     if ms > 0.0 { out.add("Real rows", [short(s.real_rows) for s in steps]); out.add("Time ms", [short(s.ms) for s in steps]) }
+    let notes = [advice(s) for s in steps]
+    if [n != "" for n in notes].contains(true) { out.add("Look at", notes) }
     if details { out.add("Details", [s.details.clone() for s in steps]) }
     out
 }
@@ -192,7 +232,7 @@ priv fn Table.add(mut t: Table, name: str, values: [str]) {
 priv fn share(part: f64) -> str { "${std.f64.round(part * 100.0).to_i64()}%" }
 
 /// At most two digits after the point.
-priv fn short(n: f64) -> str {
+pub fn short(n: f64) -> str {
     let hundredths = std.f64.round(n * 100.0).to_i64()
     let rest = hundredths % 100
     if rest == 0 { "${hundredths / 100}" } else if rest % 10 == 0 { "${hundredths / 100}.${rest / 10}" } else { "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}${rest}" }

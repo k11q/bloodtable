@@ -1,0 +1,340 @@
+/// The list of connections: groups, several at once, removing, and a file that cannot be read.
+namespace bloodtable.list_tests
+
+priv fn conn(id: str, group: str = "") -> connections.Connection {
+    connections.Connection { id: id.clone(), name: id.clone(), engine: .Postgres, place: .Host { host: "${id}.example", port: 5432 }, database: "main", user: "me", group: group.clone() }
+}
+
+priv fn with(move all: Vec<connections.Connection>) -> bloodtable.App {
+    let app = bloodtable.App.new()
+    app.connections = all
+    app
+}
+
+/// All text of the window, also what is only for VoiceOver.
+priv fn written(scene: ui.Scene<bloodtable.Msg>) -> str { std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()) }
+
+priv fn home() -> ui.Id { bloodtable.panel().child("home") }
+
+test "a file that cannot be read is not shown as an empty list" {
+    let app = bloodtable.App.new()
+    app.home.broken = .Some("The saved connections in /x/connections.json are damaged.")
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let all = written(scene)
+    assert all.contains("/x/connections.json are damaged.") && all.contains("The file was not changed.") && !all.contains("look around in a sample")
+    let buttons = home().child("broken").child("buttons")
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("again"))
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("show"))
+    assert app.wishes == [.ReadConnections, .ShowConnections]
+    // Nothing could be saved.
+    app.on(.Home(.New))
+    app.on(.Import(.Start))
+    assert app.picking is .None && app.importing is .None
+    for c in app.commands() { if c.name() == "New Connection" || c.name() == "Import Connections" { assert !c.enabled } }
+}
+
+test "removing says what goes with a connection, and an open one is no longer a saved one" {
+    let app = with([conn("shop"), conn("audit")])
+    app.papers.queries = [queries.Saved { id: "1", name: "a", sql: "", connection: "shop" }, queries.Saved { id: "2", name: "b", sql: "", connection: "" }]
+    for i in 0u64..1200 { app.papers.history.push(queries.Past { at: i, connection: "shop", sql: "select 1" }) }
+    app.on(.Home(.AskRemove(["shop"])))
+    assert written(bloodtable.draw_tests.open(app, 1000.0, 700.0)).contains("The saved connection, its password, its saved query and the 1,200 entries of its history are removed.")
+    app.on(.Home(.CancelRemove))
+    app.on(.Home(.AskRemove(["audit"])))
+    assert written(bloodtable.draw_tests.open(app, 1000.0, 700.0)).contains("The saved connection and its password are removed.")
+    app.on(.Home(.CancelRemove))
+    open_one(mut app, conn("shop"))
+    app.removed("shop")
+    // Otherwise its history and its tabs would be written again.
+    assert app.works[0].connection.id == "" && app.works[0].connection.name == "shop"
+}
+
+/// Connects to `c`, and goes back to the list.
+priv fn open_one(mut app: bloodtable.App, c: connections.Connection) {
+    app.connect(c, connections.Secrets {})
+    if app.attempt is .Some(w) { app.receive(bloodtable.session.Answer { link: w.link, reply: .Tables([]) }) }
+    app.on(.Home(.Show))
+    app.wishes = []
+}
+
+priv fn entry(key: str) -> ui.Id { home().child("list").child(key) }
+
+/// Picks the item with this label from the open menu.
+priv fn pick(mut app: bloodtable.App, label: str) {
+    let .Some(key) = app.home.menu.clone() else { assert false; return }
+    for (item, msg) in app.home_items(key) { if item.label == label { app.on(.Home(msg.clone())); return } }
+    assert false
+}
+
+priv fn labels(app: bloodtable.App, key: str) -> Vec<str> { [item.label.clone() for (item, _) in app.home_items(key)] }
+
+test "open connections are marked, and closed or connected again from the list" {
+    let app = with([conn("shop"), conn("audit")])
+    open_one(mut app, conn("shop"))
+    open_one(mut app, connections.Connection { database: "archive", ..conn("shop") })
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    assert scene.rect_of(entry("shop").child("open")) is .Some(_) && scene.rect_of(entry("audit").child("open")) is .None
+    assert labels(app, "shop").contains("Disconnect") && !labels(app, "shop").contains("Reconnect") && !labels(app, "audit").contains("Disconnect")
+    app.works[0].state = .Lost(3)
+    assert labels(app, "shop").contains("Reconnect")
+    app.on(.Home(.ShowMenu(.Some("shop"))))
+    pick(mut app, "Reconnect")
+    assert !app.home.shown && app.current == 0 && app.works[0].tries == 1
+    app.on(.Home(.Show))
+    app.on(.Home(.ShowMenu(.Some("shop"))))
+    pick(mut app, "Disconnect")
+    assert [w.state == .Closed for w in app.works] == [true, true] && app.home.shown && !labels(app, "shop").contains("Disconnect") && labels(app, "shop").contains("Reconnect")
+}
+
+test "disconnecting from the list keeps unsaved changes" {
+    let app = with([conn("shop")])
+    open_one(mut app, conn("shop"))
+    app.works[0].tab.edits.added = 1
+    app.on(.Home(.ShowMenu(.Some("shop"))))
+    pick(mut app, "Disconnect")
+    assert app.works.len() == 1 && app.works[0].state == .Closed && app.works[0].tab.edits.added == 1
+}
+
+/// The list as lines, with the count of each group, and an indent for what is in another group.
+priv fn shown(app: bloodtable.App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.home_rows() {
+        out.push(match r { .Head { part, count } => "${"  ".repeat(part.depth())}${part.title()} ${count}", .Entry { key, depth, .. } => "${"  ".repeat(depth)}- ${key}" })
+    }
+    out
+}
+
+test "groups are inside each other, with a count, and complete" {
+    let app = with([conn("a", "Client A/Internal"), conn("b", "Client A"), conn("c"), conn("d", "Client B/Deep/Er"), conn("e", "Client A B")])
+    app.connections[1].favourite = true
+    app.connections[2].used_at = 5
+    assert shown(app) == ["Favourites 1", "- star b", "Recent 1", "- recent c", "Client A 2", "- b", "  Internal 1", "  - a", "Client A B 1", "- e", "Client B 1", "  Deep 1", "    Er 1", "    - d", "Connections 1", "- c"]
+    // A closed group also hides those in it, but says how many there are.
+    app.on(.Home(.ToggleGroup(.Group("Client A"))))
+    app.on(.Home(.ToggleGroup(.Group("Client B/Deep"))))
+    assert shown(app)[4..10] == ["Client A 2", "Client A B 1", "- e", "Client B 1", "  Deep 1", "Connections 1"]
+    // A search only has each one once.
+    app.on(.Home(.Search("b")))
+    assert shown(app) == ["Client A 1", "- b", "Client A B 1", "- e", "Client B 1", "  Deep 1", "    Er 1", "    - d"]
+}
+
+test "the arrow keys go through both places of a favourite" {
+    let app = with([conn("a"), conn("b"), conn("c")])
+    app.connections[1].favourite = true
+    let seen: Vec<str> = []
+    for _ in 0..5 { app.on(.Home(.Move { down: true, h: 400.0 })); if app.home.at is .Some(key) { seen.push("${key}") } }
+    assert seen == ["star b", "a", "b", "c", "c"] && app.selected() == .Some("c")
+    app.on(.Home(.Select("star b")))
+    app.on(.Home(.OpenSelected))
+    assert app.wishes == [.Open { connection: app.connections[1].clone(), typed: .None }]
+}
+
+/// Does what `main` does with changed connections, which is to save them.
+priv fn save(mut app: bloodtable.App) {
+    for w in std.mem.take(mut app.wishes) { if w is .Put(changed) { for c in changed { app.connections = [if old.id == c.id { c.clone() } else { old.clone() } for old in app.connections] } } }
+}
+
+priv fn groups(app: bloodtable.App) -> Vec<str> { ["${c.id}:${c.group}" for c in app.connections] }
+
+/// Picks from the second menu.
+priv fn choose(mut app: bloodtable.App, label: str) {
+    let items = app.choice_items()
+    for i in 0..items.len() { if items[i].label == label { app.on(.Home(.Arrange(.Pick(i)))); save(mut app); return } }
+    assert false
+}
+
+test "several connections move to a group together, and back" {
+    let app = with([conn("a", "Client A"), conn("b"), conn("c"), conn("d")])
+    app.on(.Home(.Select("b")))
+    app.on(.Home(.Arrange(.Also { key: "d", through: true })))
+    assert app.selected_rows() == ["b", "c", "d"]
+    app.on(.Home(.Arrange(.Also { key: "c", through: false })))
+    assert app.selected_rows() == ["b", "d"]
+    app.on(.Home(.ShowMenu(.Some("d"))))
+    assert !labels(app, "d").contains("Edit…")
+    pick(mut app, "Move to group…")
+    choose(mut app, "Client A")
+    assert groups(app) == ["a:Client A", "b:Client A", "c:", "d:Client A"] && app.status == "Moved 2 connections to Client A"
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, home().child("message").child("undo"))
+    save(mut app)
+    assert groups(app) == ["a:Client A", "b:", "c:", "d:"]
+    // A menu on another one is only about that.
+    app.on(.Home(.ShowMenu(.Some("a"))))
+    assert app.selected_rows() == ["a"]
+    pick(mut app, "Move to group…")
+    choose(mut app, "No group")
+    assert groups(app)[0] == "a:"
+}
+
+test "a new group gets its name from the keyboard" {
+    let app = with([conn("a"), conn("b")])
+    app.on(.Home(.ShowMenu(.Some("b"))))
+    pick(mut app, "Move to group…")
+    choose(mut app, "New group…")
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("arranging").child("name"))
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: " Client A / Internal/" })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    save(mut app)
+    assert groups(app) == ["a:", "b:Client A/Internal"] && app.home.arrange.naming is .None
+}
+
+test "a group is renamed, moved and removed with all in it" {
+    let app = with([conn("a", "One/In"), conn("b", "One"), conn("c", "Two"), conn("d", "Oneness")])
+    app.on(.Home(.Only(.Group("One"))))
+    app.on(.Home(.Arrange(.Name(.Group("One")))))
+    // It would become one with the other.
+    app.on(.Home(.Arrange(.Type("Two"))))
+    app.on(.Home(.Arrange(.Keep)))
+    assert app.wishes.is_empty() && app.home.arrange.naming is .Some(n) && n.problem.contains("already")
+    app.on(.Home(.Arrange(.Type("First"))))
+    app.on(.Home(.Arrange(.Keep)))
+    save(mut app)
+    assert groups(app) == ["a:First/In", "b:First", "c:Two", "d:Oneness"] && app.only() == .Group("First")
+    app.on(.Home(.Arrange(.Name(.Group("First/In")))))
+    app.on(.Home(.Arrange(.Type("Inner"))))
+    app.on(.Home(.Arrange(.Keep)))
+    save(mut app)
+    assert groups(app)[0] == "a:First/Inner"
+    app.on(.Home(.Arrange(.Choose(.Parent("First")))))
+    assert [i.label.clone() for i in app.choice_items()] == ["No other group", "Oneness", "Two"]
+    choose(mut app, "Two")
+    assert groups(app) == ["a:Two/First/Inner", "b:Two/First", "c:Two", "d:Oneness"]
+    app.on(.Home(.Arrange(.Ungroup("Two/First"))))
+    save(mut app)
+    assert groups(app) == ["a:", "b:", "c:Two", "d:Oneness"]
+    app.on(.Home(.Arrange(.Undo)))
+    save(mut app)
+    assert groups(app)[0..2] == ["a:Two/First/Inner", "b:Two/First"]
+}
+
+test "a connection gets its name in its row" {
+    let app = with([conn("a"), conn("b")])
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let name = entry("naming").child("name")
+    app.on(.Home(.ShowMenu(.Some("b"))))
+    pick(mut app, "Rename")
+    scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    assert scene.rect_of(name) is .Some(_) && scene.rect_of(entry("b")) is .None
+    bloodtable.draw_tests.click(mut scene, mut app, name)
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "2" })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Escape })
+    assert app.wishes.is_empty() && app.home.arrange.naming is .None
+    app.on(.Home(.Arrange(.Name(.Row("b")))))
+    app.on(.Home(.Arrange(.Type("Billing "))))
+    app.on(.Home(.Arrange(.Keep)))
+    assert app.wishes == [.Put([connections.Connection { name: "Billing", ..conn("b") }])]
+}
+
+test "tags and favourites are set for several at once" {
+    let app = with([conn("a"), conn("b")])
+    app.connections[0].tags = ["eu"]
+    app.on(.Home(.Select("a")))
+    app.on(.Home(.Arrange(.Also { key: "b", through: false })))
+    app.on(.Home(.ShowMenu(.Some("b"))))
+    pick(mut app, "Tags…")
+    // Not all of them have it.
+    assert !app.choice_items()[0].on
+    choose(mut app, "eu")
+    assert app.connections[1].tags == ["eu"] && app.connections[0].tags == ["eu"] && app.choice_items()[0].on
+    choose(mut app, "eu")
+    assert app.connections[0].tags.is_empty() && app.connections[1].tags.is_empty()
+    app.on(.Home(.Arrange(.Choose(.Tags))))
+    choose(mut app, "New tag…")
+    app.on(.Home(.Arrange(.Type("us, big"))))
+    app.on(.Home(.Arrange(.Keep)))
+    save(mut app)
+    assert app.connections[1].tags == ["us", "big"]
+    app.on(.Home(.ShowMenu(.Some("a"))))
+    pick(mut app, "Add to favourites")
+    save(mut app)
+    assert app.connections[0].favourite && app.connections[1].favourite
+}
+
+test "several connections are removed after one question" {
+    let app = with([conn("a"), conn("b"), connections.Connection { login_from: "a", ..conn("c") }])
+    app.on(.Home(.Select("a")))
+    app.on(.Home(.Arrange(.Also { key: "b", through: false })))
+    app.on(.Home(.ShowMenu(.Some("a"))))
+    pick(mut app, "Remove 2 connections…")
+    assert app.home.removing is .None && app.status.contains("c uses the login")
+    app.on(.Home(.Arrange(.Also { key: "c", through: false })))
+    app.on(.Home(.ShowMenu(.Some("a"))))
+    pick(mut app, "Remove 3 connections…")
+    assert written(bloodtable.draw_tests.open(app, 1000.0, 700.0)).contains("The 3 saved connections and their passwords are removed.")
+    app.on(.Home(.Remove))
+    assert app.wishes == [.Remove("a"), .Remove("b"), .Remove("c")]
+}
+
+test "a search without a hit leads further" {
+    let app = with([conn("shop", "A"), conn("audit", "B")])
+    app.on(.Home(.Only(.Group("A"))))
+    app.on(.Home(.Search("audit")))
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let buttons = home().child("empty").child("buttons")
+    assert written(scene).contains("Nothing in A has “audit”")
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("everywhere"))
+    assert app.selected() == .Some("audit") && app.home.search == "audit"
+    app.on(.Home(.Search("nowhere")))
+    scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    assert scene.rect_of(buttons.child("everywhere")) is .None
+    bloodtable.draw_tests.click(mut scene, mut app, buttons.child("clear"))
+    assert app.home.search == "" && app.found().len() == 2
+}
+
+test "Command-Delete asks to remove what is selected, but edits the search if there is one" {
+    let app = with([conn("shop"), conn("audit")])
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, entry("shop"))
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Backspace })
+    assert app.home.removing is .None
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Backspace, mods: ui.Mods { cmd: true } })
+    assert app.home.removing == .Some(["shop"])
+    app.on(.Home(.CancelRemove))
+    app.on(.Home(.Search("sho")))
+    scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.panel().child("title").child("search"))
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Backspace, mods: ui.Mods { cmd: true } })
+    assert app.home.removing is .None && app.home.search != "sho"
+    app.on(.Home(.Search("")))
+    app.on(.Home(.Select("shop")))
+    scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.panel().child("title").child("search"))
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Escape })
+    assert app.selected() is .None
+}
+
+test "the order of the list is kept, and can be by database" {
+    let app = with([conn("a"), connections.Connection { engine: .Mysql, ..conn("b") }, connections.Connection { engine: .Clickhouse, ..conn("c") }])
+    app.on(.Home(.Sort(.Kind)))
+    assert [c.id.clone() for c in app.found()] == ["c", "b", "a"]
+    assert app.wishes.len() == 1 && app.wishes[0] is .SaveSettings(s) && s.order == .Kind
+}
+
+test "several tags can be chosen at the left" {
+    let app = with([conn("a"), conn("b"), conn("c")])
+    app.connections[0].tags = ["eu"]
+    app.connections[1].tags = ["eu", "big"]
+    app.on(.Home(.Only(.Tags(["big"]))))
+    app.on(.Home(.AlsoTag("eu")))
+    assert [c.id.clone() for c in app.found()] == ["a", "b"]
+    app.on(.Home(.AllTags(true)))
+    assert [c.id.clone() for c in app.found()] == ["b"]
+    app.on(.Home(.AlsoTag("eu")))
+    app.on(.Home(.AlsoTag("big")))
+    assert app.only() == .All
+}
+
+test "Recent can forget one connection, or all" {
+    let app = with([conn("a"), conn("b")])
+    app.connections[0].used_at = 5
+    app.connections[1].used_at = 6
+    app.on(.Home(.ShowMenu(.Some("recent a"))))
+    pick(mut app, "Remove from Recent")
+    save(mut app)
+    assert shown(app)[0..2] == ["Recent 1", "- recent b"] && !labels(app, "a").contains("Remove from Recent")
+    app.on(.Home(bloodtable.part_items(.Recent)[0].1.clone()))
+    save(mut app)
+    assert shown(app)[0] == "Connections 2"
+}

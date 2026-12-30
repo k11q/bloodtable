@@ -30,13 +30,14 @@ pub fn main() -> u8 {
         let app = App.new()
         let args = std.os.args()
         let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
-        try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.warn(e.message) }
-        try { app.papers = bloodtable.papers.load(std.path.parent(file) ?? ".")? } catch { e => app.warn(e.message) }
+        read_connections(mut app, file)
         try { app.use_settings(bloodtable.papers.load_settings(std.path.parent(file) ?? ".")?) } catch { e => app.warn(e.message) }
+        let oldest = if app.settings.history_days == 0 { 0 } else { (std.time.wall_ns() / 1_000_000_000).to_u64().saturating_sub(app.settings.history_days * 86_400) }
+        try { app.papers = bloodtable.papers.load(std.path.parent(file) ?? ".", oldest)? } catch { e => app.warn(e.message) }
         // Without it, times are shown in UTC.
         app.zone = try { Zone.read()? } catch { std.sys.IoError { .. } => Zone {} }
         app.duck.here = std.sys.Fs.exists(bloodtable.library.file_in(std.sys.Env.var("HOME") ?? "")) ?? false
-        if !args.is_empty() { open_address(mut app, args[0]) }
+        if args.is_empty() { app.reopen() } else { open_address(mut app, args[0]) }
         scope {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
             for i in 0..orders.len() {
@@ -52,6 +53,12 @@ pub fn main() -> u8 {
         for o in move orders { (move o).release() }
         0
     }
+}
+
+/// If they cannot be read, the file stays as it is and the window says why.
+priv fn read_connections(mut app: App, file: str) needs { std.sys.Fs } {
+    app.home.broken = .None
+    try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.home.broken = .Some(e.message) }
 }
 
 priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys } {
@@ -96,7 +103,7 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, links: Links
 /// The window, and timers that look for answers and check the connections.
 priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>, chosen: i32) {
     // Command-W is for tabs, and Shift-Command-W for the window.
-    shell.window_with(ui.app.MAIN, "bloodtable", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 700.0 }, tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
+    shell.window_with(ui.app.MAIN, "bloodtable", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 700.0 }, min: .Some(ui.app.Size { w: 760.0, h: 480.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
     // Command-Q comes here too.
     shell.on_close(.Leave(.Ask))
     shell.on_change { info => Msg.Front(info.focused) }
@@ -114,6 +121,7 @@ priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, m
     app.ticks = std.sys.Clock.now() / 1_000_000
     if msg is .Poll { while links.answers.try_recv() is .Ok(answer) { app.receive(answer) } }
     app.update(move msg, mut cmds)
+    if app.note_open() { app.wishes.push(.SaveSettings(app.settings.clone())) }
     let wishes = std.mem.take(mut app.wishes)
     for wish in wishes { grant(mut app, wish, links.file) }
     // They can change the lists that it looks through.
@@ -145,7 +153,7 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
                 app.connections = bloodtable.store.save(file, c, form.draft.password_change(), form.draft.ssh_password_change())?.connections
                 app.saved_form(c, connect)
             }
-            .Put(c) => app.connections = bloodtable.store.save(file, c, .Keep, .Keep)?.connections
+            .Put(changed) => app.connections = bloodtable.store.put(file, changed)?.connections
             .Remember { connection, part, password } => {
                 let (own, way) = if part == .Login { (connections.PasswordChange.Set(password.clone()), connections.PasswordChange.Keep) } else { (connections.PasswordChange.Keep, connections.PasswordChange.Set(password.clone())) }
                 app.connections = bloodtable.store.save(file, connection, own, way)?.connections
@@ -153,6 +161,7 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
             .Used(id) => app.connections = bloodtable.store.note_use(file, id, app.now)?.connections
             .Remove(id) => {
                 app.connections = bloodtable.store.remove(file, id)?.connections
+                app.removed(id)
                 app.papers = bloodtable.papers.remove_connection(folder, id)?
             }
             .SaveQuery(q) => {
@@ -164,17 +173,37 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
             .Forget(past) => app.papers.history = bloodtable.papers.forget(folder, past)?
             .ClearHistory(id) => app.papers.history = bloodtable.papers.clear_history(folder, id)?
             .SaveDesk(desk) => bloodtable.papers.save_desk(folder, desk)?
-            .OpenSample => app.connect(connections.Connection { name: "Sample shop", ..with_full_path(connections.at_file(bloodtable.sample.make(folder)?)) }, connections.Secrets {})
+            .OpenSample => app.connect(sample_at(bloodtable.sample.make(folder)?), connections.Secrets {})
+            .ResetSample => app.sample_reset(sample_at(bloodtable.sample.reset(folder)?))
+            .ReadConnections => read_connections(mut app, file)
+            .ShowConnections => show_file(file)?
+            .LookForApps => if app.importing is .Some(.Choosing(_)) { app.importing = .Some(.Choosing(bloodtable.foreign.look(std.sys.Env.var("HOME") ?? ""))) }
             .ReadApp(source) => {
-                let path: Option<str> = match source { .Project => choose_folder("Choose the folder of a project")?, .Navicat => choose_file("Choose the file that Navicat exported")?, _ => Option.Some("") }
+                let path: Option<str> = match source { .Project => choose_folder("Choose the folder of a project")?, .Navicat => choose_file("Choose the file that Navicat exported")?, .File => choose_file("Choose the file that bloodtable exported")?, _ => Option.Some("") }
                 if path is .Some(p) { app.offer(bloodtable.foreign.read(source, std.sys.Env.var("HOME") ?? "", p)?) }
             }
             .KeepFound(all) => {
-                for f in all {
-                    app.connections = bloodtable.store.save(file, connections.Connection { id: new_id()?, ..f.connection.clone() }, change_of(f.password), change_of(f.ssh_password))?.connections
+                let ids: Vec<str> = []
+                let replaced: u64 = 0
+                for n in all {
+                    let f = n.found
+                    if app.find(n.replaces) is .Some(old) {
+                        let new = f.replacing(old)
+                        app.connections = bloodtable.store.save(file, new.connection, new.password, new.ssh)?.connections
+                        ids.push(old.id.clone())
+                        replaced += 1
+                    } else {
+                        let id = new_id()?
+                        app.connections = bloodtable.store.save(file, connections.Connection { id: id.clone(), ..f.connection.clone() }, change_of(f.password), change_of(f.ssh_password))?.connections
+                        ids.push(id)
+                    }
                 }
+                app.imported(ids, replaced)
+            }
+            .ExportConnections(all) => if choose_place("Export connections", "Connections.json")? is .Some(path) {
+                bloodtable.foreign.write(path, all)?
                 app.failed = false
-                app.status = "Imported ${all.len()} connection${if all.len() == 1 { "" } else { "s" }}"
+                app.status = "Exported ${all.len()} connection${if all.len() == 1 { "" } else { "s" }} without passwords"
             }
             .SaveSettings(s) => bloodtable.papers.save_settings(folder, s)?
             // macOS lets only a bundled app notify. The window says the same, so a failure is no news.
@@ -188,8 +217,8 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
             .ChooseFile => if choose_file("Choose a database or a SQL file")? is .Some(path) {
                 if is_sql_path(path) { app.open_sql(path)? } else { app.chose_file(path) }
             }
-            .NewFile => if choose_place("New database", "data.duckdb")? is .Some(path) {
-                bloodtable.session.duck_create(path)?
+            .NewFile => if choose_place("New database", if app.form is .Some(f) && f.draft.engine == .Sqlite { "data.sqlite" } else { "data.duckdb" })? is .Some(path) {
+                if app.form is .Some(f) && f.draft.engine == .Sqlite { bloodtable.session.sqlite_create(path)? } else { bloodtable.session.duck_create(path)? }
                 app.chose_file(path)
             }
             .ChooseLibrary => if choose_file("Choose the archive of DuckDB")? is .Some(path) { app.install_duck(.Some(path)) }
@@ -240,6 +269,8 @@ priv fn typed_secrets(d: connections.Draft, c: connections.Connection) -> connec
         ssh: if d.route_from != "" || d.ssh_password == "" && d.keeps_ssh_password() { saved.ssh } else { d.ssh_password.clone() }
     }
 }
+
+priv fn sample_at(path: str) -> connections.Connection needs { std.sys.Env, std.sys.Fs } { connections.Connection { name: "Sample shop", ..with_full_path(connections.at_file(path)) } }
 
 priv fn new_id() -> str needs { std.sys.Random } fails { bloodtable.store.Error } {
     try { std.Uuid.v4()?.text() } catch { _ => fail bloodtable.store.Error { message: "Could not make a random number." } }

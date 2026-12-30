@@ -1,0 +1,150 @@
+/// What stands out in a plan, and how two of them differ.
+namespace plans
+
+/// Fewer rows than this are read quickly in any way.
+const MANY_ROWS: f64 = 1000.0
+
+/// How much of all work each step is, or nothing if the plan does not say.
+pub fn shares(steps: [Step]) -> Vec<f64> {
+    let (cost, ms) = totals(steps)
+    if ms > 0.0 { [s.ms / ms for s in steps] } else if cost > 0.0 { [s.cost / cost for s in steps] } else { [] }
+}
+
+/// The cost and the time of all steps.
+pub fn totals(steps: [Step]) -> (f64, f64) {
+    let (cost, ms): (f64, f64) = (0.0, 0.0)
+    for s in steps { cost += s.cost; ms += s.ms }
+    (cost, ms)
+}
+
+/// What to look at in a step, or nothing.
+pub fn advice(s: Step) -> str {
+    let out: Vec<str> = []
+    let (few, many) = (std.f64.max(std.f64.min(s.rows, s.real_rows), 1.0), std.f64.max(s.rows, s.real_rows))
+    if s.measured && many >= 100.0 && many / few >= 10.0 { out.push("Expected ${short(s.rows)} rows and got ${short(s.real_rows)}") }
+    if s.whole && s.filter != "" && many >= MANY_ROWS {
+        let columns = filtered_columns(s.filter)
+        out.push(if columns.is_empty() { "Reads the whole table to find some rows" } else { "Reads the whole table to find some rows. Maybe: create index on ${name_of(s.table)} (${std.text.join(columns, ", ")})" })
+    }
+    std.text.join(out, ". ")
+}
+
+/// The columns that a condition of PostgreSQL compares with a value, those with `=` first. Anything else, such as a function, is left out.
+priv fn filtered_columns(filter: str) -> Vec<str> {
+    let (same, other): (Vec<str>, Vec<str>) = ([], [])
+    // With `or`, one index would not help.
+    if filter.contains(" OR ") { return [] }
+    for part in filter.split(" AND ") {
+        let words = std.text.trim(part).split(" ")
+        if words.len() < 3 { continue }
+        let name = words[0].clone()
+        while name.starts_with("(") { name = name[1..].clone() }
+        if name == "" || name.contains("(") || name.contains(")") || name.contains(":") || name.contains("'") { continue }
+        if words[1] == "=" { same.push(name.clone()) } else if [w == words[1] for w in ["<", ">", "<=", ">="]].contains(true) && other.is_empty() { other.push(name.clone()) }
+    }
+    for name in other { if !same.contains(name) { same.push(name.clone()) } }
+    same
+}
+
+/// PostgreSQL writes the name of a table as it is, without quotes.
+priv fn name_of(table: str) -> str {
+    for i in 0..table.len() { let b = table.byte(i); if !(b == '_' || b >= 'a' && b <= 'z' || i > 0 && b >= '0' && b <= '9') { return "\"${table.replace("\"", "\"\"")}\"" } }
+    table.clone()
+}
+
+/// What changed between two plans of a statement: all of the work first, and then the steps that came, went or cost something else.
+pub fn compare(old: [Step], new: [Step]) -> Table {
+    let out = Table { columns: ["Step", "Before", "Now", "Change"] }
+    let ((old_cost, old_ms), (new_cost, new_ms)) = (totals(old), totals(new))
+    if old_cost > 0.0 || new_cost > 0.0 { out.rows.push(["Cost of all", short(old_cost), short(new_cost), change(old_cost, new_cost)]) }
+    if old_ms > 0.0 && new_ms > 0.0 { out.rows.push(["Time of all in ms", short(old_ms), short(new_ms), change(old_ms, new_ms)]) }
+    let head = out.rows.len()
+    let used = [false for _ in old]
+    for s in new {
+        let twin: Option<u64> = .None
+        for i in 0..old.len { if !used[i] && old[i].name == s.name { twin = .Some(i); break } }
+        let .Some(i) = twin else { out.rows.push([s.name.clone(), "", work(s), "Added"]); continue }
+        used[i] = true
+        if work(old[i]) != work(s) { out.rows.push([s.name.clone(), work(old[i]), work(s), change(amount(old[i]), amount(s))]) }
+    }
+    for i in 0..old.len { if !used[i] { out.rows.push([old[i].name.clone(), work(old[i]), "", "Removed"]) } }
+    if out.rows.len() == head { out.rows.push(["All steps are the same", "", "", ""]) }
+    out
+}
+
+priv fn amount(s: Step) -> f64 { if s.measured { s.ms } else { s.cost } }
+
+priv fn work(s: Step) -> str { if s.measured { "${short(s.ms)} ms" } else if s.cost > 0.0 { short(s.cost) } else { "" } }
+
+priv fn change(old: f64, new: f64) -> str {
+    if old <= 0.0 { return "" }
+    let percent = std.f64.round((new - old) / old * 100.0).to_i64()
+    if percent > 0 { "+${percent}%" } else { "${percent}%" }
+}
+
+/// Where each step is in a picture that goes from the left to the right: its column, and its row, which is between those of the steps below it.
+pub fn places(steps: [Step]) -> Vec<(u64, f64)> {
+    let rows: Vec<f64> = [0.0 for _ in steps]
+    let next: f64 = 0.0
+    // The steps below one come right after it, so the way back has them first.
+    for i in 0..steps.len { if i + 1 == steps.len || steps[i + 1].depth <= steps[i].depth { rows[i] = next; next += 1.0 } }
+    for k in 0..steps.len {
+        let i = steps.len - 1 - k
+        let below = [j for j in below_of(steps, i)]
+        if !below.is_empty() { rows[i] = (rows[below[0]] + rows[below[below.len() - 1]]) / 2.0 }
+    }
+    [(steps[i].depth, rows[i]) for i in 0..steps.len]
+}
+
+/// The steps that a step works on.
+pub fn below_of(steps: [Step], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in at + 1..steps.len {
+        if steps[j].depth <= steps[at].depth { break }
+        if steps[j].depth == steps[at].depth + 1 { out.push(j) }
+    }
+    out
+}
+
+const BOX_W: f64 = 220.0
+const BOX_H: f64 = 54.0
+const GAP_W: f64 = 40.0
+const GAP_H: f64 = 14.0
+
+/// The picture of a plan as an SVG file.
+pub fn svg(steps: [Step]) -> str {
+    let (all, part) = (places(steps), shares(steps))
+    let (cols, rows): (u64, f64) = (0, 0.0)
+    for (col, row) in all { cols = std.num.max(cols, col + 1); rows = std.f64.max(rows, row + 1.0) }
+    let x = [20.0 + col.to_f64() * (BOX_W + GAP_W) for (col, _) in all]
+    let y = [20.0 + row * (BOX_H + GAP_H) for (_, row) in all]
+    let (w, h) = (40.0 + cols.to_f64() * (BOX_W + GAP_W) - GAP_W, 40.0 + rows * (BOX_H + GAP_H) - GAP_H)
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${short(w)}\" height=\"${short(h)}\">\n<style>text { font: 12px system-ui, sans-serif; fill: #525252 } .name { font-weight: 600; fill: #171717 }</style>\n<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n"
+    for i in 0..steps.len {
+        for j in below_of(steps, i) { out.push("<path fill=\"none\" stroke=\"#a3a3a3\" d=\"M${short(x[i] + BOX_W)} ${short(y[i] + BOX_H / 2.0)}H${short(x[j] - GAP_W / 2.0)}V${short(y[j] + BOX_H / 2.0)}H${short(x[j])}\"/>\n") }
+    }
+    for i in 0..steps.len {
+        out.push("<rect x=\"${short(x[i])}\" y=\"${short(y[i])}\" width=\"${short(BOX_W)}\" height=\"${short(BOX_H)}\" rx=\"6\" fill=\"#fafafa\" stroke=\"#d4d4d4\"/>\n")
+        out.push("<text class=\"name\" x=\"${short(x[i] + 10.0)}\" y=\"${short(y[i] + 21.0)}\">${escaped(cut(steps[i].name, 30))}</text>\n<text x=\"${short(x[i] + 10.0)}\" y=\"${short(y[i] + 39.0)}\">${escaped(cut(summary(steps[i]), 34))}</text>\n")
+        if i < part.len() { out.push("<rect x=\"${short(x[i])}\" y=\"${short(y[i] + BOX_H - 3.0)}\" width=\"${short(BOX_W * part[i])}\" height=\"3\" fill=\"${if part[i] >= 0.5 { "#dc2626" } else if part[i] >= 0.25 { "#d97706" } else { "#737373" }}\"/>\n") }
+    }
+    out.push("</svg>\n")
+    out
+}
+
+/// One line about a step.
+pub fn summary(s: Step) -> str {
+    let out: Vec<str> = []
+    if s.measured { out.push("${short(s.ms)} ms") } else if s.cost > 0.0 { out.push("Cost ${short(s.cost)}") }
+    let rows = if s.measured { s.real_rows } else { s.rows }
+    if rows > 0.0 || s.measured { out.push("${short(rows)} ${if rows == 1.0 { "row" } else { "rows" }}") }
+    std.text.join(out, " · ")
+}
+
+priv fn cut(text: str, most: u64) -> str {
+    let (at, n): (u64, u64) = (0, 0)
+    while at < text.len() && n < most { at += text.next_grapheme(at); n += 1 }
+    if at < text.len() { "${text[0..at]}…" } else { text.clone() }
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
