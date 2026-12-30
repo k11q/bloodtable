@@ -1,0 +1,74 @@
+namespace bloodtable.datafile_tests
+
+/// What a query over the private file answers, one text for each row.
+priv fn ask(path: str, sql: str) -> Vec<str> needs { sqlite.Sys } fails { sqlite.Error } {
+    let db = sqlite.Db.open(path, .ReadWrite)?
+    defer db.close()
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    let out: Vec<str> = []
+    while stmt.step()? { out.push(stmt.preview(0, 200)) }
+    out
+}
+
+test "a file is read into a table, with its texts as they are and all of its lines" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (path, into) = (dir.join("a's.csv")?, dir.join("in.db")?)
+        std.sys.Fs.write(path, std.bytes.of_str("#,Total,total,\n007,1.10,x,\n8\n9,2,y,,more\n"))?
+        let f = bloodtable.datafile.load(path, into, rowtext.How {})?
+        assert f.format == .Csv && f.sheets.len() == 1 && f.sheets[0].table == "a's.csv"
+        let s = f.sheets[0].clone()
+        assert [x.column.clone() for x in s.fields] == ["# 2", "Total", "total 2", "Column 4", "Column 5"]
+        assert [x.name.clone() for x in s.fields] == ["#", "Total", "total", "", "Column 5"]
+        assert s.rows == 3 && s.odd == 2 && s.uneven == [2, 3]
+        assert ask(into, "select \"# 2\" || '|' || \"Total\" from \"a's.csv\" where \"#\" = 1")? == ["007|1.10"]
+        assert ask(into, "select type from pragma_table_info('a''s.csv')")? == ["REAL", "TEXT", "NUMBER TEXT", "TEXT", "TEXT", "TEXT"]
+        assert ask(into, "select name from sqlite_schema where type = 'table'")? == ["a's.csv"]
+        // A new row fits between two others.
+        assert ask(into, "insert into \"a's.csv\" (\"#\") values (1.5) returning \"#\"")? == ["1.5"]
+    }
+}
+
+test "a file without rows, or that is none, says so" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for (name, text, why) in [("a.csv", "", "The file is empty."), ("b.json", "{", "not JSON"), ("c.pdf", "x", "no rows that can be read")] {
+            let path = dir.join(name)?
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            assert (try bloodtable.datafile.load(path, dir.join("${name}.db")?, rowtext.How {})) is .Err(e) && e.message.contains(why)
+        }
+        // Only a header is fine: rows can be added.
+        let path = dir.join("d.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("a,b\n"))?
+        assert bloodtable.datafile.load(path, dir.join("d.db")?, rowtext.How {})?.sheets[0].rows == 0
+    }
+}
+
+
+test "a file opens like a database, and its key is nowhere to be seen" {
+    let file = bloodtable.datafile.DataFile { path: "/a/b.csv", format: .Csv, how: rowtext.How {}, mark: [], sheets: [bloodtable.datafile.Sheet { table: "b.csv", rows: 2 }] }
+    let w = bloodtable.Workspace.open(1, connections.at_file("/a/b.csv"), connections.Secrets {})
+    assert w.safety == .Off && w.target() == .Data(bloodtable.session.DataTarget { path: "/a/b.csv" })
+    w.receive(.Loaded(file))
+    // A new worker finds what was changed since, and does not read the file again.
+    assert w.target() is .Data(d) && d.loaded
+    w.receive(.Tables([bloodtable.session.Table { name: "b.csv", key: ["#"], numbers: ["n"] }]))
+    w.on(.PickTable(0))
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["#", "n"], kinds: [.Number, .Text], rows: [[.Text("1.0"), .Text("10")], [.Text("2.0"), .Text("9")]] }))
+    assert w.tab.rows.columns == ["n"] && w.tab.rows.ids == ["1.0", "2.0"] && w.tab.order == ["n"]
+    let e = bloodtable.edits.Edits { added: 1 }
+    e.set(w.tab.rows, 1, 0, .Some("007"))
+    e.set(w.tab.rows, 2, 0, .Some("x"))
+    let sql = [c.sql.clone() for c in e.changes(w.tables[0], w.tab.rows, .Sqlite)]
+    assert sql.len() == 2 && sql[0].starts_with("update \"b.csv\" set \"n\" = $$1 where \"#\" = 2.0 and ")
+    assert sql[1] == "insert into \"b.csv\" (\"#\", \"n\") values ((select coalesce(max(\"#\"), 0) + 1 from \"b.csv\"), $$1)"
+}
+
+test "texts that are numbers are sorted and compared as numbers" {
+    let t = bloodtable.session.Table { name: "t", key: ["#"], numbers: ["n"] }
+    let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "n", descending: true }], conditions: [bloodtable.look.Condition { column: "n", compare: .Greater, value: "9" }, bloodtable.look.Condition { column: "m", compare: .Greater, value: "9" }, bloodtable.look.Condition { column: "n", value: "x' or 1" }] }
+    assert bloodtable.look.all_sql(t, look, .Sqlite) == "select * from \"t\" where cast(\"n\" as real) > 9 and \"m\" > '9' and \"n\" = 'x'' or 1' order by cast(\"n\" as real) desc, \"#\""
+}
