@@ -28,6 +28,8 @@ pub enum InspectMsg {
 
 /// More rows than this are not shown as JSON.
 const JSON_ROWS: u64 = 20
+/// Only so many rows are looked at, for each picture.
+const SOME_ROWS: u64 = 1000
 
 /// One column. With `bytes`, it is a value that the hex view can show. `link` is the table that a foreign key leads to.
 @derive(Eq, Show) pub struct Inspected { pub col: u64, pub name: str, pub kind: str = "", pub text: str = "", pub cut: bool = false, pub bytes: bool = false, pub link: str = "" }
@@ -51,6 +53,7 @@ fn Workspace.on_inspect(mut w: Workspace, move msg: InspectMsg) {
             w.tab.grid.whole_rows = false
             w.tab.grid.cursor.col = col
             w.tab.grid.anchor.col = col
+            w.tab.grid.others = [datagrid.Block { cols: one_row(col), ..b } for b in w.tab.grid.others]
             w.row_menu = .Some(RowMenu { on: .Cell(w.tab.grid.cursor), view: w.tab.view })
         }
         .Face(face) => { w.apply_cell(); w.panel.face = face }
@@ -62,19 +65,21 @@ fn Workspace.on_inspect(mut w: Workspace, move msg: InspectMsg) {
 /// The columns of the selected row. With several, only the values that they share.
 pub fn Workspace.inspected(w: Workspace) -> Vec<Inspected> {
     let out: Vec<Inspected> = []
-    let (rows, _) = w.tab.grid.selection()
+    let rows = picked_rows(w.tab.grid)
     if rows.is_empty() { return out }
     let wanted = std.text.lower(w.inspector ?? "")
     let shape = w.shape() ?? sqltext.Shape { name: "" }
+    let first = rows[0].first
+    let some = each_row(rows, SOME_ROWS)
     for col in 0..w.tab.rows.columns.len() {
         let name = w.tab.rows.columns[col].clone()
         if !std.text.lower(name).contains(wanted) { continue }
-        if w.panel.only_changed && ![w.tab.edits.get(row, col) is .Some(_) for row in rows.first..std.num.min(rows.end, rows.first + 1000)].contains(true) { continue }
-        let value = w.cell_at(datagrid.Cell { row: rows.first, col })
+        if w.panel.only_changed && ![w.tab.edits.get(row, col) is .Some(_) for row in some].contains(true) { continue }
+        let value = w.cell_at(datagrid.Cell { row: first, col })
         let same = w.shares(rows, col)
-        let f = Inspected { col, name: name.clone(), text: if !same { "${rows.end - rows.first} values" } else { match value { .Null => if w.is_default(datagrid.Cell { row: rows.first, col }) { "DEFAULT" } else { "NULL" }, .Missing => if w.is_default(datagrid.Cell { row: rows.first, col }) { "DEFAULT" } else { "No field" }, .Text(text) => laid_out(text), .Partial(text) => text.clone(), .Blob { size, .. } => count(size, "byte") } }, cut: same && value is .Partial(_), bytes: same && w.bytes_at(datagrid.Cell { row: rows.first, col }) is .Some(_) }
+        let f = Inspected { col, name: name.clone(), text: if !same { "${row_count(rows)} values" } else { match value { .Null => if w.is_default(datagrid.Cell { row: first, col }) { "DEFAULT" } else { "NULL" }, .Missing => if w.is_default(datagrid.Cell { row: first, col }) { "DEFAULT" } else { "No field" }, .Text(text) => laid_out(text), .Partial(text) => text.clone(), .Blob { size, .. } => count(size, "byte") } }, cut: same && value is .Partial(_), bytes: same && w.bytes_at(datagrid.Cell { row: first, col }) is .Some(_) }
         for c in shape.columns { if c.name == name { f.kind = c.kind.clone() } }
-        if same && value is .Text(_) && w.link_at(datagrid.Cell { row: rows.first, col }) is .Some(link) { f.link = link.table.clone() }
+        if same && value is .Text(_) && w.link_at(datagrid.Cell { row: first, col }) is .Some(link) { f.link = link.table.clone() }
         out.push(f)
     }
     out
@@ -82,32 +87,31 @@ pub fn Workspace.inspected(w: Workspace) -> Vec<Inspected> {
 
 /// The selected rows as JSON, and whether a value in them is only here in part.
 pub fn Workspace.row_json(w: Workspace) -> (str, bool) {
-    let (rows, _) = w.tab.grid.selection()
-    w.json_of([row for row in rows.first..std.num.min(rows.end, rows.first + JSON_ROWS)], [col for col in 0..w.tab.rows.columns.len()])
+    w.json_of(each_row(picked_rows(w.tab.grid), JSON_ROWS), [col for col in 0..w.tab.rows.columns.len()])
 }
 
 /// Whether these rows have the same value in a column. It looks at enough of them to see that they differ,
 /// without going through a million rows for each picture.
-priv fn Workspace.shares(w: Workspace, rows: datagrid.Span, col: u64) -> bool {
-    let value = w.cell_at(datagrid.Cell { row: rows.first, col })
-    for row in rows.first..std.num.min(rows.end, rows.first + 1000) { if w.cell_at(datagrid.Cell { row, col }) != value { return false } }
+priv fn Workspace.shares(w: Workspace, rows: [datagrid.Span], col: u64) -> bool {
+    let value = w.cell_at(datagrid.Cell { row: rows[0].first, col })
+    for row in each_row(rows, SOME_ROWS) { if w.cell_at(datagrid.Cell { row, col }) != value { return false } }
     true
 }
 
 /// Opens a column of all selected rows to change it in the panel. If they differ, it begins empty.
 priv fn Workspace.open_field(mut w: Workspace, col: u64) {
     w.apply_cell()
-    let (rows, _) = w.tab.grid.selection()
-    if rows.is_empty() || col >= w.tab.rows.columns.len() || !w.can_change(rows.first) { return }
-    if w.refusal(rows, col) is .Some(reason) { w.warn(reason); return }
-    let cell = datagrid.Cell { row: rows.first, col }
+    let rows = picked_rows(w.tab.grid)
+    if rows.is_empty() || col >= w.tab.rows.columns.len() || !w.can_change(rows[0].first) { return }
+    for span in rows { if w.refusal(span, col) is .Some(reason) { w.warn(reason); return } }
+    let cell = datagrid.Cell { row: rows[0].first, col }
     let text = if !w.shares(rows, col) { "" } else { match w.cell_at(cell) {
         .Null | .Missing => ""
         .Text(text) => text
         .Partial(_) => { w.load_whole(cell, .Some(.Panel)); return }
         .Blob { .. } => { w.view_value(cell); return }
     } }
-    let c = CellEditor { cell, editor: codeedit.Editor.new(text), rows: .Some(rows), place: .Panel }
+    let c = CellEditor { cell, editor: codeedit.Editor.new(text), rows, place: .Panel }
     c.was = c.editor.text().to_owned()
     if !text.contains("\n") { c.editor.select(0, text.len()) }
     w.focus = .Some(.InPanel(col))

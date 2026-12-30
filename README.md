@@ -137,6 +137,9 @@ into the app instead.
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
 | Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
+| Command-click, also with a drag | Add cells or rows to the selection, or take them away. Everything that works on a selection works on all blocks. A copy has the rows in order and only the selected columns, empty where nothing is selected. Escape goes back to one cell |
+| Shift-Space | Select the whole rows |
+| Space | Turn yes and no around in all selected cells |
 | Command-C | Copy the selected cells |
 | Shift-Command-E | Copy in another format, export or import |
 | Command-Comma | Settings |
@@ -266,9 +269,16 @@ Click the name of a column in a query result to sort the rows that are here. **C
 hides several at once, and **⇧⌘J** goes to a column by its name.
 **Filter by value** in that menu narrows a query result to some values, without running the query again.
 
+Drag the name of a column to move it: a line shows where it lands. **Move left**, **Move right** and **Reset the order of
+columns** in its menu do the same. The order is remembered for each table, and copies and exports of its rows use it. An export of
+a whole query, or of a whole collection or index, keeps its own order. What a save writes does not change.
+
+**Wrap long text**, in the same menu and under View, shows 2, 3 or 5 lines of each value in higher rows, for all tables. Text
+that is there but empty shows as **Empty**. Right-click the space below the rows to add one, import, export or reload.
+
 At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
 count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
-100,000". For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average.
+100,000". For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average, and click on one of these figures to copy it.
 
 ## Follow rows
 
