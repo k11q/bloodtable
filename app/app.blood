@@ -46,6 +46,7 @@ pub enum Focus {
     Code
     SideFilter
     TabName
+    TileName
     PageNumber
     KeySearch
     KeyPress
@@ -117,7 +118,8 @@ pub enum Wish {
     /// Shows a file dialog for the workspace that is shown.
     WorkFile(FileWish)
     ShowPage(HelpPage)
-    Notify { title: str, text: str }
+    /// Says something while another app is in front. A click shows this tab.
+    Notify { id: str, title: str, text: str }
     SaveSettings(Settings)
     /// Saves or loads the file of the shown tab.
     Sql(SqlStep)
@@ -194,6 +196,13 @@ pub struct App {
     pub saving: Option<Saving> = .None
     /// A file with SQL that waits for a connection.
     pub next_file: Option<str> = .None
+    /// The program to open in a terminal there.
+    pub next_runs: Option<Runs> = .None
+    /// When the app came to the front, as in `ticks`.
+    pub fronted: u64 = 0
+    pub user_folder: str = ""
+    /// The tab behind each notification of the last time, by the name that macOS has for it.
+    pub notes: Vec<(str, u64, u64)> = []
     pub moving: Option<Moving> = .None
     pub question: Option<Question> = .None
     pub newcomer: Option<Meeting> = .None
@@ -369,7 +378,7 @@ pub fn App.on(mut app: App, move msg: Msg) {
         // Another database is another connection.
         .Work(.Side(.Open { .. })) if app.is_open() && app.works[app.current].side.at is .Some(.Database(_)) => if app.works[app.current].side.at is .Some(.Database(i)) { let name = app.works[app.current].databases[i].clone(); app.on(.OpenDatabase(name)) }
         .Work(m) => if app.is_open() {
-            if m is .Edit(_) || m is .Hints(_) { app.works[app.current].saved = app.usable_queries() }
+            if m is .Edit(_) || m is .Hints(_) || m is .Watch(_) || m is .Tiles(_) { app.works[app.current].saved = app.usable_queries() }
             app.works[app.current].clock = app.clock.clone()
             app.works[app.current].now = app.now
             app.works[app.current].clock_ns = app.clock_ns
@@ -393,7 +402,7 @@ pub fn App.on(mut app: App, move msg: Msg) {
         .Linked(m) => app.on_linked(move m)
         .Themes(m) => app.on_themes(m)
         .Tool(m) => app.on_tool(m)
-        .Front(on) => { app.front = on; if on { app.wishes.push(.ReadThemes) }; if on && app.lists.face == .Queries { app.read_folders() }; if on && app.is_open() && app.works[app.current].tab.file is .Some(_) { app.wishes.push(.Sql(.Look)) } }
+        .Front(on) => { app.front = on; app.fronted = app.ticks; if on { app.wishes.push(.ReadThemes) }; if on && app.lists.face == .Queries { app.read_folders() }; if on && app.is_open() && app.works[app.current].tab.file is .Some(_) { app.wishes.push(.Sql(.Look)) } }
         .Settings(m) => app.on_settings(move m)
         .ShowKeys(on) => app.keys = on
         .FormatFile { save } => app.wishes.push(if save { .ExportFormat } else { .ImportFormat })
@@ -452,6 +461,9 @@ pub fn App.on(mut app: App, move msg: Msg) {
         }
         .Proofread(what) => app.proofread(what)
         .Beat => for i in 0..app.works.len() {
+            // Saved queries can have changed, and tiles are due by the clock.
+            app.works[i].now = app.now
+            if i == app.current && app.works[i].tab.watch is .Some(_) { app.works[i].saved = app.usable_queries() }
             app.works[i].beat(i == app.current && !app.home.shown)
             if app.works[i].busy { app.works[i].beats += 1 }
             app.collect(i)
@@ -499,7 +511,7 @@ pub fn App.is_open(app: App) -> bool { app.current < app.works.len() }
 /// Whether some answer is still to come.
 pub fn App.is_waiting(app: App) -> bool {
     if app.attempt is .Some(_) || app.is_testing() || app.duck.getting is .Running(_) || !app.linked.jobs.is_empty() { return true }
-    for w in app.works { if w.busy || w.pinging || w.counting || w.side.asks || w.is_hunting() || w.is_backing_up() || w.greeting || !w.aside.asked.is_empty() { return true } }
+    for w in app.works { if w.busy || w.pinging || w.counting || w.side.asks || w.is_hunting() || w.is_tiling() || w.is_backing_up() || w.greeting || !w.aside.asked.is_empty() { return true } }
     false
 }
 
@@ -514,7 +526,7 @@ fn App.collect(mut app: App, i: u64) {
     if std.mem.replace(mut app.works[i].keeps, false) || !ran.is_empty() { app.keep_desk(i) }
     for step in std.mem.take(mut app.works[i].steps_wanted) { app.steps.push(step.clone()) }
     if std.mem.replace(mut app.works[i].rings, false) { app.rings = true }
-    for (title, text) in std.mem.take(mut app.works[i].said_by) { if !app.front && app.pane_front is .None && app.pane_front is .None { app.wishes.push(.Notify { title: title.clone(), text: text.clone() }) } }
+    for (tab, title, text) in std.mem.take(mut app.works[i].said_by) { if !app.front && app.pane_front is .None { app.notify(i, tab, title, text) } }
     if app.works[i].copied is .Some(text) { app.copied = .Some(text.clone()) }
     app.works[i].copied = .None
     if app.works[i].handed is .Some(_) { app.take_handed(i) }
@@ -634,9 +646,10 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
             app.switch(app.works.len() - 1)
             let id = app.works[app.current].connection.id.clone()
             if app.find(id) is .Some(_) { app.wishes.push(.Used(id)) }
-            for desk in app.papers.desks.clone() { if desk.key == desk_key(app.works[app.current].connection) { app.works[app.current].set_out(desk) } }
+            app.set_out()
             app.collect(app.current)
             if std.mem.replace(mut app.next_file, .None) is .Some(path) { app.wishes.push(.OpenSql(path)) }
+            if std.mem.replace(mut app.next_runs, .None) is .Some(runs) { app.on(.Work(.Term(.Open(runs)))) }
             app.settle_compare()
             app.settle_copying()
             app.settle_move()
@@ -651,21 +664,22 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
         return
     }
     for i in 0..app.works.len() {
-        if app.works[i].aside_link() == link { app.works[i].now = app.now; app.works[i].receive_aside(reply); app.collect(i); return }
+        if app.works[i].aside_link() == link { app.works[i].now = app.now; app.works[i].clock = app.clock.clone(); app.works[i].clock_ns = app.clock_ns; app.works[i].receive_aside(reply); app.collect(i); return }
         if app.works[i].greet_link() == link { app.works[i].receive_name(reply); app.collect(i); return }
         if app.works[i].live_link(link.attempt) == link { app.works[i].receive_live(link.attempt, reply); app.collect(i); return }
         if app.works[i].term_link(link.attempt) == link { app.works[i].receive_door(link.attempt, reply); app.collect(i); return }
+        if app.works[i].tile_link() == link { app.works[i].now = app.now; app.works[i].clock = app.clock.clone(); app.works[i].receive_tiles(reply); app.collect(i); return }
         if app.works[i].backup_link() == link { app.works[i].receive_backup(reply); app.collect(i); return }
         if app.works[i].hunt_link() == link { app.works[i].receive_hunt(reply); app.collect(i); return }
         if app.works[i].link == link {
             app.works[i].took = ms
             let batching = app.works[i].is_batching()
-            if !app.front && app.pane_front is .None && !batching && !app.works[i].reloading && notice(app.works[i].doing, reply, ms, app.settings) is .Some(text) { app.wishes.push(.Notify { title: app.works[i].connection.title(), text }) }
+            if !app.front && app.pane_front is .None && !batching && !app.works[i].reloading && notice(app.works[i].doing, reply, ms, app.settings) is .Some(text) { app.notify(i, app.works[i].asker, app.works[i].connection.title(), text) }
             if transaction is .Some(state) { app.works[i].transaction = state }
             if app.take_copied(i, reply) || app.take_shapes(i, reply) { continue }
             app.works[i].receive(reply.clone())
             if app.works[i].state == .Ready && app.kept(app.works[i].connection, app.works[i].secrets) is .Some(wish) { app.wishes.push(wish); app.works[i].secrets.remember = .None }
-            if !app.front && app.pane_front is .None && batching && !app.works[i].is_batching() && app.settings.is_long(app.works[i].batch_ms) { app.wishes.push(.Notify { title: app.works[i].connection.title(), text: app.works[i].tab.status.clone() }) }
+            if !app.front && app.pane_front is .None && batching && !app.works[i].is_batching() && app.settings.is_long(app.works[i].batch_ms) { app.notify(i, app.works[i].tab.id, app.works[i].connection.title(), app.works[i].tab.status) }
             if reply is .AsksCode { hop, host, prompt } { app.ask_code(hop, host, prompt, .Again(link.work)) }
             app.collect(i)
         }
@@ -676,6 +690,9 @@ pub fn App.receive(mut app: App, move answer: bloodtable.session.Answer) {
     // There can be other tables now.
     app.refind()
 }
+
+/// Brings back the tabs of the shown connection.
+fn App.set_out(mut app: App) { for desk in app.papers.desks.clone() { if desk.key == desk_key(app.works[app.current].connection) { app.works[app.current].set_out(desk) } } }
 
 /// Goes on with what was just accepted.
 pub fn App.accepted(mut app: App) {
