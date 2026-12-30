@@ -234,6 +234,10 @@ editor for a menu with what you need most.
 Brackets, `begin` and `case` with their `end`, and long comments can be folded with the arrow beside the line. Point at the dots to see
 what is hidden. Folded SQL still runs, and is copied and saved, as a whole.
 
+Half a second after you stop writing, brackets, quotes and comments without their other half are underlined, and invisible characters
+too. Point at one to see what is wrong. Nothing of this stops you from running it. The menu Query > Tidy changes the case of keywords,
+removes invisible characters outside of quotes, and clears the query.
+
 The settings can also wrap long lines, mark the line with the caret, and show spaces and tabs.
 
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`

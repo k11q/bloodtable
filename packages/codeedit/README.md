@@ -21,6 +21,8 @@ them. Folding never changes the text, and a caret in hidden lines opens them.
 
 With `wrap` in `Look`, long lines go on in the next row. `light` marks the line with the caret, and `signs` shows spaces and tabs.
 
+`flaws` are underlined, and `Editor.pointed` says which one the pointer is on, so that you can show what is wrong with it.
+
 Not included yet: showing text while an input method
 is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
 lines.
