@@ -11,12 +11,15 @@ const TAB_COLS: u64 = 4
 
 pub struct Editor {
     priv doc: ui.doc.Document
-    /// Both ends always sit on a character edge.
-    priv anchor: u64 = 0
-    priv caret: u64 = 0
-    /// The column that `Up` and `Down` aim for.
-    priv goal: Option<u64> = .None
+    priv carets: Carets = Carets { all: [Caret { anchor: 0, caret: 0 }] }
+    /// One for each change that the document can undo or repeat.
+    priv undo: Vec<Past> = []
+    priv redo: Vec<Past> = []
     priv dragging: bool = false
+    /// The row and column where a drag with Option started, which selects a block.
+    priv corner: Option<(u64, u64)> = .None
+    /// Whether that drag has selected one.
+    priv blocked: bool = false
     priv focused: bool = false
     pub scroll: Point = Point { x: 0.0, y: 0.0 }
 }
@@ -40,6 +43,8 @@ pub enum Action {
     DeleteAround
     Move { step: Step, select: bool }
     Press { x: f32, y: f32, clicks: u32, select: bool }
+    /// Adds a caret, or takes one away. Dragging selects a block of columns then.
+    PressMore { x: f32, y: f32, clicks: u32 }
     DragTo { x: f32, y: f32 }
     /// A press that asks for a menu, and where that is in the window. It leaves a selection alone if it is on it.
     Menu { x: f32, y: f32, at: Point }
@@ -55,6 +60,15 @@ pub enum Action {
     DuplicateLines
     DeleteLines
     SelectAll
+    /// Adds a caret in the row above the first one, or below the last.
+    CaretAbove
+    CaretBelow
+    /// Selects the word at the caret, and then the next same text too.
+    SelectNext
+    /// Selects every same text.
+    SelectEvery
+    /// Leaves only the main caret.
+    Single
     Undo
     Redo
     /// Whether the editor has the keyboard, which shows the caret.
@@ -68,7 +82,7 @@ pub enum Action {
 }
 
 pub fn Editor.new(text: str) -> Editor {
-    let limit = ui.doc.HistoryLimit { edits: 1000, bytes: 16777216 }
+    let limit = ui.doc.HistoryLimit { edits: 1000, bytes: 67108864 }
     Editor { doc: ui.doc.Document.new(plain_breaks(text), limit) }
 }
 
@@ -77,19 +91,19 @@ pub fn Editor.text(e: Editor) -> view str from { e } { e.doc.text() }
 /// Whether it has the keyboard.
 pub fn Editor.is_focused(e: Editor) -> bool { e.focused }
 
-/// Where the selection started, and the caret.
-pub fn Editor.selection(e: Editor) -> (u64, u64) { (e.anchor, e.caret) }
+/// Where the selection of the main caret started, and that caret.
+pub fn Editor.selection(e: Editor) -> (u64, u64) { let c = e.main_caret(); (c.anchor, c.caret) }
 
-pub fn Editor.selected(e: Editor) -> str {
+/// What is selected at the main caret.
+pub fn Editor.main_selected(e: Editor) -> str {
     let (lo, hi) = e.range()
     e.doc.text()[lo..hi].clone()
 }
 
-/// Selects from `anchor` to `caret`, moved to the nearest character edges before them.
+/// Selects from `anchor` to `caret`, moved to the nearest character edges before them. Other carets go.
 pub fn Editor.select(mut e: Editor, anchor: u64, caret: u64) {
-    e.anchor = ui.doc.boundary(e.doc.text(), anchor, .Before)
-    e.caret = ui.doc.boundary(e.doc.text(), caret, .Before)
-    e.goal = .None
+    let text = e.doc.text()
+    e.carets = Carets { all: [Caret { anchor: ui.doc.boundary(text, anchor, .Before), caret: ui.doc.boundary(text, caret, .Before) }] }
 }
 
 /// Selects a part, and scrolls to it.
@@ -99,34 +113,48 @@ pub fn Editor.show(mut e: Editor, from: u64, to: u64, frame: Frame) {
 }
 
 pub fn Editor.apply(mut e: Editor, action: Action, frame: Frame) {
+    let rev = e.doc.rev()
     match action {
         .Insert(text) => e.replace(plain_breaks(text))
-        .NewLine => e.replace(e.indented_break())
+        .NewLine => { let _ = e.put_each([Part { lo: c.range().0, hi: c.range().1, text: indented_break(e.doc.text(), c.range().0) } for c in e.carets.all]) }
         .DeleteBack => e.delete_to(.Left)
         .DeleteForward => e.delete_to(.Right)
         .DeleteWordBack => e.delete_to(.WordLeft)
         .DeleteWordForward => e.delete_to(.WordRight)
         .DeleteToLineStart => e.delete_to(.LineStart)
-        .Wrap { before, after } => {
-            let (lo, hi) = e.range()
-            e.put(lo, hi, "${before}${e.doc.text()[lo..hi]}${after}", lo + before.len(), hi + before.len())
-        }
+        .Wrap { before, after } => e.wrap(before, after)
         .DeleteAround => {
             let text = e.doc.text()
-            e.select(target(text, e.caret, .Left), target(text, e.caret, .Right))
+            e.set_carets([Caret { anchor: target(text, c.caret, .Left), caret: target(text, c.caret, .Right) } for c in e.carets.all], e.carets.main)
             e.replace("")
         }
         .Cut => e.replace("")
         .Move { step, select } => e.step(step, select, frame)
         .Press { x, y, clicks, select } => e.press(e.offset_at(Point { x, y }, frame), clicks, select)
-        .Menu { x, y, .. } => {
-            let (lo, hi) = e.range()
+        .PressMore { x, y, clicks } => {
             let at = e.offset_at(Point { x, y }, frame)
-            if lo == hi || at < lo || at > hi { e.select(at, at) }
+            if clicks == 1 { e.toggle_caret(at) } else { let (from, to) = around(e.doc.text(), at, clicks); e.add_caret(Caret { anchor: from, caret: to }) }
+            e.dragging = clicks == 1
+            e.corner = .Some(e.cell_at(Point { x, y }, frame))
+            e.blocked = false
+        }
+        .Menu { x, y, .. } => {
+            let at = e.offset_at(Point { x, y }, frame)
+            if ![!c.is_empty() && at >= c.range().0 && at <= c.range().1 for c in e.carets.all].contains(true) { e.select(at, at) }
         }
         .DragTo { x, y } => {
             if !e.dragging { return }
-            e.caret = e.offset_at(Point { x, y }, frame)
+            if e.corner is .Some(from) {
+                let to = e.cell_at(Point { x, y }, frame)
+                // Until the pointer leaves the place, it only adds a caret.
+                if to == from && !e.blocked { return }
+                e.blocked = true
+                e.select_block(from, to, e.rows(frame), frame.tab)
+            } else {
+                let all = e.carets.all.clone()
+                all[e.carets.main] = Caret { anchor: all[e.carets.main].anchor, caret: e.offset_at(Point { x, y }, frame) }
+                e.set_carets(all, e.carets.main)
+            }
         }
         .Indent => e.shift_lines(true, frame.tab)
         .Outdent => e.shift_lines(false, frame.tab)
@@ -135,9 +163,14 @@ pub fn Editor.apply(mut e: Editor, action: Action, frame: Frame) {
         .DuplicateLines => e.duplicate_lines()
         .DeleteLines => e.delete_lines(frame.tab)
         .SelectAll => e.select(0, e.doc.len())
-        .Undo => e.edit(.Undo)
-        .Redo => e.edit(.Redo)
-        .Release => { e.dragging = false; return }
+        .CaretAbove => e.add_beside(false, frame)
+        .CaretBelow => e.add_beside(true, frame)
+        .SelectNext => e.select_next()
+        .SelectEvery => e.select_every()
+        .Single => { let (anchor, caret) = e.selection(); e.select(anchor, caret) }
+        .Undo => e.travel(true)
+        .Redo => e.travel(false)
+        .Release => { e.dragging = false; e.corner = .None; return }
         .Scroll { dx, dy } => {
             e.scroll = e.clamp_scroll(Point { x: e.scroll.x + dx, y: e.scroll.y + dy }, frame)
             return
@@ -145,93 +178,87 @@ pub fn Editor.apply(mut e: Editor, action: Action, frame: Frame) {
         .Focus(on) => { e.focused = on; return }
         .Copy | .Paste => return
     }
+    if e.doc.rev() != rev && !(action is .Undo) && !(action is .Redo) && !e.undo.is_empty() { e.undo[e.undo.len() - 1].after = .Some(e.carets.clone()) }
     e.reveal(frame)
 }
 
-fn Editor.range(e: Editor) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }
+/// The selection of the main caret.
+fn Editor.range(e: Editor) -> (u64, u64) { e.main_caret().range() }
 
-fn Editor.replace(mut e: Editor, text: str) {
-    let (lo, hi) = e.range()
-    // The document reports no change when the text is the same, so place the caret first.
-    e.select(hi, hi)
-    e.edit(.Replace { selection: ui.doc.Selection { anchor: lo, caret: hi }, text: text.clone() })
+priv fn Editor.wrap(mut e: Editor, before: str, after: str) {
+    let main = e.carets.main
+    let new = e.put_each([Part { lo: c.range().0, hi: c.range().1, text: "${before}${e.doc.text()[c.range().0..c.range().1]}${after}" } for c in e.carets.all])
+    e.set_carets([Caret { anchor: from + before.len(), caret: to - after.len() } for (from, to) in new], main)
 }
 
-/// Commits an edit and puts the caret after it.
-priv fn Editor.edit(mut e: Editor, edit: ui.doc.Edit) {
-    if e.doc.apply(e.doc.rev(), edit) is .Some(delta) {
-        let end = ui.doc.boundary(e.doc.text(), delta.at + delta.inserted_len, .After)
-        e.select(end, end)
-    }
-}
-
-priv fn Editor.delete_to(mut e: Editor, step: Step) {
-    if e.anchor == e.caret { e.anchor = target(e.doc.text(), e.caret, step) }
-    e.replace("")
-}
-
-priv fn Editor.indented_break(e: Editor) -> str {
-    let text = e.doc.text()
-    let (lo, _) = e.range()
-    let start = line_start(text, lo)
+/// A new line that starts like the one with `at`.
+priv fn indented_break(text: str, at: u64) -> str {
+    let start = line_start(text, at)
     let end = start
-    while end < lo && is_blank(text.byte(end)) { end += 1 }
+    while end < at && is_blank(text.byte(end)) { end += 1 }
     "\n${text[start..end]}"
 }
 
 priv fn Editor.step(mut e: Editor, step: Step, select: bool, frame: Frame) {
     let text = e.doc.text()
-    let (lo, hi) = e.range()
     let page = std.num.max((frame.h / frame.line_h).to_u64(), 1)
-    let goal: Option<u64> = .None
-    let to = match step {
-        .Left if lo != hi && !select => lo
-        .Right if lo != hi && !select => hi
-        .Up | .Down | .PageUp | .PageDown => {
-            let col = e.goal ?? columns(text[line_start(text, e.caret)..e.caret], frame.tab)
+    let upright = step == .Up || step == .Down || step == .PageUp || step == .PageDown
+    let rows: Vec<Row> = if upright { e.rows(frame) } else { [] }
+    let all: Vec<Caret> = []
+    for c in e.carets.all {
+        let (lo, hi) = c.range()
+        let goal: Option<u64> = .None
+        let to = if upright {
+            let col = c.goal ?? columns(text[rows[row_of(rows, c.caret)].start..c.caret], frame.tab)
             goal = .Some(col)
-            let lines = if step == .Up || step == .Down { 1 } else { page }
-            vertical(text, e.caret, col, lines, step == .Down || step == .PageDown, frame.tab)
-        }
-        _ => target(text, e.caret, step)
+            vertical(text, rows, c.caret, col, if step == .Up || step == .Down { 1 } else { page }, step == .Down || step == .PageDown, frame.tab)
+        } else if step == .Left && lo != hi && !select { lo } else if step == .Right && lo != hi && !select { hi } else { target(text, c.caret, step) }
+        all.push(Caret { anchor: if select { c.anchor } else { to }, caret: to, goal })
     }
-    e.select(if select { e.anchor } else { to }, to)
-    e.goal = goal
+    e.set_carets(all, e.carets.main)
 }
 
 priv fn Editor.press(mut e: Editor, at: u64, clicks: u32, select: bool) {
-    let text = e.doc.text()
-    let (from, to) = if clicks >= 3 {
-        let end = line_end(text, at)
-        (line_start(text, at), std.num.min(end + 1, text.len()))
-    } else if clicks == 2 {
-        word_around(text, at)
-    } else if select { (e.anchor, at) } else { (at, at) }
+    let (from, to) = if clicks == 1 && select { (e.main_caret().anchor, at) } else { around(e.doc.text(), at, clicks) }
     e.select(from, to)
     e.dragging = clicks == 1
+    e.corner = .None
+}
+
+/// What one click, two or three select.
+priv fn around(text: str, at: u64, clicks: u32) -> (u64, u64) {
+    if clicks >= 3 { return (line_start(text, at), std.num.min(line_end(text, at) + 1, text.len())) }
+    if clicks == 2 { word_around(text, at) } else { (at, at) }
 }
 
 /// The offset of the character edge nearest to a point.
 priv fn Editor.offset_at(e: Editor, p: Point, frame: Frame) -> u64 {
-    let text = e.doc.text()
-    let line = std.f32.max((p.y + e.scroll.y) / frame.line_h, 0.0).to_u64()
-    let start = nth_line(text, std.num.min(line, e.doc.line_count() - 1))
-    nearest_edge(text, start, (p.x + e.scroll.x) / frame.cell_w, frame.tab)
+    let rows = e.rows(frame)
+    nearest_edge(e.doc.text(), rows[e.row_at(p, rows.len(), frame)], (p.x + e.scroll.x) / frame.cell_w, frame.tab)
 }
 
-/// The caret's line and column, counting from zero.
+priv fn Editor.row_at(e: Editor, p: Point, count: u64, frame: Frame) -> u64 { std.num.min(std.f32.max((p.y + e.scroll.y) / frame.line_h, 0.0).to_u64(), count - 1) }
+
+/// The row at a point, and the column whose left edge is nearest, also where no text is.
+priv fn Editor.cell_at(e: Editor, p: Point, frame: Frame) -> (u64, u64) {
+    (e.row_at(p, e.rows(frame).len(), frame), std.f32.max((p.x + e.scroll.x) / frame.cell_w + 0.5, 0.0).to_u64())
+}
+
+/// The line and column of the main caret, counting from zero.
 pub fn Editor.caret_cell(e: Editor, tab: u64 = TAB_COLS) -> (u64, u64) {
-    let text = e.doc.text()
-    (std.bytes.count_byte(text[0..e.caret], '\n'), columns(text[line_start(text, e.caret)..e.caret], tab))
+    let (text, at) = (e.doc.text(), e.main_caret().caret)
+    (std.bytes.count_byte(text[0..at], '\n'), columns(text[line_start(text, at)..at], tab))
 }
 
-/// Without a size there is nothing to scroll in yet.
+/// Scrolls to the main caret. Without a size there is nothing to scroll in yet.
 fn Editor.reveal(mut e: Editor, frame: Frame) {
     if frame.w <= 0.0 || frame.h <= 0.0 { return }
-    let (line, col) = e.caret_cell(frame.tab)
+    let (rows, at) = (e.rows(frame), e.main_caret().caret)
+    let row = row_of(rows, at)
+    let col = columns(e.doc.text()[rows[row].start..at], frame.tab)
     e.scroll = Point {
         x: reveal_axis(col.to_f32() * frame.cell_w, frame.cell_w, e.scroll.x, frame.w)
-        y: reveal_axis(line.to_f32() * frame.line_h, frame.line_h, e.scroll.y, frame.h)
+        y: reveal_axis(row.to_f32() * frame.line_h, frame.line_h, e.scroll.y, frame.h)
     }
 }
 
@@ -240,17 +267,13 @@ priv fn reveal_axis(start: f32, len: f32, scroll: f32, view: f32) -> f32 {
 }
 
 priv fn Editor.clamp_scroll(e: Editor, to: Point, frame: Frame) -> Point {
-    let widest: u64 = 0
     let text = e.doc.text()
-    let start: u64 = 0
-    while start < text.len() {
-        let end = line_end(text, start)
-        widest = std.num.max(widest, columns(text[start..end], frame.tab))
-        start = end + 1
-    }
+    let rows = e.rows(frame)
+    let widest: u64 = 0
+    for r in rows { widest = std.num.max(widest, columns(text[r.start..r.end], frame.tab)) }
     // One more column leaves room for a caret after the last character.
     let w = (widest + 1).to_f32() * frame.cell_w
-    let h = e.doc.line_count().to_f32() * frame.line_h
+    let h = rows.len().to_f32() * frame.line_h
     Point {
         x: std.f32.clamp(to.x, 0.0, std.f32.max(w - frame.w, 0.0))
         y: std.f32.clamp(to.y, 0.0, std.f32.max(h - frame.h, 0.0))

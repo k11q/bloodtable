@@ -31,7 +31,7 @@ pub fn Editor.find(mut e: Editor, text: str, any_case: bool, forward: bool, fram
 
 /// Replaces the selection if it is `text`, and goes to the next place.
 pub fn Editor.replace_one(mut e: Editor, text: str, with: str, any_case: bool, frame: Frame) {
-    if e.matches(text, any_case).contains(e.range()) { e.replace(plain_breaks(with)) }
+    if e.matches(text, any_case).contains(e.range()) { let (lo, hi) = e.range(); e.select(lo, hi); e.replace(plain_breaks(with)) }
     let _ = e.find(text, any_case, true, frame)
 }
 
@@ -55,43 +55,52 @@ pub fn Editor.replace_all(mut e: Editor, text: str, with: str, any_case: bool, f
 
 /// Puts `mark` before each selected line, or removes it if all of them have it.
 pub fn Editor.toggle_lines(mut e: Editor, mark: str, frame: Frame) {
-    let (lo, hi) = e.range()
     let text = e.doc.text()
-    let (start, end) = (line_start(text, lo), line_end(text, hi))
-    let lines = [l.clone() for l in text[start..end].clone().split("\n")]
-    let marked = [l.starts_with(mark) for l in lines if l != ""]
-    let remove = !marked.is_empty() && !marked.contains(false)
-    let new = [if remove && l != "" { l[mark.len()..l.len()].clone() } else if l == "" && lines.len() > 1 { "" } else { "${mark}${l}" } for l in lines]
-    e.change(start, end, std.text.join(new, "\n"), frame)
+    let lines = e.lines()
+    let written = [l for l in lines if l.0 < l.1]
+    let remove = !written.is_empty() && ![text[l.0..l.1].starts_with(mark) for l in written].contains(false)
+    let parts = [if remove { Part { lo: l.0, hi: l.0 + mark.len(), text: "" } } else { Part { lo: l.0, hi: l.0, text: mark.clone() } } for l in if lines.len() == 1 && !remove { lines } else { written }]
+    e.commit_around(parts, true)
+    e.reveal(frame)
 }
 
-/// The selected lines, without their last break. One where only the end of the selection is does not count.
-priv fn Editor.lines(e: Editor) -> (u64, u64) {
+/// The lines with carets, without their last break. Those that follow each other are one block. A line where only the end of a
+/// selection is does not count.
+priv fn Editor.blocks(e: Editor) -> Vec<(u64, u64)> {
     let text = e.doc.text()
-    let (lo, hi) = e.range()
-    let last = if hi > lo && hi == line_start(text, hi) { hi - 1 } else { hi }
-    (line_start(text, lo), line_end(text, last))
+    let out: Vec<(u64, u64)> = []
+    for c in e.carets.all {
+        let (lo, hi) = c.range()
+        let last = if hi > lo && hi == line_start(text, hi) { hi - 1 } else { hi }
+        let (start, end) = (line_start(text, lo), line_end(text, last))
+        let n = out.len()
+        if n > 0 && start <= out[n - 1].1 + 1 { out[n - 1].1 = std.num.max(end, out[n - 1].1) } else { out.push((start, end)) }
+    }
+    out
 }
 
-/// Replaces the part from `start` to `end`, and selects from `lo` to `hi`.
-fn Editor.put(mut e: Editor, start: u64, end: u64, text: str, lo: u64, hi: u64) {
-    e.select(start, end)
-    e.replace(text)
-    e.select(lo, hi)
+/// Each line of the blocks.
+priv fn Editor.lines(e: Editor) -> Vec<(u64, u64)> {
+    let text = e.doc.text()
+    let out: Vec<(u64, u64)> = []
+    for (start, end) in e.blocks() {
+        let at = start
+        while at <= end {
+            let to = line_end(text, at)
+            out.push((at, to))
+            at = to + 1
+        }
+    }
+    out
 }
 
 fn Editor.shift_lines(mut e: Editor, right: bool, tab: u64) {
-    let (start, end) = e.lines()
-    let (lo, hi) = e.range()
-    let old = e.doc.text()[start..end].clone()
-    let new = [if !right { l[step_left(l, tab)..l.len()].clone() } else if l == "" && old != "" { "" } else { "${" ".repeat(tab)}${l}" } for l in old.split("\n")]
-    let text = std.text.join(new, "\n")
-    if text == old { return }
-    // What was selected stays selected.
-    let first_line = old.split("\n")[0].len()
-    let from = std.num.max((lo + new[0].len()).saturating_sub(first_line), start)
-    let to = std.num.max((hi + text.len()).saturating_sub(old.len()), from)
-    e.put(start, end, text, from, to)
+    let text = e.doc.text()
+    let lines = e.lines()
+    // Among others, an empty line stays empty.
+    let parts = if right { [Part { lo: l.0, hi: l.0, text: " ".repeat(tab) } for l in lines if l.0 < l.1 || lines.len() == 1] }
+        else { [Part { lo: l.0, hi: l.0 + step_left(text[l.0..l.1], tab), text: "" } for l in lines if step_left(text[l.0..l.1], tab) > 0] }
+    e.commit_around(parts, false)
 }
 
 /// How many bytes one step is at the start of `line`.
@@ -102,53 +111,80 @@ priv fn step_left(line: str, tab: u64) -> u64 {
     n
 }
 
-fn Editor.move_lines(mut e: Editor, down: bool) {
-    let (start, end) = e.lines()
-    let (lo, hi) = e.range()
-    let text = e.doc.text()
-    let moved = text[start..end].clone()
-    if down {
-        if end == text.len() { return }
-        let other = text[end + 1..line_end(text, end + 1)].clone()
-        let by = other.len() + 1
-        e.put(start, end + by, "${other}\n${moved}", lo + by, hi + by)
-    } else {
-        if start == 0 { return }
-        let other = text[line_start(text, start - 1)..start - 1].clone()
-        let by = other.len() + 1
-        e.put(start - by, end, "${moved}\n${other}", lo - by, hi - by)
+/// The place of the block that each caret is in.
+priv fn Editor.homes(e: Editor, blocks: [(u64, u64)]) -> Vec<u64> {
+    let i: u64 = 0
+    let out: Vec<u64> = []
+    for c in e.carets.all {
+        while i + 1 < blocks.len() && blocks[i + 1].0 <= c.range().0 { i += 1 }
+        out.push(i)
     }
+    out
+}
+
+fn Editor.move_lines(mut e: Editor, down: bool) {
+    let text = e.doc.text()
+    let blocks = e.blocks()
+    if if down { blocks[blocks.len() - 1].1 == text.len() } else { blocks[0].0 == 0 } { return }
+    let parts: Vec<Part> = []
+    // How far each block goes.
+    let ways: Vec<u64> = []
+    for (start, end) in blocks {
+        let (from, to) = if down { (end + 1, line_end(text, end + 1)) } else { (line_start(text, start - 1), start - 1) }
+        let (kept, other) = (text[start..end].clone(), text[from..to].clone())
+        parts.push(Part { lo: std.num.min(start, from), hi: std.num.max(end, to), text: if down { "${other}\n${kept}" } else { "${kept}\n${other}" } })
+        ways.push(to - from + 1)
+    }
+    let homes = e.homes(blocks)
+    let len = text.len()
+    let all: Vec<Caret> = []
+    for i in 0..homes.len() {
+        let (c, by) = (e.carets.all[i], ways[homes[i]])
+        all.push(if down { Caret { anchor: std.num.min(c.anchor + by, len), caret: std.num.min(c.caret + by, len) } } else { Caret { anchor: c.anchor - by, caret: c.caret - by } })
+    }
+    e.commit(parts)
+    e.set_carets(all, e.carets.main)
 }
 
 fn Editor.duplicate_lines(mut e: Editor) {
-    let (start, end) = e.lines()
-    let (lo, hi) = e.range()
-    let copy = "\n${e.doc.text()[start..end]}"
-    let by = copy.len()
-    e.put(end, end, copy, lo + by, hi + by)
+    let blocks = e.blocks()
+    let parts = [Part { lo: end, hi: end, text: "\n${e.doc.text()[start..end]}" } for (start, end) in blocks]
+    let ways: Vec<u64> = []
+    let by: u64 = 0
+    for p in parts { by += p.text.len(); ways.push(by) }
+    let homes = e.homes(blocks)
+    let all = [Caret { anchor: e.carets.all[i].anchor + ways[homes[i]], caret: e.carets.all[i].caret + ways[homes[i]] } for i in 0..homes.len()]
+    e.commit(parts)
+    e.set_carets(all, e.carets.main)
 }
 
 fn Editor.delete_lines(mut e: Editor, tab: u64) {
-    let (start, end) = e.lines()
     let text = e.doc.text()
-    let col = columns(text[line_start(text, e.caret)..e.caret], tab)
+    let blocks = e.blocks()
+    let homes = e.homes(blocks)
+    let cols: Vec<u64> = [0 for _ in blocks]
+    for i in 0..homes.len() { let at = e.carets.all[i].caret; cols[homes[i]] = columns(text[line_start(text, at)..at], tab) }
     // The last line has no break after it, so the one before goes.
-    let (from, to) = if end < text.len() { (start, end + 1) } else { (start.saturating_sub(1), end) }
-    e.select(from, to)
-    e.replace("")
+    let parts = [if end < text.len() { Part { lo: start, hi: end + 1, text: "" } } else { Part { lo: start.saturating_sub(1), hi: end, text: "" } } for (start, end) in blocks]
+    let main = homes[e.carets.main]
+    e.commit(parts)
     let text = e.doc.text()
-    let at = nearest_edge(text, line_start(text, from), col.to_f32(), tab)
-    e.select(at, at)
+    let all: Vec<Caret> = []
+    for i in 0..parts.len() {
+        let start = line_start(text, moved(parts, parts[i].lo, false))
+        let at = nearest_edge(text, Row { start, end: line_end(text, start), line: 0 }, cols[i].to_f32(), tab)
+        all.push(Caret { anchor: at, caret: at })
+    }
+    e.set_carets(all, main)
 }
 
 /// Whether something is selected that can be looked for, which is in one line.
-pub fn Editor.can_find(e: Editor) -> bool { e.anchor != e.caret && !e.has_lines() }
+pub fn Editor.can_find(e: Editor) -> bool { !e.main_caret().is_empty() && !has_break(e.doc.text(), e.main_caret()) }
 
-/// Whether the selection is in more than one line.
-fn Editor.has_lines(e: Editor) -> bool {
-    let (lo, hi) = e.range()
-    lo < hi && line_end(e.doc.text(), lo) < hi
-}
+/// Whether one of the selections is in more than one line.
+fn Editor.has_lines(e: Editor) -> bool { [has_break(e.doc.text(), c) for c in e.carets.all].contains(true) }
+
+priv fn has_break(text: str, c: Caret) -> bool { line_end(text, c.range().0) < c.range().1 }
 
 /// Replaces the selection, or without one all text, by what `f` makes of it.
 @inline

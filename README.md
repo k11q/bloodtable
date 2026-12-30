@@ -105,6 +105,9 @@ into the app instead.
 | Command-/ | Turn lines into comments and back |
 | Command-] and [ | Move the selected lines right or left. Tab and Shift-Tab do the same if there are several |
 | Shift-Command-D, Shift-Command-K | While you write SQL, duplicate or delete the selected lines |
+| Option-click, Option-drag | While you write SQL, add a caret, or select a block of columns. Escape goes back to one caret |
+| Control-Shift-Up and Down | Add a caret in the line above or below |
+| Control-G, Control-Command-G | Select the next same text too, or all of them |
 | Command-Backspace, Option-Forward Delete | Delete to the start of the line, or the next word |
 | Command-E | Find the selected text |
 | Option-Up and Down | Move the selected lines up or down |

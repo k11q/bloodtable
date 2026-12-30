@@ -1,0 +1,257 @@
+/// Several carets at once, and changes of the text at all of them.
+namespace codeedit
+
+/// A caret, and where its selection started. Both sit on a character edge.
+@derive(Copy, Eq, Show) struct Caret {
+    anchor: u64
+    caret: u64
+    /// The column that `Up` and `Down` aim for.
+    goal: Option<u64> = .None
+}
+
+fn Caret.range(c: Caret) -> (u64, u64) { (std.num.min(c.anchor, c.caret), std.num.max(c.anchor, c.caret)) }
+fn Caret.is_empty(c: Caret) -> bool { c.anchor == c.caret }
+
+/// All carets in the order of the text, without overlaps. There is always one. `main` is the place of the one that was set last,
+/// which the view follows.
+@derive(Eq, Show) struct Carets { all: Vec<Caret>, main: u64 = 0 }
+
+/// The carets before a change and after it, to have several of them back after undoing.
+struct Past { before: Carets, after: Option<Carets> = .None }
+
+/// The text from `lo` to `hi`, and what takes its place.
+struct Part { lo: u64, hi: u64, text: str }
+
+pub fn Editor.has_several(e: Editor) -> bool { e.carets.all.len() > 1 }
+
+/// Every selection as its anchor and its caret, in the order of the text.
+pub fn Editor.selections(e: Editor) -> Vec<(u64, u64)> { [(c.anchor, c.caret) for c in e.carets.all] }
+
+/// What is selected at all carets, with each part on a line of its own.
+pub fn Editor.selected(e: Editor) -> str { std.text.join([e.doc.text()[c.range().0..c.range().1].clone() for c in e.carets.all if !c.is_empty()], "\n") }
+
+/// Selects as many bytes on both sides of each caret, where they are the same as at the main one.
+pub fn Editor.widen(mut e: Editor, before: u64, after: u64) {
+    let text = e.doc.text()
+    let (from, to) = e.range()
+    let (left, right) = (text[from - before..from].clone(), text[to..to + after].clone())
+    let all: Vec<Caret> = []
+    for c in e.carets.all {
+        let (lo, hi) = c.range()
+        let same = text[0..lo].ends_with(left) && text[hi..text.len()].starts_with(right)
+        all.push(if same { Caret { anchor: lo - before, caret: hi + after } } else { c })
+    }
+    e.set_carets(all, e.carets.main)
+}
+
+/// Replaces parts, which must be in order and not overlap. The carets stay at their text.
+pub fn Editor.swap(mut e: Editor, parts: [(u64, u64, str)], frame: Frame) {
+    e.commit_around([Part { lo: p.0, hi: p.1, text: p.2.clone() } for p in parts], true)
+    e.reveal(frame)
+}
+
+fn Editor.main_caret(e: Editor) -> Caret { e.carets.all[e.carets.main] }
+
+/// Puts them in order, on character edges, and makes one of those that overlap. `main` is a place in `all`.
+fn Editor.set_carets(mut e: Editor, all: [Caret], main: u64) {
+    let text = e.doc.text()
+    let marked = [(Caret { anchor: ui.doc.boundary(text, all[i].anchor, .Before), caret: ui.doc.boundary(text, all[i].caret, .Before), goal: all[i].goal }, i == main) for i in 0..all.len()]
+    marked.sort_by({ a, b => a.0.range().0.cmp(b.0.range().0) })
+    let out = Carets { all: [] }
+    let last_is_main = false
+    for (c, is_main) in marked {
+        let n = out.all.len()
+        if n > 0 && touch(out.all[n - 1], c) {
+            let (old, kept) = (out.all[n - 1], if is_main { c } else { out.all[n - 1] })
+            let (lo, hi) = (old.range().0, std.num.max(old.range().1, c.range().1))
+            // An empty one says nothing about the direction.
+            let back = if kept.is_empty() { old.anchor > old.caret || c.anchor > c.caret } else { kept.anchor > kept.caret }
+            out.all[n - 1] = Caret { anchor: if back { hi } else { lo }, caret: if back { lo } else { hi }, goal: kept.goal }
+        } else {
+            out.all.push(c)
+            last_is_main = false
+        }
+        last_is_main = last_is_main || is_main
+        if last_is_main { out.main = out.all.len() - 1 }
+    }
+    e.carets = out
+}
+
+/// Whether `b`, which does not start before `a`, overlaps it. Two selections beside each other stay two.
+priv fn touch(a: Caret, b: Caret) -> bool {
+    let (end, start) = (a.range().1, b.range().0)
+    start < end || start == end && (a.is_empty() || b.is_empty())
+}
+
+fn Editor.add_caret(mut e: Editor, c: Caret) {
+    let all = e.carets.all.clone()
+    all.push(c)
+    e.set_carets(all, all.len() - 1)
+}
+
+/// Adds a caret, or takes one away that is there already.
+fn Editor.toggle_caret(mut e: Editor, at: u64) {
+    let rest = [c for c in e.carets.all if c != Caret { goal: c.goal, anchor: at, caret: at }]
+    if rest.is_empty() || rest.len() == e.carets.all.len() { e.add_caret(Caret { anchor: at, caret: at }) } else { e.set_carets(rest, rest.len() - 1) }
+}
+
+/// Adds a caret in the row above the first one, or below the last.
+fn Editor.add_beside(mut e: Editor, down: bool, frame: Frame) {
+    let (text, rows) = (e.doc.text(), e.rows(frame))
+    let c = e.carets.all[if down { e.carets.all.len() - 1 } else { 0 }]
+    let at = row_of(rows, c.caret)
+    if if down { at + 1 == rows.len() } else { at == 0 } { return }
+    let col = c.goal ?? columns(text[rows[at].start..c.caret], frame.tab)
+    let to = nearest_edge(text, rows[if down { at + 1 } else { at - 1 }], col.to_f32(), frame.tab)
+    e.add_caret(Caret { anchor: to, caret: to, goal: .Some(col) })
+}
+
+/// Selects what is between two corners, as rows and columns, with a caret in each row. Rows that end before the block have none.
+fn Editor.select_block(mut e: Editor, from: (u64, u64), to: (u64, u64), rows: [Row], tab: u64) {
+    let text = e.doc.text()
+    // The text can have become shorter since the drag began.
+    let from = (std.num.min(from.0, rows.len() - 1), from.1)
+    let left = std.num.min(from.1, to.1)
+    let all: Vec<Caret> = []
+    let main: u64 = 0
+    for i in std.num.min(from.0, to.0)..std.num.max(from.0, to.0) + 1 {
+        let row = rows[i]
+        if i != to.0 && columns(text[row.start..row.end], tab) < left { continue }
+        if i == to.0 { main = all.len() }
+        all.push(Caret { anchor: nearest_edge(text, row, from.1.to_f32(), tab), caret: nearest_edge(text, row, to.1.to_f32(), tab) })
+    }
+    e.set_carets(all, main)
+}
+
+/// Selects the word at the caret, and after that the next place with the same text too.
+fn Editor.select_next(mut e: Editor) {
+    let (lo, hi) = e.range()
+    if lo == hi { e.select_word(); return }
+    let all = e.same_places()
+    let first = [m for m in all if m.0 < hi].len()
+    for k in 0..all.len() {
+        let (from, to) = all[(first + k) % all.len()]
+        if [c.range().0 < to && c.range().1 > from for c in e.carets.all].contains(true) { continue }
+        e.add_caret(Caret { anchor: from, caret: to })
+        return
+    }
+}
+
+/// Selects every place with the text that is selected, or with the word at the caret.
+fn Editor.select_every(mut e: Editor) {
+    if e.main_caret().is_empty() { e.select_word() }
+    let (lo, _) = e.range()
+    let all = e.same_places()
+    let main = [m for m in all if m.0 < lo].len()
+    if main < all.len() { e.set_carets([Caret { anchor: from, caret: to } for (from, to) in all], main) }
+}
+
+priv fn Editor.select_word(mut e: Editor) {
+    let (from, to) = word_around(e.doc.text(), e.main_caret().caret)
+    let all = e.carets.all.clone()
+    all[e.carets.main] = Caret { anchor: from, caret: to }
+    e.set_carets(all, e.carets.main)
+}
+
+/// The places with what the main caret selects. A whole word is not looked for in longer ones.
+priv fn Editor.same_places(e: Editor) -> Vec<(u64, u64)> {
+    let text = e.doc.text()
+    let (lo, hi) = e.range()
+    let whole = lo < hi && word_around(text, lo) == (lo, hi)
+    [m for m in e.matches(text[lo..hi], false) if !whole || word_around(text, m.0) == m]
+}
+
+/// Puts `text` in the place of each selection. If it has a line for each of them, each gets its own.
+fn Editor.replace(mut e: Editor, text: str) {
+    let ranges = [c.range() for c in e.carets.all]
+    let lines = text.split("\n")
+    let own = ranges.len() > 1 && lines.len() == ranges.len()
+    let _ = e.put_each([Part { lo: ranges[i].0, hi: ranges[i].1, text: if own { lines[i].clone() } else { text.clone() } } for i in 0..ranges.len()])
+}
+
+/// Changes one part for each caret, and puts the carets after them. Returns where the new texts are.
+fn Editor.put_each(mut e: Editor, parts: [Part]) -> Vec<(u64, u64)> {
+    let main = e.carets.main
+    e.commit(parts)
+    let out: Vec<(u64, u64)> = []
+    let (added, removed): (u64, u64) = (0, 0)
+    for p in parts {
+        let start = p.lo + added - removed
+        out.push((start, start + p.text.len()))
+        added += p.text.len()
+        removed += p.hi - p.lo
+    }
+    let ends = [ui.doc.boundary(e.doc.text(), end, .After) for (_, end) in out]
+    e.set_carets([Caret { anchor: end, caret: end } for end in ends], main)
+    out
+}
+
+/// Deletes the selections. A caret without one deletes up to where `step` leads.
+fn Editor.delete_to(mut e: Editor, step: Step) {
+    let text = e.doc.text()
+    let parts: Vec<Part> = []
+    let done: u64 = 0
+    for c in e.carets.all {
+        let (lo, hi) = if c.is_empty() { Caret { anchor: target(text, c.caret, step), caret: c.caret }.range() } else { c.range() }
+        // Two carets can be in the same word.
+        let lo = std.num.max(lo, done)
+        done = std.num.max(hi, lo)
+        parts.push(Part { lo, hi: done, text: "" })
+    }
+    let _ = e.put_each(parts)
+}
+
+/// Changes all parts in one step to undo. They must be in order and not overlap. The caller moves the carets.
+fn Editor.commit(mut e: Editor, parts: [Part]) {
+    if parts.is_empty() { return }
+    let (start, end) = (parts[0].lo, parts[parts.len() - 1].hi)
+    let new = ""
+    let at = start
+    for p in parts {
+        new.push(e.doc.text()[at..p.lo])
+        new.push(p.text)
+        at = p.hi
+    }
+    let before = e.carets.clone()
+    if e.doc.apply(e.doc.rev(), .Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: new }) is .None { return }
+    e.redo = []
+    e.undo.push(Past { before })
+    e.undo.drop_front(e.undo.len() - e.doc.undo_len())
+}
+
+/// The same, and the carets stay at their text. With `outside`, what is put in at an end of a selection belongs to it.
+fn Editor.commit_around(mut e: Editor, parts: [Part], outside: bool) {
+    let all: Vec<Caret> = []
+    for c in e.carets.all {
+        let (lo, hi) = c.range()
+        let (lo, hi) = (moved(parts, lo, c.is_empty() || !outside), moved(parts, hi, true))
+        all.push(if c.anchor <= c.caret { Caret { anchor: lo, caret: hi } } else { Caret { anchor: hi, caret: lo } })
+    }
+    let main = e.carets.main
+    e.commit(parts)
+    e.set_carets(all, main)
+}
+
+/// Where `at` is after a change of `parts`, on which side of what is put in right there.
+fn moved(parts: [Part], at: u64, after: bool) -> u64 {
+    let (added, removed): (u64, u64) = (0, 0)
+    for p in parts {
+        if p.lo > at || p.lo == at && (p.hi > p.lo || !after) { break }
+        if at < p.hi { return p.lo + added - removed + std.num.min(at - p.lo, p.text.len()) }
+        added += p.text.len()
+        removed += p.hi - p.lo
+    }
+    at + added - removed
+}
+
+/// Undoes or repeats a change. Several carets come back, and one goes after what changed.
+fn Editor.travel(mut e: Editor, back: bool) {
+    let .Some(delta) = e.doc.apply(e.doc.rev(), if back { .Undo } else { .Redo }) else { return }
+    let end = ui.doc.boundary(e.doc.text(), delta.at + delta.inserted_len, .After)
+    e.select(end, end)
+    let last = if back { try e.undo.pop() } else { try e.redo.pop() }
+    let .Ok(past) = last else { return }
+    let there: Option<Carets> = if back { .Some(past.before.clone()) } else { past.after.clone() }
+    if there is .Some(c) && c.all.len() > 1 { e.carets = c.clone() }
+    if back { e.redo.push(move past) } else { e.undo.push(move past) }
+}
