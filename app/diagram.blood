@@ -29,8 +29,13 @@ const DRAG_FROM: f64 = 4.0
 const NEW_GAP: f64 = 72.0
 
 /// What a diagram shows: all tables of a schema, or only `table` and those that it is linked with. With `keys`, only the
-/// columns that are part of a key.
-@derive(Eq, Show, std.Json) pub struct Drawn { pub schema: str = "", pub table: str = "", pub keys: bool = false }
+/// columns that are part of a key. `views` are there too, `compact` boxes have only names, `plain` lines go to the names and not
+/// to the columns, and with `joined`, a table that only links two others is a line.
+@derive(Eq, Show, std.Json) pub struct Drawn { pub schema: str = "", pub table: str = "", pub keys: bool = false, pub views: bool = false, pub compact: bool = false, pub plain: bool = false, pub joined: bool = false }
+
+@derive(Copy, Eq, Show) pub enum DrawnOption { Views, Compact, Plain, Joined }
+
+fn Drawn.with(s: Drawn, o: DrawnOption) -> Drawn { match o { .Views => Drawn { views: !s.views, ..s.clone() }, .Compact => Drawn { compact: !s.compact, ..s.clone() }, .Plain => Drawn { plain: !s.plain, ..s.clone() }, .Joined => Drawn { joined: !s.joined, ..s.clone() } } }
 
 /// Where all tables of a diagram are, since the user moved one.
 @derive(Eq, Show, std.Json) pub struct Arranged { pub scope: Drawn, pub places: Vec<Placed> = [] }
@@ -43,8 +48,9 @@ const NEW_GAP: f64 = 72.0
 /// `marks` is how many symbols stand before the columns.
 @derive(Eq, Show) pub struct TableBox { pub schema: str, pub name: str, pub lines: Vec<BoxLine>, pub marks: u64, pub size: tablemap.Size }
 
-/// A foreign key between two boxes. `one` means that no two rows can lead to the same one.
-@derive(Eq, Show) pub struct Tie { pub link: tablemap.Link, pub one: bool, pub columns: Vec<str>, pub to: Vec<str> }
+/// A foreign key between two boxes. `one` means that no two rows can lead to the same one. With `via`, it is a table that links
+/// many rows of both.
+@derive(Eq, Show) pub struct Tie { pub link: tablemap.Link, pub one: bool, pub columns: Vec<str>, pub to: Vec<str>, pub via: Option<(str, str)> = .None }
 
 /// What is in the middle of the view. With `fits`, `zoom` is relative to that at which all is shown, which depends on the window.
 @derive(Copy, Eq, Show) pub struct Camera { pub x: f64, pub y: f64, pub zoom: f64 = 1.0, pub fits: bool = true }
@@ -62,6 +68,8 @@ pub struct Diagram {
     pub now: tablemap.Plan
     pub camera: Camera
     pub picked: Option<u64> = .None
+    /// Those that were picked with it.
+    pub also: Vec<u64> = []
     /// The line below the pointer.
     pub near: Option<u64> = .None
     pub hold: Option<Hold> = .None
@@ -71,8 +79,8 @@ pub struct Diagram {
     pub choosing: Option<DiagramMenu> = .None
 }
 
-/// The schemas, or what else can be done.
-@derive(Copy, Eq, Show) pub enum DiagramMenu { Schemas, More }
+/// The schemas, what else can be done, or what can be done with a box, one of its lines, or a foreign key.
+@derive(Copy, Eq, Show) pub enum DiagramMenu { Schemas, More, Box { at: u64, line: Option<u64> = .None }, Tie(u64) }
 
 pub enum DiagramMsg {
     /// Shows the schema of the shown table, or `about` and those that it is linked with.
@@ -84,7 +92,8 @@ pub enum DiagramMsg {
     ZoomAt { by: f64, x: f64, y: f64, view: datagrid.Size }
     /// Shows all of it.
     Fit
-    Press { x: f64, y: f64, view: datagrid.Size }
+    /// Picks what is there, or with `more`, also that.
+    Press { x: f64, y: f64, view: datagrid.Size, more: bool = false }
     Drag { x: f64, y: f64, view: datagrid.Size }
     Drop
     Near(Option<u64>)
@@ -105,8 +114,17 @@ pub enum DiagramMsg {
     Choose(Option<DiagramMenu>)
     /// Puts it on the clipboard as Mermaid.
     Copy
-    /// Asks for a file for the SVG.
-    Export
+    /// Asks for a file for it.
+    Export(Picture)
+    /// Turns a way to show it on or off.
+    Turn(DrawnOption)
+    /// Opens the form for a query over the picked tables.
+    Join
+    /// Opens the menu that this table has in the sidebar.
+    TableMenu(u64)
+    Reload
+    /// Starts a table in the shown schema.
+    NewTable
     /// Shows another schema, by its place in `diagram_schemas`.
     Show(u64)
 }
@@ -117,14 +135,17 @@ pub fn Workspace.has_diagram(w: Workspace) -> bool { has_foreign_keys(w.dialect(
 fn has_foreign_keys(dialect: sqltext.Dialect) -> bool { dialect.has_sql() && dialect != .Clickhouse }
 
 fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
+    if !(msg is .Choose(_) | .Near(_)) { if w.tab.diagram.clone() is .Some(d) { w.tab.diagram = .Some(Diagram { choosing: .None, ..d }) } }
     if msg is .Open { about } { w.open_diagram(about); return }
+    if msg is .TableMenu(table) { w.on(.Menu(.Open(table))); return }
+    if msg is .Reload { w.on(.Side(.Reload)); return }
     if msg is .Data(i) {
         if w.tab.diagram is .Some(d) && i < d.boxes.len() && spot_of(w.tables, d.boxes[i].schema, d.boxes[i].name) is .Some(table) { w.pick(table); w.focus = .Some(.Grid) }
         return
     }
     let .Some(d) = std.mem.replace(mut w.tab.diagram, .None) else { return }
     match move msg {
-        .Open { .. } | .Data(_) => {}
+        .Open { .. } | .Data(_) | .TableMenu(_) | .Reload => {}
         .Scroll { dx, dy, view } => { let c = d.seen(view); d.look_at(Camera { x: c.x + dx / c.zoom, y: c.y + dy / c.zoom, ..c }, view) }
         .Zoom(by) => d.camera.zoom = if d.camera.fits { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, 1.0 / LEAST_ZOOM) } else { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, MOST_ZOOM) }
         .ZoomAt { by, x, y, view } => {
@@ -135,12 +156,12 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
             d.look_at(Camera { x: c.x + from_x / c.zoom - from_x / zoom, y: c.y + from_y / c.zoom - from_y / zoom, zoom, fits: false }, view)
         }
         .Fit => d.camera = d.whole()
-        .Press { x, y, view } => {
+        .Press { x, y, view, more } => {
             // What was done last is no news any more.
             w.tab.status = ""
             w.tab.failed = false
             let box = d.box_at(d.point(x, y, view))
-            if box is .Some(_) { d.picked = box }
+            if box is .Some(i) { if more { d.pick_more(i); w.tab.diagram = .Some(d); return }; if !d.chosen().contains(i) { d.also = [] }; if d.also.is_empty() { d.picked = box } }
             d.hold = .Some(Hold { box, x, y })
         }
         .Drag { x, y, view } => if d.hold is .Some(h) {
@@ -156,7 +177,8 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
         .Drop => {
             if d.hold is .Some(h) {
                 if h.box is .Some(_) && h.moved { w.arrange(d) }
-                if h.box is .None && !h.moved { d.picked = .None }
+                if h.box is .None && !h.moved { d.picked = .None; d.also = [] }
+                if h.box is .Some(_) && !h.moved { d.picked = h.box; d.also = [] }
             }
             d.hold = .None
         }
@@ -166,19 +188,21 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
             d.now = d.auto.clone()
             d.camera = d.whole()
         }
-        .Pick(i) => if i < d.boxes.len() { d.picked = .Some(i) }
+        .Pick(i) => if i < d.boxes.len() && !d.chosen().contains(i) { d.picked = .Some(i); d.also = [] }
         .Find { text, view } => { d.find = text; d.go_find(0, view) }
         .FindNext(view) => d.go_find((d.picked ?? 0) + 1, view)
         .StartFind => w.focus = .Some(.InDiagram)
         .EndFind => { d.find = ""; w.focus = .Some(.Grid) }
         .Keys(keys) => if keys != d.scope.keys { d = w.renewed(d, Drawn { keys, ..d.scope.clone() }) }
         .Choose(menu) => d.choosing = menu
-        .Copy => { d.choosing = .None; w.copied = .Some(d.mermaid()); w.tab.failed = false; w.tab.status = "Copied as Mermaid" }
-        .Export => { d.choosing = .None; w.file_wish = .Some(.Text { name: "${d.scope.title().replace("/", "-")}.svg", text: d.svg() }) }
+        .Copy => { w.copied = .Some(d.mermaid()); w.tab.failed = false; w.tab.status = "Copied as Mermaid" }
+        .Export(kind) => { w.file_wish = .Some(d.file(kind)) }
+        .Turn(option) => { d = w.renewed(d, d.scope.with(option)) }
+        .Join => { w.join_tables([(d.boxes[i].schema.clone(), d.boxes[i].name.clone()) for i in d.chosen()]) }
+        .NewTable => { let schema = d.scope.schema.clone(); w.tab.diagram = .Some(d); w.start_table(schema); return }
         .Show(i) => {
             let all = w.diagram_schemas()
-            d.choosing = .None
-            if i < all.len() && all[i] != d.scope.schema { d = w.diagram_of(Drawn { schema: all[i].clone(), keys: d.scope.keys }) }
+            if i < all.len() && all[i] != d.scope.schema { d = w.diagram_of(Drawn { schema: all[i].clone(), ..d.scope.clone() }) }
         }
     }
     w.tab.diagram = .Some(d)
@@ -227,6 +251,7 @@ fn Workspace.renew_diagrams(mut w: Workspace) {
 priv fn Workspace.renewed(w: Workspace, d: Diagram, scope: Drawn) -> Diagram {
     let new = w.diagram_of(scope)
     if d.picked is .Some(p) { new.picked = new.box_of(d.boxes[p].schema, d.boxes[p].name) }
+    if new.picked is .Some(_) { for i in d.also { if new.box_of(d.boxes[i].schema, d.boxes[i].name) is .Some(k) { new.also.push(k) } } }
     new.find = d.find.clone()
     new
 }
@@ -234,7 +259,7 @@ priv fn Workspace.renewed(w: Workspace, d: Diagram, scope: Drawn) -> Diagram {
 /// What `scope` shows, where the user left it.
 fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
     let shapes: Vec<(sqltext.Shape, Vec<str>)> = []
-    for t in w.own_tables() { if !t.is_view && (scope.table != "" || t.schema == scope.schema) && w.catalog.find(t.schema, t.name) is .Some(shape) { shapes.push((shape, t.key.clone())) } }
+    for t in w.own_tables() { if (!t.is_view || scope.views) && (scope.table != "" || t.schema == scope.schema) && w.catalog.find(t.schema, t.name) is .Some(shape) { shapes.push((shape, t.key.clone())) } }
     if scope.table != "" {
         // Those that it leads to, and those that lead to it.
         let near: Vec<(str, str)> = [(scope.schema.clone(), scope.table.clone())]
@@ -244,6 +269,8 @@ fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
         } }
         shapes = [s.clone() for s in shapes if [same_table(n.0, n.1, s.0.schema, s.0.name) for n in near].contains(true)]
     }
+    let bridges = if scope.joined { [s.0.clone() for s in shapes if (scope.table == "" || !same_table(s.0.schema, s.0.name, scope.schema, scope.table)) && is_bridge(s, shapes)] } else { [] }
+    shapes = [s.clone() for s in shapes if !bridges.contains(s.0)]
     // Columns that others lead to count as keys too, or their lines would end nowhere.
     let wanted: Vec<Vec<str>> = [[] for _ in shapes]
     let ends: Vec<(u64, u64, u64)> = []
@@ -253,15 +280,22 @@ fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
             for j in 0..shapes.len() { if same_table(shapes[j].0.schema, shapes[j].0.name, l.schema, l.table) { for c in l.to { wanted[j].push(c.clone()) }; ends.push((i, k, j)); break } }
         }
     }
+    for b in bridges { for l in b.links { for j in 0..shapes.len() { if same_table(shapes[j].0.schema, shapes[j].0.name, l.schema, l.table) { for c in l.to { wanted[j].push(c.clone()) } } } } }
     let boxes: Vec<TableBox> = []
-    for i in 0..shapes.len() { boxes.push(box_for(shapes[i].0, shapes[i].1, scope.keys, wanted[i])) }
+    for i in 0..shapes.len() { boxes.push(box_for(if scope.compact { sqltext.Shape { columns: [], ..shapes[i].0.clone() } } else { shapes[i].0.clone() }, shapes[i].1, scope.keys, wanted[i])) }
     let ties: Vec<Tie> = []
     for (from, k, to) in ends {
         let l = shapes[from].0.links[k]
         // Some databases leave out the columns if they are the primary key.
         let there = if l.to.is_empty() { shapes[to].1.clone() } else { l.to.clone() }
         let one = !l.columns.is_empty() && l.columns.len() == shapes[from].1.len() && ![shapes[from].1.contains(c) for c in l.columns].contains(false)
-        ties.push(Tie { link: tablemap.Link { from, from_y: boxes[from].height_of(l.columns), to, to_y: boxes[to].height_of(there) }, one, columns: l.columns.clone(), to: there })
+        ties.push(Tie { link: tablemap.Link { from, from_y: boxes[from].height_of(if scope.plain { [] } else { l.columns.clone() }), to, to_y: boxes[to].height_of(if scope.plain { [] } else { there.clone() }) }, one, columns: l.columns.clone(), to: there })
+    }
+    for b in bridges {
+        let ends: Vec<u64> = []
+        for l in b.links { for i in 0..shapes.len() { if same_table(shapes[i].0.schema, shapes[i].0.name, l.schema, l.table) { ends.push(i); break } } }
+        let (a, z) = (b.links[0].to.clone(), b.links[1].to.clone())
+        ties.push(Tie { link: tablemap.Link { from: ends[0], from_y: boxes[ends[0]].height_of(if scope.plain { [] } else { a.clone() }), to: ends[1], to_y: boxes[ends[1]].height_of(if scope.plain { [] } else { z.clone() }) }, one: false, columns: a, to: z, via: .Some((b.schema.clone(), b.name.clone())) })
     }
     let auto = tablemap.plan([b.size for b in boxes], [t.link for t in ties])
     let d = Diagram { scope: scope.clone(), boxes, ties, now: auto.clone(), auto, camera: Camera { x: 0.0, y: 0.0 } }
@@ -271,6 +305,15 @@ fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
 }
 
 fn same_table(schema: str, name: str, other_schema: str, other: str) -> bool { std.text.eq_ignore_ascii_case(name, other) && std.text.eq_ignore_ascii_case(schema, other_schema) }
+
+/// Whether a table only says which rows of two others belong together: all of its columns are in its key or its two links, and
+/// nothing leads to it.
+priv fn is_bridge(s: (sqltext.Shape, Vec<str>), all: Vec<(sqltext.Shape, Vec<str>)>) -> bool {
+    let (shape, key) = s
+    if shape.links.len() != 2 || [shape.links[0].columns.contains(c.name) || shape.links[1].columns.contains(c.name) || key.contains(c.name) for c in shape.columns].contains(false) { return false }
+    for (other, _) in all { for l in other.links { if same_table(l.schema, l.table, shape.schema, shape.name) { return false } } }
+    ![[same_table(o.schema, o.name, l.schema, l.table) for (o, _) in all].contains(true) for l in shape.links].contains(false)
+}
 
 priv fn box_for(shape: sqltext.Shape, key: Vec<str>, keys: bool, wanted: Vec<str>) -> TableBox {
     let lines: Vec<BoxLine> = []
@@ -343,14 +386,31 @@ priv fn Workspace.arrange(mut w: Workspace, d: Diagram) {
     w.arranged.push(Arranged { scope: d.scope.clone(), places: [Placed { schema: d.boxes[i].schema.clone(), name: d.boxes[i].name.clone(), x: std.f64.round(d.now.places[i].x), y: std.f64.round(d.now.places[i].y) } for i in 0..d.boxes.len()] })
 }
 
-/// Whether a line stands out, because the pointer is on it or it belongs to the picked table.
-pub fn Diagram.is_lit(d: Diagram, k: u64) -> bool { d.near == .Some(k) || d.picked is .Some(i) && (d.ties[k].link.from == i || d.ties[k].link.to == i) }
+/// The picked boxes, the first one first.
+pub fn Diagram.chosen(d: Diagram) -> Vec<u64> {
+    let .Some(first) = d.picked else { return [] }
+    let out = [first]
+    for i in d.also { out.push(i) }
+    out
+}
 
-/// For each box, whether it is linked with the picked one. Without that, all are.
+/// Picks one more box, or no longer that one.
+priv fn Diagram.pick_more(mut d: Diagram, i: u64) {
+    let all = d.chosen()
+    all = if all.contains(i) { [k for k in all if k != i] } else { all.push(i); all }
+    d.picked = if all.is_empty() { .None } else { .Some(all[0]) }
+    d.also = if all.is_empty() { [] } else { all[1..all.len()].to_vec() }
+}
+
+/// Whether a line stands out, because the pointer is on it or it belongs to a picked table.
+pub fn Diagram.is_lit(d: Diagram, k: u64) -> bool { d.near == .Some(k) || [d.ties[k].link.from == i || d.ties[k].link.to == i for i in d.chosen()].contains(true) }
+
+/// For each box, whether it is linked with a picked one. Without that, all are.
 pub fn Diagram.linked(d: Diagram) -> Vec<bool> {
-    let .Some(p) = d.picked else { return [true for _ in d.boxes] }
-    let out = [i == p for i in 0..d.boxes.len()]
-    for t in d.ties { if t.link.from == p { out[t.link.to] = true }; if t.link.to == p { out[t.link.from] = true } }
+    let all = d.chosen()
+    if all.is_empty() { return [true for _ in d.boxes] }
+    let out = [all.contains(i) for i in 0..d.boxes.len()]
+    for t in d.ties { if all.contains(t.link.from) { out[t.link.to] = true }; if all.contains(t.link.to) { out[t.link.from] = true } }
     out
 }
 
@@ -366,6 +426,7 @@ priv fn Diagram.go_find(mut d: Diagram, from: u64, view: datagrid.Size) {
         if !d.is_found(i) { continue }
         let (at, size) = (d.now.places[i], d.boxes[i].size)
         d.picked = .Some(i)
+        d.also = []
         d.camera = Camera { x: at.x + size.w / 2.0, y: at.y + size.h / 2.0, zoom: std.f64.max(d.seen(view).zoom, FOUND_ZOOM), fits: false }
         return
     }
@@ -422,6 +483,13 @@ pub fn Diagram.box_at(d: Diagram, p: tablemap.Point) -> Option<u64> {
     out
 }
 
+/// The line of a box at a place.
+pub fn Diagram.column_at(d: Diagram, p: tablemap.Point) -> Option<(u64, u64)> {
+    let i = d.box_at(p)?
+    let down = p.y - d.now.places[i].y - BOX_HEAD_H
+    if down >= 0.0 && down < d.boxes[i].lines.len().to_f64() * BOX_LINE_H { .Some((i, (down / BOX_LINE_H).to_u64())) } else { .None }
+}
+
 /// The line that is not further from a place than `reach`.
 pub fn Diagram.line_at(d: Diagram, p: tablemap.Point, reach: f64) -> Option<u64> {
     if d.box_at(p) is .Some(_) { return .None }
@@ -438,6 +506,7 @@ pub fn Diagram.line_at(d: Diagram, p: tablemap.Point, reach: f64) -> Option<u64>
 /// Such as `orders.customer_id points to customers.id`.
 pub fn Diagram.tie_text(d: Diagram, k: u64) -> str {
     let t = d.ties[k]
+    if t.via is .Some((_, name)) { return "${name} links ${d.boxes[t.link.from].name} with ${d.boxes[t.link.to].name}" }
     "${end_text(d.boxes[t.link.from].name, t.columns)} points to ${end_text(d.boxes[t.link.to].name, t.to)}"
 }
 
@@ -446,7 +515,7 @@ priv fn end_text(table: str, columns: Vec<str>) -> str { if columns.len() == 1 {
 /// What the bar at the bottom says.
 pub fn Diagram.says(d: Diagram) -> str {
     if d.near is .Some(k) && k < d.ties.len() { return d.tie_text(k) }
-    "${count(d.boxes.len(), "table")}, ${if d.ties.is_empty() { "no foreign keys" } else { count(d.ties.len(), "foreign key") }}"
+    "${count(d.boxes.len(), "table")}, ${if d.ties.is_empty() { "no foreign keys" } else { count(d.ties.len(), if [t.via is .Some(_) for t in d.ties].contains(true) { "link" } else { "foreign key" }) }}"
 }
 
 /// What the tab is called.

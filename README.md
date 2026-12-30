@@ -434,9 +434,11 @@ There PostgreSQL can take along what depends on the tables, and MySQL and MariaD
 **Database > Diagram** shows the tables of a schema with lines for their foreign keys. A fork is at the end that can have many rows. For one
 table and those it is linked with, right-click it and choose **Show links in a diagram**. Drag boxes to where you want them: each connection
 keeps that, and the arrow in the bar arranges them automatically again. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
-see what it is linked with, double-click it for its rows, and right-click it for its structure. **⋯** exports an SVG file or copies the diagram as Mermaid.
+see what it is linked with, double-click it for its rows, and right-click it for its structure. Hold Shift or Command to pick several tables,
+and join them in a query with the menu of a right click. **⋯** starts a new table, exports a PNG, PDF, SVG, Mermaid or Graphviz file, and says what is
+shown: views, only the names, lines from table to table instead of column to column, and tables that only link two others as lines.
 
-Views are not shown. Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
+Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
