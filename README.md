@@ -172,6 +172,9 @@ If you run several queries, each has its own result, named after the comment abo
 a result to keep it when you run something else, or right-click on it for more. A long result shows its first
 rows, and a click on **more exist** at the bottom runs the query again for all of them.
 
+**Compare with…** in the menu of a result shows what is different between it and another one, also a pinned one or one of another
+tab: rows that only one of them has, and those with other values. Choose the columns that name a row, or compare whole rows.
+
 If a query fails, what the server said takes the place of the rows. **Show in Editor** selects the part it
 is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
 there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
