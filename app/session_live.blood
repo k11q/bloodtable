@@ -1,0 +1,132 @@
+/// Listens for messages that others send through a server.
+namespace bloodtable.session
+
+/// The most messages that are kept, and the most bytes of them. The oldest go first.
+pub const LIVE_ROWS: u64 = 10000
+pub const LIVE_BYTES: u64 = 16_000_000
+/// Longer messages are cut.
+pub const LIVE_PAYLOAD: u64 = 100_000
+/// What a message takes besides its text.
+const MESSAGE_BYTES: u64 = 100
+/// How long it waits before it looks again.
+const LISTEN_MS: i64 = 100
+/// How long PostgreSQL can be quiet before something is asked, so that a lost connection is noticed.
+const QUIET_NS: u64 = 10_000_000_000
+/// Redis answers at once, even if nobody sends anything.
+const PATIENCE_MS: u64 = 10_000
+
+/// Patterns are only for Redis.
+@derive(Eq, Show) pub struct Subscription { pub channels: Vec<str> = [], pub patterns: Vec<str> = [] }
+
+/// `at` is in seconds since 1970, on the clock of this Mac. If the connection was `lost` there, `payload` says why.
+@derive(Eq, Show) pub struct Message { pub at: i64, pub channel: str, pub pattern: str = "", pub payload: str, pub lost: bool = false }
+
+/// The latest messages, within the limits.
+pub struct Inbox { pub messages: std.VecDeque<Message>, bytes: u64 = 0, pub dropped: u64 = 0 }
+
+pub fn Inbox.new() -> Inbox { Inbox { messages: std.VecDeque.new<Message>() } }
+
+pub fn Inbox.put(mut b: Inbox, move m: Message) {
+    if m.payload.len() > LIVE_PAYLOAD { m.payload = bloodtable.shortened(m.payload, LIVE_PAYLOAD) }
+    b.bytes += size_of_message(m)
+    b.messages.push_back(m)
+    while b.messages.len() > LIVE_ROWS || b.bytes > LIVE_BYTES { if b.messages.pop_front() is .Some(old) { b.bytes -= size_of_message(old); b.dropped += 1 } }
+}
+
+/// All of them, the oldest first, and how many were dropped. It is empty then.
+pub fn Inbox.take(mut b: Inbox) -> (Vec<Message>, u64) {
+    let out: Vec<Message> = []
+    while b.messages.pop_front() is .Some(m) { out.push(m) }
+    b.bytes = 0
+    (out, std.mem.replace(mut b.dropped, 0))
+}
+
+priv fn size_of_message(m: Message) -> u64 { m.channel.len() + m.pattern.len() + m.payload.len() + MESSAGE_BYTES }
+
+priv fn received(channel: str, pattern: str, payload: str) -> Message needs { std.sys.Clock } {
+    Message { at: std.time.wall_ns() / 1_000_000_000, channel: channel.clone(), pattern: pattern.clone(), payload: payload.clone() }
+}
+
+/// Looks with `look` again and again, and answers each `Ping` once there is something. So nothing piles up in a window that does not ask.
+@inline
+priv fn listen(talk: Talk, look: |mut Inbox| -> Option<Reply>) -> Option<Reply> {
+    let inbox = Inbox.new()
+    let asked = false
+    loop {
+        match talk.requests.recv_timeout(LISTEN_MS.to_u64() * 1_000_000) {
+            .Ok(_) => asked = true
+            .Err(.Closed) => return .None
+            .Err(.Timeout) => {}
+        }
+        let lost = look(mut inbox)
+        if (asked || lost is .Some(_)) && !inbox.messages.is_empty() {
+            let (messages, dropped) = inbox.take()
+            reply(talk, .Heard { messages, dropped })
+            asked = false
+        }
+        if lost is .Some(_) { return lost }
+    }
+}
+
+fn postgres_listen(mut conn: pg.Conn, talk: Talk, to: Subscription) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_cockroach(conn) { return .Some(.Failed("CockroachDB has no LISTEN.")) }
+    try { for channel in to.channels { let _ = conn.simple_query("listen ${sqltext.quote(channel, .Postgres)}")? } } catch { e => return .Some(postgres_failure(e, true)) }
+    reply(talk, .Alive)
+    let heard = std.sys.Clock.now()
+    let lost_before: u64 = 0
+    listen(talk) { mut inbox =>
+        try {
+            // Not without an end, so that the window gets some of them in between.
+            for _ in 0..LIVE_ROWS {
+                let .Some(n) = conn.poll_notification()? else { break }
+                inbox.put(received(n.channel, "", n.payload))
+                heard = std.sys.Clock.now()
+            }
+            if std.sys.Clock.now() - heard > QUIET_NS { heard = std.sys.Clock.now(); let _ = conn.simple_query("select 1")? }
+            inbox.dropped += conn.dropped_notifications() - lost_before
+            lost_before = conn.dropped_notifications()
+            .None
+        } catch { e => .Some(was_lost(postgres_failure(e, false))) }
+    }
+}
+
+/// `c` can do nothing else after this.
+fn redis_listen(mut c: redis.Client, talk: Talk, to: Subscription) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        for (command, names) in [("SUBSCRIBE", to.channels.clone()), ("PSUBSCRIBE", to.patterns.clone())] {
+            if names.is_empty() { continue }
+            let words = [command.clone()].to_vec()
+            for n in names { words.push(n.clone()) }
+            let _ = ask(mut c, words)?
+        }
+    } catch { e => return .Some(redis_failure(e)) }
+    reply(talk, .Alive)
+    let lost_before: u64 = 0
+    listen(talk) { mut inbox =>
+        try {
+            while c.pop_push() is .Some(words) { let _ = hear(mut inbox, words) }
+            // shortcut: a PING each time, which `MONITOR` shows. Wait on the socket instead once the client can do that.
+            let first = ask(mut c, ["PING", "bloodtable"])?
+            let done = if first is .Array(words) { hear(mut inbox, words) } else { true }
+            while !done { done = hear(mut inbox, c.next_push()?) }
+            inbox.dropped += c.dropped_pushes() - lost_before
+            lost_before = c.dropped_pushes()
+            .None
+        } catch { e => .Some(was_lost(redis_failure(e))) }
+    }
+}
+
+/// Keeps what was sent. `true` if it is the answer to `PING`, which comes after all that was there before.
+priv fn hear(mut inbox: Inbox, words: Vec<redis.Value>) -> bool needs { std.sys.Clock } {
+    let all = [redis_text(w) for w in words]
+    match if all.is_empty() { "" } else { std.text.lower(all[0]) } {
+        "message" if all.len() == 3 => inbox.put(received(all[1], "", all[2]))
+        "pmessage" if all.len() == 4 => inbox.put(received(all[2], all[1], all[3]))
+        "pong" => return true
+        _ => {}
+    }
+    false
+}
+
+/// It worked before, so trying again can help.
+priv fn was_lost(r: Reply) -> Reply { if r is .Failed(why) { .Lost(why.clone()) } else { r.clone() } }
