@@ -50,6 +50,7 @@ pub struct Haul { pub found: Vec<imports.Found>, pub queries: Vec<imports.Query>
 /// The connections of `source`. `path` is what the user chose, for the ones that need it, and `password` is for an encrypted file.
 pub fn read(source: Source, home: str, path: str, password: str = "") -> Haul needs { std.sys.Fs, std.sys.Process, sqlite.Sys } fails { bloodtable.store.Error } {
     let support = "${home}/Library/Application Support"
+    let queries: Vec<imports.Query> = []
     let found = match source {
         .Project => { let out: Vec<imports.Found> = []; look_into(path, "", 0, mut out); out }
         .File => return shared(path, password)?
@@ -62,16 +63,48 @@ pub fn read(source: Source, home: str, path: str, password: str = "") -> Haul ne
             for project in names("${home}/Library/DBeaverData/workspace6") {
                 let folder = "${home}/Library/DBeaverData/workspace6/${project}/.dbeaver"
                 let secret: Option<Vec<u8>> = try std.sys.Fs.read("${folder}/credentials-config.json")
+                // Its editor writes each query to a file.
+                for name in names("${home}/Library/DBeaverData/workspace6/${project}/Scripts") {
+                    let sql = if name.ends_with(".sql") { text("${home}/Library/DBeaverData/workspace6/${project}/Scripts/${name}") } else { "" }
+                    if std.text.trim(sql) != "" && sql.len() <= MAX_BYTES { queries.push(imports.Query { name: name[0..name.len() - 4].clone(), sql }) }
+                }
                 for f in imports.dbeaver(text("${folder}/data-sources.json"), secret ?? []) { out.push(f.clone()) }
             }
             out
         }
         .DataGrip => datagrip("${support}/JetBrains", home)
-        .Beekeeper => beekeeper("${support}/beekeeper-studio/app.db")?
+        .Beekeeper => beekeeper("${support}/beekeeper-studio/app.db", mut queries)?
     }
     if found.is_empty() { fail bloodtable.store.Error { message: if source == .Project { "There are no database settings in ${path}." } else { "No connections of ${source.label().replace("…", "")} were found." } } }
-    Haul { found }
+    Haul { found, queries }
 }
+
+/// `f` with the passwords that the other app keeps somewhere else. macOS asks the user about each one in the Keychain.
+pub fn unlocked(f: imports.Found, home: str) -> imports.Found needs { std.sys.Fs, std.sys.Process } {
+    let out = f.clone()
+    let password = opened(f.login, home)
+    if password != "" { out.password = password; out.connection.password = .Keychain }
+    let ssh = opened(f.way, home)
+    if ssh != "" { out.ssh_password = ssh }
+    out
+}
+
+priv fn opened(from: imports.Vault, home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    match from {
+        .None => ""
+        .Sealed(text) => imports.beekeeper_secret(text, imports.beekeeper_key(text_at("${home}/Library/Application Support/beekeeper-studio/.key")))
+        .Keychain { service, account } => {
+            let run = std.sys.command("/usr/bin/security")
+            for word in ["find-generic-password", "-s", service.clone()] { run.args.push(word.clone()) }
+            if account != "" { run.args.push("-a"); run.args.push(account.clone()) }
+            run.args.push("-g")
+            let done: Option<std.sys.Output> = try std.sys.Process.run(run)
+            if done is .Some(output) { imports.keychain_password(output.stderr) } else { "" }
+        }
+    }
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { text(path) }
 
 /// Whether the file at `path` has to have a password.
 pub fn is_locked(path: str) -> bool needs { std.sys.Fs } { bloodtable.transfer.is_sealed(text(path)) }
@@ -146,7 +179,7 @@ priv fn datagrip(folder: str, home: str) -> Vec<imports.Found> needs { std.sys.F
     out
 }
 
-priv fn beekeeper(path: str) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sys } fails { bloodtable.store.Error } {
+priv fn beekeeper(path: str, mut queries: Vec<imports.Query>) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sys } fails { bloodtable.store.Error } {
     let out: Vec<imports.Found> = []
     if !(std.sys.Fs.exists(path) ?? false) { return out }
     try {
@@ -155,7 +188,20 @@ priv fn beekeeper(path: str) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sy
         let rows = db.prepare(imports.BEEKEEPER)?
         defer rows.finalize()
         let count = rows.column_names().len()
-        while rows.step()? { out.push(imports.beekeeper([rows.preview(i.to_i32(), MAX_BYTES) for i in 0..count])) }
+        let hashes: Vec<str> = []
+        while rows.step()? {
+            let row = [rows.preview(i.to_i32(), MAX_BYTES) for i in 0..count]
+            hashes.push(row[count - 1].clone())
+            out.push(imports.beekeeper(row))
+        }
+        let saved = db.prepare(imports.BEEKEEPER_QUERIES)?
+        defer saved.finalize()
+        while saved.step()? {
+            let q = imports.Query { name: saved.preview(0, MAX_BYTES), sql: saved.preview(1, MAX_BYTES) }
+            let owner = saved.preview(2, MAX_BYTES)
+            let at = [i for i in 0..hashes.len() if owner != "" && hashes[i] == owner]
+            if at.is_empty() { queries.push(q) } else { out[at[0]].queries.push(q) }
+        }
     } catch { e => fail bloodtable.store.Error { message: "Beekeeper Studio's connections cannot be read: ${e.message}" } }
     out
 }
