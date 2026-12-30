@@ -1,0 +1,77 @@
+namespace bloodtable.datawork_tests
+
+/// Opens CSV with `text` in it, does the work, and returns the CSV that is saved after it with how much is different.
+priv fn after(text: str, work: Vec<bloodtable.datafile.Work>, look: bloodtable.look.Look = bloodtable.look.Look {}) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, sqlite.Sys, std.test.Asserts } fails { bloodtable.store.Error } {
+    let dir = try { std.r#test.TempDir.new()? } catch { _ => fail bloodtable.store.Error { message: "no folder" } }
+    defer dir.close_quiet()
+    let path = "${dir.path()}/a.csv"
+    assert bloodtable.files.write(path, text, 0) is .Exported(_)
+    let f = bloodtable.datafile.load(path, "${dir.path()}/p.db", rowtext.How {})?
+    let n: u64 = 0
+    for w in work {
+        let (now, changed) = bloodtable.datafile.rework(bloodtable.datafile.Rework { file: f, sheet: 0, work: w.clone(), look: look.clone(), copy: "${dir.path()}/copy.db" })?
+        f = now
+        n = changed
+    }
+    let _ = bloodtable.datafile.store(f, 0, path, .Csv, f.csv, false)?
+    (std.text.from_utf8_lossy(bloodtable.files.read(path)?), n)
+}
+
+test "columns are added, renamed and removed, and their order is that of the file" {
+    provide { std.sys.Host, sqlite.Sys } {
+        assert after("a,b\n1,2\n", [.Add { name: "x", at: 1 }])?.0 == "a,x,b\n1,,2\n"
+        assert after("a,b\n1,2\n", [.Add { name: "A", at: 9 }, .Rename { column: "b", name: "B" }])?.0 == "a,B,A\n1,2,\n"
+        assert after("a,b\n1,2\n", [.Drop("a")])?.0 == "b\n2\n"
+        assert (try after("a\n1\n", [.Drop("a")])) is .Err(_)
+    }
+}
+
+test "a column is split into as many as its longest value needs, and two are merged" {
+    provide { std.sys.Host, sqlite.Sys } {
+        assert after("n,z\nAna Lima,1\nBen,2\n,3\n", [.Split { column: "n", by: " ", pattern: false }])?.0 == "n 1,n 2,z\nAna,Lima,1\nBen,,2\n,,3\n"
+        assert after("n\na1b22c\n", [.Split { column: "n", by: "[0-9]+", pattern: true }])?.0 == "n 1,n 2,n 3\na,b,c\n"
+        assert (try after("n\na\n", [.Split { column: "n", by: ".", pattern: false }])) is .Err(e) && e.message.starts_with("No value")
+        assert (try after("n\na\n", [.Split { column: "n", by: "(", pattern: true }])) is .Err(e) && e.message.starts_with("Not a pattern")
+        assert after("a,b\nAna,Lima\nBen,\n,Ito\n", [.Merge { first: "a", second: "b", by: ", " }])?.0 == "a\n\"Ana, Lima\"\nBen\nIto\n"
+    }
+}
+
+test "cells are changed where the rows are shown, and only those that are different count" {
+    provide { std.sys.Host, sqlite.Sys } {
+        assert after("n\n a \nb\n", [.Cells { column: "n", change: .Trim }])? == ("n\na\nb\n", 1)
+        assert after("n\nana-maria o'neil\nÉVA\n", [.Cells { column: "n", change: .Title }])? == ("n\nAna-Maria O'neil\nÉva\n", 2)
+        assert after("n\né\n", [.Cells { column: "n", change: .Upper }])? == ("n\nÉ\n", 1)
+        assert after("n,m\n,1\na,2\n,3\n", [.Cells { column: "n", change: .FillDown }])? == ("n,m\n,1\na,2\na,3\n", 1)
+        assert after("n\na.b\nab\n", [.Cells { column: "n", change: .Replace { find: ".", with: "$$1", any_case: false, pattern: false } }])? == ("n\na$$1b\nab\n", 1)
+        let some = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "m", value: "2" }] }
+        assert after("n,m\na,1\nb,2\n", [.Cells { column: "n", change: .Set("x") }], some)? == ("n,m\na,1\nx,2\n", 1)
+    }
+}
+
+test "of rows that are the same, the first stays" {
+    provide { std.sys.Host, sqlite.Sys } {
+        assert after("n,m\na,1\nA ,2\nb,3\na,4\n", [.Unique { columns: ["n"], any_case: false, trimmed: false }])? == ("n,m\na,1\nA ,2\nb,3\n", 1)
+        assert after("n,m\na,1\nA ,2\nb,3\na,4\n", [.Unique { columns: ["n"], any_case: true, trimmed: true }])? == ("n,m\na,1\nb,3\n", 2)
+        let some = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "m", compare: .Greater, value: "1" }] }
+        assert after("n,m\na,1\na,2\na,3\n", [.Unique { columns: ["n"], any_case: false, trimmed: false }], some)? == ("n,m\na,1\na,2\n", 1)
+    }
+}
+
+test "every step can be taken back, and done again" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("a,b\n1,2\n"))?
+        let f = bloodtable.datafile.load(path, dir.join("p.db")?, rowtext.How {})?
+        let (now, _) = bloodtable.datafile.rework(bloodtable.datafile.Rework { file: f.clone(), sheet: 0, work: .Drop("a"), copy: dir.join("1.db")? })?
+        bloodtable.datafile.restore(bloodtable.datafile.Restore { file: f.clone(), from: dir.join("1.db")?, copy: dir.join("2.db")? })?
+        let out = dir.join("out.csv")?
+        let _ = bloodtable.datafile.store(f, 0, out, .Csv, f.csv, false)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(out)?) == "a,b\n1,2\n"
+        bloodtable.datafile.restore(bloodtable.datafile.Restore { file: now.clone(), from: dir.join("2.db")?, copy: dir.join("1.db")? })?
+        let _ = bloodtable.datafile.store(now, 0, out, .Csv, f.csv, false)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(out)?) == "b\n2\n"
+    }
+}
