@@ -197,6 +197,7 @@ A tab or a connection can have a window of its own: drag it well off its bar, or
 connection to the same server there, and must have nothing unsaved or running. DuckDB opens a file only once, so its tabs stay. A saved connection has
 **Open in a new window** in the list. One that is open elsewhere already brings that window forward. Closing one of several windows closes its
 connections. Quitting asks once if several windows would lose something, and then leads through them if you want.
+**Data > Open Value in Its Own Window** does the same for one value. What you change there goes to the grid, and is saved with it.
 
 **Data > Reload by Itself** reads the shown table again every few seconds, or a query that only reads. It waits while you have unsaved
 changes, and ends when you show something else in the tab.
