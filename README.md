@@ -472,6 +472,19 @@ except where the file has its own `begin` and `commit`, where MySQL and MariaDB 
 cannot undo anything. Documents stay in Elasticsearch, and in MongoDB with more than 10,000 of them, without a replica set, or when
 refused ones are left out. ClickHouse can only add rows, and there and in DuckDB no refused row can be left out.
 
+## CSV, Excel and JSON files
+
+**Open File…** also opens CSV, TSV, JSON, JSON Lines and Excel files, packed with gzip or not, in a tab of their own, without a server.
+Rows can be sorted, filtered, searched, changed, added and deleted as in a table. A click on the name of a column, or **Data > File with Rows**, adds,
+renames, splits, merges and removes columns, treats their values as numbers, text or yes and no, and changes all cells at once: set, replace,
+trim, change the case, or fill empty ones from above. That goes for the rows that the filter shows. **Undo** takes back the last ten of these steps.
+**Figures** shows sums, extremes and the most common values, **Remove Repeated Rows** keeps the first of each, and
+**Import into a Table** gives the rows to an open connection.
+
+Nothing reaches the file before you save. **Save** keeps its separator, encoding, quotes and ends of lines, and asks first if another app
+changed it. Texts stay as they are, so `007` keeps its zeros. Excel and packed files can only be saved as another file. Until then the app works
+with a copy in `~/Library/Application Support/bloodtable/files`, which it deletes a week after the last change to it.
+
 ## Limits
 
 - Tables show up to 10,000 rows at a time, and queries their first 10,000, or up to 100,000 as you choose in the settings. Without
