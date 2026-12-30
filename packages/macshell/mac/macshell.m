@@ -210,6 +210,13 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     }
 }
 
+int32_t blood_macshell_foreground(int32_t fd) { return tcgetpgrp(fd); }
+
+void blood_macshell_beep(void) {
+    if (NSApp == nil) return;
+    if (NSApp.isActive) NSBeep(); else [NSApp requestUserAttention:NSInformationalRequest];
+}
+
 int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
     @autoreleasepool {
         NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];

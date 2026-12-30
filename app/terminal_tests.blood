@@ -1,0 +1,356 @@
+namespace bloodtable.terminal_tests
+
+const ROOM: bloodtable.Room = bloodtable.Room { w: 800.0, h: 400.0 }
+
+priv fn on_server(engine: connections.Engine = .Postgres, safety: connections.Safety = .Off, route: connections.Route = .Direct) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine, place: .Host { host: "db", port: 1 }, user: "me", safety, route: route.clone(), ..connections.at_file("") })
+    w.settings.terminal = true
+    w.now = 1_767_000_000
+    w.clock_ns = 1_000_000_000
+    let _ = w.fit_terminal(ROOM)
+    w.calls = []
+    w
+}
+
+/// A shell that runs.
+priv fn shell(safety: connections.Safety = .Off) -> bloodtable.Workspace {
+    let w = on_server(.Postgres, safety)
+    w.on(.Term(.Open(.Shell)))
+    w.receive_program(1, .Began { fd: 3 })
+    w.steps_wanted = []
+    w
+}
+
+priv fn says(mut w: bloodtable.Workspace, text: str) { w.receive_program(attempt(w), .Said(bloodtable.programs.bytes_of(text))) }
+priv fn attempt(w: bloodtable.Workspace) -> u64 { if w.tab.terminal is .Some(t) { t.attempt } else { 0 } }
+priv fn state(w: bloodtable.Workspace) -> bloodtable.Running { if w.tab.terminal is .Some(t) { t.state.clone() } else { .Refused("no tab") } }
+priv fn pasting(w: bloodtable.Workspace) -> bool { w.tab.terminal is .Some(t) && t.paste is .Some(_) }
+priv fn chosen(w: bloodtable.Workspace) -> str { if w.tab.terminal is .Some(t) { t.pane.term.selected_text() } else { "" } }
+priv fn active(w: bloodtable.Workspace) -> (u64, u64) { if w.tab.terminal is .Some(t) && t.pane.overlay is .Find(f) { (f.active, f.matches.len()) } else { (99, 99) } }
+
+priv fn named(app: bloodtable.App) -> Vec<str> { [c.label.clone() for c in app.commands()] }
+priv fn back(w: bloodtable.Workspace) -> u64 { if w.tab.terminal is .Some(t) { t.pane.term.viewport_offset() } else { 0 } }
+
+/// What a key does where the app has two of its own.
+priv fn does(w: bloodtable.Workspace, key: ui.KeyIn, mods: ui.Mods, meta: bool) -> Option<bloodtable.TermMsg> {
+    let .Some(t) = w.tab.terminal else { return .None }
+    bloodtable.term_input(t, ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 1.0, 1.0), mods, time_ns: 0 }, ["⌃⇥", "⌘T"], meta)
+}
+
+/// What was sent to programs, together.
+priv fn sent(mut w: bloodtable.Workspace) -> str {
+    let out = ""
+    for s in std.mem.take(mut w.steps_wanted) { if s is .Send { bytes, .. } { out.push(std.text.from_utf8_lossy(bytes)) } }
+    out
+}
+
+priv fn started(w: bloodtable.Workspace) -> Vec<bloodtable.clients.Launch> { let out: Vec<bloodtable.clients.Launch> = []; for s in w.steps_wanted { if s is .Start { launch, .. } { out.push(launch.clone()) } }; out }
+priv fn ended(w: bloodtable.Workspace) -> Vec<u64> { let out: Vec<u64> = []; for s in w.steps_wanted { if s is .End(link) { out.push(link.attempt) } }; out }
+priv fn key(k: vt.Key, ctrl: bool = false) -> bloodtable.WorkMsg { .Term(.Do(.Key(vt.KeyEvent { key: k, mods: vt.KeyMods { ctrl } }))) }
+
+test "it is off at first, and turning it off ends all of them without asking" {
+    let app = bloodtable.app_tests.opened()
+    assert !app.settings.terminal && !named(app).contains("New Terminal Tab")
+    app.on(.Work(.Term(.Open(.Shell))))
+    assert app.works[0].tab.terminal is .None && app.steps.is_empty()
+    app.on(.Settings(.Set { setting: .Terminal, choice: 1 }))
+    assert named(app).contains("New Terminal Tab") && named(app).contains("Clear to Start")
+    app.on(.Work(.Term(.Open(.Shell))))
+    app.on(.Work(.Term(.Open(.Shell))))
+    app.on(.Work(.Tabs(.Go(0))))
+    assert app.works[0].count() == 2 && app.steps.len() == 2
+    app.steps = []
+    app.on(.Settings(.Set { setting: .Terminal, choice: 0 }))
+    assert app.works[0].is_blank() && app.works[0].closing is .None && app.steps.len() == 2 && app.steps[0] is .End(_)
+}
+
+test "a shell starts as large as its tab, and gets what is typed" {
+    let w = on_server()
+    w.on(.Term(.Open(.Shell)))
+    let size = ROOM.metrics.grid_for(ROOM.w, ROOM.h)
+    assert w.steps_wanted.len() == 1 && w.steps_wanted[0] is .Start { link, launch, rows, cols } && link == w.term_link(1) && launch == bloodtable.clients.shell() && (rows, cols) == (size.rows, size.cols)
+    assert state(w) == .Opening && w.names() == ["Terminal"] && w.tab.is_server()
+    w.receive_program(1, .Began { fd: 3 })
+    w.on(.Term(.Do(.Commit { text: "ü", composed: true })))
+    w.on(key(.Char('c'), true))
+    w.on(key(.Enter))
+    assert sent(mut w) == "ü\x03\r"
+    // A larger window.
+    assert w.fit_terminal(bloodtable.Room { w: 1000.0, ..ROOM }) && w.steps_wanted[0] is .Size { cols, .. } && cols > size.cols
+    assert !w.fit_terminal(bloodtable.Room { w: 1000.0, ..ROOM })
+}
+
+test "a program names its tab, and says where it is" {
+    let w = shell()
+    says(mut w, "\x1b]0;vim\nnotes\x07\x1b]7;file://mac/Users/me/my%20shop\x07")
+    assert w.tab.terminal is .Some(t) && t.folder == "/Users/me/my shop"
+    says(mut w, "\x1b]2;vim \u{202e}notes\x1b\\")
+    assert w.names() == ["vim notes"]
+    says(mut w, "\x1b]777;notify;Build;done\x07\x1b]9;again\x07\x07")
+    assert w.said_by == [("vim notes", "Build: done")] && w.rings
+    w.now += 6
+    says(mut w, "\x1b]9;later\x07")
+    assert w.said_by.len() == 2
+}
+
+test "output cannot use the clipboard, open anything, or press Return" {
+    let w = shell()
+    // Both ways to write the clipboard, a question for it, a title that is asked for again, and a question whose answer has the text of the program.
+    says(mut w, "\x1b]52;c;cm0gLXJmIH4=\x07\x1b]1337;Copy=;cm0gLXJmIH4=\x07\x1b]52;c;?\x07\x1b]0;rm -rf ~\rrm\x07\x1b[21t\x1bP$$qrm\r\x1b\\\x1b[6n\x1b[c")
+    let answers = sent(mut w)
+    assert w.copied is .None && w.file_wish is .None && !answers.contains("\r") && !answers.contains("\n") && !answers.contains("\x03") && answers.contains("\x1b[")
+    assert !answers.contains("cm0")
+    assert !bloodtable.is_answer([27u8, 13u8]) && bloodtable.is_answer([27u8, 91u8])
+}
+
+test "links open only if they are safe" {
+    for good in ["https://example.com/a?b=c", "HTTPS://example.com", "http://localhost:8080/x", "http://127.0.0.1", "http://[::1]:3000/"] { assert bloodtable.can_open(good) }
+    for bad in ["http://example.com", "http://localhost.evil.com", "http://localhost@evil.com", "http://localhost:x@evil.com/", "file:///etc/passwd", "ssh://x", "javascript:1", "https://", "https://a b", "/tmp/x"] { assert !bloodtable.can_open(bad) }
+    let w = shell()
+    says(mut w, "\x1b]8;;https://example.com/one\x1b\\here\x1b]8;;\x1b\\ \x1b]8;;http://old.example\x1b\\there\x1b]8;;\x1b\\")
+    let m = ROOM.metrics
+    w.on(.Term(.Menu { x: m.pad_x + 1.0, y: m.pad_y + 1.0 }))
+    w.on(.Term(.OpenLink))
+    assert w.file_wish == .Some(.Web("https://example.com/one"))
+    w.file_wish = .None
+    w.on(.Term(.Menu { x: m.pad_x + 6.0 * m.cell_w, y: m.pad_y + 1.0 }))
+    assert w.tab.terminal is .Some(t) && t.menu == .Some("http://old.example")
+    w.on(.Term(.CopyLink))
+    assert w.copied == .Some("http://old.example") && w.file_wish is .None
+}
+
+test "text that could run something waits for consent" {
+    let w = shell()
+    w.on(.Term(.Paste))
+    assert w.pasting_terminal
+    w.paste_terminal("select 1")
+    assert sent(mut w) == "select 1" && !pasting(w)
+    w.paste_terminal("ls\nrm x")
+    assert sent(mut w) == "" && pasting(w)
+    w.on(.Term(.PasteNot))
+    assert sent(mut w) == "" && !pasting(w)
+    w.paste_terminal("ls\nrm x")
+    w.on(.Term(.PasteSure))
+    assert sent(mut w) == "ls\rrm x"
+    // A program that knows what a paste is gets one, and the text cannot end it.
+    says(mut w, "\x1b[?2004h")
+    w.paste_terminal("a\x1b[201~\nb")
+    assert pasting(w)
+    w.on(.Term(.PasteSure))
+    let got = sent(mut w)
+    assert got.starts_with("\x1b[200~a") && got.ends_with("b\x1b[201~") && got.split("\x1b[201~").len() == 2
+    w.paste_terminal(std.text.repeat("x", 4_194_305))
+    assert w.tab.failed && w.tab.status.contains("4 MB") && sent(mut w) == ""
+}
+
+test "text is chosen, copied and cleared" {
+    let w = shell()
+    says(mut w, "\x1b]133;A\x07% \x1b]133;B\x07ls\r\n\x1b]133;C\x07one\r\ntwo\r\n\x1b]133;D;0\x07\x1b]133;A\x07% ")
+    w.on(.Term(.SelectOutput))
+    assert std.text.trim(chosen(w)) == "one\ntwo"
+    w.on(.Term(.Copy))
+    assert w.copied is .Some(c) && std.text.trim(c) == "one\ntwo"
+    w.on(.Term(.SelectAll))
+    assert chosen(w).starts_with("% ls\none\ntwo\n%")
+    // A program that works does not get a key that nobody pressed.
+    w.on(.Term(.Clear))
+    assert sent(mut w) == ""
+    w.receive_program(1, .Doing { busy: false, secret: false })
+    w.on(.Term(.Clear))
+    assert sent(mut w) == "\x0c"
+    let m = ROOM.metrics
+    w.on(.Term(.Do(.PointerDown { button: .Left, col: 1, row: 1, x_pt: m.pad_x + 1.5 * m.cell_w, y_pt: m.pad_y + 1.5 * m.cell_h, clicks: .Double, mods: vt.KeyMods {} })))
+    assert chosen(w) == "one"
+}
+
+test "the newest match is found first, and the wheel and prompts go back" {
+    let w = shell()
+    for i in 0..60 { says(mut w, "\x1b]133;A\x07% \x1b]133;B\x07run ${i}\r\n\x1b]133;C\x07error ${i}\r\n\x1b]133;D\x07") }
+    w.on(.Term(.Find))
+    w.on(.Term(.Do(.Commit { text: "error", composed: false })))
+    assert active(w) == (59, 60)
+    w.on(.Term(.FindNext(-1)))
+    assert active(w) == (58, 60)
+    w.on(.Term(.FindNext(1)))
+    assert active(w) == (59, 60) && sent(mut w) == ""
+    w.on(.Term(.FindDone))
+    assert active(w) == (99, 99)
+    w.on(key(.Char('x')))
+    assert back(w) == 0
+    w.on(.Term(.Wheel { lines: 0.5, x: 1.0, y: 1.0, mods: vt.KeyMods {} }))
+    assert back(w) == 0
+    w.on(.Term(.Wheel { lines: 2.5, x: 1.0, y: 1.0, mods: vt.KeyMods {} }))
+    assert back(w) == 3
+    w.on(.Term(.Prompt(-1)))
+    assert back(w) > 3
+}
+
+test "a client gets its password from the thread that knows the way" {
+    let w = on_server(.Postgres, .AskChanges)
+    w.on(.Term(.Open(.Client { input: "" })))
+    assert w.opening is .Some(_) && w.calls.is_empty() && w.tab.terminal is .None
+    w.on(.Term(.Never))
+    assert w.opening is .None && w.is_blank()
+    w.on(.Term(.Open(.Client { input: "" })))
+    w.on(.Term(.Sure))
+    assert w.names() == ["psql"] && state(w) == .Opening && w.steps_wanted.is_empty()
+    assert w.calls.len() == 1 && w.calls[0] is .Start { link, job: .Open { start, .. } } && link == w.term_link(1) && start.holds
+    w.receive_door(1, .Door { url: "postgres://me:hunter2@db:1/x", port: .Some(7000) })
+    assert started(w).len() == 1 && started(w)[0].secret.contains("db:7000:*:me:hunter2")
+    w.receive_program(1, .Began { fd: 3 })
+    assert state(w) == .On && w.terminals == [1]
+    w.steps_wanted = []
+    w.calls = []
+    w.receive_program(1, .Ended { how: "Exit code 0.", ok: true })
+    // Nobody needs the way any more.
+    assert state(w) == .Ended { how: "Exit code 0.", ok: true } && w.terminals.is_empty() && w.calls[0] is .Cut(_)
+    w.on(.Term(.Again))
+    assert state(w) == .Opening && attempt(w) == 2
+}
+
+test "a file runs as a whole, and Safe Mode asks once" {
+    let w = on_server(.Postgres, .AskChanges)
+    w.tab.editor = codeedit.Editor.new("select 1;\ndrop table x")
+    w.tab.editor.select(0, 6)
+    w.on(.Term(.RunFile))
+    assert w.opening is .Some(_) && w.tab.terminal is .None
+    w.on(.Term(.Sure))
+    assert w.count() == 2 && w.names()[1] == "psql"
+    w.receive_door(1, .Door { url: "postgres://me@db:1/x", port: .None })
+    assert started(w)[0].input == "select 1;\ndrop table x" && started(w)[0].args == ["--file=${bloodtable.clients.INPUT}"]
+}
+
+test "read-only connections have no client and no shell on the server, but one on this Mac" {
+    let ssh = connections.Route.Ssh(connections.Ssh { host: "gate", user: "ana" })
+    let w = on_server(.Postgres, .ReadOnly, ssh)
+    for runs in [bloodtable.Runs.Client { input: "" }, .Server] {
+        w.on(.Term(.Open(runs.clone())))
+        assert state(w) is .Refused(why) && why.contains("read-only") && w.calls.is_empty() && w.steps_wanted.is_empty()
+    }
+    w.on(.Term(.Open(.Shell)))
+    assert state(w) == .Opening
+    // It can also become read-only on the way.
+    let late = on_server()
+    late.on(.Term(.Open(.Client { input: "drop table x" })))
+    late.safety = .ReadOnly
+    late.receive_door(1, .Door { url: "postgres://me@db:1/x", port: .None })
+    assert state(late) is .Refused(_) && started(late).is_empty() && late.terminals.is_empty()
+    let direct = on_server()
+    direct.on(.Term(.Open(.Server)))
+    assert state(direct) is .Refused(why) && why.contains("SSH")
+    let other = on_server(.Mssql)
+    other.on(.Term(.Open(.Client { input: "" })))
+    assert state(other) is .Refused(_)
+}
+
+test "the shell on the server needs no database" {
+    let w = on_server(.Postgres, .Off, .Ssh(connections.Ssh { host: "gate", user: "ana" }))
+    w.state = .Closed
+    w.on(.Term(.Open(.Client { input: "" })))
+    assert state(w) is .Refused(why) && why.contains("Connect first")
+    w.on(.Term(.Open(.Server)))
+    assert started(w).len() == 1 && started(w)[0].names == ["ssh"] && w.names()[1] == "SSH gate"
+}
+
+test "closing asks only while something runs, and always for a server" {
+    let w = shell()
+    w.on(.Tabs(.Close(0)))
+    assert w.closing is .Some(c) && c.loss == .Program && c.step == .Ask
+    w.answer_closing(.Save)
+    w.answer_closing(.Cancel)
+    assert w.closing is .None && ended(w).is_empty()
+    w.on(.Tabs(.Close(0)))
+    w.answer_closing(.Discard)
+    w.on(.Term(.CloseMenu))
+    assert w.is_blank() && ended(w) == [1]
+    let idle = shell()
+    idle.receive_program(1, .Doing { busy: false, secret: false })
+    idle.on(.Tabs(.Close(0)))
+    assert idle.is_blank() && idle.closing is .None && ended(idle) == [1]
+    let far = on_server(.Postgres, .Off, .Ssh(connections.Ssh { host: "gate", user: "ana" }))
+    far.on(.Term(.Open(.Server)))
+    far.receive_program(1, .Began { fd: 3 })
+    far.receive_program(1, .Doing { busy: false, secret: false })
+    far.on(.Tabs(.Close(0)))
+    assert far.closing is .Some(c) && c.loss == .Program
+}
+
+test "quitting asks too, and disconnecting leaves programs alone" {
+    let app = bloodtable.app_tests.opened()
+    app.settings.terminal = true
+    app.works[0].settings.terminal = true
+    app.on(.Work(.Term(.Open(.Shell))))
+    app.works[0].receive_program(1, .Began { fd: 3 })
+    assert app.would_lose().len() == 1 && app.would_lose()[0].what.contains("A running program in Terminal")
+    app.steps = []
+    app.on(.Work(.Disconnect))
+    assert app.works[0].state == .Closed && app.steps.is_empty() && state(app.works[0]) == .On
+    app.on(.CloseWork(0))
+    assert app.works[0].closing is .Some(c) && c.loss == .Program
+    app.on(.Closing(.Discard))
+    assert app.works.is_empty() && app.steps.len() == 1 && app.steps[0] is .End(_)
+}
+
+test "keys of the app come first, and the rest goes to the program" {
+    let w = shell()
+    assert does(w, .Tab, ui.Mods { ctrl: true }, false) is .None && does(w, .Char { ch: 't' }, ui.Mods { cmd: true }, false) is .None
+    assert does(w, .Char { ch: 'c' }, ui.Mods { cmd: true }, false) is .Some(.Copy) && does(w, .Char { ch: 'v' }, ui.Mods { cmd: true }, false) is .Some(.Paste)
+    assert does(w, .Char { ch: 'g' }, ui.Mods { ctrl: true }, false) is .Some(.Do(.Key(_))) && does(w, .Tab, ui.Mods {}, false) is .Some(.Do(.Key(_)))
+    // Option types a character, unless it is Meta.
+    assert does(w, .Char { ch: 'b' }, ui.Mods { opt: true }, false) is .None && does(w, .Char { ch: 'b' }, ui.Mods { opt: true }, true) is .Some(.Do(.Key(_)))
+    w.settings.option_meta = true
+    let _ = w.fit_terminal(ROOM)
+    w.on(.Term(.Do(.Key(vt.KeyEvent { key: .Char('b'), mods: vt.KeyMods { alt: true } }))))
+    assert sent(mut w) == "\x1bb"
+}
+
+test "all of it with a real shell" {
+    provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } {
+        let app = bloodtable.app_tests.opened()
+        app.settings.terminal = true
+        app.works[0].settings.terminal = true
+        let p = bloodtable.programs.Programs.new("${std.sys.Env.var("TMPDIR") ?? "/tmp/"}bloodtable-terminal-tab")
+        app.on(.Work(.Term(.Open(.Shell))))
+        settle(mut app, mut p)
+        app.on(.Work(.Term(.Do(.Commit { text: "echo $((6*7)); exit 5", composed: true }))))
+        app.on(.Work(.Term(.Do(.Key(vt.KeyEvent { key: .Enter })))))
+        for _ in 0..1000 {
+            settle(mut app, mut p)
+            if state(app.works[0]) is .Ended { .. } { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert state(app.works[0]) == .Ended { how: "Exit code 5.", ok: false }
+        app.on(.Work(.Term(.SelectAll)))
+        assert chosen(app.works[0]).contains("\n42")
+        (move p).leave()
+    }
+}
+
+/// What `main` does in between.
+priv fn settle(mut app: bloodtable.App, mut p: bloodtable.programs.Programs) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, macshell.Sys } {
+    for (link, news) in p.look() { app.receive_program(link, news) }
+    for step in std.mem.take(mut app.steps) { if step is .Start { link, .. } { if p.take(step) is .Some(news) { app.receive_program(link, news) } } else { let _ = p.take(step) } }
+}
+
+test "keys go to the terminal once it is clicked, and it fits into a small window" {
+    let app = bloodtable.app_tests.opened()
+    app.settings.terminal = true
+    app.works[0].settings.terminal = true
+    app.on(.Work(.Term(.Open(.Shell))))
+    app.works[0].receive_program(1, .Began { fd: 3 })
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let place = bloodtable.focus_id(.Terminal)
+    let .Some(r) = scene.rect_of(place) else { assert false; return }
+    let (w, h) = app.terminal_room(1000.0, 600.0)
+    assert (r.w - w).abs() < 1.0 && (r.h - h).abs() < 1.0
+    bloodtable.draw_tests.click(mut scene, mut app, place)
+    assert app.works[0].tab.terminal is .Some(t) && t.focused
+    app.steps = []
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } })
+    assert app.steps.len() == 1 && app.steps[0] is .Send { bytes, .. } && bytes == [3u8]
+    // The caret of the Mac is where the cursor of the terminal is.
+    assert app.terminal_caret() is .Some(c) && c.x > r.x && c.x < r.x + 30.0 && c.y >= r.y && c.y < r.y + 30.0
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } })
+    assert app.works[0].tab.terminal is .Some(t) && t.query() == .Some("")
+    for h in [480.0f32, 60.0] { let _ = bloodtable.draw_tests.open(app, h * 1.6, h) }
+}
