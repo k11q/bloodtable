@@ -434,3 +434,70 @@ test "comments of tables are changed on every server" {
         }
     }
 }
+
+test "a database is copied with one statement, and only where the server can" {
+    let w = at(.Postgres)
+    w.connection.database = "shop"
+    w.on(.Chore(.Begin(.Duplicate)))
+    assert shown(w) == "create database \"shop_copy\" template \"shop\";"
+    typed(mut w, .Name, "shop")
+    w.on(.Chore(.Run))
+    assert w.calls.is_empty() && w.chore is .Some(c) && w.chore_stops(c) == "Give it another name."
+    typed(mut w, .Name, "new")
+    w.on(.Chore(.Run))
+    assert asked(w) == [.Alter { statements: ["create database \"new\" template \"shop\""], kind: .Alone }]
+    w.receive(.Altered)
+    assert w.chore is .Some(c) && c.said is .Some(said) && said[0].starts_with("Copied to new.") && !w.busy
+    // The user first says where the file goes.
+    let w = bloodtable.workspace_tests.opened_at(connections.at_file("/a/shop.db"))
+    w.on(.Chore(.Begin(.Duplicate)))
+    assert w.file_wish == .Some(.Duplicate("shop copy.db")) && w.chore is .None
+    w.duplicate_to("/b/it's.db")
+    assert shown(w) == "vacuum into '/b/it''s.db';"
+    for e in [connections.Engine.Cockroach, .Tidb, .Mssql, .Mongo, .Redis, .DuckDb] { let w = at(e); w.connection.database = "shop"; assert !w.can_duplicate() }
+    let w = at(.Mysql)
+    w.connection.database = "shop"
+    w.safety = .ReadOnly
+    w.on(.Chore(.Begin(.Duplicate)))
+    assert w.chore is .None
+}
+
+@timeout(ms: 120000)
+test "a real database is copied with its rows, keys and views" {
+    provide { bloodtable.session.Machine } {
+        for (name, port) in [("POSTGRES", 1u8), ("MYSQL", 2u8), ("MARIADB", 2u8), ("CLICKHOUSE", 3u8)] {
+            let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { continue }
+            bloodtable.dump_tests.renew(target(name, url), ["bt_dup"])?
+            let _ = bloodtable.dump_tests.ask(target(name, url), [.Run(["drop database if exists bt_dup_copy"])])?
+            let old = target(name, bloodtable.dump_tests.at(url, "bt_dup").url)
+            let make: Vec<str> = match port {
+                1 => ["create table p(id serial primary key, a text)", "create table k(p int references p)", "insert into p(a) values ('x'), ('y')", "insert into k values (2)", "create view v as select a from p"]
+                2 => ["create table k(p int)", "create table p(id int auto_increment primary key, a varchar(9) character set latin1, b int generated always as (length(a)) stored)", "alter table k add foreign key (p) references p(id)", "insert into p(a) values ('x'), ('y')", "insert into k values (2)", "create view v as select a from p"]
+                _ => ["create table k(p Int32) engine = MergeTree order by p", "create table p(id Int32, a String) engine = MergeTree order by id", "insert into p values (1, 'x'), (2, 'y')", "insert into k values (2)", "create view v as select a from p"]
+            }
+            let w = at(engine(name))
+            w.connection.database = "bt_dup"
+            w.tables = [bloodtable.session.Table { name: "k" }, bloodtable.session.Table { name: "p" }]
+            w.on(.Chore(.Begin(.Duplicate)))
+            w.on(.Chore(.Run))
+            let all: Vec<bloodtable.session.Request> = [.Run([sql.clone()]) for sql in make]
+            all.push(asked(w)[0].clone())
+            // The connection is still in the old one.
+            all.push(.Run([if port == 1 { "select current_database()" } else if port == 2 { "select database()" } else { "select currentDatabase()" }]))
+            let r = bloodtable.dump_tests.ask(old, all)?
+            assert r[r.len() - 1] is .Rows(here) && here.rows == [[.Text("bt_dup")]]
+            let view = if port == 3 { "select a from p order by a desc" } else { "select a from v order by a desc" }
+            let copy = bloodtable.dump_tests.ask(target(name, bloodtable.dump_tests.at(url, "bt_dup_copy").url), [.Run([view]), .Run(["select p from k"])])?
+            if !(copy[0] is .Rows(v) && v.rows == [[.Text("y")], [.Text("x")]] && copy[1] is .Rows(k) && k.rows == [[.Text("2")]]) { std.r#test.fail_msg("${name} ${copy}") }
+            if port != 3 { assert bloodtable.session_tests.ask(.Open { target: target(name, bloodtable.dump_tests.at(url, "bt_dup_copy").url), writable: true }, [.Run(["insert into k values (99)"])])?[1] is .Failed(_) }
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (file, copy) = (dir.join("a.db")?, dir.join("b.db")?)
+        sqlite.Db.open(file, .Create)?.close()
+        let made = bloodtable.session_tests.ask(.Open { target: .Sqlite(file.clone()), writable: true }, [.Run(["create table t(a)", "insert into t values (5)"]), .Alter { statements: ["vacuum into ${sqltext.literal(copy, .Sqlite)}"], kind: .Alone }, .Alter { statements: ["vacuum into ${sqltext.literal(copy, .Sqlite)}"], kind: .Alone }])?
+        // What is there already stays.
+        assert made[2] == .Altered && made[3] is .Failed(_)
+        assert bloodtable.dump_tests.ask(.Sqlite(copy), [.Run(["select a from t"])])?[0] is .Rows(r) && r.rows == [[.Text("5")]]
+    }
+}

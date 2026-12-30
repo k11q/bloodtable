@@ -183,6 +183,9 @@ If you run several queries, each has its own result, named after the comment abo
 a result to keep it when you run something else, or right-click on it for more. A long result shows its first
 rows, and a click on **more exist** at the bottom runs the query again for all of them.
 
+**Compare with…** in the menu of a result shows what is different between it and another one, also a pinned one or one of another
+tab: rows that only one of them has, and those with other values. Choose the columns that name a row, or compare whole rows.
+
 If a query fails, what the server said takes the place of the rows. **Show in Editor** selects the part it
 is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
 there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
@@ -515,6 +518,14 @@ In **Excel** files (.xlsx), numbers with more digits than Excel keeps are texts,
 March 1900 or finer than a millisecond. SQLite does not check its types, so its dates are texts too. After 1,048,576 rows
 the rest goes on in another sheet, and texts are cut after 32,767 characters. The window says so whenever that happened.
 
+**Generate rows…** in the menu of a table adds up to 10,000 made-up rows, all or none. Names, addresses, dates and numbers fit
+their columns, foreign keys take rows that are there, and you see the first rows before anything is added. Choose for each column what it gets:
+something made up of another kind, such as a city, one value for all, NULL, or what the server fills in.
+
+Before a save deletes rows, the window says how many rows of other tables go along, lose their value or stand in the way, as the
+foreign keys say, and **Show** opens them. This looks only at tables that refer to the rows directly. Return never confirms a save that deletes rows: click
+**Save** or press Command-Return.
+
 **Export Tables…** in the File menu, or in the menu of the tables that are selected in the list, exports several whole
 tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. Excel
 gets one file with a sheet for each table. The other formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
@@ -526,6 +537,16 @@ drops tables that are there. All of it is from one moment. Triggers, functions, 
 a table needs of them is named before, and at the top of the file. To bring it back, open an empty database and choose
 **Restore Database…** in the File menu. It says where the file goes and which tables are there already, and only runs files of SQL. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
+**Compare rows with…** in the menu of one or several tables, or **Compare rows…** after a comparison of structure, finds rows that
+only one side has, and those that are different, with the cells marked. Choose the columns that name a row, which columns are compared,
+a condition, and whether only the first rows of each side are read. Both sides come in the order of the key, so tables can be larger than the memory; if a key repeats or the two
+sides sort it differently, the window says so and compares nothing. Up to 1,000 differences of a table are listed, and all are counted. Choose which rows to
+bring over: you read the SQL first, rows that are only there stay unless you choose them, and a row that changed meanwhile stops all of it.
+
+**Duplicate Database…** in the File menu makes a second database with everything in it: PostgreSQL copies it whole while
+nobody else uses it, MySQL and MariaDB get new tables, rows, keys and views, ClickHouse tables and rows, and a SQLite file
+is written to a new place. The window names what does not come along.
+
 **Compare Structure with…** in the Database menu shows what is different between this database and another one of the same
 kind: tables and views that only one has, and for the others each column, key, index, foreign key, check and comment. It
 always says which of the two stays as it is and which one can change, and **Swap** turns that around. Choose what to
@@ -536,6 +557,14 @@ functions and types, and the order of columns, which PostgreSQL cannot change. S
 The list can be filtered by name and by what happens, and **Definitions** shows the SQL of both side by side. The SQL for what is chosen can be copied,
 saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite and
 libSQL.
+
+**Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
+of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
+keys between the tables that go along, and the window names what cannot be the same. For a table that is there, choose where each
+column goes, and whether a row with the same key stops the copy, stays or is replaced. You read the SQL before anything runs.
+Rows go over in parts, so tables can be larger than the memory. It is all or nothing, except that new tables stay in MySQL,
+and also the rows so far in ClickHouse, and the window says so. It works between all databases with SQL. To copy to another
+database of the same server, open that database first.
 
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table or in another one, or skip it. Without an open table, the rows go to a new one: its types are guessed from

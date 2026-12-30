@@ -9,7 +9,7 @@ const CHUNK: u64 = 65536
 
 /// A file that is being written. The one it replaces stays until all of it is there.
 pub linear struct Out {
-    priv file: std.sys.AtomicFile
+    priv file: Sink
     priv writer: rowtext.Writer
     priv path: str
     priv rows: u64
@@ -26,14 +26,29 @@ pub linear struct Out {
     priv parts: Vec<str> = []
     /// Why it cannot be written.
     problem: Option<str>
+    /// The rows that go on next without a file. `size` is then how many bytes they have.
+    priv batch: Vec<Vec<rowtext.Value>> = []
+    /// Which of the queries they are from, counted from 1.
+    priv part: u64 = 0
+    /// How many batches nobody took yet.
+    priv ahead: u64 = 0
 }
 
+/// Without a file, the rows go to the window, which hands them to another connection.
+priv linear enum Sink { File(std.sys.AtomicFile), Pipe }
+
+/// Rows go on once there are so many, or so many bytes. Only so many batches are ever on their way.
+const BATCH_ROWS: u64 = 500
+const BATCH_BYTES: u64 = 1000000
+const BATCHES_AHEAD: u64 = 3
+
 /// With `split`, SQL goes into another file once one has so many bytes.
-pub fn Out.create(path: str, fresh: bool = false, split: u64 = 0) -> Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
+pub fn Out.create(path: str, fresh: bool = false, split: u64 = 0, pipe: bool = false) -> Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    if pipe { return Out { file: .Pipe, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { csv: rowtext.Csv { header: false } }), path: "", rows: 0, fresh: false, talk: .None, problem: .None } }
     if fresh && is_there(path) { fail bloodtable.store.Error { message: taken(path) } }
     let first = if split > 0 { hidden_part(path, 0) } else { path.clone() }
     let file = try { std.sys.AtomicFile.create(first, 0o644u32)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: not_written(path) } }
-    Out { file: move file, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { csv: rowtext.Csv { header: false } }), path: path.clone(), rows: 0, fresh, talk: .None, problem: .None, split }
+    Out { file: .File(file), writer: rowtext.Writer.new(.Csv, [], rowtext.Options { csv: rowtext.Csv { header: false } }), path: path.clone(), rows: 0, fresh, talk: .None, problem: .None, split }
 }
 
 /// `shop.sql` goes on in `shop-2.sql`.
@@ -54,7 +69,7 @@ priv fn hidden_part(path: str, at: u64) -> str {
 priv fn Out.turn(mut o: Out) needs { std.sys.Fs } {
     let at = o.parts.len()
     let next = try { std.sys.AtomicFile.create(hidden_part(o.path, at + 1), 0o644u32)? } catch { std.sys.IoError { .. } => { o.problem = .Some(not_written(o.path)); return } }
-    let full = std.mem.replace(mut o.file, move next)
+    let full = std.mem.replace(mut o.file, .File(next))
     try { (move full).commit()? } catch { std.sys.IoError { .. } => { o.problem = .Some(not_written(o.path)); return } }
     o.parts.push(hidden_part(o.path, at))
     o.size = 0
@@ -72,6 +87,7 @@ priv fn drop_parts(parts: [str]) needs { std.sys.Fs } { for p in parts { let _ =
 
 /// The names of the columns are only known once the query runs. The rows of another query can come after those of the first.
 pub fn Out.start(mut o: Out, format: rowtext.Format, columns: [str], options: rowtext.Options) needs { std.sys.Fs } {
+    if o.file is .Pipe { o.pass_on(); o.part += 1; return }
     if format == .Excel && o.writer.format() == .Excel { o.writer.sheet(columns, options); return }
     o.writer.finish()
     if o.writer.waiting() > 0 { o.flush() }
@@ -88,6 +104,13 @@ pub fn Out.push(mut o: Out, sql: str) needs { std.sys.Fs } {
 /// Adds a row, or does nothing after a problem.
 pub fn Out.row(mut o: Out, values: [rowtext.Value]) needs { std.sys.Fs } {
     if o.problem is .Some(_) { return }
+    if o.file is .Pipe {
+        for v in values { o.size += match v { .Text(text) | .Number(text) => text.len(), .Bytes(bytes) => bytes.len(), _ => 1 } }
+        o.batch.push(values.to_vec())
+        o.rows += 1
+        if o.batch.len() >= BATCH_ROWS || o.size >= BATCH_BYTES { o.pass_on() }
+        return
+    }
     o.writer.row(values)
     o.rows += 1
     if o.writer.problem() is .Some(message) { o.problem = .Some(message); return }
@@ -96,6 +119,25 @@ pub fn Out.row(mut o: Out, values: [rowtext.Value]) needs { std.sys.Fs } {
     if o.strict && o.writer.has_lost() { o.problem = .Some("Row ${o.rows} has a character that this encoding cannot store. Use Save As, and choose UTF-8."); return }
     if o.writer.waiting() >= CHUNK { o.flush() }
 }
+
+/// Hands on the rows so far, and waits while too many are on their way.
+priv fn Out.pass_on(mut o: Out) {
+    if o.batch.is_empty() || o.problem is .Some(_) { return }
+    let rows = std.mem.take(mut o.batch)
+    if o.talk is .Some(talk) { bloodtable.session.reply(talk, .Batch { part: o.part - 1, rows }) }
+    o.size = 0
+    o.ahead += 1
+    while o.ahead >= BATCHES_AHEAD {
+        match order(o.talk) {
+            .Some(.Flow(.More)) => o.ahead -= 1
+            .None | .Some(.Flow(.Stop)) => { o.problem = .Some(bloodtable.session.STOPPED); return }
+            .Some(_) => {}
+        }
+    }
+}
+
+/// What comes next for a copy, or `None` at the end of the connection.
+priv fn order(talk: Option<bloodtable.session.Talk>) -> Option<bloodtable.session.Request> { if talk is .Some(talk) { bloodtable.session.next_order(talk) } else { .None } }
 
 /// Adds a document that is JSON already.
 pub fn Out.document(mut o: Out, text: str) needs { std.sys.Fs } {
@@ -110,6 +152,12 @@ pub fn Out.is_broken(o: Out) -> bool { o.problem is .Some(_) }
 
 /// Puts the file in its place, and says how that went.
 pub fn Out.finish(move o: Out) -> bloodtable.session.Reply needs { std.sys.Fs } {
+    if o.file is .Pipe {
+        o.pass_on()
+        let Out { file, problem, rows, .. } = move o
+        (move file).abort()
+        return if problem is .Some(message) { .Failed(message) } else { .Exported(rows) }
+    }
     o.writer.finish()
     if o.problem is .None { o.problem = o.writer.problem() }
     o.flush()
@@ -127,6 +175,10 @@ pub fn Out.finish(move o: Out) -> bloodtable.session.Reply needs { std.sys.Fs } 
     .Exported(rows)
 }
 
+priv fn Sink.abort(move s: Sink) needs { std.sys.Fs } { match move s { .File(file) => (move file).abort(), .Pipe => {} } }
+
+priv fn Sink.commit(move s: Sink) needs { std.sys.Fs } fails { std.sys.IoError } { match move s { .File(file) => (move file).commit()?, .Pipe => {} } }
+
 pub fn Out.abort(move o: Out) needs { std.sys.Fs } {
     let Out { file, parts, .. } = move o
     (move file).abort()
@@ -137,7 +189,9 @@ priv fn Out.flush(mut o: Out) needs { std.sys.Fs } {
     let plain = o.writer.take()
     let zipped: Vec<u8> = if is_zipped(o.path) && plain.len() > 0 { std.compress.gzip.compress(plain.view_of()) } else { [] }
     o.size += if zipped.is_empty() { plain.len() } else { zipped.len() }
-    try { if zipped.is_empty() { o.file.write_all(plain.view_of())? } else { o.file.write_all(zipped)? } } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
+    if o.file is .File(file) {
+        try { if zipped.is_empty() { file.write_all(plain.view_of())? } else { file.write_all(zipped)? } } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
+    }
     // What is given out ends with a whole statement.
     if o.split > 0 && o.size >= o.split && o.problem is .None { o.turn() }
     if o.talk is .Some(talk) { bloodtable.session.reply(talk, .Moved(o.rows)) }
@@ -213,10 +267,33 @@ pub struct In {
     /// What the last statement was, such as "500 rows".
     priv running: str = ""
     priv first_row: u64 = 1
+    /// Rows from another connection, instead of a file.
+    priv feed: Option<bloodtable.session.Feed> = .None
+    /// Those that came last, the next one of them, and where they go.
+    priv rows: Vec<Vec<rowtext.Value>> = []
+    priv at: u64 = 0
+    priv part: u64 = 0
+    /// No more of them come.
+    priv ended: bool = false
+    /// Which part the settings here are for.
+    priv set_for: Option<u64> = .None
+    /// How each statement begins, instead of the usual start.
+    priv head: str = ""
+    /// Tables of a copy whose rows cannot go together.
+    pub singles: Vec<str> = []
+    /// SQL Server would count one of the columns itself, and this is the table where it was told not to.
+    pub numbered: bool = false
+    priv counts: str = ""
+    priv stage: Stage = .Before
 }
+
+/// How far it is: the new tables, the rows, or what comes after them.
+@derive(Copy, Eq) priv enum Stage { Before, Rows, After }
 
 /// shortcut: the whole file is in memory, read it in parts when files of many gigabytes matter.
 pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    // A copy from another connection has no file.
+    if path == "" { return [] }
     let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not read ${path}" } }
     if !is_zipped(path) { return data }
     try { std.compress.gzip.decompress(data, MOST_UNZIPPED)? } catch { why => fail bloodtable.store.Error { message: if why == .OutputTooLarge { "${path} is too large once it is unpacked." } else { "${path} is damaged, or was not made with gzip." } } }
@@ -305,6 +382,7 @@ priv fn is_number(text: str) -> bool {
 /// Prepares the statements for `data`, which is what `i.path` has in it.
 pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect) -> In fails { bloodtable.store.Error } {
     if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { fail bloodtable.store.Error { message: CHANGED } }
+    if i.feed is .Some(feed) { return In { has_rows: true, feed: .Some(feed.clone()), dialect, makes: feed.before.clone(), reader: rowtext.Reader.none(data), inserts: rowtext.Inserts.new([], rowtext.Options {}) } }
     let .Some(into) = i.into else {
         let statements = statements(rowtext.text_of(data, i.encoding), dialect)?
         // Without this, what comes before a problem could not stay.
@@ -367,9 +445,75 @@ pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
     full
 }
 
+/// The next row, or `None` after the last.
+fn In.row(mut i: In) -> Option<Vec<rowtext.Value>> fails { bloodtable.store.Error } {
+    let .Some(feed) = i.feed.clone() else { return try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } } }
+    while i.at == i.rows.len() {
+        if i.ended { return .None }
+        match order(i.talk) {
+            .Some(.Flow(.Rows { part, rows })) => {
+                if part >= feed.parts.len() { fail bloodtable.store.Error { message: "These rows have no table." } }
+                if i.talk is .Some(talk) { bloodtable.session.reply(talk, .Fed(i.tally.done())) }
+                i.part = part
+                i.rows = rows
+                i.at = 0
+            }
+            .Some(.Flow(.End)) => i.ended = true
+            .None | .Some(.Flow(.Stop)) => fail bloodtable.store.Error { message: bloodtable.session.STOPPED }
+            .Some(_) => {}
+        }
+    }
+    i.at += 1
+    .Some([fed_value(v, i.dialect, feed.foreign) for v in i.rows[i.at - 1]])
+}
+
+/// Goes on with the rows of this part of a copy.
+fn In.turn_to(mut i: In, part: u64) {
+    let .Some(feed) = i.feed.clone() else { return }
+    if i.set_for != .Some(part) {
+        let p = feed.parts[part].clone()
+        i.set_for = .Some(part)
+        i.table = p.table.clone()
+        i.columns = p.columns.clone()
+        i.picks = [c for c in 0..p.columns.len()]
+        i.by = [c for c in 0..p.columns.len() if p.key.contains(p.columns[c])]
+        // Without a key, nothing tells which rows are there.
+        i.mode = if p.key.is_empty() { .Add } else { feed.mode }
+        i.at_once = !i.singles.contains(p.table)
+        i.numbered = p.numbered
+        i.head = p.head(i.dialect)
+    }
+}
+
+/// The tables where SQL Server may still not count itself after a failure.
+pub fn In.counted(i: In) -> Vec<str> { if i.feed is .Some(feed) { [p.table.clone() for p in feed.parts if p.numbered] } else if i.numbered { [i.table.clone()] } else { [] } }
+
+/// With `foreign`, a number can go to a column that has no numbers, and must keep all its digits there.
+priv fn fed_value(v: rowtext.Value, dialect: sqltext.Dialect, foreign: bool) -> rowtext.Value {
+    match v {
+        .Null => v.clone()
+        _ if dialect == .Clickhouse => .Text(rowtext.plain(v))
+        .Number(text) if foreign && (dialect == .Postgres || dialect == .Sqlite) => .Text(text.clone())
+        _ => v.clone()
+    }
+}
+
+/// What a copy left behind when it failed.
+priv fn In.left(i: In) -> str {
+    let (made, done) = (i.feed is .Some(feed) && !feed.before.is_empty(), i.tally.done())
+    match (i.dialect, i.stage) {
+        (.Clickhouse, .Before) | (.Mysql, .Before) => if made { "No rows were written, but some of the new tables can be there." } else { "Nothing was written." }
+        (.Clickhouse, _) => if done == 0 { "No rows were written.${if made { " The new tables stay." } else { "" }}" } else { "The first ${bloodtable.count(done, "row")} were written, and stay." }
+        (.Mysql, .Rows) => "No rows were written.${if made { " The new tables stay." } else { "" }}"
+        (.Mysql, .After) => "All rows were written, and stay."
+        _ => "Nothing was written."
+    }
+}
+
 /// `reply`, with the place in the file if a statement failed.
 pub fn In.explain(i: In, move reply: bloodtable.session.Reply) -> bloodtable.session.Reply {
     match move reply {
+        .Failed(message) if i.feed is .Some(_) => .Failed("${message}\n${i.left()}")
         .Failed(message) => .Failed(if i.running == "" || message == bloodtable.session.STOPPED { message } else { "${i.running}: ${message}" })
         other => other
     }
