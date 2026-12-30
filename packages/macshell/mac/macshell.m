@@ -217,6 +217,10 @@ void blood_macshell_beep(void) {
     if (NSApp.isActive) NSBeep(); else [NSApp requestUserAttention:NSInformationalRequest];
 }
 
+int32_t blood_macshell_notice_settings(void) {
+    return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Notifications-Settings.extension"]];
+}
+
 int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
     @autoreleasepool {
         NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];

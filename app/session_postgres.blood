@@ -179,9 +179,11 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
                 let _ = conn.drain_notices()
                 for i in 0..statements.len() {
                     send_part(talk, i, last)
-                    let r: Result<Reply, pg.Error> = try postgres_run(mut conn, statements[i], request.most(), talk.cut)
+                    let r: Result<(Reply, Option<Timing>), pg.Error> = try postgres_read(mut conn, statements[i], request.most(), true, talk.cut)
                     say(talk, [notice_text(n) for n in conn.drain_notices()])
-                    last = r?
+                    let (found, timing) = r?
+                    if timing is .Some(t) { reply(talk, .Timed(t)) }
+                    last = found
                 }
                 last
             }
@@ -380,17 +382,40 @@ fn line_and_column(sql: str, at: u64) -> str {
     "Line ${line}, column ${column} of the statement"
 }
 
-/// Reads long results through a cursor, because the client otherwise loads every row.
-priv fn postgres_run(mut conn: pg.Conn, sql: str, limit: u64, cut: u64 = MAX_VALUE_BYTES) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    if !only_reads(sql) { return last_result(try { conn.simple_query(sql)? } catch { e => fail placed(e, sql, 0) }, limit, cut) }
+const CLOCK: str = "select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text"
+
+priv fn postgres_run(mut conn: pg.Conn, sql: str, limit: u64, cut: u64 = MAX_VALUE_BYTES) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { postgres_read(mut conn, sql, limit, false, cut)?.0 }
+
+/// Reads long results through a cursor, because the client otherwise loads every row. If it is `timed`, the server also says
+/// how long it worked. That goes there together with the rest, so it takes no longer.
+priv fn postgres_read(mut conn: pg.Conn, sql: str, limit: u64, timed: bool, cut: u64) -> (Reply, Option<Timing>) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if !only_reads(sql) { return (last_result(try { conn.simple_query(sql)? } catch { e => fail placed(e, sql, 0) }, limit, cut), .None) }
     let alone = conn.tx_status() == .Idle
     if alone { let _ = conn.simple_query("begin")? }
     // Ends our own transaction after an error, so that the next statement can run.
     errdefer { if alone { let _ = roll_back(mut conn) } }
     try { let _ = conn.simple_query("${CURSOR}${sql}")? } catch { e => fail placed(e, sql, CURSOR.len()) }
-    let out = last_result(conn.simple_query("fetch ${limit + 1} from bloodtable_rows")?, limit, cut)
+    let out: (Reply, Option<Timing>) = if timed && limit > 0 { postgres_clocked(conn.simple_query("${CLOCK}; fetch 1 from bloodtable_rows; ${CLOCK}; fetch ${limit} from bloodtable_rows; ${CLOCK}")?, limit, cut) }
+        else { (last_result(conn.simple_query("fetch ${limit + 1} from bloodtable_rows")?, limit, cut), .None) }
     let _ = conn.simple_query(if alone { "commit" } else { "close bloodtable_rows" })?
     out
+}
+
+/// The time, the first row, the time, the others, and the time.
+priv fn postgres_clocked(all: [pg.QueryResult], limit: u64, cut: u64) -> (Reply, Option<Timing>) {
+    if all.len() != 5 { return (.Failed("The server did not answer all of it."), .None) }
+    let times: Vec<u64> = []
+    for i in [0u64, 2, 4] {
+        if all[i].rows.is_empty() { continue }
+        let ms: Option<u64> = try std.num.parse_u64(cell_text(all[i].rows[0][0]) ?? "")
+        if ms is .Some(n) { times.push(n) }
+    }
+    let timing: Option<Timing> = if times.len() == 3 && times[0] <= times[1] && times[1] <= times[2] { .Some(Timing { server: .Some(times[2] - times[0]), first: .Some(times[1] - times[0]) }) } else { .None }
+    let rows = match last_result(all[1..2], 1, cut) { .Rows(r) => r, other => return (other, timing) }
+    let rest = match last_result(all[3..4], limit - 1, cut) { .Rows(r) => r, _ => Rows {} }
+    rows.more = rest.more
+    rows.rows.append_move(move rest.rows)
+    (.Rows(rows), timing)
 }
 
 /// `false` means the connection is lost, which the next request reports.
