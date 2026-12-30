@@ -1,0 +1,128 @@
+/// Saving several databases, each in a file of its own.
+namespace bloodtable.backup_tests
+
+priv fn opened() -> bloodtable.App {
+    let app = bloodtable.app_tests.opened()
+    app.works[0].connection = connections.Connection { engine: .Postgres, place: .Host { host: "db.example", port: 5432 }, database: "shop", ..app.works[0].connection.clone() }
+    app.works[0].databases = ["billing", "shop", "stock/old"]
+    app.calls = []
+    app
+}
+
+priv fn on(mut app: bloodtable.App, move msg: bloodtable.BackupMsg) { app.on(.Work(.Backup(move msg))) }
+
+priv fn answer(mut app: bloodtable.App, move reply: bloodtable.session.Reply) {
+    let link = app.works[0].backup_link()
+    app.calls = []
+    app.receive(bloodtable.session.Answer { link, reply: move reply })
+}
+
+priv fn some() -> bloodtable.session.Reply { .Tables([bloodtable.session.Table { name: "v", is_view: true }, bloodtable.session.Table { name: "a" }, bloodtable.session.Table { name: "s", is_system: true }]) }
+
+/// The database that a connection was started for.
+priv fn started(app: bloodtable.App) -> str {
+    for c in app.calls { if c is .Start { job: .Open { target: .Postgres(address), writable, .. }, .. } && !writable { return address.url.clone() } }
+    ""
+}
+
+test "each chosen database goes into its own file, and one that fails does not keep the others" {
+    let app = opened()
+    on(mut app, .Open(""))
+    assert app.has_dialog() && app.works[0].backup is .Some(b) && b.picked == ["shop"]
+    on(mut app, .Find("i"))
+    assert app.works[0].backup_listed() == ["billing"]
+    on(mut app, .Find(""))
+    on(mut app, .ToggleAll)
+    on(mut app, .Start)
+    assert app.works[0].backup is .Some(b) && b.files == ["billing.sql", "shop.sql", "stock-old.sql"]
+    app.chose_folder("/tmp/x", [])
+    assert started(app).contains("/billing") && app.works[0].is_backing_up() && app.is_waiting()
+    answer(mut app, some())
+    assert app.calls.len() == 1 && app.calls[0] is .Ask { request: .Dump(d), .. } && d.path == "/tmp/x/billing.sql" && [t.name.clone() for t in d.tables] == ["a", "v"]
+    answer(mut app, .Moved(5))
+    answer(mut app, .Noted(["No rule"]))
+    answer(mut app, .Exported(7))
+    assert app.calls[0] is .End(_) && started(app).contains("/shop")
+    answer(mut app, .Failed("permission denied\nfor a"))
+    assert app.calls[0] is .Cut(_) && started(app).contains("/stock")
+    // An answer that comes too late belongs to nobody.
+    app.receive(bloodtable.session.Answer { link: bloodtable.session.Link { attempt: 1, ..app.works[0].backup_link() }, reply: .Exported(99) })
+    answer(mut app, some())
+    answer(mut app, .Exported(1))
+    assert app.works[0].backup is .Some(b) && b.step == .Done && b.summary() == "2 of 3 databases saved, with 8 rows" && b.trouble() == ["shop: permission denied for a", "billing: No rule"]
+    assert !app.is_waiting()
+    on(mut app, .Close)
+    assert app.works[0].backup is .None
+}
+
+test "files that are there are only replaced after a question" {
+    let app = opened()
+    on(mut app, .Open("billing"))
+    on(mut app, .Start)
+    app.chose_folder("/tmp/x", ["billing.sql"])
+    assert app.calls.is_empty() && app.works[0].backup is .Some(b) && b.step == .Ask
+    on(mut app, .Close)
+    assert app.works[0].backup is .Some(b) && b.step == .Choose
+    on(mut app, .Start)
+    app.chose_folder("/tmp/x", ["billing.sql"])
+    on(mut app, .Replace)
+    assert started(app).contains("/billing")
+}
+
+test "a stopped backup starts no other database, and a hidden one says how it went" {
+    let app = opened()
+    on(mut app, .Open(""))
+    on(mut app, .Toggle("billing"))
+    on(mut app, .Start)
+    app.chose_folder("/tmp/x", [])
+    answer(mut app, some())
+    app.calls = []
+    on(mut app, .Stop)
+    on(mut app, .Stop)
+    assert app.calls.len() == 1 && app.calls[0] is .Stop { .. }
+    answer(mut app, .Failed(bloodtable.session.STOPPED))
+    assert started(app) == "" && app.works[0].backup is .Some(b) && b.step == .Done && b.summary() == "Stopped. 0 of 2 databases saved"
+    on(mut app, .Close)
+    on(mut app, .Open(""))
+    on(mut app, .Start)
+    app.chose_folder("/tmp/x", [])
+    on(mut app, .Close)
+    assert !app.has_dialog() && app.works[0].is_backing_up()
+    answer(mut app, some())
+    answer(mut app, .Exported(1))
+    assert app.works[0].backup is .None && app.works[0].tab.status == "1 of 1 database saved, with 1 row."
+}
+
+test "hidden values, a code for SSH and an empty database are no backup" {
+    let app = opened()
+    app.works[0].connection.hides = true
+    on(mut app, .Open(""))
+    on(mut app, .Start)
+    assert app.works[0].backup is .Some(b) && b.problem.contains("hides values")
+    on(mut app, .Content(.Structure))
+    on(mut app, .Start)
+    assert app.works[0].backup is .Some(b) && b.problem == ""
+    app.works[0].coded = true
+    on(mut app, .Start)
+    assert app.works[0].backup is .Some(b) && b.problem.contains("another code")
+    app.works[0].coded = false
+    on(mut app, .Start)
+    app.chose_folder("/tmp/x", [])
+    answer(mut app, .Tables([]))
+    assert app.works[0].backup is .Some(b) && b.trouble() == ["shop: It has no tables, so there is no file."]
+}
+
+test "a real server gives a file for each database" {
+    provide { bloodtable.session.Machine } {
+        let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") else { std.r#test.skip("no test server"); return }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path().clone()}/one.sql"
+        let target = bloodtable.session.Target.Postgres(bloodtable.session.Address { url })
+        let _ = bloodtable.session_tests.ask(.Open { target: target.clone(), writable: true }, [.Run(["drop table if exists bt_backup", "create table bt_backup (id int primary key)", "insert into bt_backup values (4711)"])])?
+        // The same as the app asks, over a connection that only reads.
+        let replies = bloodtable.session_tests.ask(.Open { target: target.clone(), writable: false }, [.Dump(bloodtable.session.Dump { path: path.clone(), tables: [bloodtable.session.Table { schema: "public", name: "bt_backup" }] })])?
+        assert replies[replies.len() - 1] == .Exported(1) && std.sys.Fs.read_text(path)?.contains("4711")
+        let _ = bloodtable.session_tests.ask(.Open { target, writable: true }, [.Run(["drop table bt_backup"])])?
+    }
+}
