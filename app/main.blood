@@ -64,7 +64,7 @@ pub fn main() -> u8 {
             app.read_sources()
             app.wishes.push(.ReadThemes)
             let programs = bloodtable.programs.Programs.new("${std.path.parent(file) ?? "."}/terminals")
-            run_window(mut app, mut board, mut programs, Links { orders, answers, halts, folders, folded, file })
+            run_window(move app, mut board, mut programs, Links { orders, answers, halts, folders, folded, file })
             (move programs).leave()
             for o in orders { o.close() }
             halts.close()
@@ -85,127 +85,203 @@ priv fn read_connections(mut app: App, file: str) needs { std.sys.Fs } {
     try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.home.broken = .Some(e.message) }
 }
 
-priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys, pty.PtySys, std.os.Libc } {
-    post(mut app, mut board, links)
+priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys, pty.PtySys, std.os.Libc } {
+    let ws = Windows.new(move first)
+    post(mut ws.all[0], mut board, links)
     let menus = macshell.Bar.new<Msg>()
     let chosen = macshell.chosen_fd()
-    app.light_mac = !macshell.is_dark()
+    ws.all[0].light_mac = !macshell.is_dark()
     let r = ui.app.Runner.open<Screen, Msg>()
     r.font(FACE_ITALIC, ITALIC_FONT)
-    app.fonts = macshell.fixed_fonts()
-    app.use_settings(app.settings.clone())
+    ws.all[0].fonts = macshell.fixed_fonts()
+    let settings = ws.all[0].settings.clone()
+    ws.all[0].use_settings(settings)
     let (font, data_font) = ("", "")
-    let caret = false
     defer r.close()
-    let pictures: Vec<ui.ImageId> = []
-    // Each window has its own.
-    let own_pictures: Vec<ui.ImageId> = []
-    while r.next(mut app, { app, mut shell => declare(app, mut shell, chosen) }, { screen, app, mut v => match screen { .Main => draw(app, mut v), .Value(id) => draw_own(app, id, mut v) } }, { mut app, move msg, mut cmds =>
+    let kept: Vec<Held> = []
+    while r.next(mut ws, { ws, mut shell => declare(ws, mut shell, chosen) }, { screen, ws, mut v => draw_screen(ws, screen, mut v) }, { mut ws, move msg, mut cmds =>
         if msg is .MenuBar {
-            app.light_mac = !macshell.is_dark()
-            while menus.chosen() is .Some(wanted) { handle(mut app, mut board, mut programs, move wanted, mut cmds, links) }
-        } else { handle(mut app, mut board, mut programs, move msg, mut cmds, links) }
+            for i in 0..ws.all.len() { ws.all[i].light_mac = !macshell.is_dark() }
+            while menus.chosen() is .Some(wanted) {
+                let id = ws.all[ws.in_front()].id
+                handle(mut ws, mut board, mut programs, sent_by(id, move wanted), mut cmds, links, false)
+            }
+        } else { handle(mut ws, mut board, mut programs, move msg, mut cmds, links) }
     }) {
-        menus.show(app.menus())
+        menus.show(ws.all[ws.in_front()].menus())
         let is_new = false
-        let _ = r.with_window(Screen.Main) { mut window => is_new = app.show_pictures(mut pictures, mut window) }
-        for id in [p.id for p in app.panes] { let _ = r.with_window(Screen.Value(id)) { mut window => if app.show_own_picture(id, mut own_pictures, mut window) { is_new = true } } }
+        let k = kept.len()
+        while k > 0 { k -= 1; if !r.is_open(kept[k].screen) { let _ = (try kept.remove(k)) is .Ok(_) } }
+        for screen in ws.screens() {
+            let at = [h.screen for h in kept].index_of(screen) ?? kept.len()
+            if at == kept.len() { kept.push(Held { screen }) }
+            let of = match screen { .Main(id) => id, .Value { of, .. } => of }
+            let i = ws.place(of) ?? 0
+            let _ = r.with_window(screen) { mut window => if match screen { .Main(_) => ws.all[i].show_pictures(mut kept[at].pictures, mut window), .Value { id, .. } => ws.all[i].show_own_picture(id, mut kept[at].pictures, mut window) } { is_new = true } }
+        }
         if is_new { r.invalidate_all() }
-        let now = app.usable_settings()
+        let now = ws.all[0].usable_settings()
         if now.font != font { if now.font != "" { r.font(FACE_OWN, now.font) }; font = now.font.clone() }
         if now.data_font != data_font { if now.data_font != "" { r.font(FACE_DATA, now.data_font) }; data_font = now.data_font.clone() }
-        let window = r.window_handle(Screen.Main)
-        if app.rings { macshell.beep(); app.rings = false }
-        if app.copied is .Some(text) { let _ = ui.engine.host_clipboard_write(window, text) }
-        app.copied = .None
-        let _ = ui.WindowHost.set_cursor(window, (if app.is_splitting() { ui.PointerCursor.ResizeNS } else { ui.PointerCursor.Default }).raw())
-        if app.settings.terminal {
-            app.clock_ns = std.sys.Clock.now()
-            let changed = false
-            let info = r.window(Screen.Main) ?? ui.WindowInfo {}
-            let _ = r.with_window(Screen.Main) { mut window =>
-                changed = app.fit_terminal(window, info)
-                if app.terminal_caret() is .Some(rect) { let _ = window.set_ime_cursor(ui.ImeCursor.at(rect, 0u32, 0u32)); caret = true }
-                else if caret { let _ = window.set_ime_cursor(ui.ImeCursor.inactive()); caret = false }
-            }
-            for step in std.mem.take(mut app.steps) { let _ = programs.take(step) }
-            if app.take_terminal_paste() {
-                if ui.engine.host_clipboard_read(window) is .Some(text) { app.works[app.current].paste_terminal(text); app.collect(app.current) }
-                changed = true
-            }
-            if changed { r.invalidate_all() }
+        for i in 0..ws.all.len() {
+            let screen = Screen.Main(ws.all[i].id)
+            let at = [h.screen for h in kept].index_of(screen) ?? 0
+            serve(mut r, mut ws.all[i], mut kept[at].caret, mut programs)
+            // What did not come from the window itself could not move its keyboard yet.
+            if ws.all[i].id != 0 && ws.all[i].focus is .Some(_) { let _ = r.send(mut ws.all[i], screen, .Poll, { mut app, move _, mut cmds => app.give_focus(mut cmds) }) }
         }
-        if app.take_pane_paste() is .Some((id, frame)) {
-            if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste_pane(id, text, frame) }
-            r.invalidate_all()
-        }
-        if app.take_paste() is .Some(frame) {
-            if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste(text, frame) }
-            r.invalidate_all()
-        }
+        if std.mem.replace(mut ws.raise, .None) is .Some(id) { if ws.place(id) is .Some(i) { macshell.raise(ws.all[i].own_title()) } }
     }
     // Otherwise the app would stay open, without a window, until every statement ends.
-    app.leave()
-    for wish in std.mem.take(mut app.wishes) { grant(mut app, wish, links) }
-    post(mut app, mut board, links)
+    for i in 0..ws.all.len() {
+        ws.all[i].leave()
+        carry_out(mut ws, i, links)
+        post(mut ws.all[i], mut board, links)
+    }
 }
 
-/// The window, and timers that look for answers and check the connections.
-priv fn declare(app: App, mut shell: ui.app.Shell<Screen, Msg>, chosen: i32) {
-    // Command-W is for tabs, and Shift-Command-W for the window.
-    shell.window_with(Screen.Main, app.window_title(), ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 700.0 }, min: .Some(ui.app.Size { w: 760.0, h: 480.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
-    // Command-Q comes here too.
-    shell.on_close(.Leave(.Ask))
-    shell.on_change { info => Msg.Front(info.focused) }
-    for p in app.panes {
-        let id = p.id
-        shell.window_with(Screen.Value(id), p.title, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: OWN_W, h: OWN_H }, min: .Some(ui.app.Size { w: 420.0, h: 260.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
-        shell.on_close(.Pane { id, msg: .Close })
-        shell.on_change { info => Msg.Pane { id, msg: .Front(info.focused) } }
+/// What belongs to one window as long as it is open.
+priv struct Held { screen: Screen, pictures: Vec<ui.ImageId> = [], caret: bool = false }
+
+/// The clipboard, the pointer and the terminal of a window.
+priv fn serve(mut r: ui.app.Runner<Screen, Msg>, mut app: App, mut caret: bool, mut programs: bloodtable.programs.Programs) needs { ui.WindowHost, macshell.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let screen = Screen.Main(app.id)
+    let window = r.window_handle(screen)
+    if app.rings { macshell.beep(); app.rings = false }
+    if app.copied is .Some(text) { let _ = ui.engine.host_clipboard_write(window, text) }
+    app.copied = .None
+    let _ = ui.WindowHost.set_cursor(window, (if app.is_splitting() { ui.PointerCursor.ResizeNS } else { ui.PointerCursor.Default }).raw())
+    if app.settings.terminal {
+        app.clock_ns = std.sys.Clock.now()
+        let changed = false
+        let info = r.window(screen) ?? ui.WindowInfo {}
+        let _ = r.with_window(screen) { mut window =>
+            changed = app.fit_terminal(window, info)
+            if app.terminal_caret() is .Some(rect) { let _ = window.set_ime_cursor(ui.ImeCursor.at(rect, 0u32, 0u32)); caret = true }
+            else if caret { let _ = window.set_ime_cursor(ui.ImeCursor.inactive()); caret = false }
+        }
+        for step in std.mem.take(mut app.steps) { let _ = programs.take(step) }
+        if app.take_terminal_paste() {
+            if ui.engine.host_clipboard_read(window) is .Some(text) { app.works[app.current].paste_terminal(text); app.collect(app.current) }
+            changed = true
+        }
+        if changed { r.invalidate_all() }
+    }
+    if app.take_pane_paste() is .Some((id, frame)) {
+        if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste_pane(id, text, frame) }
+        r.invalidate_all()
+    }
+    if app.take_paste() is .Some(frame) {
+        if ui.engine.host_clipboard_read(window) is .Some(text) { app.paste(text, frame) }
+        r.invalidate_all()
+    }
+}
+
+/// The windows, and timers that look for answers and check the connections.
+priv fn declare(ws: Windows, mut shell: ui.app.Shell<Screen, Msg>, chosen: i32) {
+    for app in ws.all {
+        let of = app.id
+        // Command-W is for tabs, and Shift-Command-W for the window.
+        shell.window_with(Screen.Main(of), app.own_title(), ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 700.0 }, min: .Some(ui.app.Size { w: 760.0, h: 480.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
+        // Command-Q comes here too.
+        shell.on_close(sent_by(of, .Leave(.Ask)))
+        shell.on_change { info => sent_by(of, .Front(info.focused)) }
+        for p in app.panes {
+            let id = p.id
+            shell.window_with(Screen.Value { of, id }, p.title, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: OWN_W, h: OWN_H }, min: .Some(ui.app.Size { w: 420.0, h: 260.0 }), tabbed: true }, theme: if app.is_light() { .Light } else { .Dark } })
+            shell.on_close(sent_by(of, .Pane { id, msg: .Close }))
+            shell.on_change { info => sent_by(of, .Pane { id, msg: .Front(info.focused) }) }
+        }
     }
     shell.fd(chosen, .MenuBar)
-    if app.is_waiting() || app.focus is .Some(_) { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
-    else if app.is_listening() { shell.every("poll", std.time.millis(LISTEN_POLL_MS), .Poll) }
+    if [app.is_waiting() || app.focus is .Some(_) for app in ws.all].contains(true) { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
+    else if [app.is_listening() for app in ws.all].contains(true) { shell.every("poll", std.time.millis(LISTEN_POLL_MS), .Poll) }
     // Without output, a program that has ended is noticed here.
-    for fd in app.fds { shell.fd(fd, .Programs) }
-    if app.programs_wait { shell.every("programs", std.time.millis(POLL_MS), .Programs) }
-    if app.terminal_deadline() is .Some(at) { shell.at("terminal", at, .Programs) }
+    for fd in ws.all[0].fds { shell.fd(fd, .Programs) }
+    if ws.all[0].programs_wait { shell.every("programs", std.time.millis(POLL_MS), .Programs) }
+    let soon: Option<u64> = .None
+    for app in ws.all { if app.terminal_deadline() is .Some(at) { soon = .Some(std.num.min(at, soon ?? at)) } }
+    if soon is .Some(at) { shell.at("terminal", at, .Programs) }
     // A click on a notification brings the app to the front first.
-    if app.front && !app.notes.is_empty() && app.ticks < app.fronted + NOTE_CLICK_MS { shell.every("notes", std.time.millis(LISTEN_POLL_MS), .Programs) }
-    if app.is_watching() { shell.every("beat", std.time.millis(BEAT_MS), .Beat) }
-    if !app.works.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
+    if [app.front && !app.notes.is_empty() && app.ticks < app.fronted + NOTE_CLICK_MS for app in ws.all].contains(true) { shell.every("notes", std.time.millis(LISTEN_POLL_MS), .Programs) }
+    if [app.is_watching() for app in ws.all].contains(true) { shell.every("beat", std.time.millis(BEAT_MS), .Beat) }
+    if [!app.works.is_empty() for app in ws.all].contains(true) { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
 }
 
-priv fn handle(mut app: App, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { macshell.Sys, pty.PtySys, std.os.Libc, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
-    app.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+/// `is_here` is whether the message is from the window that it is for.
+priv fn handle(mut ws: Windows, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links, is_here: bool = true) needs { macshell.Sys, pty.PtySys, std.os.Libc, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
     let here: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })
-    app.uuid = new_id() ?? ""
-    let by_time: Option<std.Uuid> = try std.Uuid.v7()
-    app.uuid7 = if by_time is .Some(u) { u.text() } else { "" }
-    if here is .Some(t) { app.clock = std.time.format_civil(t, "%Y-%m-%d %H:%M:%S") }
-    app.ticks = std.sys.Clock.now() / 1_000_000
-    app.clock_ns = std.sys.Clock.now()
+    for i in 0..ws.all.len() {
+        ws.all[i].now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        ws.all[i].uuid = new_id() ?? ""
+        let by_time: Option<std.Uuid> = try std.Uuid.v7()
+        ws.all[i].uuid7 = if by_time is .Some(u) { u.text() } else { "" }
+        if here is .Some(t) { ws.all[i].clock = std.time.format_civil(t, "%Y-%m-%d %H:%M:%S") }
+        ws.all[i].ticks = std.sys.Clock.now() / 1_000_000
+        ws.all[i].clock_ns = std.sys.Clock.now()
+    }
     // Before anything is closed, it is known whether something runs there.
-    if !programs.is_empty() { for (link, news) in programs.look() { app.receive_program(link, news) } }
+    if !programs.is_empty() { for (link, news) in programs.look() { for i in 0..ws.all.len() { ws.all[i].receive_program(link, news) } } }
     if msg is .Poll {
-        while links.answers.try_recv() is .Ok(answer) { app.receive(answer) }
-        while links.folded.try_recv() is .Ok(answer) { app.receive_folders(answer) }
+        while links.answers.try_recv() is .Ok(answer) { ws.receive(move answer) }
+        while links.folded.try_recv() is .Ok(answer) { for i in 0..ws.all.len() { ws.all[i].receive_folders(answer.clone()) } }
     }
+    match move msg {
+        .In { window, then } => if ws.place(window) is .Some(i) { for m in then { ws.say(i, m.clone(), mut cmds, is_here) } }
+        .Poll => ws.say_all(.Poll, mut cmds)
+        .Tick => ws.say_all(.Tick, mut cmds)
+        .Beat => ws.say_all(.Beat, mut cmds)
+        .Programs => ws.say_all(.Programs, mut cmds)
+        one => if ws.place(0) is .Some(i) { ws.say(i, move one, mut cmds, true) }
+    }
+    if [app.front && !app.notes.is_empty() for app in ws.all].contains(true) { while (try ui.desktop.poll_notification_click()) is .Ok(.Some(id)) { for i in 0..ws.all.len() { ws.all[i].show_note(id) } } }
+    if ws.note_open() { let settings = ws.all[0].settings.clone(); ws.all[0].wishes.push(.SaveSettings(settings)) }
+    for i in 0..ws.all.len() { carry_out(mut ws, i, links) }
+    let i = ws.all.len()
+    while i > 0 { i -= 1; if i < ws.all.len() { ws.settle(i) } }
+    // A window that is new can want something at once.
+    for i in 0..ws.all.len() { carry_out(mut ws, i, links) }
+    while (try ws.left.pop()) is .Ok(app) {
+        ws.all.push(move app)
+        let last = ws.all.len() - 1
+        carry_out(mut ws, last, links)
+        post(mut ws.all[last], mut board, links)
+        for step in std.mem.take(mut ws.all[last].steps) { let _ = programs.take(step) }
+        let _ = (try ws.all.pop()) is .Ok(_)
+    }
+    for i in 0..ws.all.len() {
+        for step in std.mem.take(mut ws.all[i].steps) {
+            if step is .Start { link, .. } { if programs.take(step) is .Some(news) { ws.all[i].receive_program(link, news) } } else { let _ = programs.take(step) }
+        }
+        post(mut ws.all[i], mut board, links)
+    }
+    ws.all[0].fds = programs.fds()
+    ws.all[0].programs_wait = programs.is_waiting()
+    if ws.ended { cmds.quit() }
+}
+
+/// Gives a window a message. Without `is_here`, its keyboard waits until the window can be asked.
+priv fn Windows.say(mut ws: Windows, i: u64, move msg: Msg, mut cmds: ui.Cmds<Msg>, is_here: bool) needs { macshell.Sys } {
+    if msg is .Leave(.Ask) && !macshell.closes_window() { ws.quit(); return }
     // Command-Q comes the same way.
-    let msg = if msg is .Leave(.Ask) && macshell.closes_window() { Msg.Leave(.Window) } else { move msg }
-    app.update(move msg, mut cmds)
-    if app.front && !app.notes.is_empty() { while (try ui.desktop.poll_notification_click()) is .Ok(.Some(id)) { app.show_note(id) } }
-    if app.note_open() { app.wishes.push(.SaveSettings(app.settings.clone())) }
-    let wishes = std.mem.take(mut app.wishes)
-    for wish in wishes { grant(mut app, wish, links) }
-    // They can change the lists that it looks through.
-    if !wishes.is_empty() { app.refind() }
-    for step in std.mem.take(mut app.steps) {
-        if step is .Start { link, .. } { if programs.take(step) is .Some(news) { app.receive_program(link, news) } } else { let _ = programs.take(step) }
+    let msg = if msg is .Leave(.Ask) { Msg.Leave(.Window) } else { move msg }
+    ws.enter(i)
+    ws.all[i].update(move msg, mut cmds, is_here || ws.all[i].id == 0)
+}
+
+priv fn Windows.say_all(mut ws: Windows, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { macshell.Sys } { for i in 0..ws.all.len() { ws.say(i, msg.clone(), mut cmds, false) } }
+
+/// Does what a window wants from the Mac. The other windows know of it afterwards.
+priv fn carry_out(mut ws: Windows, i: u64, links: Links) needs { macshell.Sys, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
+    let wishes = std.mem.take(mut ws.all[i].wishes)
+    if wishes.is_empty() { return }
+    for wish in wishes {
+        let whole = if wish is .SaveDesk(desk) { Wish.SaveDesk(ws.whole_desk(i, desk)) } else { wish.clone() }
+        grant(mut ws.all[i], whole, links)
     }
-    app.fds = programs.fds()
-    app.programs_wait = programs.is_waiting()
-    post(mut app, mut board, links)
+    // They can change the lists that it looks through.
+    ws.all[i].refind()
+    ws.share(i)
 }
 
 priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
