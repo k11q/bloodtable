@@ -381,14 +381,17 @@ JSON is shown as a tree. Return or a click on an arrow opens and closes a part, 
 a right click copies a value, all of the JSON, a name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
-A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays of plain values.
+A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays. Lists and
+objects in a JSON array are changed as text, and **Tree** shows what is in them.
 Return changes an element, Delete removes it, and the buttons add one, move it or set it to NULL. A vector shows its dimensions and
 takes no other number of them.
 
 A web address in a value is opened or copied from the menu of its cell.
 
 Serialized PHP, MessagePack and Avro files are recognised and shown as a tree too. Protobuf is not, because nothing marks it: choose it with
-**Show as…**, and its fields have their numbers. Snappy and other packings of Avro are not read, nor is a schema for Protobuf.
+**Show as…**, and its fields have their numbers. **Protobuf with a schema…** takes the text of a `.proto` file, and then they have their names.
+**Avro with a schema…** takes an `.avsc` file, for values that have no schema in them. A number of a schema registry before the value is skipped,
+but no registry is asked. Files that a `.proto` file imports are not read. Snappy and other packings of Avro are not read.
 
 **Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, PHP, MessagePack, Protobuf, Avro, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
@@ -773,6 +776,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
 | `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
+| `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/server.blood` | When to use TLS, and which certificates to trust |

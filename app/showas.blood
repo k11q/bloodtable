@@ -4,9 +4,12 @@ namespace bloodtable
 /// `SwappedUuid` is what `uuid_to_bin(…, 1)` of MySQL writes, where the parts of the time have changed places.
 @derive(Copy, Eq, Show, std.Json) pub enum ShowAs { Text, Json, Hex, Uuid, SwappedUuid, Seconds, Millis, Php, MessagePack, Protobuf, Avro }
 
-@derive(Eq, Show, std.Json) pub struct ShownAs { pub column: str, pub form: ShowAs }
+/// `schema` is the text of the one that the values need, and `message` the type in it.
+@derive(Eq, Show, std.Json) pub struct ShownAs { pub column: str, pub form: ShowAs, pub schema: str = "", pub message: str = "" }
 
 const FORMS: [ShowAs; 11] = [.Text, .Json, .Hex, .Uuid, .SwappedUuid, .Seconds, .Millis, .Php, .MessagePack, .Protobuf, .Avro]
+/// Those that can be read with a schema.
+const SCHEMED: [ShowAs; 2] = [.Protobuf, .Avro]
 /// How many bytes are painted as hex.
 const HEX_SHOWN: u64 = 64
 
@@ -56,18 +59,27 @@ pub fn Zone.offset(z: Zone, at: i64) -> i64 {
 }
 
 pub fn Columns.form(c: Columns, column: str) -> Option<ShowAs> {
-    for s in c.shown { if s.column == column { return .Some(s.form) } }
+    .Some(c.shown_as(column)?.form)
+}
+
+pub fn Columns.shown_as(c: Columns, column: str) -> Option<ShownAs> {
+    for s in c.shown { if s.column == column { return .Some(s.clone()) } }
     .None
+}
+
+/// As much of a value as is here, and its whole size.
+fn bytes_of(cell: bloodtable.session.Cell, kind: bloodtable.session.Kind) -> Option<(Vec<u8>, u64)> {
+    match cell {
+        .Blob { start, size } => .Some((start.clone(), size))
+        // PostgreSQL writes short bytes as text.
+        .Text(text) => .Some(if kind == .Bytes && bloodtable.session.value_of(.Bytes, text) is .Bytes(b) { (b.clone(), b.len()) } else { (std.bytes.of_str(text), text.len()) })
+        _ => .None
+    }
 }
 
 /// What a cell shows in this form, or nothing if its value cannot be read that way.
 pub fn ShowAs.of(f: ShowAs, cell: bloodtable.session.Cell, kind: bloodtable.session.Kind, zone: Zone) -> Option<str> {
-    // PostgreSQL writes short bytes as text.
-    let (bytes, size): (Vec<u8>, u64) = match cell {
-        .Blob { start, size } => (start.clone(), size)
-        .Text(text) => if kind == .Bytes && bloodtable.session.value_of(.Bytes, text) is .Bytes(b) { (b.clone(), b.len()) } else { (std.bytes.of_str(text), text.len()) }
-        _ => return .None
-    }
+    let (bytes, size) = bytes_of(cell, kind)?
     let is_whole = bytes.len() == size
     match f {
         .Text => {
@@ -131,16 +143,26 @@ priv fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 /// What a cell shows instead of its value, if its column is shown differently.
 fn Workspace.shown_as(w: Workspace, cell: datagrid.Cell) -> Option<str> {
     if w.tab.columns.shown.is_empty() { return .None }
-    let form = w.tab.columns.form(w.tab.rows.columns[cell.col])?
-    form.of(w.cell_at(cell), if cell.col < w.tab.rows.kinds.len() { w.tab.rows.kinds[cell.col] } else { .Text }, w.zone)
+    let s = w.tab.columns.shown_as(w.tab.rows.columns[cell.col])?
+    if s.schema == "" { return s.form.of(w.cell_at(cell), w.kind_at(cell.col), w.zone) }
+    let (bytes, size) = bytes_of(w.cell_at(cell), w.kind_at(cell.col))?
+    if bytes.len() == size { w.with_schema(s, bytes) } else { .None }
 }
+
+fn Workspace.kind_at(w: Workspace, col: u64) -> bloodtable.session.Kind { if col < w.tab.rows.kinds.len() { w.tab.rows.kinds[col] } else { .Text } }
+
+/// Without what the menu says about it.
+fn ShowAs.scheme_name(f: ShowAs) -> str { if f == .Avro { "Avro" } else { "Protobuf" } }
 
 /// What the menu for the forms offers, the stored values first.
 pub fn Workspace.form_items(w: Workspace) -> Vec<MenuItem> {
     let .Some(col) = w.showing_as else { return [] }
-    let now = w.tab.columns.form(w.tab.rows.columns[col])
-    let out: Vec<MenuItem> = [MenuItem { label: "As it is stored", on: now is .None }]
+    let shown = w.tab.columns.shown_as(w.tab.rows.columns[col])
+    let has_schema = shown is .Some(s) && s.schema != ""
+    let now: Option<ShowAs> = if has_schema { .None } else { w.tab.columns.form(w.tab.rows.columns[col]) }
+    let out: Vec<MenuItem> = [MenuItem { label: "As it is stored", on: shown is .None }]
     for i in 0..FORMS.len() { out.push(MenuItem { label: FORMS[i].label(), on: now == .Some(FORMS[i]), line: i == 0 }) }
+    for i in 0..SCHEMED.len() { out.push(MenuItem { label: "${SCHEMED[i].scheme_name()} with a schema…", on: has_schema && shown is .Some(s) && s.form == SCHEMED[i], line: i == 0 }) }
     out
 }
 
@@ -149,6 +171,7 @@ fn Workspace.show_as(mut w: Workspace, place: Option<u64>) {
     let .Some(col) = std.mem.replace(mut w.showing_as, .None) else { return }
     let .Some(i) = place else { return }
     let name = w.tab.rows.columns[col].clone()
+    if i > FORMS.len() { w.begin_scheme(name, SCHEMED[std.num.min(i - FORMS.len(), SCHEMED.len()) - 1]); return }
     let old = w.tab.columns.shown.clone()
     w.tab.columns.shown = [s.clone() for s in old if s.column != name]
     if i > 0 {
@@ -159,6 +182,11 @@ fn Workspace.show_as(mut w: Workspace, place: Option<u64>) {
             return
         }
     }
+    w.fit_form(col)
+}
+
+/// Makes room for what the column shows now, and remembers that.
+fn Workspace.fit_form(mut w: Workspace, col: u64) {
     w.tab.failed = false
     w.tab.status = ""
     w.tab.grid.resize_col(col, std.f64.max(w.shown_width(col, FIRST_ROWS), COL_W), w.tab.view)

@@ -1,0 +1,295 @@
+/// The text of a `.proto` file, and messages that were written with it.
+namespace packed
+
+const MAX_SCHEMA: u64 = 500_000
+
+@derive(Eq, Show) pub struct SchemaError { pub message: str }
+
+/// A type that another file has is `Unknown`, and its fields only have numbers then.
+@derive(Eq, Show) enum ProtoKind { Plain(str), Message(u64), Enum(u64), Unknown }
+
+/// The kind is `says` until all types are known. With a `key`, it is a map from that kind of key.
+@derive(Eq, Show) struct ProtoField { name: str, number: u64, says: str, kind: ProtoKind = .Unknown, repeated: bool = false, key: str = "" }
+
+/// Names have those of the package and of the messages around them.
+@derive(Eq, Show) struct ProtoMessage { name: str, fields: Vec<ProtoField> = [] }
+
+@derive(Eq, Show) struct ProtoEnum { name: str, values: Vec<(str, i64)> = [] }
+
+@derive(Eq, Show) pub struct Proto { priv messages: Vec<ProtoMessage> = [], priv enums: Vec<ProtoEnum> = [] }
+
+/// The words of the file with their lines. A text begins with its quote.
+struct Words { all: Vec<(str, u64)>, at: u64 = 0 }
+
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' }
+
+priv fn words(text: str) -> Words fails { SchemaError } {
+    let out = Words { all: [] }
+    let (at, line) = (0u64, 1u64)
+    let len = text.len()
+    while at < len {
+        let (c, from) = (text.byte(at), at)
+        at += 1
+        if c == '\n' { line += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { continue }
+        if c == '/' && at < len && text.byte(at) == '/' { while at < len && text.byte(at) != '\n' { at += 1 }; continue }
+        if c == '/' && at < len && text.byte(at) == '*' {
+            at += 1
+            while at + 1 < len && !(text.byte(at) == '*' && text.byte(at + 1) == '/') { if text.byte(at) == '\n' { line += 1 }; at += 1 }
+            at += 2
+            continue
+        }
+        if c == '"' || c == '\'' {
+            while at < len && text.byte(at) != c && text.byte(at) != '\n' { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+            if at >= len || text.byte(at) != c { fail SchemaError { message: "Line ${line}: A text has no end." } }
+            at += 1
+            out.all.push(("\"", line))
+            continue
+        }
+        if is_word(c) { while at < len && is_word(text.byte(at)) { at += 1 } } else if c >= 128 { fail SchemaError { message: "Line ${line}: Such a character cannot be here." } }
+        out.all.push((text[from..at].clone(), line))
+    }
+    out
+}
+
+fn Words.next(mut w: Words) -> str fails { SchemaError } {
+    if w.at >= w.all.len() { fail SchemaError { message: "The file ends too early." } }
+    w.at += 1
+    w.all[w.at - 1].0.clone()
+}
+
+fn Words.sees(w: Words, word: str) -> bool { w.at < w.all.len() && w.all[w.at].0 == word }
+
+fn Words.wrong(w: Words, wanted: str) -> SchemaError { let (word, line) = w.all[std.num.max(w.at, 1) - 1].clone(); SchemaError { message: "Line ${line}: ${wanted} is needed instead of ${word}." } }
+
+fn Words.need(mut w: Words, word: str) fails { SchemaError } { if w.next()? != word { fail w.wrong(word) } }
+
+fn Words.name(mut w: Words) -> str fails { SchemaError } {
+    let word = w.next()?
+    if !is_word(word.byte(0)) || word.byte(0) >= '0' && word.byte(0) <= '9' { fail w.wrong("A name") }
+    word
+}
+
+/// Goes over everything up to `end`, with all brackets in between.
+fn Words.skip(mut w: Words, end: str) fails { SchemaError } {
+    let depth: u64 = 0
+    loop {
+        let word = w.next()?
+        if depth == 0 && word == end { return }
+        if word == "{" || word == "[" { depth += 1 } else if word == "}" || word == "]" { if depth == 0 { fail w.wrong(end) }; depth -= 1 }
+    }
+}
+
+fn Words.block(mut w: Words) fails { SchemaError } { w.need("{")?; w.skip("}")? }
+
+pub fn read_proto(text: str) -> Proto fails { SchemaError } {
+    if text.len() > MAX_SCHEMA { fail SchemaError { message: "The schema is too large." } }
+    let w = words(text)?
+    let p = Proto {}
+    let package = ""
+    while w.at < w.all.len() {
+        match w.next()? {
+            ";" => {}
+            "syntax" | "edition" | "import" | "option" => w.skip(";")?
+            "package" => { package = "${w.name()?}."; w.need(";")? }
+            "message" => p.message(mut w, package, 0)?
+            "enum" => p.enumeration(mut w, package)?
+            "service" | "extend" => { let _ = w.name()?; w.block()? }
+            _ => fail w.wrong("message, enum or another part of a .proto file")
+        }
+    }
+    if p.messages.is_empty() { fail SchemaError { message: "There is no message in it." } }
+    for m in 0..p.messages.len() { for f in 0..p.messages[m].fields.len() { let kind = p.kind(p.messages[m].fields[f].says, p.messages[m].name); p.messages[m].fields[f].kind = kind } }
+    p
+}
+
+priv fn Proto.message(mut p: Proto, mut w: Words, around: str, depth: u64) fails { SchemaError } {
+    if depth > MAX_DEPTH { fail SchemaError { message: "There are too many messages in each other." } }
+    let at = p.messages.len()
+    let name = "${around}${w.name()?}"
+    p.messages.push(ProtoMessage { name: name.clone() })
+    w.need("{")?
+    let choice = false
+    loop {
+        let word = w.next()?
+        match word {
+            // Of a `oneof`, or of the message.
+            "}" => if choice { choice = false } else { return }
+            ";" => {}
+            "message" => p.message(mut w, "${name}.", depth + 1)?
+            "enum" => p.enumeration(mut w, "${name}.")?
+            "option" | "reserved" | "extensions" => w.skip(";")?
+            "extend" => { let _ = w.name()?; w.block()? }
+            "oneof" => { let _ = w.name()?; w.need("{")?; choice = true }
+            _ => {
+                let f = ProtoField { name: "", number: 0, says: word.clone() }
+                if word == "map" && w.sees("<") {
+                    w.need("<")?
+                    f.key = w.name()?
+                    w.need(",")?
+                    f.says = w.name()?
+                    w.need(">")?
+                } else if word == "repeated" || word == "optional" || word == "required" { f.repeated = word == "repeated"; f.says = w.name()? }
+                else if !is_word(word.byte(0)) { fail w.wrong("A field") }
+                if f.says == "group" { fail w.wrong("A message, because groups cannot be read,") }
+                f.name = w.name()?
+                w.need("=")?
+                let number: Option<u64> = try std.num.parse_u64(w.next()?)
+                f.number = number ?? fail w.wrong("The number of the field")
+                if f.number == 0 || f.number > 536_870_911 { fail w.wrong("The number of the field") }
+                if w.sees("[") { w.need("[")?; w.skip("]")? }
+                w.need(";")?
+                p.messages[at].fields.push(f)
+            }
+        }
+    }
+}
+
+priv fn Proto.enumeration(mut p: Proto, mut w: Words, around: str) fails { SchemaError } {
+    let e = ProtoEnum { name: "${around}${w.name()?}" }
+    w.need("{")?
+    loop {
+        let word = w.next()?
+        if word == "}" { break }
+        if word == ";" { continue }
+        if (word == "option" || word == "reserved") && !w.sees("=") { w.skip(";")?; continue }
+        w.need("=")?
+        let below = w.sees("-")
+        if below { w.need("-")? }
+        let number: Option<i64> = try std.num.parse_i64(w.next()?)
+        let n = number ?? fail w.wrong("A number")
+        if w.sees("[") { w.need("[")?; w.skip("]")? }
+        w.need(";")?
+        e.values.push((word, if below { -n } else { n }))
+    }
+    p.enums.push(e)
+}
+
+const PLAIN: [str; 15] = ["double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes"]
+
+/// The type that a name means in the message `inside`: the nearest one.
+priv fn Proto.kind(p: Proto, says: str, inside: str) -> ProtoKind {
+    for name in PLAIN { if name == says { return .Plain(says.clone()) } }
+    let around = if says.starts_with(".") { "" } else { inside.clone() }
+    let wanted = if says.starts_with(".") { says[1..].clone() } else { says.clone() }
+    loop {
+        let full = if around == "" { wanted.clone() } else { "${around}.${wanted}" }
+        for i in 0..p.messages.len() { if p.messages[i].name == full { return .Message(i) } }
+        for i in 0..p.enums.len() { if p.enums[i].name == full { return .Enum(i) } }
+        if around == "" { return .Unknown }
+        around = if (try around.rfind(".")) is .Ok(dot) { around[0..dot].clone() } else { "" }
+    }
+}
+
+/// The message with this number. Fields without a value are not in it.
+fn proto_value(mut i: In, p: Proto, at: u64) -> str fails { Bad } {
+    i.enter()?
+    let found: Vec<Vec<(str, str)>> = [[] for _ in p.messages[at].fields]
+    let others: Vec<(u64, Vec<str>)> = []
+    while i.at < i.end {
+        i.note()?
+        let (number, wire) = i.tag()?
+        let place: Option<u64> = .None
+        for k in 0..p.messages[at].fields.len() { if p.messages[at].fields[k].number == number { place = .Some(k); break } }
+        let .Some(k) = place else {
+            let value = raw(mut i, wire)?
+            let known = false
+            for o in 0..others.len() { if others[o].0 == number { others[o].1.push(value.clone()); known = true } }
+            if !known { if others.len() == 1000 { fail Bad {} }; others.push((number, [value])) }
+            continue
+        }
+        let f = p.messages[at].fields[k].clone()
+        if f.key != "" { found[k].push(proto_pair(mut i, p, f, wire)?); continue }
+        let packs = match f.kind { .Plain(name) => name != "string" && name != "bytes", .Enum(_) => true, _ => false }
+        if !(wire == 2 && f.repeated && packs) { found[k].push(("", proto_one(mut i, p, f.kind, wire)?)); continue }
+        let old = i.within()?
+        while i.at < i.end { i.note()?; found[k].push(("", proto_one(mut i, p, f.kind, wire_of(f.kind))?)) }
+        i.end = old
+    }
+    i.leave()
+    let parts: Vec<(str, str)> = []
+    for k in 0..found.len() {
+        if found[k].is_empty() { continue }
+        let f = p.messages[at].fields[k].clone()
+        let all = [value.clone() for (_, value) in found[k]]
+        parts.push((std.json.encode(f.name), if f.key != "" { object(found[k]) } else if f.repeated { list(all) } else { all[all.len() - 1].clone() }))
+    }
+    for (number, all) in others { parts.push(("\"${number}\"", if all.len() == 1 { all[0].clone() } else { list(all) })) }
+    object(parts)
+}
+
+/// Ends the reading where the next part ends, and gives the old end.
+priv fn In.within(mut i: In) -> u64 fails { Bad } {
+    let len = i.varint()?
+    if len > i.end - i.at { fail Bad {} }
+    let old = i.end
+    i.end = i.at + len
+    old
+}
+
+/// A key and its value. Either can be missing if it is 0 or empty.
+priv fn proto_pair(mut i: In, p: Proto, f: ProtoField, wire: u64) -> (str, str) fails { Bad } {
+    if wire != 2 { fail Bad {} }
+    let old = i.within()?
+    let of_key: ProtoKind = .Plain(f.key.clone())
+    let key = nothing(p, of_key)
+    let value = nothing(p, f.kind)
+    while i.at < i.end {
+        i.note()?
+        let (number, wire) = i.tag()?
+        if number == 1 { key = proto_one(mut i, p, of_key, wire)? } else if number == 2 { value = proto_one(mut i, p, f.kind, wire)? } else { let _ = raw(mut i, wire)? }
+    }
+    i.end = old
+    (name_of(key), value)
+}
+
+priv fn nothing(p: Proto, kind: ProtoKind) -> str {
+    match kind {
+        .Plain(name) => if name == "string" || name == "bytes" { "\"\"" } else if name == "bool" { "false" } else { "0" }
+        .Enum(at) => if p.enums[at].values.is_empty() { "0" } else { std.json.encode(p.enums[at].values[0].0) }
+        _ => "{}"
+    }
+}
+
+/// How bytes begin that have such a value.
+priv fn wire_of(kind: ProtoKind) -> u64 {
+    match kind {
+        .Plain(name) => match name { "double" | "fixed64" | "sfixed64" => 1, "float" | "fixed32" | "sfixed32" => 5, "string" | "bytes" => 2, _ => 0 }
+        .Enum(_) => 0
+        _ => 2
+    }
+}
+
+priv fn proto_one(mut i: In, p: Proto, kind: ProtoKind, wire: u64) -> str fails { Bad } {
+    if kind == .Unknown { return raw(mut i, wire)? }
+    // Then it was written with another schema.
+    if wire != wire_of(kind) { fail Bad {} }
+    match kind {
+        .Message(at) => {
+            let old = i.within()?
+            let out = proto_value(mut i, p, at)?
+            i.end = old
+            out
+        }
+        .Enum(at) => {
+            let n = signed(i.varint()?, 64)
+            for (name, value) in p.enums[at].values { if "${value}" == n { return std.json.encode(name) } }
+            n
+        }
+        .Plain(name) => match name {
+            "double" => number(std.f64.from_bits(i.little(8)?))
+            "float" => number(std.f32.from_bits(i.little(4)?.to_u32()).to_f64())
+            "fixed64" => "${i.little(8)?}"
+            "sfixed64" => signed(i.little(8)?, 64)
+            "fixed32" => "${i.little(4)?}"
+            "sfixed32" => signed(i.little(4)?, 32)
+            "uint32" | "uint64" => "${i.varint()?}"
+            "sint32" | "sint64" => { let n = i.varint()?; if n & 1 == 0 { "${n >> 1}" } else { "-${(n >> 1) + 1}" } }
+            "bool" => if i.varint()? == 0 { "false" } else { "true" }
+            "string" => { let len = i.varint()?; let (from, to) = i.take(len)?; text_of(i.bytes[from..to]) }
+            "bytes" => { let len = i.varint()?; let (from, to) = i.take(len)?; hex_of(i.bytes[from..to]) }
+            _ => signed(i.varint()?, 64)
+        }
+        .Unknown => fail Bad {}
+    }
+}
