@@ -275,6 +275,18 @@ server said itself, and **Compare** what changed since the last plan of the same
 **Join Tables…** in the Query menu writes a query over several tables: choose them, their columns and conditions. They are joined by their
 foreign keys, and you can choose another one or another kind of join. The query opens in a tab and does not run by itself.
 
+**Link a Folder of SQL Files…** in the File menu shows a folder in the list of queries, with all SQL files below it. They open in tabs and
+are saved where they are. If the folder belongs to a Git repository, each file says whether it is new or changed, and you can commit, pull,
+push, look at earlier versions and take back changes. The first lines of a file can say what it is:
+
+```sql
+-- name: Late orders
+-- description: Not sent after a week
+-- keyword: late
+```
+
+Type the keyword in the editor to insert the file. Up to 1,000 files of 1 MB are read for each folder.
+
 ## Sort and filter
 
 Click on the name of a column to sort by it, again to turn the order around, and a third time to stop.

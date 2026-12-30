@@ -1,0 +1,106 @@
+namespace bloodtable.folders_tests
+
+/// Runs a program in `folder`, which must work.
+priv fn sh(folder: str, line: str) -> str needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let run = std.sys.command("/bin/sh")
+    run.args = ["-c", line.clone()]
+    run.cwd = folder.clone()
+    let done = try std.sys.Process.run_status(run)
+    if done is .Ok(d) && d.status is .Code { code: 0 } { return d.stdout.clone() }
+    std.test.fail_msg("${line}: ${done}")
+    ""
+}
+
+/// A folder with SQL below a repository.
+priv fn repository(path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let _ = sh(path, "git init -q -b main . && git config user.name Ana && git config user.email ana@example.com && git config commit.gpgsign false && mkdir -p sql/daily sql/.hidden && printf 'select 1;\\n' > sql/a.sql && printf -- '-- name: Late orders\\n-- keyword: late\\nselect 2;\\n' > 'sql/daily/late orders.sql' && echo x > sql/notes.txt && echo x > sql/.hidden/c.sql && echo x > other.sql && git add . && git commit -qm First")
+    std.sys.Fs.resolve("${path}/sql") ?? ""
+}
+
+priv fn read(folder: str) -> bloodtable.folders.Folder needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if bloodtable.folders.run(.Read([folder.clone()])) is .Read(all) { all[0].clone() } else { bloodtable.folders.Folder { path: "" } }
+}
+
+test "a folder shows its SQL files, their first lines and what Git says" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = repository(dir.path())
+        let f = read(folder)
+        assert [x.path.clone() for x in f.files] == ["a.sql", "daily/late orders.sql"]
+        assert f.files[1].head == bloodtable.folders.Head { name: "Late orders", keyword: "late" }
+        assert f.git == .Some(bloodtable.folders.Git { branch: "main" })
+        let _ = sh(folder, "echo 'select 3;' > a.sql; echo 'select 4;' > 'neu ü.sql'; rm 'daily/late orders.sql'; echo y > ../other.sql")
+        let g = read(folder)
+        assert [(x.path.clone(), x.mark) for x in g.files] == [("a.sql", bloodtable.folders.Mark.Changed), ("neu ü.sql", .New)]
+        assert g.git is .Some(git) && git.changes.len() == 3 && git.changes.contains(("daily/late orders.sql", .Gone))
+    }
+}
+
+test "a commit takes only the chosen files, and versions and the last text can be read" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = repository(dir.path())
+        let _ = sh(folder, "echo 'select 3;' > a.sql; echo 'select 4;' > b.sql; echo z > ../other.sql; git add ../other.sql")
+        assert bloodtable.folders.run(.Compare { folder: folder.clone(), file: "a.sql" }) == .Compared { old: "select 1;\n", new: "select 3;\n" }
+        assert bloodtable.folders.run(.Commit { folder: folder.clone(), files: ["a.sql"], message: "Second 'one'" }) == .Fine
+        assert read(folder).git is .Some(g) && g.changes == [("b.sql", bloodtable.folders.Mark.New)]
+        assert sh(folder, "git diff --cached --name-only") == "other.sql\n"
+        assert bloodtable.folders.run(.Versions { folder: folder.clone(), file: "a.sql" }) is .Versions(all) && [(v.title.clone(), v.by.clone(), v.sql.clone()) for v in all] == [("Second 'one'", "Ana", "select 3;\n"), ("First", "Ana", "select 1;\n")]
+        assert bloodtable.folders.run(.Commit { folder: folder.clone(), files: ["b.sql"], message: "Third" }) == .Fine
+        assert read(folder).git is .Some(g) && g.changes.is_empty()
+    }
+}
+
+test "a change can be taken back, and one of a file with stars only there" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = repository(dir.path())
+        let _ = sh(folder, "echo one > '*.sql' && git add . && git commit -qm Star && echo two > '*.sql' && echo two > a.sql")
+        assert bloodtable.folders.run(.Discard { folder: folder.clone(), file: "*.sql" }) == .Fine
+        assert [(x.path.clone(), x.mark) for x in read(folder).files if x.mark != .Same] == [("a.sql", bloodtable.folders.Mark.Changed)]
+    }
+}
+
+test "commits are pushed and pulled, and what Git says about a failure is shown" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = repository(dir.path())
+        assert bloodtable.folders.run(.Push(folder.clone())) is .Failed(why) && why.contains("push")
+        let _ = sh(dir.path(), "git init -q --bare -b main far.git && git remote add origin \"$$PWD/far.git\" && git push -q -u origin main && git clone -q far.git near && cd near && git config user.name Bo && git config user.email bo@example.com && echo 'select 9;' > sql/b.sql && git add . && git commit -qm Far && git push -q")
+        assert bloodtable.folders.run(.Pull(folder.clone())) == .Fine
+        assert [x.path.clone() for x in read(folder).files].contains("b.sql")
+        let _ = sh(folder, "echo 'select 3;' > a.sql")
+        assert bloodtable.folders.run(.Commit { folder: folder.clone(), files: ["a.sql"], message: "Mine" }) == .Fine
+        assert read(folder).git is .Some(g) && g.ahead == 1
+        assert bloodtable.folders.run(.Push(folder.clone())) == .Fine
+        assert read(folder).git is .Some(h) && h.ahead == 0
+    }
+}
+
+test "a folder without Git, and one that is not there" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.Fs.write("${dir.path()}/A.SQL", b"select 1".to_vec())?
+        assert read(dir.path()).git is .None && read(dir.path()).files.len() == 1
+        assert read("${dir.path()}/none").problem != ""
+    }
+}
+
+test "conflicts and a branch without commits are read" {
+    let g = bloodtable.folders.read_status("## No commits yet on dev\0UU sql/a.sql\0?? sql/b.sql\0?? c.sql\0 M sql/d.txt\0", "sql/")
+    assert g == bloodtable.folders.Git { branch: "dev", changes: [("a.sql", .Clash), ("b.sql", .New)] }
+    assert bloodtable.folders.read_status("## main...origin/main [ahead 12, behind 3]\0", "").ahead == 12
+}
+
+test "the first lines can be changed, and the rest stays" {
+    let sql = "-- Name: Old\n-- by Ana\n\n-- keyword: o\nselect 1 -- name: no\n-- name: neither"
+    assert bloodtable.folders.head(sql) == bloodtable.folders.Head { name: "Old", keyword: "o" }
+    let new = bloodtable.folders.with_head(sql, bloodtable.folders.Head { name: "New", about: "Two\nlines" })
+    assert new == "-- name: New\n-- description: Two lines\n-- by Ana\n\nselect 1 -- name: no\n-- name: neither"
+    assert bloodtable.folders.with_head(new, bloodtable.folders.Head {}) == "-- by Ana\n\nselect 1 -- name: no\n-- name: neither"
+}

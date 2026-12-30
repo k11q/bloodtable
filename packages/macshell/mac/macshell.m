@@ -209,3 +209,10 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
         }
     }
 }
+
+int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        return p != nil && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:p] resultingItemURL:nil error:nil];
+    }
+}

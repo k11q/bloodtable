@@ -2,6 +2,8 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- Folders of SQL files in the list of queries, with Git
+- Join tables without writing SQL
 - Table health with fixes to read, and insights from the history of queries
 - A list of all used tabs while Control is held
 - Open, change and save CSV, TSV, JSON and Excel files

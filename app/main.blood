@@ -13,6 +13,9 @@ priv struct Links {
     orders: view Vec<std.sync.Channel<bloodtable.lines.Order>>
     answers: view std.sync.Channel<bloodtable.session.Answer>
     halts: view std.sync.Channel<bloodtable.session.Halt>
+    /// What to do with linked folders, and what came of it.
+    folders: view std.sync.Channel<bloodtable.folders.Job>
+    folded: view std.sync.Channel<bloodtable.folders.Answer>
     /// Where the saved connections are.
     file: str
 }
@@ -27,6 +30,10 @@ pub fn main() -> u8 {
         defer answers.release()
         let halts = std.sync.Channel.unbounded<bloodtable.session.Halt>()
         defer halts.release()
+        let folders = std.sync.Channel.unbounded<bloodtable.folders.Job>()
+        defer folders.release()
+        let folded = std.sync.Channel.unbounded<bloodtable.folders.Answer>()
+        defer folded.release()
         let app = App.new()
         let args = std.os.args()
         let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
@@ -46,11 +53,16 @@ pub fn main() -> u8 {
                 workers.push(fork { bloodtable.lines.keep(orders[i], answers, stops[i]) })
             }
             let halter = fork { bloodtable.session.work_halts(halts) }
-            run_window(mut app, mut board, Links { orders, answers, halts, file })
+            let folder_worker = fork { bloodtable.folders.work(folders, folded) }
+            app.read_folders()
+            run_window(mut app, mut board, Links { orders, answers, halts, folders, folded, file })
             for o in orders { o.close() }
             halts.close()
+            folders.close()
             for worker in move workers { (move worker).join_ok() }
             halter.join_ok()
+            // A pull is not cut off in its middle.
+            folder_worker.join_ok()
         }
         for o in move orders { (move o).release() }
         0
@@ -99,7 +111,7 @@ priv fn run_window(mut app: App, mut board: bloodtable.lines.Board, links: Links
     }
     // Otherwise the app would stay open, without a window, until every statement ends.
     app.leave()
-    for wish in std.mem.take(mut app.wishes) { grant(mut app, wish, links.file) }
+    for wish in std.mem.take(mut app.wishes) { grant(mut app, wish, links) }
     post(mut app, mut board, links)
 }
 
@@ -116,23 +128,27 @@ priv fn declare(app: App, mut shell: ui.app.Shell<ui.app.Main, Msg>, chosen: i32
     if !app.works.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
 }
 
-priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
+priv fn handle(mut app: App, mut board: bloodtable.lines.Board, move msg: Msg, mut cmds: ui.Cmds<Msg>, links: Links) needs { macshell.Sys, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
     app.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
     let here: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })
     app.uuid = new_id() ?? ""
     if here is .Some(t) { app.clock = std.time.format_civil(t, "%Y-%m-%d %H:%M:%S") }
     app.ticks = std.sys.Clock.now() / 1_000_000
-    if msg is .Poll { while links.answers.try_recv() is .Ok(answer) { app.receive(answer) } }
+    if msg is .Poll {
+        while links.answers.try_recv() is .Ok(answer) { app.receive(answer) }
+        while links.folded.try_recv() is .Ok(answer) { app.receive_folders(answer) }
+    }
     app.update(move msg, mut cmds)
     if app.note_open() { app.wishes.push(.SaveSettings(app.settings.clone())) }
     let wishes = std.mem.take(mut app.wishes)
-    for wish in wishes { grant(mut app, wish, links.file) }
+    for wish in wishes { grant(mut app, wish, links) }
     // They can change the lists that it looks through.
     if !wishes.is_empty() { app.refind() }
     post(mut app, mut board, links)
 }
 
-priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
+priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys } {
+    let file = links.file.clone()
     let folder = std.path.parent(file) ?? "."
     try {
         match wish {
@@ -145,7 +161,7 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
             .Accept(who) => {
                 bloodtable.store.accept(std.sys.Env.var("HOME") ?? "", who)?
                 app.accepted()
-                for next in std.mem.take(mut app.wishes) { grant(mut app, next, file) }
+                for next in std.mem.take(mut app.wishes) { grant(mut app, next, links) }
             }
             .Test => if app.form.clone() is .Some(form) { match connections.settled(with_full_path(form.draft.connection("")), app.connections) {
                 .Ok(c) => app.try_target(target_of(app.settings.limited(c), connections.Secrets { code: app.code_for_test(), ..typed_secrets(form.draft, c)? }))
@@ -230,8 +246,13 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
             .ChooseLibrary => if choose_file("Choose the archive of DuckDB")? is .Some(path) { app.install_duck(.Some(path)) }
             // Without a place, nothing that waits for it goes on.
             .Sql(.Copy) => if app.is_open() { if choose_place("Save as File", app.works[app.current].file_name())? is .Some(path) { app.save_sql_as(path)? } else { app.on(.Work(.Sql(.Cancel))) } }
-            .Sql(step) => app.step_sql(step)?
+            .Sql(step) => { app.step_sql(step)?; if step != .Look { app.read_folders() } }
             .OpenSql(path) => app.open_sql(path)?
+            .LinkFolder => if choose_folder("Choose a folder with SQL files")? is .Some(path) { app.link_folder(std.sys.Fs.resolve(path) ?? path) }
+            .FolderJob(job) => { let _ = links.folders.send(job.clone()) }
+            .ShowFile(path) => show_file(path)?
+            .TrashFile(path) => { if !macshell.trash(path) { fail bloodtable.store.Error { message: "Could not move ${path} to the Trash." } }; app.after_files() }
+            .WriteHead { path, head } => { write_head(path, head)?; app.linked.head = .None; app.after_files() }
             .WorkFile(wanted) => {
                 let chosen: Option<str> = match wanted { .Export(name) => choose_place("Export", name)?, .Store(name) => choose_place("Save as", name)?, .Show(path) => { show_file(path)?; .None }, .Text { name, text } => {
                     if choose_place("Export", name)? is .Some(path) { app.save_text(path, text)? }
@@ -253,6 +274,7 @@ priv fn grant(mut app: App, wish: Wish, file: str) needs { ui.desktop.Host, ui.d
         // Where the user is looking.
         e => if app.form is .Some(_) { app.show_trial(.Failed(e.message)) }
             else if app.saving.clone() is .Some(s) { s.problem = e.message.clone(); app.saving = .Some(s) }
+            else if app.linked.head.clone() is .Some(h) { h.problem = e.message.clone(); app.linked.head = .Some(h) }
             else if app.adjusting.clone() is .Some(a) { a.problem = e.message.clone(); app.adjusting = .Some(a) }
             else if app.is_open() && !app.home.shown { app.works[app.current].warn(e.message) }
             else { app.warn(e.message) }
