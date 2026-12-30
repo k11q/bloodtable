@@ -156,7 +156,11 @@ Closing a tab asks about changes that are not saved, and about SQL that is neith
 connection asks about SQL only if it would not come back.
 
 A connection runs one thing at a time, but you can read and write in other tabs meanwhile. The tabs of
-a saved connection come back when you open it again, without their rows and unsaved changes.
+a saved connection come back when you open it again, without their rows and unsaved changes. When the app starts, the connections
+of the last time come back too, and each one connects once you look at it. The settings turn that off.
+
+**Data > Reload by Itself** reads the shown table again every few seconds, or a query that only reads. It waits while you have unsaved
+changes, and ends when you show something else in the tab.
 
 If closing the window or quitting would lose something, the app lists it first and asks: unsaved changes, open
 transactions, statements and imports that still run, and SQL that it does not keep.
@@ -186,7 +190,7 @@ rename or delete a saved query. The history keeps the last 10,000 runs. Your que
 files beside `connections.json` that only you can read. SQL with a word such as `password` in it goes
 neither into the history nor into the file of tabs, but it does go into a query that you save.
 
-**Search All Tables**, in the Go menu, looks for a text in the values of the tables that you choose. It reads them one after
+**Search All Tables**, in the Navigate menu, looks for a text in the values of the tables that you choose. It reads them one after
 another over a connection of its own, which cannot change anything, and shows the first five rows of each while it runs. Click one
 to open its table with this filter. Large tables are slow and keep the server busy, so each gets ten seconds, and
 **Stop** keeps what was found. Tables that could not be searched are listed with the reason. Bytes and shapes are left out.
@@ -196,7 +200,7 @@ wants a new code for each connection.
 
 ## Look after a server
 
-**Server Activity**, in the View menu, shows who is connected, what they run and what waits for what. It looks again
+**Server Activity**, in the Database menu, shows who is connected, what they run and what waits for what. It looks again
 every five seconds while you see it, over a connection of its own, and leaves nothing in the history. You can stop a
 statement or end a session, except those of this app. SQL Server can only end sessions, and ClickHouse and MongoDB can
 only stop statements.
@@ -331,7 +335,7 @@ There PostgreSQL can take along what depends on the tables, and MySQL and MariaD
 
 ## Diagram
 
-**View > Diagram** shows the tables of a schema with lines for their foreign keys. A fork is at the end that can have many rows. For one
+**Database > Diagram** shows the tables of a schema with lines for their foreign keys. A fork is at the end that can have many rows. For one
 table and those it is linked with, right-click it and choose **Show links in a diagram**. Drag boxes to where you want them: each connection
 keeps that, and the arrow in the bar arranges them automatically again. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
 see what it is linked with, double-click it for its rows, and right-click it for its structure. **⋯** exports an SVG file or copies the diagram as Mermaid.
@@ -390,7 +394,7 @@ drops tables that are there. All of it is from one moment. Triggers, functions, 
 a table needs of them is named before, and at the top of the file. To bring it back, import the file into an empty
 database. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
-**Compare Structure with…** in the File menu shows what is different between this database and another one of the same
+**Compare Structure with…** in the Database menu shows what is different between this database and another one of the same
 kind: tables and views that only one has, and for the others each column, key, index, foreign key, check and comment. It
 always says which of the two stays as it is and which one can change, and **Swap** turns that around. Choose what to
 apply, read the SQL, and confirm it. What removes something or can cut values is marked, and not chosen at first. Before
@@ -412,8 +416,8 @@ cannot undo anything.
 - Tables show up to 10,000 rows at a time, as you choose in the settings, and queries their first 10,000. Without the limit it is a
   million.
 - Values over 1,000 bytes are cut until you open them. Those over 1 MB cannot be edited, and binary values only be replaced by a file.
-- Triggers can be seen but not changed, except by a query. The same goes for sequences, types and comments on
-  tables. PostgreSQL cannot change what is under **More**.
+- Functions, procedures and triggers are changed as SQL. SQLite has only triggers, and the other databases besides PostgreSQL, MySQL and
+  MariaDB have none of this here. PostgreSQL cannot change what is under **More**.
 - Binary values survive an export and import only as SQL. CSV has them as `0x…`, and JSON as Base64.
 - An imported file is read into memory as a whole. Files with commands for `psql` are refused: use
   `pg_dump --inserts`.
