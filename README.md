@@ -193,6 +193,11 @@ A connection runs one thing at a time, but you can read and write in other tabs 
 a saved connection come back when you open it again, without their rows and unsaved changes. When the app starts, the connections
 of the last time come back too, and each one connects once you look at it. The settings turn that off.
 
+A tab or a connection can have a window of its own: drag it well off its bar, or choose **Move to a new window** in its menu. The tab gets another
+connection to the same server there, and must have nothing unsaved or running. DuckDB opens a file only once, so its tabs stay. A saved connection has
+**Open in a new window** in the list. One that is open elsewhere already brings that window forward. Closing one of several windows closes its
+connections. Quitting asks once if several windows would lose something, and then leads through them if you want.
+
 **Data > Reload by Itself** reads the shown table again every few seconds, or a query that only reads. It waits while you have unsaved
 changes, and ends when you show something else in the tab.
 
@@ -799,6 +804,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
 | `app/versions.blood` | Earlier texts of a saved query, and one query of the history as a whole |
 | `app/tablefolders.blood`, `app/queryfolders.blood` | Folders in the sidebar |
+| `app/windows.blood` | Several windows: what goes to a new one, what all of them know, and how they close |
+| `app/pane.blood` | A value in a window of its own |
 | `app/moving.blood` | Moves a query to another connection |
 | `app/rewind.blood` | Puts back what the last save of a table replaced |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
