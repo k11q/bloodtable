@@ -19,15 +19,56 @@ pub linear struct Out {
     talk: Option<bloodtable.session.Talk>
     /// Nothing is written if the encoding lacks a character of it.
     strict: bool = false
+    /// Another file begins once one has so many bytes. 0 is never.
+    priv split: u64 = 0
+    priv size: u64 = 0
+    /// The files that are full. They have names that begin with a dot until all is there.
+    priv parts: Vec<str> = []
     /// Why it cannot be written.
     problem: Option<str>
 }
 
-pub fn Out.create(path: str, fresh: bool = false) -> Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
+/// With `split`, SQL goes into another file once one has so many bytes.
+pub fn Out.create(path: str, fresh: bool = false, split: u64 = 0) -> Out needs { std.sys.Fs } fails { bloodtable.store.Error } {
     if fresh && is_there(path) { fail bloodtable.store.Error { message: taken(path) } }
-    let file = try { std.sys.AtomicFile.create(path, 0o644u32)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: not_written(path) } }
-    Out { file: move file, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { csv: rowtext.Csv { header: false } }), path: path.clone(), rows: 0, fresh, talk: .None, problem: .None }
+    let first = if split > 0 { hidden_part(path, 0) } else { path.clone() }
+    let file = try { std.sys.AtomicFile.create(first, 0o644u32)? } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: not_written(path) } }
+    Out { file: move file, writer: rowtext.Writer.new(.Csv, [], rowtext.Options { csv: rowtext.Csv { header: false } }), path: path.clone(), rows: 0, fresh, talk: .None, problem: .None, split }
 }
+
+/// `shop.sql` goes on in `shop-2.sql`.
+fn part_path(path: str, at: u64) -> str {
+    if at == 0 { return path.clone() }
+    let start = path.len() - (std.path.file_name(path) ?? path).len()
+    let dot = path[start..path.len()].find(".") ?? path.len() - start
+    "${path[0..start + dot]}-${at + 1}${path[start + dot..path.len()]}"
+}
+
+priv fn hidden_part(path: str, at: u64) -> str {
+    let full = part_path(path, at)
+    let name = std.path.file_name(full) ?? full
+    "${full[0..full.len() - name.len()]}.${name}.part"
+}
+
+/// Begins the next file.
+priv fn Out.turn(mut o: Out) needs { std.sys.Fs } {
+    let at = o.parts.len()
+    let next = try { std.sys.AtomicFile.create(hidden_part(o.path, at + 1), 0o644u32)? } catch { std.sys.IoError { .. } => { o.problem = .Some(not_written(o.path)); return } }
+    let full = std.mem.replace(mut o.file, move next)
+    try { (move full).commit()? } catch { std.sys.IoError { .. } => { o.problem = .Some(not_written(o.path)); return } }
+    o.parts.push(hidden_part(o.path, at))
+    o.size = 0
+}
+
+/// Gives the files of `path` their names, or takes them away if that does not work.
+priv fn unhide(path: str, parts: [str]) -> Option<str> needs { std.sys.Fs } {
+    // The first one is what the user chose. Nobody was asked about the others.
+    for i in 1..parts.len { if is_there(part_path(path, i)) { drop_parts(parts); return .Some(taken(part_path(path, i))) } }
+    for i in 0..parts.len { if (try std.sys.Fs.rename(parts[i], part_path(path, i))) is .Err(_) { drop_parts(parts); return .Some(not_written(path)) } }
+    .None
+}
+
+priv fn drop_parts(parts: [str]) needs { std.sys.Fs } { for p in parts { let _ = (try std.sys.Fs.remove(p)) is .Ok(_) } }
 
 /// The names of the columns are only known once the query runs. The rows of another query can come after those of the first.
 pub fn Out.start(mut o: Out, format: rowtext.Format, columns: [str], options: rowtext.Options) needs { std.sys.Fs } {
@@ -73,22 +114,32 @@ pub fn Out.finish(move o: Out) -> bloodtable.session.Reply needs { std.sys.Fs } 
     if o.problem is .None { o.problem = o.writer.problem() }
     o.flush()
     let notes = o.writer.notes()
-    let Out { file, path, rows, fresh, talk, problem, .. } = move o
-    if problem is .Some(message) { (move file).abort(); return .Failed(message) }
-    if fresh && is_there(path) { (move file).abort(); return .Failed(taken(path)) }
-    try { (move file).commit()? } catch { std.sys.IoError { .. } => return .Failed(not_written(path)) }
+    let Out { file, path, rows, fresh, talk, problem, parts, split, .. } = move o
+    if problem is .Some(message) { (move file).abort(); drop_parts(parts); return .Failed(message) }
+    if fresh && is_there(path) { (move file).abort(); drop_parts(parts); return .Failed(taken(path)) }
+    try { (move file).commit()? } catch { std.sys.IoError { .. } => { drop_parts(parts); return .Failed(not_written(path)) } }
+    if split > 0 {
+        parts.push(hidden_part(path, parts.len()))
+        if unhide(path, parts) is .Some(why) { return .Failed(why) }
+        if parts.len() > 1 && talk is .Some(talk) { bloodtable.session.reply(talk, .Noted(["It is in ${parts.len()} files, up to ${std.path.file_name(part_path(path, parts.len() - 1)) ?? ""}. Run them in this order."])) }
+    }
     if talk is .Some(talk) && !notes.is_empty() { bloodtable.session.reply(talk, .Noted(notes)) }
     .Exported(rows)
 }
 
 pub fn Out.abort(move o: Out) needs { std.sys.Fs } {
-    let Out { file, .. } = move o
+    let Out { file, parts, .. } = move o
     (move file).abort()
+    drop_parts(parts)
 }
 
 priv fn Out.flush(mut o: Out) needs { std.sys.Fs } {
-    let text = o.writer.take()
-    try { if is_zipped(o.path) { if text.len() > 0 { o.file.write_all(std.compress.gzip.compress(text.view_of()))? } } else { o.file.write_all(text.view_of())? } } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
+    let plain = o.writer.take()
+    let zipped: Vec<u8> = if is_zipped(o.path) && plain.len() > 0 { std.compress.gzip.compress(plain.view_of()) } else { [] }
+    o.size += if zipped.is_empty() { plain.len() } else { zipped.len() }
+    try { if zipped.is_empty() { o.file.write_all(plain.view_of())? } else { o.file.write_all(zipped)? } } catch { std.sys.IoError { .. } => o.problem = .Some(not_written(o.path)) }
+    // What is given out ends with a whole statement.
+    if o.split > 0 && o.size >= o.split && o.problem is .None { o.turn() }
     if o.talk is .Some(talk) { bloodtable.session.reply(talk, .Moved(o.rows)) }
 }
 
