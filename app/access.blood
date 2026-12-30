@@ -1,0 +1,130 @@
+/// Who may do what with a table.
+namespace bloodtable
+
+/// What one user or role may do in one place. Without a `name`, it is everyone.
+@derive(Eq, Show) pub struct Right { pub name: str, pub place: str, pub rights: Vec<str> = [], pub hands_on: bool = false, pub by: str = "" }
+
+/// The columns of `rights_sql`. A name of MySQL is quoted and has a host. `OWNER` is a right too.
+const RIGHT_COLUMNS: Vec<str> = ["right_name", "right_place", "right_kind", "right_option", "right_by"]
+/// The places that a statement about the table itself can name.
+const ON_TABLE: str = "Table"
+const ON_COLUMN: str = "Column "
+const DENIED: str = "Denied on the table"
+
+fn Right.cell(r: Right, field: u64) -> str {
+    match field { 0 => if r.name == "" { "Everyone" } else { r.name.clone() }, 1 => r.place.clone(), 2 => std.text.lower(std.text.join(r.rights, ", ")), 3 => if r.hands_on { "Yes" } else { "No" }, _ => r.by.clone() }
+}
+
+fn Workspace.has_rights(w: Workspace, d: Design) -> bool { !d.is_fresh() && rights_sql(bloodtable.session.Table { name: "" }, w.dialect(), w.connection.engine) != "" }
+
+/// Reads one row for each right, or nothing if the app cannot ask this server.
+pub fn rights_sql(t: bloodtable.session.Table, dialect: sqltext.Dialect, engine: connections.Engine) -> str {
+    let (schema, name) = (if t.schema == "" { "database()" } else { sqltext.literal(t.schema, dialect) }, sqltext.literal(t.name, dialect))
+    let rel = sqltext.literal(bloodtable.look.table_name(t, dialect), dialect)
+    let head = "n as right_name, p as right_place, k as right_kind, o as right_option, b as right_by"
+    match dialect {
+        .Postgres if engine != .Cockroach => {
+            let who = "case when a.grantee = 0 then '' else pg_get_userbyid(a.grantee) end::text, "
+            let rest = "a.privilege_type::text, a.is_grantable::int, pg_get_userbyid(a.grantor)::text"
+            "select ${head} from (select pg_get_userbyid(relowner)::text, 'Table'::text, 'OWNER'::text, 0, ''::text, 0 from pg_class where oid = ${rel}::regclass union all select ${who}'Table', ${rest}, 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a where c.oid = ${rel}::regclass union all select ${who}'Column ' || c.attname, ${rest}, 2 from pg_attribute c, aclexplode(c.attacl) a where c.attrelid = ${rel}::regclass and not c.attisdropped) x(n, p, k, o, b, i) order by i, p, n, b, k"
+        }
+        .Mysql if engine != .Tidb => {
+            let parts = ["select grantee as n, ${place} as p, privilege_type as k, is_grantable = 'YES' as o, '' as b, ${i} as i from information_schema.${table}_privileges where privilege_type <> 'USAGE'${only}" for (i, place, table, only) in table_rights(schema, name)]
+            "select ${head} from (${std.text.join(parts, " union all ")}) x order by i, p, n, k"
+        }
+        .Mssql => "select ${head} from (select user_name(coalesce(t.principal_id, s.principal_id)), 'Table', 'OWNER', 0, '', 0 from sys.objects t join sys.schemas s on s.schema_id = t.schema_id where t.object_id = object_id(${rel}) union all select user_name(g.grantee_principal_id), case when g.minor_id > 0 then 'Column ' + col_name(g.major_id, g.minor_id) when g.state = 'D' then 'Denied on the table' else 'Table' end, g.permission_name, case when g.state = 'W' then 1 else 0 end, user_name(g.grantor_principal_id), 1 from sys.database_permissions g where g.class = 1 and g.state in ('G', 'W', 'D') and not (g.state = 'D' and g.minor_id > 0) and g.major_id = object_id(${rel})) x(n, p, k, o, b, i) order by i, p, n, b, k"
+        .Clickhouse => {
+            let schema = if t.schema == "" { "currentDatabase()" } else { schema.clone() }
+            "select ${head} from (select coalesce(user_name, role_name, '') as n, multiIf(database is null, 'Server', table is null, 'Database', column is null, 'Table', concat('Column ', column)) as p, toString(access_type) as k, grant_option as o, '' as b from system.grants where not is_partial_revoke and (database is null or database = ${schema}) and (table is null or table = ${name})) order by p = 'Server', p = 'Database', p, n, k"
+        }
+        _ => ""
+    }
+}
+
+/// Where MySQL keeps them.
+priv fn table_rights(schema: str, name: str) -> Vec<(u64, str, str, str)> {
+    let only = " and table_schema = ${schema} and table_name = ${name}"
+    [(0, "'Table'", "table", only.clone()), (1, "concat('Column ', column_name)", "column", only), (2, "'Database'", "schema", " and ${schema} like table_schema"), (3, "'Server'", "user", "")]
+}
+
+fn Workspace.load_rights(mut w: Workspace, d: Design) {
+    if d.rights is .Some(_) || !w.has_rights(d) || w.busy || !w.can_ask() { return }
+    w.send(.Values { column: "", sql: rights_sql(bloodtable.session.Table { schema: d.old.schema.clone(), name: d.old.name.clone() }, w.dialect(), w.connection.engine) }, "Loading…")
+}
+
+fn Workspace.take_rights(mut w: Workspace, old: Design, found: bloodtable.session.Rows) {
+    let d = old.clone()
+    let all: Vec<Right> = []
+    for row in found.rows {
+        let texts = [if cell is .Text(text) { text.clone() } else { "" } for cell in row]
+        let (name, place, kind, option, by) = (texts[0].clone(), texts[1].clone(), texts[2].clone(), texts[3].clone(), texts[4].clone())
+        let last = all.len()
+        // The owner is one of those with rights.
+        if last > 0 && all[last - 1].name == name && all[last - 1].place == place && (all[last - 1].by == by || all[last - 1].by == "") && (all[last - 1].hands_on == is_on(option) || all[last - 1].rights == ["OWNER"]) {
+            all[last - 1].rights.push(kind)
+            all[last - 1].by = by
+        } else { all.push(Right { name, place, rights: [kind], hands_on: is_on(option), by }) }
+    }
+    d.rights = .Some(all)
+    if d.section == .Some(.Rights) { d.fit() }
+    w.tab.design = .Some(d.clone())
+    // This is what they were asked for.
+    if d.section is .None && !d.about { w.show_rights_sql(d) }
+}
+
+priv fn is_on(text: str) -> bool { text == "1" || text == "true" }
+
+/// The statements that give these again, one below the other. What is about more than this table has none.
+fn Design.rights_sql(d: Design, rows: [u64]) -> str {
+    let (all, table, out): (Vec<Right>, str, Vec<str>) = (d.rights.clone().unwrap_or([]), d.old.named(d.dialect), [])
+    for i in rows {
+        let r = all[i].clone()
+        let who = if d.dialect == .Mysql { r.name.clone() } else if r.name == "" { "public" } else { sqltext.quote(r.name, d.dialect) }
+        if r.rights.contains("OWNER") && d.dialect == .Postgres { out.push("alter table ${table} owner to ${who};") }
+        // Others know the owner only as the one of the schema.
+        let rights = [std.text.lower(k) for k in r.rights if bloodtable.session.is_right(k)]
+        if r.rights.contains("OWNER") || rights.is_empty() { continue }
+        let column = if r.place.starts_with(ON_COLUMN) { " (${sqltext.quote(r.place[ON_COLUMN.len()..r.place.len()].clone(), d.dialect)})" } else { "" }
+        if column == "" && r.place != ON_TABLE && r.place != DENIED { continue }
+        out.push("${if r.place == DENIED { "deny" } else { "grant" }} ${std.text.join(["${k}${column}" for k in rights], ", ")} on ${table} to ${who}${if r.hands_on { " with grant option" } else { "" }};")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Adds the owner and the privileges below the SQL of the table, or takes them away again.
+fn Workspace.show_rights_sql(mut w: Workspace, old: Design) {
+    let d = old.clone()
+    if d.with_rights is .Some(end) { d.sql = codeedit.Editor.new(d.sql.text()[0..end].clone()); d.with_rights = .None }
+    else if d.rights is .Some(all) {
+        let sql = d.rights_sql([i for i in 0..all.len()])
+        d.with_rights = .Some(d.sql.text().len())
+        d.sql = codeedit.Editor.new("${d.sql.text()}\n\n${if sql == "" { "-- Nobody was given any privileges on this table itself." } else { sql }}")
+    } else { w.load_rights(d); return }
+    w.tab.design = .Some(d)
+}
+
+/// The user or role of the chosen right, by name and host, if this app can show them.
+fn Workspace.role_there(w: Workspace, d: Design) -> Option<(str, str)> {
+    if !has_people(w.connection.engine) || d.section != .Some(.Rights) { return .None }
+    let r = d.rights.clone()?[d.here()?].clone()
+    if r.name == "" { return .None }
+    if w.dialect() != .Mysql { return .Some((r.name.clone(), "")) }
+    let at: Option<u64> = try r.name.rfind("'@'")
+    .Some(if at is .Some(i) { (bare(r.name[0..i].clone()), bare(r.name[i + 3..r.name.len()].clone())) } else { (bare(r.name), "") })
+}
+
+/// A name of MySQL without the quotes that are left around it.
+priv fn bare(text: str) -> str {
+    let (from, to) = (if text.starts_with("'") { 1u64 } else { 0 }, if text.ends_with("'") { text.len() - 1 } else { text.len() })
+    if from < to { "${text[from..to]}".replace("''", "'") } else { "" }
+}
+
+fn Workspace.show_role(mut w: Workspace, d: Design) {
+    let .Some(chosen) = w.role_there(d) else { return }
+    w.note_stay()
+    w.on_people(.Open)
+    let .Some(x) = w.tab.people.clone() else { return }
+    x.chosen = .Some(chosen)
+    x.grants = .None
+    w.tab.people = .Some(x)
+}

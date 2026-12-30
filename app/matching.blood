@@ -1,0 +1,475 @@
+/// Compares the rows of two tables, or of two results. Both come in the order of a key, so only a few of them are ever here.
+namespace bloodtable
+
+/// So many differences are listed for each table. All of them are counted.
+const MOST_GAPS: u64 = 1000
+/// And none more once those that are listed have so many bytes.
+const MOST_GAP_BYTES: u64 = 50000000
+
+/// A row that is not the same. The side that lacks it has no values.
+@derive(Eq, Show) pub struct RowGap { pub at: Where, pub model: Vec<rowtext.Value> = [], pub target: Vec<rowtext.Value> = [], pub cells: Vec<u64> = [], pub picked: bool = false }
+
+/// What was found in one table. `key` has the places of the columns that name a row, and whether each one is a number on both sides.
+@derive(Eq, Show) pub struct Tally {
+    pub key: Vec<(u64, bool)>
+    pub same: u64 = 0
+    pub model: u64 = 0
+    pub target: u64 = 0
+    pub both: u64 = 0
+    pub gaps: Vec<RowGap> = []
+    /// Each side has no more rows than this, although its table may.
+    pub first: Option<u64> = .None
+    /// Why its rows cannot be compared.
+    pub problem: str = ""
+}
+
+/// The rows of one side that nobody looked at yet.
+priv struct Half {
+    /// The table that each batch is of, and its rows.
+    waiting: Vec<(u64, Vec<Vec<rowtext.Value>>)> = []
+    /// The next row of the first batch.
+    at: u64 = 0
+    ended: bool = false
+    /// How many batches were used up since the last look.
+    used: u64 = 0
+    last: Option<Vec<rowtext.Value>> = .None
+    /// How many rows of this table it had.
+    taken: u64 = 0
+}
+
+pub struct Match {
+    pub tables: Vec<Tally>
+    /// The table that is being compared.
+    pub at: u64 = 0
+    /// Two kinds of databases write the same moment in different ways.
+    pub foreign: bool = false
+    priv model: Half = Half {}
+    priv target: Half = Half {}
+    priv bytes: u64 = 0
+}
+
+pub fn Match.new(tables: Vec<Tally>, foreign: bool = false) -> Match { Match { tables: tables.clone(), foreign } }
+
+/// Takes the next rows of the table at `part` from one side.
+pub fn Match.add(mut m: Match, is_model: bool, part: u64, move rows: Vec<Vec<rowtext.Value>>) { if is_model { m.model.waiting.push((part, rows)) } else { m.target.waiting.push((part, rows)) } }
+
+/// This side has no more rows.
+pub fn Match.end(mut m: Match, is_model: bool) { if is_model { m.model.ended = true } else { m.target.ended = true } }
+
+/// How many rows were compared so far.
+pub fn Match.seen(m: Match) -> u64 {
+    let out: u64 = 0
+    for t in m.tables { out += t.same + t.model + t.target + t.both }
+    out
+}
+
+/// Compares as far as both sides are here. Gives how many batches of each side are used up.
+pub fn Match.run(mut m: Match) -> (u64, u64) {
+    while m.at < m.tables.len() {
+        let (a, b) = (m.model.next(m.at), m.target.next(m.at))
+        if a == .Wait || b == .Wait { break }
+        if a == .Over && b == .Over {
+            m.at += 1
+            m.model.last = .None
+            m.target.last = .None
+            m.model.taken = 0
+            m.target.taken = 0
+            continue
+        }
+        let key = m.tables[m.at].key.clone()
+        if m.tables[m.at].problem == "" {
+            let why = ""
+            for (coming, last) in [(a.clone(), m.model.last.clone()), (b.clone(), m.target.last.clone())] {
+                let .Row(row) = coming else { continue }
+                if [row[k.0] == .Null for k in key].contains(true) { why = "A row has no value in its key." }
+                if last is .Some(old) && key_order(old, row, key) != .Less { why = if key_order(old, row, key) == .Equal { "Several rows have the same key. Choose other columns as the key." } else { "The two sides put these keys in a different order. Choose other columns as the key." } }
+            }
+            m.tables[m.at].problem = why
+        }
+        if m.tables[m.at].problem != "" {
+            // The rest of this table goes by.
+            if a is .Row(_) { m.model.take() }
+            if b is .Row(_) { m.target.take() }
+            continue
+        }
+        // Whether the side that was cut off has these too is not known.
+        if m.tables[m.at].first is .Some(most) && (a == .Over && m.model.taken >= most || b == .Over && m.target.taken >= most) {
+            if a is .Row(_) { m.model.take() }
+            if b is .Row(_) { m.target.take() }
+            continue
+        }
+        let order: std.Ordering = match (a.clone(), b.clone()) { (.Row(x), .Row(y)) => key_order(x, y, key), (.Row(_), _) => .Less, _ => .Greater }
+        let gap: Option<RowGap> = match (a.clone(), b.clone()) {
+            (.Row(x), .Row(y)) if order == .Equal => {
+                let cells = [i for i in 0..x.len() if !same_value(x[i], y[i], m.foreign)]
+                if cells.is_empty() { .None } else { .Some(RowGap { at: .Both, model: x.clone(), target: y.clone(), cells, picked: true }) }
+            }
+            (.Row(x), _) if order == .Less => .Some(RowGap { at: .Model, model: x.clone(), picked: true })
+            (_, .Row(y)) => .Some(RowGap { at: .Target, target: y.clone() })
+            _ => .None
+        }
+        if order != .Greater { m.model.last = if a is .Row(x) { .Some(x.clone()) } else { .None }; m.model.take() }
+        if order != .Less { m.target.last = if b is .Row(y) { .Some(y.clone()) } else { .None }; m.target.take() }
+        let .Some(g) = gap else { m.tables[m.at].same += 1; continue }
+        match g.at { .Model => m.tables[m.at].model += 1, .Target => m.tables[m.at].target += 1, .Both => m.tables[m.at].both += 1 }
+        if m.tables[m.at].gaps.len() < MOST_GAPS && m.bytes < MOST_GAP_BYTES {
+            for v in g.model { m.bytes += size_of(v) }
+            for v in g.target { m.bytes += size_of(v) }
+            m.tables[m.at].gaps.push(g)
+        }
+    }
+    (std.mem.replace(mut m.model.used, 0), std.mem.replace(mut m.target.used, 0))
+}
+
+/// `Over` means that the rows of this table have ended.
+@derive(Eq) priv enum Coming { Row(Vec<rowtext.Value>), Wait, Over }
+
+priv fn Half.next(mut s: Half, part: u64) -> Coming {
+    loop {
+        if s.waiting.is_empty() { return if s.ended { .Over } else { .Wait } }
+        if s.waiting[0].0 > part { return .Over }
+        if s.at < s.waiting[0].1.len() { return .Row(s.waiting[0].1[s.at].clone()) }
+        let _ = (try s.waiting.remove(0)) is .Ok(_)
+        s.at = 0
+        s.used += 1
+    }
+}
+
+priv fn Half.take(mut s: Half) { s.at += 1; s.taken += 1 }
+
+/// How many rows of each side are compared, or `None` for all.
+fn Load.wanted_rows(l: Load) -> Option<u64> { try std.num.parse_u64(std.text.trim(l.first)) }
+
+priv fn size_of(v: rowtext.Value) -> u64 { match v { .Text(text) | .Number(text) => text.len(), .Bytes(bytes) => bytes.len(), _ => 1 } }
+
+/// Numbers by their value, and everything else by the bytes of its text, as both databases are told to.
+fn key_order(a: [rowtext.Value], b: [rowtext.Value], key: [(u64, bool)]) -> std.Ordering {
+    for (at, is_number) in key {
+        let (x, y) = (counted_text(a[at]), counted_text(b[at]))
+        let order: std.Ordering = if is_number && small(x) is .Some(m) && small(y) is .Some(n) { m.cmp(n) }
+            else if is_number && decimal(x) is .Some(m) && decimal(y) is .Some(n) { m.order(n) } else { x.cmp(y) }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// Most keys, without the detour over large numbers.
+priv fn small(text: str) -> Option<i64> { if text.len() > 18 { .None } else { try std.num.parse_i64(text) } }
+
+/// Whether two values mean the same. `1.50` is `1.5`, but no text is another one.
+fn same_value(a: rowtext.Value, b: rowtext.Value, foreign: bool) -> bool {
+    if a == b { return true }
+    if a == .Null || b == .Null { return false }
+    let (x, y) = (counted_text(a), counted_text(b))
+    if x == y { return true }
+    if a is .Number(_) || b is .Number(_) || a is .Bool(_) || b is .Bool(_) { return decimal(x) is .Some(m) && decimal(y) is .Some(n) && m.order(n) == .Equal }
+    foreign && a is .Text(_) && b is .Text(_) && same_moment(x) is .Some(m) && same_moment(y) == .Some(m)
+}
+
+priv fn counted_text(v: rowtext.Value) -> str { if v is .Bool(yes) { if yes { "1" } else { "0" } } else { rowtext.plain(v) } }
+
+/// `2024-01-01T10:00:00.500+00:00` as `2024-01-01 10:00:00.5`, or `None` if it is no moment.
+priv fn same_moment(text: str) -> Option<str> {
+    if text.len() < 19 || !text.is_ascii() || text.byte(4) != '-' || text.byte(7) != '-' || text.byte(13) != ':' || text.byte(10) != ' ' && text.byte(10) != 'T' { return .None }
+    let rest = text[11..text.len()].clone()
+    for zone in ["+00:00", "+00", "Z"] { if rest.ends_with(zone) { rest = rest[0..rest.len() - zone.len()].clone(); break } }
+    if rest.contains(".") {
+        while rest.ends_with("0") { rest = rest[0..rest.len() - 1].clone() }
+        if rest.ends_with(".") { rest = rest[0..rest.len() - 1].clone() }
+    }
+    .Some("${text[0..10]} ${rest}")
+}
+
+/// What runs on both sides to compare, and `parts` has the place of the `Load` of each table.
+pub struct MatchPlan { pub model: bloodtable.session.Export, pub target: bloodtable.session.Export, pub tables: Vec<Tally>, pub parts: Vec<u64> }
+
+/// The dialect that makes `read_in` write moments of `b` like those that `a` writes for `b`.
+priv fn twin(a: sqltext.Dialect, b: sqltext.Dialect) -> sqltext.Dialect {
+    if a == b { return b }
+    match b { .Mysql => .Clickhouse, .Clickhouse => .Mysql, .Sqlite => .Postgres, _ => .Sqlite }
+}
+
+/// How the target reads a column, and whether that is just its value.
+priv fn read_there(column: structure.Column, a: sqltext.Dialect, b: sqltext.Dialect) -> (str, bool) {
+    let sql = structure.read_in(column.name, column.kind, b, twin(a, b))
+    let is_plain = sql == sqltext.quote(column.name, b)
+    (sql, is_plain)
+}
+
+pub fn match_plan(loads: [Load], from: connections.Engine, to: connections.Engine, schema: str) -> MatchPlan {
+    let (a, b) = (dialect_of(from), dialect_of(to))
+    let (here, there, tables, parts): (Vec<str>, Vec<str>, Vec<Tally>, Vec<u64>) = ([], [], [], [])
+    for i in 0..loads.len {
+        let l = loads[i].clone()
+        let (.Some(m), .Some(t)) = (l.found, l.there) else { continue }
+        if l.left_out { continue }
+        let (reads, reads_there, order, order_there, key): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<(u64, bool)>) = ([], [], [], [], [])
+        for c in 0..m.columns.len() {
+            let .Some(at) = l.takes[c] else { continue }
+            let (x, y) = (m.columns[c].clone(), t.columns[at].clone())
+            if l.keys.contains(c) {
+                let is_number = structure.sort_of(x.kind, a) == .Number && structure.sort_of(y.kind, b) == .Number
+                key.push((reads.len(), is_number))
+                order.push(if is_number { sqltext.quote(x.name, a) } else { text_order(sqltext.quote(x.name, a), from) })
+                order_there.push(if is_number { sqltext.quote(y.name, b) } else { text_order(sqltext.quote(y.name, b), to) })
+            }
+            reads.push(structure.read_in(x.name, x.kind, a, b))
+            let (read, _) = read_there(y, a, b)
+            reads_there.push(read)
+        }
+        // The new line ends a comment.
+        let only = if std.text.trim(l.only) == "" { "" } else { " where (${l.only}\n)" }
+        let first = loads[i].wanted_rows()
+        here.push(first_of("${std.text.join(reads, ", ")} from ${bloodtable.look.table_name(l.from, a)}${only} order by ${std.text.join(order, ", ")}", first, a))
+        there.push(first_of("${std.text.join(reads_there, ", ")} from ${bloodtable.look.table_name(bloodtable.session.Table { schema: schema.clone(), name: l.name.clone() }, b)}${only} order by ${std.text.join(order_there, ", ")}", first, b))
+        tables.push(Tally { key, first })
+        parts.push(i)
+    }
+    MatchPlan { model: piped(here), target: piped(there), tables, parts }
+}
+
+/// A query that ends after so many rows.
+fn first_of(rest: str, first: Option<u64>, dialect: sqltext.Dialect) -> str {
+    let .Some(n) = first else { return "select ${rest}" }
+    if dialect == .Mssql { "select top ${n} ${rest}" } else { "select ${rest} limit ${n}" }
+}
+
+/// Hands the rows of all these queries to the window.
+fn piped(queries: [str]) -> bloodtable.session.Export {
+    bloodtable.session.Export { sql: if queries.len == 0 { "" } else { queries[0].clone() }, format: .Csv, table: "", path: "", by_app: true, pipe: true, more: [bloodtable.session.Sheet { name: "", sql: queries[i].clone() } for i in 1..std.num.max(queries.len, 1)] }
+}
+
+/// Orders by the bytes of a value's text, whatever the column says.
+priv fn text_order(name: str, engine: connections.Engine) -> str {
+    match dialect_of(engine) {
+        .Postgres => if engine == .Cockroach { "${name}::text" } else { "${name}::text collate \"C\"" }
+        .Mysql => "cast(convert(${name} using utf8mb4) as binary)"
+        .Sqlite => "cast(${name} as text) collate binary"
+        .Clickhouse => "toString(${name})"
+        .Mssql => "cast(${name} as nvarchar(450)) collate Latin1_General_100_BIN2"
+        _ => "cast(${name} as varchar)"
+    }
+}
+
+/// The columns that name a row of `l` on both sides: the primary key of either one.
+fn Load.usual_keys(l: Load) -> Vec<u64> {
+    let (.Some(m), .Some(t)) = (l.found.clone(), l.there.clone()) else { return [] }
+    let own = [i for i in 0..m.columns.len() if m.columns[i].key]
+    if !own.is_empty() && ![l.takes[i] is .Some(_) for i in own].contains(false) { return own }
+    let theirs = [i for i in 0..t.columns.len() if t.columns[i].key]
+    let out = [i for i in 0..l.takes.len() if l.takes[i] is .Some(to) && theirs.contains(to)]
+    if out.len() == theirs.len() { out } else { [] }
+}
+
+/// Why the rows of this table cannot be compared like that.
+fn Load.cannot_match(l: Load, a: sqltext.Dialect, b: sqltext.Dialect, target: str) -> str {
+    let (.Some(m), .Some(t)) = (l.found.clone(), l.there.clone()) else { return "There is no table ${l.name} in ${target}." }
+    let why = l.wrong_part([a, b])
+    if why != "" { return why }
+    if l.keys.is_empty() { return "Choose the columns of ${l.from.name} that name a row." }
+    for k in l.keys {
+        let .Some(at) = l.takes[k] else { return "${m.columns[k].name} is part of the key, so it needs a column to compare with." }
+        if !read_there(t.columns[at], a, b).1 || structure.read_in(m.columns[k].name, m.columns[k].kind, a, b) != sqltext.quote(m.columns[k].name, a) { return "${m.columns[k].name} is written differently in these two databases, so it cannot be part of the key." }
+    }
+    ""
+}
+
+/// What is wrong with the condition or the number of rows.
+fn Load.wrong_part(l: Load, dialects: [sqltext.Dialect]) -> str {
+    if std.text.trim(l.first) != "" && (l.wanted_rows() ?? 0) == 0 { return "The number of rows of ${l.from.name} must be a number above 0." }
+    for d in dialects { if sqltext.statements("select 1 where (${l.only}\n)", d).len() != 1 { return "The condition for ${l.from.name} is more than a condition." } }
+    ""
+}
+
+/// What makes the picked rows of the target like the others, as a save does it: each one must still be as it was compared.
+pub fn match_changes(loads: [Load], p: MatchPlan, tables: [Tally], from: connections.Engine, to: connections.Engine, schema: str) -> Vec<bloodtable.session.Change> {
+    let (a, b) = (dialect_of(from), dialect_of(to))
+    let (gone, changed, added, after): (Vec<bloodtable.session.Change>, Vec<bloodtable.session.Change>, Vec<bloodtable.session.Change>, Vec<bloodtable.session.Change>) = ([], [], [], [])
+    let some = [loads[i].clone() for i in p.parts]
+    let ties: Vec<Vec<structure.Tie>> = []
+    for l in some { ties.push(if l.found is .Some(f) { structure.translate(f, a, b, schema, l.name, from == to).links.clone() } else { [] }) }
+    let turns = in_turn(some, ties)
+    for n in 0..turns.len() {
+        // Rows go before those that they lead to, and come after them.
+        for at in [Where.Target, .Both, .Model] {
+            let i = turns[if at == .Target { turns.len() - 1 - n } else { n }]
+            let gaps = [g.clone() for g in tables[i].gaps if g.picked && g.at == at]
+            let .Some(there) = some[i].there else { continue }
+            if gaps.is_empty() { continue }
+            let columns = [there.columns[to].clone() for to in some[i].takes if to is .Some(to)]
+            let table = bloodtable.session.Table { schema: schema.clone(), name: some[i].name.clone(), key: [columns[k.0].name.clone() for k in p.tables[i].key] }
+            let rows = bloodtable.session.Rows { columns: [c.name.clone() for c in columns], kinds: [match structure.sort_of(c.kind, b) { .Number => bloodtable.session.Kind.Number, .Moment => .Exact, .Other => .Text } for c in columns] }
+            let edits = bloodtable.edits.Edits {}
+            for g in gaps {
+                let row = if at == .Model { edits.added } else { rows.rows.len() }
+                if at == .Model { edits.added += 1 } else { rows.rows.push([if read_there(columns[c], a, b).1 { cell_of(g.target[c], b) } else { bloodtable.session.Cell.Partial("") } for c in 0..columns.len()]) }
+                if at == .Target { edits.deleted.push(row); continue }
+                for c in 0..columns.len() {
+                    if at == .Both && !g.cells.contains(c) || columns[c].is_computed(b) { continue }
+                    let is_bytes = g.model[c] is .Bytes(_) && b != .Clickhouse
+                    edits.cells.push(bloodtable.edits.Edit { row, col: c, value: if g.model[c] is .Bytes(bytes) && is_bytes { .Some(std.enc.hex_str(bytes)) } else if cell_of(g.model[c], b) is .Text(text) { .Some(text) } else if g.model[c] is .Bytes(_) { .Some(rowtext.plain(g.model[c])) } else { .None }, is_bytes })
+                }
+            }
+            for c in edits.changes(table, rows, b) {
+                match at { .Target => gone.push(c.clone()), .Both => changed.push(c.clone()), .Model => {
+                    let numbered = [c.more.contains("generated always as identity") for c in columns].contains(true) && b == .Postgres
+                    added.push(if numbered { bloodtable.session.Change { sql: c.sql.replace(") values (", ") overriding system value values ("), ..c.clone() } } else { c.clone() })
+                } }
+            }
+            if at == .Model && to == .Postgres { for c in columns { if c.counts(b) { after.push(bloodtable.session.Change { sql: counted_on(bloodtable.look.table_name(table, b), c.name) }) } } }
+        }
+    }
+    for part in [changed, added, after] { for c in part { gone.push(c.clone()) } }
+    gone
+}
+
+/// Makes PostgreSQL go on after the largest number that is there.
+fn counted_on(table: str, column: str) -> str {
+    let sequence = "pg_get_serial_sequence(${sqltext.literal(table, .Postgres)}, ${sqltext.literal(column, .Postgres)})"
+    "select setval(${sequence}, greatest(nextval(${sequence}), (select max(${sqltext.quote(column, .Postgres)}) from ${table})))"
+}
+
+/// A value as the database itself writes it.
+priv fn cell_of(v: rowtext.Value, dialect: sqltext.Dialect) -> bloodtable.session.Cell {
+    match v {
+        .Null => .Null
+        .Text(text) | .Number(text) => .Text(text.clone())
+        .Bytes(bytes) => .Blob { start: bytes.clone(), size: bytes.len() }
+        .Bool(yes) => .Text(match dialect { .Postgres => if yes { "t" } else { "f" }, .DuckDb | .Clickhouse => if yes { "true" } else { "false" }, _ => if yes { "1" } else { "0" } })
+    }
+}
+
+/// Starts to read both sides.
+fn App.run_match(mut app: App, move c: Copying) {
+    let (.Some(s), .Some(t)) = (app.place_of(c.source), app.place_of(c.target)) else { return }
+    if !(c.step == .Show || c.step is .Done(_) || c.step == .Matched) || !c.asked.is_empty() || app.copy_stops(c) != "" { return }
+    if !app.works[t].can_ask() || !app.works[s].can_ask() { c.problem = "One of the connections is busy."; app.copying = .Some(c); return }
+    let p = match_plan(c.loads, app.works[s].connection.engine, app.works[t].connection.engine, c.schema)
+    app.matching = .Some(Match.new(p.tables, app.works[s].dialect() != app.works[t].dialect()))
+    for i in [s, t] {
+        let export = if i == s { p.model.clone() } else { p.target.clone() }
+        app.works[i].calls.push(.Ask { link: app.works[i].link, request: .Export(export) })
+        app.works[i].hold_for_copy()
+        app.collect(i)
+    }
+    c.at = if p.parts.is_empty() { 0 } else { p.parts[0] }
+    app.copying = .Some(Copying { step: .Run, reads: true, writes: true, rows: 0, problem: "", failed: false, stopping: false, gap: 0, pairs: .Some(p), ..c })
+}
+
+/// Takes what one side answers while both are read.
+fn App.take_matched(mut app: App, i: u64, move c: Copying, reply: bloodtable.session.Reply) -> bool {
+    let is_model = app.works[i].link.work == c.source
+    match reply {
+        .Batch { part, rows } => {
+            if c.stopping || c.failed || app.matching is .None { return true }
+            if std.mem.replace(mut app.matching, .None) is .Some(m) { m.add(is_model, part, rows.clone()); app.matching = .Some(m) }
+            app.go_on_matching(c)
+            return true
+        }
+        .Exported(_) => { if std.mem.replace(mut app.matching, .None) is .Some(m) { m.end(is_model); app.matching = .Some(m) } }
+        .Failed(message) | .Lost(message) => {
+            if !c.failed && !c.stopping {
+                c.problem = "${full_name(app.works[i].connection)}: ${message}"
+                let other = if is_model { c.target } else { c.source }
+                if (if is_model { c.writes } else { c.reads }) { app.tell(other, .Stop); if app.place_of(other) is .Some(o) { app.works[o].stop(); app.collect(o) } }
+            }
+            c.failed = true
+        }
+        _ => return true
+    }
+    if is_model { c.reads = false } else { c.writes = false }
+    app.works[i].let_go_of_copy()
+    app.go_on_matching(c)
+    !(reply is .Lost(_))
+}
+
+/// Compares what is here, asks for more, and shows it once that is all.
+fn App.go_on_matching(mut app: App, move c: Copying) {
+    if !c.failed && !c.stopping {
+        let used: (u64, u64) = (0, 0)
+        if std.mem.replace(mut app.matching, .None) is .Some(m) { used = m.run(); c.rows = m.seen(); app.matching = .Some(m) }
+        if c.reads { for _ in 0..used.0 { app.tell(c.source, .More) } }
+        if c.writes { for _ in 0..used.1 { app.tell(c.target, .More) } }
+    }
+    if !c.reads && !c.writes {
+        c.step = if c.failed || c.stopping { .Done(if c.problem == "" { "Stopped. Nothing was changed." } else { c.problem.clone() }) } else { .Matched }
+        c.failed = c.failed || c.stopping
+        c.problem = ""
+    }
+    app.copying = .Some(c)
+}
+
+/// Shows the SQL for what is picked, and asks in the workspace that would change.
+fn App.review_match_rows(mut app: App, move c: Copying) {
+    let (.Some(s), .Some(t), .Some(p), .Some(m)) = (app.place_of(c.source), app.place_of(c.target), c.pairs.clone(), app.matching.clone()) else { return }
+    if c.step != .Matched || app.works[t].safety == .ReadOnly { return }
+    if !app.works[t].can_ask() { c.problem = "The connection is busy."; app.copying = .Some(c); return }
+    let changes = match_changes(c.loads, p, m.tables, app.works[s].connection.engine, app.works[t].connection.engine, c.schema)
+    if changes.is_empty() { return }
+    let seen = match_changes(c.loads, p, [m.tables[i].hidden(app.hides_matched(c, c.loads[p.parts[i]])) for i in 0..m.tables.len()], app.works[s].connection.engine, app.works[t].connection.engine, c.schema)
+    let losses: Vec<str> = []
+    let sum: u64 = 0
+    for i in 0..m.tables.len() {
+        let name = c.loads[p.parts[i]].name.clone()
+        let gone = m.tables[i].picked(.Target)
+        let changed = m.tables[i].picked(.Both)
+        sum += gone + changed + m.tables[i].picked(.Model)
+        if gone > 0 { losses.push("${count(gone, "row")} of ${name} ${if gone == 1 { "goes" } else { "go" }} away.") }
+        if changed > 0 { losses.push("${count(changed, "row")} of ${name} ${if changed == 1 { "gets new values, and loses its" } else { "get new values, and lose their" }} old ones.") }
+    }
+    let dialect = app.works[t].dialect()
+    let (from, to) = (full_name(app.works[s].connection), full_name(app.works[t].connection))
+    app.switch(t)
+    app.works[t].confirm = .Some(Confirm {
+        request: .Save(changes.clone()), status: "Saving…", destroys: !losses.is_empty(), losses, title: "Change ${count(sum, "row")} in ${to} to be like ${from}?"
+        sql: codeedit.Editor.new("${std.text.join([whole_sql(x, dialect) for x in seen], ";\n")};"), statements: [x.sql.clone() for x in changes]
+    })
+    c.problem = ""
+    c.rows = sum
+    c.step = .Ask
+    app.copying = .Some(c)
+}
+
+/// How many of the rows that are here or there are to be brought over.
+pub fn Tally.picked(t: Tally, at: Where) -> u64 { [true for g in t.gaps if g.picked && g.at == at].len() }
+
+/// Says how the save of these rows went.
+fn App.take_brought(mut app: App, i: u64, move c: Copying, reply: bloodtable.session.Reply) -> bool {
+    match reply {
+        .Saved => c.step = .Done("${count(c.rows, "row")} ${if c.rows == 1 { "was" } else { "were" }} changed.")
+        .Failed(message) => { c.step = .Matched; c.problem = message.clone() }
+        .Lost(_) => { c.step = .Done(UNSURE); c.failed = true }
+        _ => return false
+    }
+    app.works[i].let_go_of_copy()
+    app.copying = .Some(c)
+    if reply == .Saved && app.works[i].state == .Ready { app.works[i].load_tables(); app.collect(i) }
+    !(reply is .Lost(_))
+}
+
+const UNSURE: str = "The connection was lost, so it is not known whether the rows were changed. Compare again before you go on."
+
+/// What the user does with the result.
+fn App.on_match(mut app: App, mut c: Copying, msg: MatchMsg) {
+    let part: Option<u64> = if c.pairs is .Some(p) && p.parts.contains(c.at) { .Some([i for i in 0..p.parts.len() if p.parts[i] == c.at][0]) } else { .None }
+    match msg {
+        .Leave(i) => if c.step == .Show && i < c.loads.len() { c.loads[i].left_out = !c.loads[i].left_out; c.at = i }
+        .Key(i) => if c.step == .Show { let l = c.loads[c.at].clone(); l.keys = if l.keys.contains(i) { [k for k in l.keys if k != i] } else { l.keys.push(i); l.keys }; c.loads[c.at] = l }
+        .Only(text) => if c.step == .Show { c.loads[c.at].only = text.clone() }
+        .First(text) => if c.step == .Show { c.loads[c.at].first = text.clone() }
+        .Look(i) => c.gap = i
+        .Pick(i) => {
+            c.gap = i
+            if c.step == .Matched && part is .Some(p) && app.matching.clone() is .Some(m) && i < m.tables[p].gaps.len() { m.tables[p].gaps[i].picked = !m.tables[p].gaps[i].picked; app.matching = .Some(m) }
+        }
+        .PickAll(at) => if c.step == .Matched && part is .Some(p) && app.matching.clone() is .Some(m) {
+            let all = m.tables[p].picked(at) == [true for g in m.tables[p].gaps if g.at == at].len()
+            for i in 0..m.tables[p].gaps.len() { if m.tables[p].gaps[i].at == at { m.tables[p].gaps[i].picked = !all } }
+            app.matching = .Some(m)
+        }
+        .Back => if c.step == .Matched || c.step is .Done(_) { c.step = .Show; c.problem = ""; c.failed = false }
+    }
+}
+
+/// `Leave` and `Look` are about a table and a listed row, and `Key` about a column.
+@derive(Eq, Show) pub enum MatchMsg { Leave(u64), Key(u64), Only(str), First(str), Look(u64), Pick(u64), PickAll(Where), Back }

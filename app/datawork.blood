@@ -1,0 +1,353 @@
+/// Changes the columns and cells of a file with rows, all at once and in its private file.
+namespace bloodtable.datafile
+
+/// What to do with a table. `at` is a place among its columns.
+@derive(Eq, Show)
+pub enum Work {
+    Add { name: str, at: u64 }
+    Rename { column: str, name: str }
+    Drop(str)
+    /// Makes a column for each piece. Rows with fewer pieces get empty cells.
+    Split { column: str, by: str, pattern: bool }
+    /// Joins the values of two columns in the first one.
+    Merge { first: str, second: str, by: str }
+    /// How the texts of a column are sorted and written, or `None` to look at them again.
+    Kind { column: str, kind: Option<Type> }
+    Cells { column: str, change: CellWork }
+    /// Leaves only the first of the rows that are the same in these columns.
+    Unique { columns: Vec<str>, any_case: bool, trimmed: bool }
+    /// Adds an empty row beside the one with this key.
+    Row { beside: str, below: bool }
+}
+
+@derive(Copy, Eq, Show) pub enum Type { Text, Number, Bool }
+
+@derive(Eq, Show)
+pub enum CellWork {
+    Set(str)
+    Trim, Upper, Lower
+    /// Each word begins with a large letter.
+    Title
+    /// Empty cells get the value above them.
+    FillDown
+    Replace { find: str, with: str, any_case: bool, pattern: bool }
+}
+
+/// `look` says which rows it is about. The private file is copied to `copy` first, so that this can be undone.
+@derive(Eq, Show) pub struct Rework { pub file: DataFile, pub sheet: u64, pub work: Work, pub look: bloodtable.look.Look = bloodtable.look.Look {}, pub copy: str }
+
+/// Puts back what is in the copy `from`, after copying what is there now to `copy`.
+@derive(Eq, Show) pub struct Restore { pub file: DataFile, pub from: str, pub copy: str }
+
+pub fn Type.kind(t: Type) -> str { match t { .Text => "TEXT", .Number => NUMBER, .Bool => BOOL } }
+
+/// More columns than this are surely a mistake.
+const MOST_PIECES: u64 = 50
+
+/// A column of the new table, and the SQL of its values.
+priv struct Made { field: Field, kind: str, from: str }
+
+/// Does the work, and returns the file with its columns as they are then and how many cells or rows are different.
+pub fn rework(r: Rework) -> (DataFile, u64) needs { sqlite.Sys, std.sys.Fs } fails { bloodtable.store.Error } {
+    try {
+        let db = sqlite.Db.open(r.file.place, .ReadWrite)?
+        defer db.close()
+        keep_copy(db, r.copy)?
+        db.run("begin immediate")?
+        let out = r.file.clone()
+        let s = out.sheets[r.sheet].clone()
+        let (fields, changed) = work_on(db, s, r.work, r.look)?
+        out.sheets[r.sheet].fields = fields
+        db.run("commit")?
+        (out, changed)
+    } catch {
+        sqlite.Error { message, .. } => fail bloodtable.store.Error { message }
+        bloodtable.store.Error { message } => fail bloodtable.store.Error { message }
+    }
+}
+
+pub fn restore(r: Restore) needs { sqlite.Sys, std.sys.Fs } fails { bloodtable.store.Error } {
+    try {
+        let db = sqlite.Db.open(r.file.place, .ReadWrite)?
+        defer db.close()
+        keep_copy(db, r.copy)?
+        db.run("attach ${sqltext.literal(r.from, .Sqlite)} as old")?
+        db.run("begin immediate")?
+        for t in tables_in(db)? { db.run("drop table main.${sqlite.quote_name(t)}")? }
+        for s in r.file.sheets {
+            let sql = texts(db, "select sql from old.sqlite_schema where name = ${sqltext.literal(s.table, .Sqlite)}")?
+            if sql.is_empty() { continue }
+            db.run(sql[0])?
+            db.run("insert into main.${sqlite.quote_name(s.table)} select * from old.${sqlite.quote_name(s.table)}")?
+        }
+        db.run("commit")?
+    } catch {
+        sqlite.Error { message, .. } => fail bloodtable.store.Error { message }
+        bloodtable.store.Error { message } => fail bloodtable.store.Error { message }
+    }
+}
+
+priv fn keep_copy(db: sqlite.Db, path: str) needs { sqlite.Sys, std.sys.Fs } fails { sqlite.Error, bloodtable.store.Error } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { std.sys.IoError { .. } => fail bloodtable.store.Error { message: "Could not write to the folder of this app." } }
+    db.run("vacuum into ${sqltext.literal(path, .Sqlite)}")?
+}
+
+/// The first column of what a query finds, without what is NULL.
+priv fn texts(db: sqlite.Db, sql: str) -> Vec<str> needs { sqlite.Sys } fails { sqlite.Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    let out: Vec<str> = []
+    while stmt.step()? { if stmt.value(0) is .Text(text) { out.push(text) } }
+    out
+}
+
+priv fn work_on(db: sqlite.Db, s: Sheet, work: Work, look: bloodtable.look.Look) -> (Vec<Field>, u64) needs { sqlite.Sys } fails { sqlite.Error, bloodtable.store.Error } {
+    let kinds = kinds_in(db, s.table)?
+    let all = [Made { field: s.fields[i].clone(), kind: kinds[i].clone(), from: sqlite.quote_name(s.fields[i].column) } for i in 0..s.fields.len()]
+    let taken = [f.column.clone() for f in s.fields]
+    taken.push(KEY.clone())
+    match work {
+        .Cells { column, change } => return (s.fields.clone(), change_cells(db, s, kinds[place(s, column)?], column, change, look)?)
+        .Row { beside, below } => { add_beside(db, s, beside, below)?; return (s.fields.clone(), 1) }
+        .Unique { columns, any_case, trimmed } => return (s.fields.clone(), only_once(db, s, columns, any_case, trimmed, look)?)
+        .Add { name, at } => {
+            let title = if std.text.trim(name) == "" { "Column ${all.len() + 1}" } else { name.clone() }
+            let _ = (try all.insert(std.num.min(at, all.len()), Made { field: Field { column: different([title.clone()], taken)[0].clone(), name: title.clone() }, kind: "TEXT", from: "null" })) is .Ok(_)
+        }
+        .Rename { column, name } => {
+            let i = place(s, column)?
+            // Another case of the same name is no other name to SQLite.
+            taken = [f.column.clone() for f in s.fields if f.column != column]
+            taken.push(KEY.clone())
+            all[i].field = Field { column: different([name.clone()], taken)[0].clone(), name: name.clone() }
+        }
+        .Drop(column) => {
+            let i = place(s, column)?
+            if all.len() == 1 { fail bloodtable.store.Error { message: "The last column has to stay." } }
+            let _ = (try all.remove(i)) is .Ok(_)
+        }
+        .Kind { column, kind } => {
+            let i = place(s, column)?
+            all[i].kind = if kind is .Some(t) { t.kind() } else {
+                let g = rowtext.Guess.new()
+                for text in texts(db, "select ${all[i].from} from ${sqlite.quote_name(s.table)}")? { g.add(.Text(text.clone()), false) }
+                if g.kind(.Sqlite) is "integer" | "numeric" | "real" { NUMBER } else { "TEXT" }
+            }
+        }
+        .Merge { first, second, by } => {
+            let (i, k) = (place(s, first)?, place(s, second)?)
+            let (a, b) = (all[i].from.clone(), all[k].from.clone())
+            all[i].from = "case when coalesce(${a}, '') = '' then ${b} when coalesce(${b}, '') = '' then ${a} else ${a} || ${sqltext.literal(by, .Sqlite)} || ${b} end"
+            all[i].kind = "TEXT"
+            let _ = (try all.remove(k)) is .Ok(_)
+        }
+        .Split { column, by, pattern } => return split(db, s, all, place(s, column)?, splitter(by, pattern)?)?
+    }
+    rebuild(db, s.table, all)?
+    ([m.field.clone() for m in all], s.rows)
+}
+
+priv fn place(s: Sheet, column: str) -> u64 fails { bloodtable.store.Error } {
+    for i in 0..s.fields.len() { if s.fields[i].column == column { return i } }
+    fail bloodtable.store.Error { message: "There is no column ${column}." }
+}
+
+priv fn add_beside(db: sqlite.Db, s: Sheet, beside: str, below: bool) needs { sqlite.Sys } fails { sqlite.Error, bloodtable.store.Error } {
+    let (table, key) = (sqlite.quote_name(s.table), sqlite.quote_name(KEY))
+    let at: Option<f64> = try std.num.parse_f64(beside)
+    let .Some(place) = at else { fail bloodtable.store.Error { message: "This row is gone. Reload the rows." } }
+    let next = "select ${if below { "min" } else { "max" }}(${key}) from ${table} where ${key} ${if below { ">" } else { "<" }} ${place}"
+    let between = "(${place} + coalesce((${next}), ${place} ${if below { "+ 2" } else { "- 2" }})) / 2"
+    // After about fifty rows at the same place, there is no number left between two others.
+    if texts(db, "select 'full' where (${between}) = ${place} or (${between}) = (${next})")?.is_empty() { db.run("insert into ${table} (${key}) values (${between})")?; return }
+    fail bloodtable.store.Error { message: "There is no room for more rows here. Save the file and read it again." }
+}
+
+/// Figures about a column, in the rows that `look` shows.
+@derive(Eq, Show) pub struct FiguresOf { pub file: DataFile, pub sheet: u64, pub column: str, pub look: bloodtable.look.Look = bloodtable.look.Look {} }
+
+/// `top` has the values that most rows have, and `rows` how many rows were looked at.
+@derive(Eq, Show) pub struct Figures { pub column: str, pub facts: Vec<(str, str)>, pub top: Vec<(str, u64)>, pub rows: u64 }
+
+pub fn figures(f: FiguresOf) -> Figures needs { sqlite.Sys } fails { bloodtable.store.Error } {
+    try {
+        let db = sqlite.Db.open(f.file.place, .ReadWrite)?
+        defer db.close()
+        let s = f.file.sheets[f.sheet].clone()
+        let is_number = kinds_in(db, s.table)?[place(s, f.column)?] == NUMBER
+        let name = sqlite.quote_name(f.column)
+        let value = if is_number { "cast(${name} as real)" } else { name.clone() }
+        let from = "from ${sqlite.quote_name(s.table)} where true${shown(s, f.look)}"
+        let there = "${from} and coalesce(${name}, '') <> ''"
+        let rows = number(db, "select count(*) ${from}")?
+        let filled = number(db, "select count(*) ${there}")?
+        let facts: Vec<(str, str)> = [("Values", bloodtable.grouped(filled)), ("Empty", bloodtable.grouped(rows - filled)), ("Different", bloodtable.grouped(number(db, "select count(distinct ${name}) ${there}")?))]
+        let more: Vec<(str, str)> = [("Least", "select ${name} ${there} order by ${value} limit 1"), ("Greatest", "select ${name} ${there} order by ${value} desc limit 1")]
+        if is_number {
+            for x in [("Sum", "select round(sum(${value}), 6) ${there}"), ("Average", "select round(avg(${value}), 6) ${there}"), ("Middle", "select round(avg(v), 6) from (select ${value} as v ${there} order by v limit ${2 - filled % 2} offset ${filled.saturating_sub(1) / 2})")] { more.push(x.clone()) }
+        }
+        for (label, sql) in more { let found = texts(db, "select cast((${sql}) as text)")?; if !found.is_empty() { facts.push((label.clone(), found[0].clone())) } }
+        let top: Vec<(str, u64)> = []
+        let stmt = db.prepare("select ${name}, count(*) as n ${there} group by ${name} order by n desc, ${name} limit 10")?
+        defer stmt.finalize()
+        while stmt.step()? { if stmt.value(0) is .Text(text) && stmt.value(1) is .Int(n) { top.push((text, n.to_u64())) } }
+        Figures { column: f.column.clone(), facts, top, rows }
+    } catch {
+        sqlite.Error { message, .. } => fail bloodtable.store.Error { message }
+        bloodtable.store.Error { message } => fail bloodtable.store.Error { message }
+    }
+}
+
+priv fn number(db: sqlite.Db, sql: str) -> u64 needs { sqlite.Sys } fails { sqlite.Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if stmt.step()? && stmt.value(0) is .Int(n) { n.to_u64() } else { 0 }
+}
+
+/// Makes the table again with these columns. The rows keep their places.
+priv fn rebuild(db: sqlite.Db, table: str, all: Vec<Made>) needs { sqlite.Sys } fails { sqlite.Error } {
+    let (old, new) = (sqlite.quote_name(table), "${table} (new)")
+    db.run(create(new, [(m.field.column.clone(), m.kind.clone()) for m in all]))?
+    db.run("insert into ${sqlite.quote_name(new)} select \"${KEY}\", ${std.text.join([m.from.clone() for m in all], ", ")} from ${old}")?
+    db.run("drop table ${old}")?
+    db.run("alter table ${sqlite.quote_name(new)} rename to ${old}")?
+}
+
+/// What finds the places between the pieces.
+pub fn splitter(by: str, pattern: bool) -> regex.Matcher fails { bloodtable.store.Error } {
+    if by == "" { fail bloodtable.store.Error { message: "Type what is between the pieces." } }
+    try { regex.Matcher.compile(if pattern { by.clone() } else { bloodtable.literal_pattern(by) }, regex.CompileOptions { budget: .Runtime })? } catch { e => fail bloodtable.store.Error { message: "Not a pattern: ${e.why}" } }
+}
+
+pub fn pieces(m: regex.Matcher, text: str) -> Vec<str> {
+    let (out, start): (Vec<str>, u64) = ([], 0)
+    for c in m.captures_all(text) {
+        let .Some((a, b)) = c.group(0) else { continue }
+        // What finds nothing at some place would never end.
+        if b == a { continue }
+        out.push(text[start..a].clone())
+        start = b
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn split(db: sqlite.Db, s: Sheet, all: Vec<Made>, at: u64, m: regex.Matcher) -> (Vec<Field>, u64) needs { sqlite.Sys } fails { sqlite.Error, bloodtable.store.Error } {
+    let column = s.fields[at].column.clone()
+    let most: u64 = 1
+    for text in texts(db, "select ${all[at].from} from ${sqlite.quote_name(s.table)}")? { most = std.num.max(most, pieces(m, text).len()) }
+    if most == 1 { fail bloodtable.store.Error { message: "No value in this column has that in it." } }
+    if most > MOST_PIECES { fail bloodtable.store.Error { message: "This would make ${most} columns. ${MOST_PIECES} are the most." } }
+    let taken = [f.column.clone() for f in s.fields if f.column != column]
+    taken.push(KEY.clone())
+    let names = different(["${s.fields[at].name} ${i + 1}" for i in 0..most], taken)
+    changes_table(db, ["TEXT" for _ in 0..most])?
+    let inserts = change_inserts(most)
+    each_cell(db, s, column, "") { key, text =>
+        let found = pieces(m, text)
+        let row: Vec<rowtext.Value> = [.Number(key.clone())]
+        for i in 0..most { row.push(if i < found.len() { .Text(found[i].clone()) } else { .Null }) }
+        inserts.add(row)
+    }?
+    if inserts.finish() is .Some(sql) { db.run(sql)? }
+    let new: Vec<Made> = []
+    for i in 0..all.len() {
+        if i != at { new.push(Made { field: all[i].field.clone(), kind: all[i].kind.clone(), from: all[i].from.clone() }); continue }
+        for k in 0..most { new.push(Made { field: Field { column: names[k].clone(), name: names[k].clone() }, kind: "TEXT", from: "(select c${k} from temp.changes c where c.k = ${sqlite.quote_name(s.table)}.\"${KEY}\")" }) }
+    }
+    rebuild(db, s.table, new)?
+    db.run("drop table temp.changes")?
+    ([m.field.clone() for m in new], s.rows)
+}
+
+priv fn changes_table(db: sqlite.Db, kinds: Vec<str>) needs { sqlite.Sys } fails { sqlite.Error } {
+    db.run("create temp table changes (k real primary key, ${std.text.join(["c${i} ${kinds[i]}" for i in 0..kinds.len()], ", ")})")?
+}
+
+priv fn change_inserts(n: u64) -> rowtext.Inserts {
+    let names: Vec<str> = ["k"]
+    for i in 0..n { names.push("c${i}") }
+    rowtext.Inserts.new(names, rowtext.Options { table: "temp.changes", dialect: .Sqlite })
+}
+
+/// Gives each cell with a value to `on`, which may return SQL to run.
+priv fn each_cell(db: sqlite.Db, s: Sheet, column: str, rest: str, on: |str, str| -> Option<str>) needs { sqlite.Sys } fails { sqlite.Error } {
+    let (name, key) = (sqlite.quote_name(column), sqlite.quote_name(KEY))
+    let stmt = db.prepare("select cast(${key} as text), ${name} from ${sqlite.quote_name(s.table)} where ${name} is not null${rest}")?
+    defer stmt.finalize()
+    while stmt.step()? {
+        if stmt.value(0) is .Text(k) && stmt.value(1) is .Text(text) && on(k, text) is .Some(sql) { db.run(sql)? }
+    }
+}
+
+/// The rows that `look` shows, as a condition.
+priv fn shown(s: Sheet, look: bloodtable.look.Look) -> str {
+    if !look.has_filter() { return "" }
+    let t = bloodtable.session.Table { name: s.table.clone() }
+    " and \"${KEY}\" in (${bloodtable.look.all_sql(t, bloodtable.look.Look { sort: [], ..look.clone() }, .Sqlite, [KEY])})"
+}
+
+priv fn change_cells(db: sqlite.Db, s: Sheet, kind: str, column: str, change: CellWork, look: bloodtable.look.Look) -> u64 needs { sqlite.Sys } fails { sqlite.Error, bloodtable.store.Error } {
+    if kind == JSON { fail bloodtable.store.Error { message: "The values of this column have several types. Change its type first." } }
+    let (table, name) = (sqlite.quote_name(s.table), sqlite.quote_name(column))
+    let rows = shown(s, look)
+    if change is .Set(value) {
+        db.run("update ${table} set ${name} = ${sqltext.literal(value, .Sqlite)} where ${name} is not ${sqltext.literal(value, .Sqlite)}${rows}")?
+        return db.changes().to_u64()
+    }
+    if change is .FillDown {
+        // The value above can be in a row that is not shown, as in the file.
+        db.run("update ${table} set ${name} = (select u.${name} from ${table} u where u.\"${KEY}\" < ${table}.\"${KEY}\" and coalesce(u.${name}, '') <> '' order by u.\"${KEY}\" desc limit 1) where coalesce(${name}, '') = ''${rows} and exists (select 1 from ${table} u where u.\"${KEY}\" < ${table}.\"${KEY}\" and coalesce(u.${name}, '') <> '')")?
+        return db.changes().to_u64()
+    }
+    let m: Option<regex.Matcher> = if change is .Replace { find, any_case, pattern, .. } { .Some(splitter("${if any_case { "(?i)" } else { "" }}${if pattern { "(?:${find})" } else { bloodtable.literal_pattern(find) }}", true)?) } else { .None }
+    changes_table(db, ["TEXT"])?
+    let (inserts, n): (rowtext.Inserts, u64) = (change_inserts(1), 0)
+    each_cell(db, s, column, rows) { key, text =>
+        let new = if m is .Some(m) && change is .Replace { with, .. } { std.text.join(pieces(m, text), with) } else { changed(change, text) }
+        if new == text { return .None }
+        n += 1
+        inserts.add([.Number(key.clone()), .Text(new)])
+    }?
+    if inserts.finish() is .Some(sql) { db.run(sql)? }
+    db.run("update ${table} set ${name} = (select c0 from temp.changes where k = ${table}.\"${KEY}\") where \"${KEY}\" in (select k from temp.changes)")?
+    db.run("drop table temp.changes")?
+    n
+}
+
+priv fn changed(change: CellWork, text: str) -> str {
+    match change {
+        .Trim => std.text.trim(text).clone()
+        .Upper => std.text.upper(text)
+        .Lower => std.text.lower(text)
+        .Title => titled(text)
+        .Set(_) | .FillDown | .Replace { .. } => text.clone()
+    }
+}
+
+priv fn titled(text: str) -> str {
+    let (out, starts) = ("", true)
+    for c in text.chars() {
+        let one = ""
+        one.push_scalar(c)
+        out.push(if starts { std.text.upper(one) } else { std.text.lower(one) })
+        // An apostrophe is inside of a word.
+        starts = c == ' ' || c == '\t' || c == '\n' || c == '-' || c == '/' || c == '('
+    }
+    out
+}
+
+priv fn only_once(db: sqlite.Db, s: Sheet, columns: Vec<str>, any_case: bool, trimmed: bool, look: bloodtable.look.Look) -> u64 needs { sqlite.Sys } fails { sqlite.Error, bloodtable.store.Error } {
+    if columns.is_empty() { fail bloodtable.store.Error { message: "Choose at least one column." } }
+    let parts: Vec<str> = []
+    for c in columns {
+        let _ = place(s, c)?
+        let name = "coalesce(${sqlite.quote_name(c)}, '')"
+        if trimmed { name = "trim(${name}, ' ' || char(9, 10, 13))" }
+        // shortcut: SQLite only knows the letters from A to Z in both cases, compare in Blood if others matter.
+        parts.push(if any_case { "lower(${name})" } else { name })
+    }
+    let rows = shown(s, look)
+    db.run("delete from ${sqlite.quote_name(s.table)} where true${rows} and \"${KEY}\" not in (select min(\"${KEY}\") from ${sqlite.quote_name(s.table)} where true${rows} group by ${std.text.join(parts, ", ")})")?
+    db.changes().to_u64()
+}

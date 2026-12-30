@@ -1,0 +1,160 @@
+namespace bloodtable.health_tests
+
+const VIEW: datagrid.Size = datagrid.Size { w: 900.0, h: 300.0 }
+
+priv fn opened(engine: connections.Engine = .Postgres) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine, place: .Host { host: "db", port: 5432 }, user: "me", database: "my_shop", safety: .Off, ..connections.at_file("") })
+    w.calls = []
+    w.on(.Health(.Open))
+    w.receive_aside(.Alive)
+    w
+}
+
+priv fn answer(rows: Vec<Vec<str>>) -> bloodtable.session.Reply {
+    .Values { column: "", rows: bloodtable.session.Rows { columns: ["a", "b", "c", "d", "e"], kinds: [], rows: [[if v == "" { bloodtable.session.Cell.Null } else { .Text(v.clone()) } for v in r] for r in rows] } }
+}
+
+priv fn unused(name: str) -> Vec<str> { ["public", "orders", name.clone(), "8192", "Not used since 2026-12-01"] }
+
+/// Answers all checks: the first has an unused index, the third a table without a key, and the others nothing.
+fn checked() -> bloodtable.Workspace {
+    let w = opened()
+    w.now = 1_767_000_000
+    w.receive_aside(answer([unused("old one")]))
+    w.receive_aside(answer([]))
+    w.receive_aside(answer([["public", "logs", "", "300000", "Rows cannot be told apart for sure"]]))
+    for _ in 0..5 { w.receive_aside(answer([])) }
+    w
+}
+
+priv fn health(w: bloodtable.Workspace) -> bloodtable.Health needs { std.test.Asserts } { match w.tab.health { .Some(x) => x.clone(), .None => { std.r#test.fail_msg("no health"); bloodtable.Health { grid: datagrid.Grid.new(datagrid.Layout.new([], 0, 1.0)), sql: codeedit.Editor.new("") } } } }
+
+priv fn tables(w: bloodtable.Workspace) -> Vec<str> needs { std.test.Asserts } { [f.table.clone() for f in health(w).rows] }
+
+test "each check is asked, and what it finds comes with a fix that is only shown" {
+    let w = checked()
+    let x = health(w)
+    assert !x.is_waiting() && tables(w).len() == 2 && w.tab.status == ""
+    w.on(.Health(.Text("ORDERS")))
+    assert tables(w) == ["orders"] && health(w).sql.text() == "drop index concurrently public.\"old one\";"
+    w.calls = []
+    w.on(.Health(.Do(.Copy)))
+    assert w.copied == .Some("drop index concurrently public.\"old one\";") && w.calls.is_empty()
+    w.on(.Health(.Do(.Editor)))
+    assert w.tab.health is .None && w.tab.editor.text().starts_with("drop index") && w.calls.is_empty()
+}
+
+test "a check that fails or cannot tell says why, and the others go on" {
+    let w = opened(.Mysql)
+    w.receive_aside(answer([["", "", "", "", "The server does not count that."]]))
+    w.receive_aside(.Failed("no rights"))
+    for _ in 0..4 { w.receive_aside(answer([])) }
+    let x = health(w)
+    assert x.states[0].1 == .Skipped("The server does not count that.") && x.states[1].1 == .Failed("no rights") && x.states[2].1 == .Done
+    assert w.book == bloodtable.HealthBook {}
+}
+
+test "an ignored finding is out of sight until the user wants to see it" {
+    let w = checked()
+    w.on(.Health(.Show(.One(.Unused))))
+    w.keeps = false
+    w.on(.Health(.Do(.Ignore)))
+    assert tables(w).is_empty() && w.keeps
+    w.on(.Health(.Show(.All)))
+    assert tables(w) == ["logs"]
+    w.on(.Health(.Ignored))
+    assert tables(w).len() == 2
+}
+
+test "what is not found any more is solved, but not if its check could not look" {
+    let w = checked()
+    w.on(.Health(.Refresh))
+    w.receive_aside(.Failed("no"))
+    for _ in 0..7 { w.receive_aside(answer([])) }
+    assert [k.table.clone() for k in w.book.gone] == ["public.logs"] && w.gone_cell(0, 3) == "2025-12-29"
+    w.on(.Health(.Refresh))
+    for _ in 0..8 { w.receive_aside(answer([])) }
+    assert [k.object.clone() for k in w.book.gone] == ["old one", ""]
+    // It came back.
+    w.on(.Health(.Refresh))
+    w.receive_aside(answer([unused("old one")]))
+    assert w.book.gone.len() == 1
+    w.on(.Health(.Show(.Gone)))
+    w.on(.Health(.Do(.Forget)))
+    assert w.book.gone.is_empty()
+}
+
+test "the book is kept with the tabs" {
+    let w = checked()
+    let desk = w.desk("x/shop")
+    assert desk.health.seen.len() == 2 && !(bloodtable.papers.Desk { key: "x", health: desk.health.clone() }).is_empty()
+    let other = opened()
+    other.set_out(desk)
+    assert other.book == w.book
+}
+
+test "the fixes go to a file, with the reason above each" {
+    let w = checked()
+    w.on(.Health(.Do(.Script)))
+    assert w.file_wish is .Some(.Text { name, text }) && name == "Table health of my_shop.sql" && text.contains("-- Index is not used: Not used since 2026-12-01\ndrop index")
+    w.on(.Health(.Do(.Rows)))
+    assert w.file_wish is .Some(.Text { text, .. }) && text.contains("Index is not used,public.orders,old one,8192,Not used since 2026-12-01")
+}
+
+test "a lost connection ends the waiting" {
+    let w = opened()
+    w.receive_aside(.Lost("gone"))
+    assert !health(w).is_waiting() && w.tab.failed
+}
+
+/// Asks a server and returns the rows of all checks, each as a line with its check before it.
+priv fn found(url: str, engine: connections.Engine, before: Vec<str>) -> Vec<str>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let address = bloodtable.session.Address { url: url.clone() }
+    let checks = bloodtable.health_checks(engine)
+    let requests: Vec<bloodtable.session.Request> = [.Run([sql.clone()]) for sql in before]
+    for c in checks { requests.push(.Values { column: "", sql: bloodtable.health_sql(c, engine) }) }
+    let replies = bloodtable.session_tests.ask(.Open { target: if engine == .Postgres { .Postgres(address) } else { .Mysql(address) }, writable: true }, requests)?
+    let out: Vec<str> = []
+    for r in replies { if r is .Failed(why) { std.r#test.fail_msg("${engine}: ${why}") } }
+    for i in 0..checks.len() {
+        if replies[replies.len() - checks.len() + i] is .Values { rows, .. } {
+            for row in rows.rows { out.push("${checks[i].label()}|${std.text.join([if c is .Text(t) { t.clone() } else { "" } for c in row], "|")}") }
+        }
+    }
+    out
+}
+
+/// Whether one of the lines has this check and this object of the table.
+priv fn has(lines: [str], check: str, object: str) -> bool { [l.starts_with("${check}|") && l.contains("bt_health|${object}|") for l in lines].contains(true) }
+
+test "a server finds each kind of problem, and nothing in what is right" {
+    provide { bloodtable.session.Machine } {
+        let url = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES")
+        if url is .None { std.r#test.skip("no server") }
+        assert url is .Some(_)
+        if url is .Some(url) {
+            let lines = found(url, .Postgres, [
+                "drop table if exists bt_health, bt_health_to", "create table bt_health_to (id int primary key)"
+                "create table bt_health (id int, small smallserial, city text, other int references bt_health_to, good int references bt_health_to)"
+                "create index bt_health_a on bt_health (city)", "create index bt_health_b on bt_health (city)", "create index bt_health_c on bt_health (good, city)", "create index bt_health_d on bt_health (city) where id > 1"
+                "insert into bt_health (id, city) select n, 'x' from generate_series(1, 5000) n", "delete from bt_health where id > 10", "select setval('bt_health_small_seq', 30000)", "select pg_stat_force_next_flush()", "select pg_stat_clear_snapshot()"
+            ])?
+            assert has(lines, "Index is not used", "bt_health_a") && has(lines, "Index is there twice", "bt_health_b") && !has(lines, "Index is there twice", "bt_health_a") && !has(lines, "Index is there twice", "bt_health_d")
+            assert has(lines, "No primary key", "") && has(lines, "Foreign key without index", "other") && !has(lines, "Foreign key without index", "good") && has(lines, "Numbers run out", "small")
+            assert has(lines, "Many dead rows", "")
+            assert ![l.contains("bt_health_to|") && l.starts_with("No primary key") for l in lines].contains(true)
+        }
+        for (name, engine) in [("BLOODTABLE_TEST_MYSQL", connections.Engine.Mysql), ("BLOODTABLE_TEST_MARIADB", .Mariadb)] {
+            if std.sys.Env.var(name) is .Some(url) {
+                let lines = found(url, engine, [
+                    "drop table if exists bt_health, bt_health_old"
+                    "create table bt_health_old (id int primary key) engine = MyISAM"
+                    "create table bt_health (small smallint unsigned not null auto_increment, city varchar(20), n int, unique key by_small (small), key a (city), key b (city, n), key c (city(3))) auto_increment = 60000"
+                ])?
+                assert has(lines, "Index is there twice", "a") && !has(lines, "Index is there twice", "b") && !has(lines, "Index is there twice", "c") && has(lines, "No primary key", "")
+                assert has(lines, "Numbers run out", "small") && [l.starts_with("Table without transactions||bt_health_old|") for l in lines].contains(true)
+            }
+        }
+    }
+}

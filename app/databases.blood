@@ -4,7 +4,10 @@ namespace bloodtable
 @derive(Copy, Eq, Show) pub enum HolderKind { Database, Schema }
 
 /// A database or a schema. `about` is its owner, or what the server says instead. `open` is the one of this connection.
-@derive(Eq, Show) pub struct Holder { pub name: str = "", pub about: str = "", pub comment: str = "", pub open: bool = false }
+@derive(Eq, Show) pub struct Holder { pub name: str = "", pub about: str = "", pub comment: str = "", pub open: bool = false, pub rights: Vec<SchemaRight> = [] }
+
+/// What a role may do in a schema: use what is there, and make more. Without a name, it is everyone.
+@derive(Eq, Show) pub struct SchemaRight { pub role: str, pub uses: bool = false, pub makes: bool = false }
 
 /// The window that lists them.
 pub struct Holders {
@@ -37,10 +40,11 @@ pub fn holder_changes(e: connections.Engine, kind: HolderKind) -> (bool, bool, b
     if e.speaks() == .Postgres { (true, true, true) } else { (false, e == .Mssql, false) }
 }
 
-/// Four columns: the name, `about`, the comment, and whether it is open. Those of the server itself are left out.
+/// Four columns: the name, `about`, the comment, and whether it is open. PostgreSQL also says what each role may do in a schema. Those of the server itself are left out.
 pub fn holders_sql(e: connections.Engine, kind: HolderKind) -> str {
     match (e.speaks(), kind) {
         (.Postgres, .Database) => "select datname, pg_get_userbyid(datdba), '', datname = current_database() from pg_database where datallowconn and not datistemplate order by 1"
+        (.Postgres, .Schema) if e != .Cockroach => "select s.nspname, pg_get_userbyid(s.nspowner), coalesce(obj_description(s.oid, 'pg_namespace'), ''), false, (select json_agg(json_build_array(r.name, r.uses::text, r.makes::text) order by r.name)::text from (select g.name, coalesce(bool_or(a.privilege_type = 'USAGE'), false) as uses, coalesce(bool_or(a.privilege_type = 'CREATE'), false) as makes from (select 0::oid as oid, '' as name union all select oid, rolname::text from pg_roles where rolname !~ '^pg_') g left join aclexplode(coalesce(s.nspacl, acldefault('n', s.nspowner))) a on a.grantee = g.oid group by g.oid, g.name) r) from pg_namespace s where s.nspname !~ '^pg_' and s.nspname <> 'information_schema' order by 1"
         (.Postgres, .Schema) => "select nspname, pg_get_userbyid(nspowner), coalesce(obj_description(oid, 'pg_namespace'), ''), false from pg_namespace where nspname !~ '^pg_' and nspname not in ('information_schema', 'crdb_internal') order by 1"
         (.Mssql, .Database) => "select name, suser_sname(owner_sid), '', case when database_id = db_id() then 1 else 0 end from sys.databases where database_id > 4 order by name"
         (.Mssql, .Schema) => "select s.name, p.name, '', 0 from sys.schemas s join sys.database_principals p on p.principal_id = s.principal_id where s.schema_id < 16384 and s.name not in ('sys', 'INFORMATION_SCHEMA', 'guest') order by s.name"
@@ -66,10 +70,12 @@ pub fn holder_sql(c: Chore, kind: HolderKind, e: connections.Engine, dialect: sq
         .Create(.Schema) => {
             let out = ["create schema ${new}${if owner == "" { "" } else { " authorization ${to}" }}"]
             if c.comment != "" { out.push(note) }
+            for sql in right_sql(c, new) { out.push(sql.clone()) }
             out
         }
         .Change(_) => {
-            let out: Vec<str> = []
+            // First, because a former owner cannot do that.
+            let out = right_sql(c, was)
             if owner != "" && owner != c.was.about { out.push(if dialect == .Mssql { "alter authorization on schema::${was} to ${to}" } else { "alter ${noun} ${was} owner to ${to}" }) }
             if c.comment != c.was.comment { out.push(note) }
             // Last, because the others use the old name.
@@ -80,6 +86,29 @@ pub fn holder_sql(c: Chore, kind: HolderKind, e: connections.Engine, dialect: sq
         .Drop(_) => ["drop ${noun} ${was}${if c.options.contains("force") { " with (force)" } else if c.options.contains("cascade") { " cascade" } else if e == .Cockroach { " restrict" } else { "" }}"]
         _ => []
     }
+}
+
+/// What gives and takes the rights that were changed.
+priv fn right_sql(c: Chore, schema: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.rights.len() {
+        let now = c.rights[i].clone()
+        let old = if i < c.was.rights.len() { c.was.rights[i].clone() } else { SchemaRight { role: now.role.clone() } }
+        let who = if now.role == "" { "public" } else { sqltext.quote(now.role, .Postgres) }
+        for (gives, word, to) in [(true, "grant", "to"), (false, "revoke", "from")] {
+            let what: Vec<str> = []
+            if old.uses != now.uses && now.uses == gives { what.push("usage") }
+            if old.makes != now.makes && now.makes == gives { what.push("create") }
+            if !what.is_empty() { out.push("${word} ${std.text.join(what, ", ")} on schema ${schema} ${to} ${who}") }
+        }
+    }
+    out
+}
+
+/// The answer of the server about them, in the order that it has.
+priv fn read_rights(text: str) -> Vec<SchemaRight> {
+    let all: Vec<Vec<str>> = std.json.decode<Vec<Vec<str>>>(text) ?? []
+    [SchemaRight { role: r[0].clone(), uses: r[1] == "true", makes: r[2] == "true" } for r in all if r.len() == 3]
 }
 
 /// What a drop can do besides, if it is asked to.
@@ -123,7 +152,7 @@ fn Workspace.take_holders(mut w: Workspace, move reply: bloodtable.session.Reply
     h.loading = false
     match move reply {
         .Values { rows, .. } => {
-            let all = [Holder { name: cell_words(r[0]), about: cell_words(r[1]), comment: cell_words(r[2]), open: ["t", "1", "true"].to_vec().contains(cell_words(r[3])) } for r in rows.rows]
+            let all = [Holder { name: cell_words(r[0]), about: cell_words(r[1]), comment: cell_words(r[2]), open: ["t", "1", "true"].to_vec().contains(cell_words(r[3])), rights: if r.len() > 4 { read_rights(cell_words(r[4])) } else { [] } } for r in rows.rows]
             for i in 0..all.len() { if all[i].name == h.wanted { h.at = i } }
             h.at = std.num.min(h.at, all.len().saturating_sub(1))
             h.wanted = ""

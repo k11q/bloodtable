@@ -216,7 +216,7 @@ test "maintenance goes on without its window, and can be stopped" {
 test "a stored view is refreshed, and its rows are loaded again" {
     let w = at(.Postgres)
     let view = bloodtable.session.Table { schema: "public", name: "sums", is_view: true, is_stored: true }
-    assert w.table_duties([view.clone()]) == [.Refresh, .Maintain] && w.table_duties([bloodtable.session.Table { is_stored: false, ..view.clone() }]).is_empty()
+    assert w.table_duties([view.clone()]) == [.Refresh, .Maintain, .Comment] && w.table_duties([bloodtable.session.Table { is_stored: false, ..view.clone() }]) == [.Comment]
     w.receive(.Tables([view.clone()]))
     w.on(.PickTable(0))
     w.receive(.Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Text("1")]] }))
@@ -432,5 +432,151 @@ test "comments of tables are changed on every server" {
             ])?
             assert r[3] is .Structure { found, .. } && found.comment == "it's \\ a" && r[5] is .Structure { found: after, .. } && after.comment == ""
         }
+    }
+}
+
+test "a database is copied with one statement, and only where the server can" {
+    let w = at(.Postgres)
+    w.connection.database = "shop"
+    w.on(.Chore(.Begin(.Duplicate)))
+    assert shown(w) == "create database \"shop_copy\" template \"shop\";"
+    typed(mut w, .Name, "shop")
+    w.on(.Chore(.Run))
+    assert w.calls.is_empty() && w.chore is .Some(c) && w.chore_stops(c) == "Give it another name."
+    typed(mut w, .Name, "new")
+    w.on(.Chore(.Run))
+    assert asked(w) == [.Alter { statements: ["create database \"new\" template \"shop\""], kind: .Alone }]
+    w.receive(.Altered)
+    assert w.chore is .Some(c) && c.said is .Some(said) && said[0].starts_with("Copied to new.") && !w.busy
+    // The user first says where the file goes.
+    let w = bloodtable.workspace_tests.opened_at(connections.at_file("/a/shop.db"))
+    w.on(.Chore(.Begin(.Duplicate)))
+    assert w.file_wish == .Some(.Duplicate("shop copy.db")) && w.chore is .None
+    w.duplicate_to("/b/it's.db")
+    assert shown(w) == "vacuum into '/b/it''s.db';"
+    for e in [connections.Engine.Cockroach, .Tidb, .Mssql, .Mongo, .Redis, .DuckDb] { let w = at(e); w.connection.database = "shop"; assert !w.can_duplicate() }
+    let w = at(.Mysql)
+    w.connection.database = "shop"
+    w.safety = .ReadOnly
+    w.on(.Chore(.Begin(.Duplicate)))
+    assert w.chore is .None
+}
+
+@timeout(ms: 120000)
+test "a real database is copied with its rows, keys and views" {
+    provide { bloodtable.session.Machine } {
+        for (name, port) in [("POSTGRES", 1u8), ("MYSQL", 2u8), ("MARIADB", 2u8), ("CLICKHOUSE", 3u8)] {
+            let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { continue }
+            bloodtable.dump_tests.renew(target(name, url), ["bt_dup"])?
+            let _ = bloodtable.dump_tests.ask(target(name, url), [.Run(["drop database if exists bt_dup_copy"])])?
+            let old = target(name, bloodtable.dump_tests.at(url, "bt_dup").url)
+            let make: Vec<str> = match port {
+                1 => ["create table p(id serial primary key, a text)", "create table k(p int references p)", "insert into p(a) values ('x'), ('y')", "insert into k values (2)", "create view v as select a from p"]
+                2 => ["create table k(p int)", "create table p(id int auto_increment primary key, a varchar(9) character set latin1, b int generated always as (length(a)) stored)", "alter table k add foreign key (p) references p(id)", "insert into p(a) values ('x'), ('y')", "insert into k values (2)", "create view v as select a from p"]
+                _ => ["create table k(p Int32) engine = MergeTree order by p", "create table p(id Int32, a String) engine = MergeTree order by id", "insert into p values (1, 'x'), (2, 'y')", "insert into k values (2)", "create view v as select a from p"]
+            }
+            let w = at(engine(name))
+            w.connection.database = "bt_dup"
+            w.tables = [bloodtable.session.Table { name: "k" }, bloodtable.session.Table { name: "p" }]
+            w.on(.Chore(.Begin(.Duplicate)))
+            w.on(.Chore(.Run))
+            let all: Vec<bloodtable.session.Request> = [.Run([sql.clone()]) for sql in make]
+            all.push(asked(w)[0].clone())
+            // The connection is still in the old one.
+            all.push(.Run([if port == 1 { "select current_database()" } else if port == 2 { "select database()" } else { "select currentDatabase()" }]))
+            let r = bloodtable.dump_tests.ask(old, all)?
+            assert r[r.len() - 1] is .Rows(here) && here.rows == [[.Text("bt_dup")]]
+            let view = if port == 3 { "select a from p order by a desc" } else { "select a from v order by a desc" }
+            let copy = bloodtable.dump_tests.ask(target(name, bloodtable.dump_tests.at(url, "bt_dup_copy").url), [.Run([view]), .Run(["select p from k"])])?
+            if !(copy[0] is .Rows(v) && v.rows == [[.Text("y")], [.Text("x")]] && copy[1] is .Rows(k) && k.rows == [[.Text("2")]]) { std.r#test.fail_msg("${name} ${copy}") }
+            if port != 3 { assert bloodtable.session_tests.ask(.Open { target: target(name, bloodtable.dump_tests.at(url, "bt_dup_copy").url), writable: true }, [.Run(["insert into k values (99)"])])?[1] is .Failed(_) }
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (file, copy) = (dir.join("a.db")?, dir.join("b.db")?)
+        sqlite.Db.open(file, .Create)?.close()
+        let made = bloodtable.session_tests.ask(.Open { target: .Sqlite(file.clone()), writable: true }, [.Run(["create table t(a)", "insert into t values (5)"]), .Alter { statements: ["vacuum into ${sqltext.literal(copy, .Sqlite)}"], kind: .Alone }, .Alter { statements: ["vacuum into ${sqltext.literal(copy, .Sqlite)}"], kind: .Alone }])?
+        // What is there already stays.
+        assert made[2] == .Altered && made[3] is .Failed(_)
+        assert bloodtable.dump_tests.ask(.Sqlite(copy), [.Run(["select a from t"])])?[0] is .Rows(r) && r.rows == [[.Text("5")]]
+    }
+}
+
+test "a view has a comment too" {
+    let w = at(.Postgres)
+    for (stored, noun) in [(false, "view"), (true, "materialized view")] {
+        let view = bloodtable.session.Table { name: "orders", is_view: true, is_stored: stored }
+        assert w.table_duties([view.clone()]).contains(.Comment) && !at(.Mysql).table_duties([view.clone()]).contains(.Comment)
+        w.begin_duty(view, .Comment)
+        typed(mut w, .Comment, "")
+        assert shown(w) == "comment on ${noun} orders is null;"
+        w.on(.Chore(.Close))
+    }
+}
+
+test "PostgreSQL keeps the comments of views and of everything else" {
+    provide { bloodtable.session.Machine } {
+        if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .None { std.r#test.skip("no test server") }
+        let make: Vec<str> = ["drop schema if exists bt_notes cascade", "create schema bt_notes", "create table bt_notes.t(a int)", "create view bt_notes.v as select 1 as a", "create materialized view bt_notes.m as select 1 as a", "create function bt_notes.f(a int) returns int language sql as 'select 1'", "create procedure bt_notes.p() language sql as 'select 1'", "create sequence bt_notes.s", "create type bt_notes.e as enum ('a')", "create domain bt_notes.d as int", "create function bt_notes.g() returns trigger language plpgsql as 'begin return new; end'", "create trigger r before insert on bt_notes.t for each row execute function bt_notes.g()"]
+        let _ = live("POSTGRES", [.Run(make)])?
+        for (name, stored) in [("v", false), ("m", true)] {
+            let sql = structure.comment_sql(structure.Structure { schema: "bt_notes", name: name.clone() }, "", "", "it's", .Postgres, if stored { "materialized view" } else { "view" })
+            let r = live("POSTGRES", [.Alter { statements: [sql], kind: .Design }, .Run(["select obj_description('bt_notes.${name}'::regclass, 'pg_class')"])])?
+            assert r[1] == .Altered && r[2] is .Rows(rows) && rows.rows == [[.Text("it's")]]
+        }
+        for (kind, name, args, table) in [(bloodtable.session.ThingKind.Function, "f", "integer", ""), (.Procedure, "p", "", ""), (.Sequence, "s", "", ""), (.Type, "e", "", ""), (.Type, "d", "", ""), (.Trigger, "r", "", "t")] {
+            let t = bloodtable.session.Thing { kind, schema: "bt_notes", name: name.clone(), args: args.clone(), table: table.clone() }
+            let r = live("POSTGRES", [.Alter { statements: [bloodtable.thing_comment(t, "it's")], kind: .Design }, .Thing(t.clone())])?
+            assert r[1] == .Altered && r[2] is .Thing(d) && d.comment == "it's"
+        }
+        let _ = live("POSTGRES", [.Run(["drop schema bt_notes cascade"])])?
+    }
+}
+
+test "roles get and lose rights on a schema in its form" {
+    let w = at(.Postgres)
+    w.on(.Chore(.Show(.Schema)))
+    w.receive(cells([["sales", "ann", "", "f", "[[\"\", \"true\", \"false\"], [\"re\\\"ader\", \"false\", \"false\"]]"]]))
+    w.on(.Chore(.Begin(.Change(.Schema))))
+    assert w.chore.clone() is .Some(c) && c.rights.len() == 2 && w.chore_stops(c) == "Nothing is changed yet."
+    w.on(.Chore(.Right { at: 0, makes: false }))
+    w.on(.Chore(.Right { at: 1, makes: false }))
+    w.on(.Chore(.Right { at: 1, makes: true }))
+    w.on(.Chore(.Right { at: 9, makes: true }))
+    typed(mut w, .Name, "shop")
+    let sql = "revoke usage on schema \"sales\" from public;\ngrant usage, create on schema \"sales\" to \"re\"\"ader\";\nalter schema \"sales\" rename to \"shop\";"
+    if shown(w) != sql { std.r#test.fail_msg(shown(w)) }
+    w.on(.Chore(.Close))
+    // A new one knows the roles, and nobody has rights yet.
+    w.on(.Chore(.Begin(.Create(.Schema))))
+    typed(mut w, .Name, "new")
+    w.on(.Chore(.Right { at: 1, makes: false }))
+    if shown(w) != "create schema \"new\";\ngrant usage on schema \"new\" to \"re\"\"ader\";" { std.r#test.fail_msg(shown(w)) }
+    // One row that nobody can read leaves the form without them.
+    let w = at(.Postgres)
+    w.on(.Chore(.Show(.Schema)))
+    w.receive(cells([["sales", "ann", "", "f", "[["]]))
+    w.on(.Chore(.Begin(.Change(.Schema))))
+    assert w.chore.clone() is .Some(c) && c.rights.is_empty()
+}
+
+test "PostgreSQL keeps the rights on a schema" {
+    provide { bloodtable.session.Machine } {
+        if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .None { std.r#test.skip("no test server") }
+        let _ = live("POSTGRES", [.Run(["drop schema if exists bt_rights cascade"]), .Run(["drop role if exists bt_reader"]), .Run(["create role bt_reader"])])?
+        let c = bloodtable.Chore { duty: .Create(.Schema), name: "bt_rights", rights: [bloodtable.SchemaRight { role: "bt_reader", uses: true, makes: true }], sql: codeedit.Editor.new("") }
+        let list: bloodtable.session.Request = .Values { column: "", sql: bloodtable.holders_sql(.Postgres, .Schema) }
+        let r = live("POSTGRES", [design(at(.Postgres).chore_sql(c)), list.clone()])?
+        assert r[1] == .Altered
+        let w = at(.Postgres)
+        w.on(.Chore(.Show(.Schema)))
+        w.receive(r[2].clone())
+        assert w.holders is .Some(h) && h.all is .Some(all)
+        let mine = if w.holders is .Some(h) && h.all is .Some(all) { [x.clone() for x in all if x.name == "bt_rights"] } else { [] }
+        assert mine.len() == 1 && mine[0].rights.contains(bloodtable.SchemaRight { role: "bt_reader", uses: true, makes: true }) && mine[0].rights[0] == (bloodtable.SchemaRight { role: "" })
+        let rights = [bloodtable.SchemaRight { makes: x.makes && x.role != "bt_reader", uses: x.uses || x.role == "", ..x.clone() } for x in mine[0].rights]
+        let r = live("POSTGRES", [design(at(.Postgres).chore_sql(bloodtable.Chore { duty: .Change(.Schema), was: mine[0].clone(), name: "bt_rights", owner: mine[0].about.clone(), rights, sql: codeedit.Editor.new("") })), .Run(["select has_schema_privilege('bt_reader', 'bt_rights', 'usage'), has_schema_privilege('bt_reader', 'bt_rights', 'create'), nspacl::text like '%,=U/%' from pg_namespace where nspname = 'bt_rights'"])])?
+        assert r[1] == .Altered && r[2] is .Rows(x) && x.rows == [[.Text("t"), .Text("f"), .Text("t")]]
+        let _ = live("POSTGRES", [.Run(["drop schema bt_rights cascade"]), .Run(["drop role bt_reader"])])?
     }
 }

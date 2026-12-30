@@ -69,7 +69,12 @@ pub enum HomeMsg {
     EditAt { id: str, field: connections.Field }
     Duplicate(str)
     Disconnect(str)
+    /// Compares its structure with that of another one.
+    Compare(str)
     CopyAddress(str)
+    /// Makes a linked connection one of the user's own.
+    Adopt(str)
+    Source { path: str, job: SourceJob }
     ShowMenu(Option<str>)
     Arrange(ArrangeMsg)
     Reconnect(str)
@@ -86,6 +91,10 @@ pub enum HomeMsg {
     /// Tries again to open what failed.
     Retry
     EditFailed
+    /// Opens a shell on the SSH server of what failed.
+    Rescue
+    /// Opens a program in a terminal for this connection.
+    Program { id: str, runs: Runs }
     /// Types the password again that was refused.
     Retype(ui.FieldChange)
     CopyFailure
@@ -122,10 +131,13 @@ fn App.on_home(mut app: App, move msg: HomeMsg) {
         .ShowFile => app.wishes.push(.ShowConnections)
         .New => if app.form is .None && app.home.broken is .None { app.picking = .Some(Picking {}); app.focus = .Some(.Engine) }
         .Pick(m) => app.on_pick(move m)
-        .Open(id) => if app.find(id) is .Some(c) { app.start(c) }
+        .Open(id) => if app.find(id) is .Some(c) { app.start(c) } else if app.find_linked(id) is .Some(c) { app.start(c) }
+        .Adopt(id) => if app.find_linked(id) is .Some(c) { app.offer([imports.Found { connection: connections.Connection { id: "", ..c } }]) }
+        .Source { path, job } => app.on_source(path, job)
         .Edit(id) => if app.find(id) is .Some(c) { app.show_form(connections.Draft.edit(c)) }
         .EditAt { id, field } => { app.on_home(.Edit(id)); app.show_field(field) }
         .Duplicate(id) => if app.find(id) is .Some(c) { app.show_form(connections.Draft.duplicate(c)) }
+        .Compare(id) => if app.find(id) is .Some(c) { app.compare_saved(c) }
         // It can be open several times, with other databases.
         .Disconnect(id) => for i in 0..app.works.len() {
             if app.works[i].connection.id != id || app.works[i].state == .Closed { continue }
@@ -134,7 +146,7 @@ fn App.on_home(mut app: App, move msg: HomeMsg) {
             // The question is there.
             if app.works[i].closing is .Some(_) { app.switch(i) }
         }
-        .CopyAddress(id) => if app.find(id) is .Some(c) {
+        .CopyAddress(id) => if (if app.find(id) is .Some(own) { Option.Some(own) } else { app.find_linked(id) }) is .Some(c) {
             app.copied = .Some(connections.write_url(match connections.settled(c, app.connections) { .Ok(whole) => whole, .Err(_) => c }, ""))
             app.failed = false
             app.status = "Copied the address, without the password"
@@ -147,6 +159,7 @@ fn App.on_home(mut app: App, move msg: HomeMsg) {
         .Reconnect(id) => if app.lost(id) is .Some(i) { app.switch(i); app.on(.Work(.Reconnect)) }
         .ToggleGroup(part) => app.home.closed = if app.home.closed.contains(part) { [p.clone() for p in app.home.closed if p != part] } else { let all = app.home.closed.clone(); all.push(part); all }
         .AskRemove(ids) => {
+            if ids.is_empty() { return }
             let users: Vec<connections.Connection> = []
             for id in ids { for c in connections.borrowers(id, app.connections) { if !ids.contains(c.id) { users.push(c.clone()) } } }
             if users.is_empty() { app.home.removing = .Some(ids) } else { app.warn("${users[0].title()} uses the login or the route of this connection. Change that first.") }
@@ -177,6 +190,8 @@ fn App.on_home(mut app: App, move msg: HomeMsg) {
             // What is not saved has its passwords only here.
             else if app.find(f.connection.id) is .Some(_) { app.start(f.connection) } else { app.connect(f.connection, f.secrets) }
         }
+        .Rescue => if std.mem.replace(mut app.home.failure, .None) is .Some(f) { app.open_rescue(f) }
+        .Program { id, runs } => app.open_program(id, runs)
         .EditFailed => if std.mem.replace(mut app.home.failure, .None) is .Some(f) {
             app.show_form(if app.find(f.connection.id) is .Some(c) { connections.Draft.edit(c) } else { connections.Draft.from_found(connections.Found { connection: f.connection.clone(), password: f.secrets.password.clone() }) })
             if f.obstacle.field is .Some(field) { app.show_field(field) }
@@ -218,11 +233,11 @@ pub fn password_id(c: connections.Connection) -> str { if c.login_from == "" { c
 /// The same for the password of an SSH server or a proxy.
 pub fn way_password_id(c: connections.Connection) -> str { bloodtable.store.ssh_id(if c.route_from == "" { c.id } else { c.route_from }) }
 
-/// A part of the list. `Rest` has the connections without a group.
-@derive(Eq, Show) pub enum Part { Favourites, Recent, Group(str), Rest }
+/// A part of the list, or a tag beside it. `Rest` has the connections without a group, and `Linked` those in the files of a folder.
+@derive(Eq, Show) pub enum Part { Favourites, Recent, Group(str), Tag(str), Rest, Linked(str) }
 
 pub fn Part.title(p: Part) -> str {
-    match p { .Favourites => "Favourites", .Recent => "Recent", .Rest => "Connections", .Group(name) => last_of(name) }
+    match p { .Favourites => "Favourites", .Recent => "Recent", .Rest => "Connections", .Group(name) => last_of(name), .Tag(name) => name.clone(), .Linked(path) => path_name(path) }
 }
 
 /// The name of a group without those that it is in.
@@ -258,22 +273,32 @@ pub fn App.sections(app: App) -> Vec<Section> {
     for name in app.groups() { if [is_in(c, name) for c in found].contains(true) { out.push(Section { part: .Group(name.clone()), connections: [c.clone() for c in found if c.group == name] }) } }
     let rest = [c.clone() for c in found if c.group == ""]
     if !rest.is_empty() { out.push(Section { part: .Rest, connections: rest }) }
+    if app.only() != .All || app.project() != "" { return out }
+    for s in app.settings.sources {
+        let all: Vec<connections.Connection> = []
+        for x in app.linked.sources { if x.path == s.path && !s.off { for c in x.connections { if app.is_wanted(c) { all.push(c.clone()) } } } }
+        if app.home.search == "" || !all.is_empty() { out.push(Section { part: .Linked(s.path.clone()), connections: all }) }
+    }
     out
+}
+
+/// Whether `c` has every word of the search.
+priv fn App.is_wanted(app: App, c: connections.Connection) -> bool {
+    let text = "${c.title()} ${c.summary()} ${c.database} ${c.user} ${c.group}"
+    text.push(" ${c.environment.label()}")
+    for tag in c.tags { text.push(" ${tag}") }
+    text = std.text.lower(text)
+    ![text.contains(word) for word in std.text.lower(app.home.search).split(" ")].contains(false)
 }
 
 /// The connections that have every word of the search, in order.
 pub fn App.found(app: App) -> Vec<connections.Connection> {
-    let words = std.text.lower(app.home.search)
     let only = app.only()
     let out: Vec<connections.Connection> = []
     for c in app.connections {
-        let text = "${c.title()} ${c.summary()} ${c.database} ${c.user} ${c.group}"
-        text.push(" ${c.environment.label()}")
-        for tag in c.tags { text.push(" ${tag}") }
-        text = std.text.lower(text)
+        if !app.is_shown_project(c) { continue }
         let fits = match only { .All => true, .Group(name) => is_in(c, name), .Tags(names) => { let has = [c.tags.contains(t) for t in names]; if app.home.all_tags { !has.contains(false) } else { has.contains(true) } } }
-        for word in words.split(" ") { fits = fits && text.contains(word) }
-        if fits { out.push(c.clone()) }
+        if fits && app.is_wanted(c) { out.push(c.clone()) }
     }
     let order = app.settings.order
     out.sort_by({ a, b => if order == .Used && a.used_at != b.used_at { b.used_at.cmp(a.used_at) } else if order == .Kind && a.engine != b.engine { a.engine.info().label.cmp(b.engine.info().label) } else { std.text.lower(a.title()).cmp(std.text.lower(b.title())) } })
@@ -307,7 +332,7 @@ fn App.only(app: App) -> Only {
     let known = app.tags()
     match app.home.only {
         .All => .All
-        .Group(name) => if app.groups().contains(name) { .Group(name.clone()) } else { .All }
+        .Group(name) => if [app.is_shown_project(c) && is_in(c, name) for c in app.connections].contains(true) { .Group(name.clone()) } else { .All }
         .Tags(names) => { let left = [t.clone() for t in names if known.contains(t)]; if left.is_empty() { .All } else { .Tags(left) } }
     }
 }
@@ -392,12 +417,18 @@ priv fn App.move_in_list(mut app: App, down: bool, h: f32) {
 fn App.home_items(app: App, key: str) -> Vec<(MenuItem, HomeMsg)> {
     let all = app.chosen()
     if all.len() > 1 { return app.several_items(all) }
+    if app.find_linked(app.id_in(key) ?? "") is .Some(c) {
+        let id = c.id.clone()
+        return [(MenuItem { label: if app.has_work(id) { "Show" } else { "Open" }, key: "↩" }, .Open(id.clone())), (MenuItem { label: "Add to my connections…" }, .Adopt(id.clone())), (MenuItem { label: "Copy address without password" }, .CopyAddress(id))]
+    }
     let .Some(c) = app.find(app.id_in(key) ?? "") else { return [] }
     let id = c.id.clone()
     let out: Vec<(MenuItem, HomeMsg)> = [(MenuItem { label: if app.has_work(id) { "Show" } else { "Open" }, key: "↩" }, .Open(id.clone()))]
     if app.lost(id) is .Some(_) { out.push((MenuItem { label: "Reconnect" }, .Reconnect(id.clone()))) }
     if app.connected(id) is .Some(_) { out.push((MenuItem { label: "Disconnect" }, .Disconnect(id.clone()))) }
+    for (label, runs) in app.programs_for(match connections.settled(c, app.connections) { .Ok(whole) => whole, .Err(_) => c }) { out.push((MenuItem { label: label.clone() }, .Program { id: id.clone(), runs: runs.clone() })) }
     if key.starts_with("recent ") { out.push((MenuItem { label: "Remove from Recent" }, .Arrange(.Forget { all: false }))) }
+    if can_compare(c.engine) { out.push((MenuItem { label: "Compare structure with…" }, .Compare(id.clone()))) }
     for item in [
         (MenuItem { label: "Edit…", line: true }, HomeMsg.Edit(id.clone()))
         (MenuItem { label: "Rename" }, .Arrange(.Name(.Row(key.clone()))))
@@ -405,6 +436,7 @@ fn App.home_items(app: App, key: str) -> Vec<(MenuItem, HomeMsg)> {
         (MenuItem { label: "Copy address without password" }, .CopyAddress(id.clone()))
         (MenuItem { label: if c.favourite { "Remove from favourites" } else { "Add to favourites" }, line: true }, .Arrange(.Favourite(!c.favourite)))
         (MenuItem { label: "Move to group…" }, .Arrange(.Choose(.Group)))
+        (MenuItem { label: "Move to project…" }, .Arrange(.Choose(.Project)))
         (MenuItem { label: "Tags…" }, .Arrange(.Choose(.Tags)))
         (MenuItem { label: "Export…" }, .Arrange(.Export))
         (MenuItem { label: "Remove…", danger: true, line: true }, .AskRemove([id.clone()]))

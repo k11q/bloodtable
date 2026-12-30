@@ -1,18 +1,31 @@
 /// Answers requests from a PostgreSQL server.
 namespace bloodtable.session
 
-fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+/// `others` are more hosts, for when the one in `url` does not answer.
+fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand, others: [str] = []) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     // `Halt` looks for the name that `Serve` has.
     let name = match errand { .Serve { talk, .. } => app_name(talk.stop), .Version | .Halt(_) => "bloodtable" }
+    // It is not known which of them has the statement, and the others do nothing about it.
+    if errand is .Halt(_) && others.len > 0 {
+        for i in 0..others.len + 1 { let _ = postgres_visit(url, door, name, errand, others, i..i + 1) }
+        return .None
+    }
+    postgres_visit(url, door, name, errand, others, 0..others.len + 1)
+}
+
+/// Does `errand` on one of these servers. 0 is the one in `url`.
+priv fn postgres_visit(url: str, door: bloodtable.route.Door, name: str, errand: Errand, others: [str], from: std.Range) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
-        let conn = postgres_connect(url, door, name, errand)?
+        let conn = postgres_find(url, door, name, errand, others, from)?
         defer conn.close()
         match errand {
             .Serve { talk, writable, manual, start } => {
                 postgres_settings(mut conn, start, writable)?
                 begin(talk, start, .Sql)
                 if (try postgres_start(mut conn, start.sql, writable)) is .Err(e) { return start_failure(postgres_failure(e, true)) }
+                if start.listen is .Some(to) { return postgres_listen(mut conn, talk, to) }
                 begin(talk, start, .Tables)
                 if start.quiet { reply(talk, .Alive) } else {
                     reply(talk, .Tables(postgres_tables(mut conn)?))
@@ -22,7 +35,7 @@ fn postgres_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opt
                     // A session that only reads could still end others, or clean up tables.
                     let r = if !writable && (request is .EndSession { .. } || request is .ChangeRole { .. } || request is .Alter { .. }) { Reply.Failed(READ_ONLY) } else { postgres_answer(mut conn, talk, manual, request) }
                     // It has reset all settings. If this does not work, the connection is lost, which the next request reports.
-                    if request is .Import(i) && i.into is .None && conn.tx_status() == .Idle { let _ = (try { postgres_settings(mut conn, start, writable)?; postgres_start(mut conn, [sql.clone() for sql in start.sql if is_setting(sql)], writable)? }) is .Ok(_) }
+                    if request is .Import(i) && i.is_sql() && conn.tx_status() == .Idle { let _ = (try { postgres_settings(mut conn, start, writable)?; postgres_start(mut conn, [sql.clone() for sql in start.sql if is_setting(sql)], writable)? }) is .Ok(_) }
                     (r, postgres_transaction(conn))
                 }
             }
@@ -62,10 +75,41 @@ priv fn postgres_start(mut conn: pg.Conn, statements: [str], writable: bool) nee
 /// Whether `sql` is only a setting, which can run again without harm.
 priv fn is_setting(sql: str) -> bool { let words = sqltext.tokens(sql, .Postgres); !words.is_empty() && one_of(sql[words[0].start..words[0].end], ["set"]) }
 
-priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str, errand: Errand) -> pg.Conn
+/// The first server that answers. For changes, one that only copies another is the last choice.
+priv fn postgres_find(url: str, door: bloodtable.route.Door, name: str, errand: Errand, others: [str], from: std.Range) -> pg.Conn
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    if others.len == 0 { return postgres_connect(url, door, name, errand)? }
+    let changes = errand is .Serve { writable, .. } && writable
+    let copy: Option<u64> = .None
+    let last = pg.Error.Config("There is no host to connect to.")
+    for i in from {
+        let host: Option<(str, u16)> = if i == 0 { .None } else { connections.read_host(others[i - 1], 5432) }
+        let reached = try postgres_connect(url, door, name, errand, host)
+        match move reached {
+            .Ok(conn) => {
+                if !changes || !postgres_is_copy(mut conn) { return conn }
+                conn.close()
+                if copy is .None { copy = .Some(i) }
+            }
+            // A wrong password is wrong everywhere, and must not go to all of them.
+            .Err(e) => { if !(postgres_failure(e, false) is .Lost(_)) { fail e }; last = e }
+        }
+    }
+    if copy is .Some(i) { return postgres_connect(url, door, name, errand, if i == 0 { .None } else { connections.read_host(others[i - 1], 5432) })? }
+    fail last
+}
+
+priv fn postgres_is_copy(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if is_cockroach(conn) { return false }
+    let found: Option<Vec<pg.QueryResult>> = try conn.simple_query("select pg_is_in_recovery()")
+    found is .Some(all) && last_result(all, 1) is .Rows(r) && r.rows == [[Cell.Text("t")]]
+}
+
+priv fn postgres_connect(url: str, door: bloodtable.route.Door, name: str, errand: Errand, other: Option<(str, u16)> = .None) -> pg.Conn
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
     let server = bloodtable.server.server(url, door)
     let config = pg.Config { application_name: name.clone(), ..pg.Config.from_url(server.url)? }
+    if other is .Some(place) { config = pg.Config { host: place.0.clone(), port: place.1, ..config } }
     // The certificates come first, because nothing may fail while a socket is open.
     let roots: Option<tls.TrustStore> = if server.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { e => fail pg.Error.Config("${e}") }) } else { .None }
     let socket = try { bloodtable.route.reach(door, config.host, config.port, config.connect_timeout_ms, config.sslmode != .Disable, errand)? } catch { e => fail pg.Error.Io("${e}") }
@@ -82,7 +126,7 @@ priv fn app_name(stop: Stop) -> str { "bloodtable ${stop.token}" }
 
 priv fn postgres_transaction(conn: pg.Conn) -> Transaction { match conn.tx_status() { .Idle => .None, .Failed => .Failed, _ => .Open } }
 
-priv fn postgres_answer(mut conn: pg.Conn, talk: Talk, manual: bool, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn postgres_answer(mut conn: pg.Conn, talk: Talk, manual: bool, request: Request) -> Reply needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     within(postgres_transaction(conn), manual, request, .Postgres) { sql =>
         if sql is .Some(text) { try { let _ = conn.simple_query(text)?; .Done(0) } catch { e => postgres_failure(e, true) } } else { postgres_do(mut conn, talk, request) }
     }
@@ -102,7 +146,7 @@ priv fn postgres_back(mut conn: pg.Conn, inside: bool, r: Reply) needs { std.sys
     let _ = conn.simple_query("release savepoint bloodtable_aside")?
 }
 
-priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     try {
         match request {
             .Tables => {
@@ -110,7 +154,7 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
                 reply(talk, .Tables(tables))
                 .Catalog(postgres_catalog(mut conn))
             }
-            .Browse { table, look, offset, rows } => postgres_run(mut conn, bloodtable.look.page_sql(table, look, .Postgres, rows + 1, offset), rows)?
+            .Browse { table, look, offset, rows } => postgres_run(mut conn, bloodtable.look.page_sql(table, look, .Postgres, rows + 1, offset), rows, talk.cut)?
             .Values { column, sql } => {
                 let inside = postgres_aside(mut conn)?
                 let r = try { postgres_run(mut conn, sql, bloodtable.MOST_VALUES)? } catch { e => postgres_failure(e, true) }
@@ -135,22 +179,27 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
                 let _ = conn.drain_notices()
                 for i in 0..statements.len() {
                     send_part(talk, i, last)
-                    let r: Result<Reply, pg.Error> = try postgres_run(mut conn, statements[i], request.most())
+                    let r: Result<(Reply, Option<Timing>), pg.Error> = try postgres_read(mut conn, statements[i], request.most(), true, talk.cut)
                     say(talk, [notice_text(n) for n in conn.drain_notices()])
-                    last = r?
+                    let (found, timing) = r?
+                    if timing is .Some(t) { reply(talk, .Timed(t)) }
+                    last = found
                 }
                 last
             }
             .Save(changes) => postgres_save(mut conn, changes)?
             .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Store(_) | .Load(_) | .Rework(_) | .Restore(_) | .Figures(_) => .Failed(NO_ROW_FILES)
             .Put(p) => bloodtable.files.put(talk, p)
             .Export(e) => postgres_export(mut conn, talk, e)?
             .Dump(d) | .Lacks(d) => postgres_dump(mut conn, talk, d, request is .Dump(_))?
             .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Postgres)
             .Import(i) => postgres_import(mut conn, talk, i)
+            .Flow(_) => .Failed(NO_COPY)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.simple_query(DATABASES_SQL)?[0].rows])
             .Ping => { let _ = conn.simple_query("select 1")?; .Alive }
             .Sessions => postgres_sessions(mut conn, talk)?
+            .Vitals { size } => postgres_vitals(mut conn, size)?
             .EndSession { session, whole } => postgres_end(mut conn, session, whole)?
             .Roles => postgres_roles(mut conn)?
             .Grants(role) => .Grants(grants_of(texts_of(conn.simple_query(postgres_grants_sql(role))?[0].rows)))
@@ -163,8 +212,8 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply ne
                 r
             }
             .Thing(thing) => postgres_thing(mut conn, thing)?
-            .Shapes => postgres_compare(mut conn)?
-            .Alter { statements, kind } => if kind is .Match(_) && unlike(kind, postgres_all_shapes(mut conn)?) { .Failed(CHANGED) } else if kind is .Thing { thing, was: .Some(was), .. } && differs(was, postgres_thing(mut conn, thing)?) { .Failed(THING_CHANGED) } else {
+            .Shapes { things } => postgres_compare(mut conn, things)?
+            .Alter { statements, kind } => if kind is .Match { .. } && unlike(kind, postgres_all_shapes(mut conn, with_things(kind))?) { .Failed(CHANGED) } else if kind is .Thing { thing, was: .Some(was), .. } && differs(was, postgres_thing(mut conn, thing)?) { .Failed(THING_CHANGED) } else {
                 for sql in statements { let _ = conn.simple_query(sql)? }
                 .Altered
             }
@@ -210,7 +259,7 @@ priv fn postgres_error(e: pg.Error) -> str {
 
 const DATABASES_SQL: str = "select datname from pg_database where datallowconn and not datistemplate order by datname"
 /// CockroachDB leaves `relispartition` empty.
-const TABLES_SQL: str = "select n.nspname, c.relname, c.relkind in ('v', 'm'), c.relkind = 'm', coalesce((select array_agg(a.attname order by k.at)::text from pg_index i cross join unnest(i.indkey::int2[]) with ordinality k(num, at) join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num where i.indrelid = c.oid and i.indisprimary), '{}') from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'v', 'm', 'f') and c.relispartition is not true and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname"
+const TABLES_SQL: str = "select n.nspname, c.relname, c.relkind in ('v', 'm'), c.relkind = 'm', coalesce((select array_agg(a.attname order by k.at)::text from pg_index i cross join unnest(i.indkey::int2[]) with ordinality k(num, at) join pg_attribute a on a.attrelid = c.oid and a.attnum = k.num where i.indrelid = c.oid and i.indisprimary), '{}'), pn.nspname, p.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_inherits h on h.inhrelid = c.oid and c.relispartition left join pg_class p on p.oid = h.inhparent left join pg_namespace pn on pn.oid = p.relnamespace where c.relkind in ('r', 'p', 'v', 'm', 'f') and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname"
 
 priv fn postgres_tables(mut conn: pg.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let out: Vec<Table> = []
@@ -218,7 +267,7 @@ priv fn postgres_tables(mut conn: pg.Conn) -> Vec<Table> needs { std.sys.Net, st
         for row in result.rows {
             let key: Vec<str> = []
             for column in pg.decode_text_array(cell_text(row[4]) ?? "{}")? { if column is .Some(name) { key.push(name.clone()) } }
-            out.push(Table { schema: cell_text(row[0]) ?? "", name: cell_text(row[1]) ?? "", is_view: cell_text(row[2]) == .Some("t"), is_stored: cell_text(row[3]) == .Some("t"), key })
+            out.push(Table { schema: cell_text(row[0]) ?? "", name: cell_text(row[1]) ?? "", is_view: cell_text(row[2]) == .Some("t"), is_stored: cell_text(row[3]) == .Some("t"), key, part_of: if cell_text(row[6]) is .Some(name) { [cell_text(row[5]) ?? "", name] } else { [] } })
         }
     }
     out
@@ -243,7 +292,7 @@ priv fn postgres_kind(oid: u32) -> Kind {
 
 /// Reads through a cursor, so that there can be any number of rows.
 priv fn postgres_export(mut conn: pg.Conn, talk: Talk, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
+    let out = try { bloodtable.files.Out.create(e.path, e.fresh, if e.format == .Sql { e.ways.split } else { 0 }, e.pipe)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
     let alone = conn.tx_status() == .Idle
@@ -271,19 +320,19 @@ priv fn postgres_write(mut conn: pg.Conn, sql: str, format: rowtext.Format, opti
     let _ = conn.simple_query("close bloodtable_rows")?
 }
 
-priv fn postgres_import(mut conn: pg.Conn, talk: Talk, i: Import) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn postgres_import(mut conn: pg.Conn, talk: Talk, i: Import) -> Reply needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Postgres)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
     try {
         let r = postgres_run_file(mut conn, move file)?
         // Files of `pg_dump` change settings, such as where to look for tables.
-        if r is .RanFile(_) && conn.tx_status() == .Idle { let _ = conn.simple_query("reset all")? }
+        if i.into is .None && !(r is .Failed(_) || r is .Lost(_)) && conn.tx_status() == .Idle { let _ = conn.simple_query("reset all")? }
         r
-    } catch { e => postgres_failure(e, true) }
+    } catch { e => i.undone(postgres_failure(e, true)) }
 }
 
-priv fn postgres_run_file(mut conn: pg.Conn, move file: bloodtable.files.In) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn postgres_run_file(mut conn: pg.Conn, move file: bloodtable.files.In) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let alone = conn.tx_status() == .Idle
     let together = file.together
     if together { let _ = conn.simple_query(if alone { "begin" } else { "savepoint bloodtable_save" })? }
@@ -334,17 +383,40 @@ fn line_and_column(sql: str, at: u64) -> str {
     "Line ${line}, column ${column} of the statement"
 }
 
-/// Reads long results through a cursor, because the client otherwise loads every row.
-priv fn postgres_run(mut conn: pg.Conn, sql: str, limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    if !only_reads(sql) { return last_result(try { conn.simple_query(sql)? } catch { e => fail placed(e, sql, 0) }, limit) }
+const CLOCK: str = "select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text"
+
+priv fn postgres_run(mut conn: pg.Conn, sql: str, limit: u64, cut: u64 = MAX_VALUE_BYTES) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { postgres_read(mut conn, sql, limit, false, cut)?.0 }
+
+/// Reads long results through a cursor, because the client otherwise loads every row. If it is `timed`, the server also says
+/// how long it worked. That goes there together with the rest, so it takes no longer.
+priv fn postgres_read(mut conn: pg.Conn, sql: str, limit: u64, timed: bool, cut: u64) -> (Reply, Option<Timing>) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if !only_reads(sql) { return (last_result(try { conn.simple_query(sql)? } catch { e => fail placed(e, sql, 0) }, limit, cut), .None) }
     let alone = conn.tx_status() == .Idle
     if alone { let _ = conn.simple_query("begin")? }
     // Ends our own transaction after an error, so that the next statement can run.
     errdefer { if alone { let _ = roll_back(mut conn) } }
     try { let _ = conn.simple_query("${CURSOR}${sql}")? } catch { e => fail placed(e, sql, CURSOR.len()) }
-    let out = last_result(conn.simple_query("fetch ${limit + 1} from bloodtable_rows")?, limit)
+    let out: (Reply, Option<Timing>) = if timed && limit > 0 { postgres_clocked(conn.simple_query("${CLOCK}; fetch 1 from bloodtable_rows; ${CLOCK}; fetch ${limit} from bloodtable_rows; ${CLOCK}")?, limit, cut) }
+        else { (last_result(conn.simple_query("fetch ${limit + 1} from bloodtable_rows")?, limit, cut), .None) }
     let _ = conn.simple_query(if alone { "commit" } else { "close bloodtable_rows" })?
     out
+}
+
+/// The time, the first row, the time, the others, and the time.
+priv fn postgres_clocked(all: [pg.QueryResult], limit: u64, cut: u64) -> (Reply, Option<Timing>) {
+    if all.len() != 5 { return (.Failed("The server did not answer all of it."), .None) }
+    let times: Vec<u64> = []
+    for i in [0u64, 2, 4] {
+        if all[i].rows.is_empty() { continue }
+        let ms: Option<u64> = try std.num.parse_u64(cell_text(all[i].rows[0][0]) ?? "")
+        if ms is .Some(n) { times.push(n) }
+    }
+    let timing: Option<Timing> = if times.len() == 3 && times[0] <= times[1] && times[1] <= times[2] { .Some(Timing { server: .Some(times[2] - times[0]), first: .Some(times[1] - times[0]) }) } else { .None }
+    let rows = match last_result(all[1..2], 1, cut) { .Rows(r) => r, other => return (other, timing) }
+    let rest = match last_result(all[3..4], limit - 1, cut) { .Rows(r) => r, _ => Rows {} }
+    rows.more = rest.more
+    rows.rows.append_move(move rest.rows)
+    (.Rows(rows), timing)
 }
 
 /// `false` means the connection is lost, which the next request reports.
@@ -369,12 +441,12 @@ priv fn one_of(word: str, words: [str]) -> bool {
     false
 }
 
-priv fn last_result(results: [pg.QueryResult], limit: u64) -> Reply {
+priv fn last_result(results: [pg.QueryResult], limit: u64, cut: u64 = MAX_VALUE_BYTES) -> Reply {
     if results.is_empty() { return .Done(0) }
     let result = results[results.len() - 1]
     if result.fields.is_empty() && result.rows.is_empty() { return .Done(result.rows_affected) }
     let count = std.num.min(result.rows.len(), limit)
-    let rows: Vec<Vec<Cell>> = [[postgres_cell(row[i], if i < result.fields.len() { postgres_kind(result.fields[i].type_oid) } else { .Text }) for i in 0..row.len()] for row in result.rows[0..count]]
+    let rows: Vec<Vec<Cell>> = [[postgres_cell(row[i], if i < result.fields.len() { postgres_kind(result.fields[i].type_oid) } else { .Text }, cut) for i in 0..row.len()] for row in result.rows[0..count]]
     .Rows(Rows { columns: [f.name.clone() for f in result.fields], kinds: [postgres_kind(f.type_oid) for f in result.fields], rows, more: result.rows.len() > limit })
 }
 
@@ -382,8 +454,8 @@ priv fn cell_text(cell: Option<Vec<u8>>) -> Option<str> {
     if cell is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
 }
 
-priv fn postgres_cell(cell: Option<Vec<u8>>, kind: Kind) -> Cell {
+priv fn postgres_cell(cell: Option<Vec<u8>>, kind: Kind, cut: u64) -> Cell {
     let .Some(text) = cell_text(cell) else { return .Null }
     // Short bytes stay as they are written, so that they can be changed.
-    if kind == .Bytes && text.len() > MAX_VALUE_BYTES && value_of(.Bytes, text) is .Bytes(bytes) { blob_cell(bytes, bytes.len()) } else { text_cell(text) }
+    if kind == .Bytes && text.len() > cut && value_of(.Bytes, text) is .Bytes(bytes) { blob_cell(bytes, bytes.len(), cut) } else { text_cell(text, cut) }
 }

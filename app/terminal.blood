@@ -1,0 +1,544 @@
+/// Tabs with a program in a terminal: a shell, the client of the database, or a shell on the SSH server.
+/// Nothing here starts one. `steps` asks `main` to do that, and `news` says what became of it.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the programs of these tabs and the ways to a server that they need.
+const TERMINALS: u64 = 1 << 35
+/// The most that is pasted at once.
+const PASTE_BYTES: u64 = 4_194_304
+const TITLE_CHARS: u64 = 80
+/// Seconds between two notifications of one program.
+const NOTE_S: u64 = 5
+const NOTE_CHARS: u64 = 200
+
+@derive(Eq, Show)
+pub enum Runs {
+    Shell
+    /// The client of the database, with SQL to run from a file, or without any.
+    Client { input: str }
+    /// A shell on the SSH server that leads to the database.
+    Server
+}
+
+@derive(Eq, Show)
+pub enum Running {
+    Opening
+    On
+    Ended { how: str, ok: bool }
+    Refused(str)
+}
+
+/// How large a terminal is on screen, in points, and its letters.
+@derive(Copy) pub struct Room { pub w: f32 = 640.0, pub h: f32 = 400.0, pub metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono(), pub pt: f32 = 13.0, pub face: u8 = ui.FACE_MONO, pub light: bool = false }
+
+pub struct Term {
+    pub runs: Runs
+    /// Tells its program from all others of this workspace.
+    pub attempt: u64
+    pub state: Running = .Opening
+    pub pane: ui.terminal.PaneState
+    pub light: bool
+    pub focused: bool = false
+    /// Ending the program now would cut something off.
+    pub busy: bool = true
+    /// What the program calls itself, and the folder it is in.
+    pub title: str = ""
+    pub folder: str = ""
+    /// Text that waits for consent, because it could run something.
+    pub paste: Option<str> = .None
+    /// The menu is open, over this link or none.
+    pub menu: Option<str> = .None
+    /// What is left of turning the wheel, in lines.
+    pub wheel: f32 = 0.0
+    pub noted: u64 = 0
+}
+
+pub enum TermMsg {
+    Open(Runs)
+    /// Runs all the text of the shown tab in the client.
+    RunFile
+    /// Answers the question of Safe Mode.
+    Sure
+    Never
+    Do(ui.terminal.PaneInput)
+    Wheel { lines: f32, x: f32, y: f32, mods: vt.KeyMods }
+    Menu { x: f32, y: f32 }
+    CloseMenu
+    OpenLink
+    CopyLink
+    Copy
+    Paste
+    PasteSure
+    PasteNot
+    SelectAll
+    SelectOutput
+    Clear
+    Find
+    FindSelection
+    /// Below zero is towards older text.
+    FindNext(i64)
+    FindDone
+    Prompt(i64)
+    Again
+}
+
+pub fn Workspace.term_link(w: Workspace, attempt: u64) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + TERMINALS, attempt } }
+
+/// What to call it before the program says so.
+pub fn Workspace.runs_name(w: Workspace, runs: Runs) -> str {
+    match runs { .Shell => "Terminal", .Client { .. } => bloodtable.clients.name(w.connection) ?? "Client", .Server => if w.connection.route is .Ssh(s) { "SSH ${s.host}" } else { "SSH" } }
+}
+
+fn Workspace.term_title(w: Workspace, t: Term) -> str { if t.title == "" { w.runs_name(t.runs) } else { t.title.clone() } }
+
+/// Closing it now would end something. What runs on a server cannot be seen from here.
+fn Term.asks(t: Term) -> bool { t.state == .On && (t.runs == .Server || t.busy) }
+
+/// Why this cannot be opened, or nothing.
+pub fn Workspace.term_refusal(w: Workspace, runs: Runs) -> str {
+    match runs {
+        .Shell => ""
+        .Client { input } => {
+            let .Some(name) = bloodtable.clients.name(w.connection) else { return "There is no command-line client for this connection." }
+            if input != "" && !bloodtable.clients.runs_files(w.connection) { "${name} cannot run a file." }
+            else if w.state != .Ready { "Connect first. The client uses the settings of this connection." }
+            else if w.safety == .ReadOnly { "This connection is read-only, and ${name} can write anything." }
+            else if w.coded { "The SSH server would want another code for a second connection, so ${name} cannot get through." }
+            else { "" }
+        }
+        .Server => if !(w.connection.route is .Ssh(_)) { "This connection does not go through SSH." }
+            else if w.safety == .ReadOnly { "This connection is read-only, and a shell on its SSH server can change data." }
+            else { "" }
+    }
+}
+
+fn Workspace.on_terminal(mut w: Workspace, move msg: TermMsg) {
+    if !w.settings.terminal { return }
+    if msg is .RunFile { let input = w.tab.editor.text().to_owned(); w.on_terminal(.Open(.Client { input })); return }
+    match msg {
+        .Open(runs) => {
+            // SQL that was typed is run as a whole, with no question about each statement.
+            if runs != .Shell && w.term_refusal(runs) == "" && w.safety != .Off { w.opening = .Some(runs.clone()) } else { w.open_terminal(runs) }
+            return
+        }
+        .Sure => { if std.mem.take(mut w.opening) is .Some(runs) { w.open_terminal(runs) }; return }
+        .Never => { w.opening = .None; if w.tab.terminal is .Some(_) { w.focus = .Some(.Terminal) }; return }
+        _ => {}
+    }
+    let .Some(t) = std.mem.take(mut w.tab.terminal) else { return }
+    if msg is .Again { w.tab.status = ""; w.tab.terminal = .Some(w.run_terminal(t.runs)); w.focus = .Some(.Terminal); return }
+    w.terminal_does(mut t, move msg)
+    w.tab.terminal = .Some(move t)
+}
+
+priv fn Workspace.terminal_does(mut w: Workspace, mut t: Term, move msg: TermMsg) {
+    let out: Vec<ui.terminal.PaneAction> = []
+    let link = std.mem.take(mut t.menu)
+    // Whoever chose something in a menu or a dialog wants to go on writing.
+    if !(msg is .Do(_) || msg is .Wheel { .. } || msg is .Menu { .. } || msg is .Paste) { w.focus = .Some(.Terminal) }
+    match move msg {
+        .Do(input) => {
+            let seeks = t.query()
+            if input is .Focus(on) { t.focused = on }
+            // The program that ended does not read any more.
+            if input is .Key(_) && t.state != .On && seeks is .None { return }
+            t.pane.handle_input(input, w.clock_ns, mut out)
+            // The newest match is the first to be shown.
+            if t.query() != seeks && t.query() is .Some(q) && q != "" { t.pane.find_next(-1) }
+        }
+        .Wheel { lines, x, y, mods } => {
+            t.wheel += lines
+            let whole = t.wheel.to_i64()
+            t.wheel -= whole.to_f32()
+            let (col, row) = t.pane.metrics.hit_cell(x, y, t.pane.term.size())
+            if whole != 0 { t.pane.handle_input(.Scroll { delta_lines: whole, mods, col, row, x_pt: x, y_pt: y }, w.clock_ns, mut out) }
+        }
+        .Menu { x, y } => {
+            let (col, row) = t.pane.metrics.hit_cell(x, y, t.pane.term.size())
+            let ignored: Vec<ui.terminal.PaneAction> = []
+            t.pane.handle_input(.PointerMove { col, row, x_pt: x, y_pt: y, mods: vt.KeyMods {} }, w.clock_ns, mut ignored)
+            t.menu = .Some(if t.pane.hover is .Some(h) { link_text(h.target) } else { "" })
+        }
+        .CloseMenu | .Open(_) | .RunFile | .Sure | .Never | .Again => {}
+        .OpenLink => w.open_link(link ?? "")
+        .CopyLink => if link is .Some(address) && address != "" { w.copied = .Some(address) }
+        .Copy => t.pane.handle_input(.Copy, w.clock_ns, mut out)
+        .Paste => w.pasting_terminal = true
+        .PasteSure => if std.mem.take(mut t.paste) is .Some(text) { w.send_terminal(t, t.pane.term.encode_paste(text).view_of()) }
+        .PasteNot => t.paste = .None
+        .SelectAll => t.select(0, t.pane.term.total_rows().saturating_sub(1), w.clock_ns)
+        .SelectOutput => if t.last_output() is .Some((first, last)) { t.select(first, last, w.clock_ns) } else { w.tab.status = "The shell does not mark its prompts, so its last output cannot be found." }
+        .Clear => {
+            t.pane.clear_scrollback()
+            // A shell writes its prompt again at the top. Another program would get a key that nobody pressed.
+            if !t.busy { w.send_terminal(t, bloodtable.programs.bytes_of("\x0c")) }
+        }
+        .Find => if t.query() is .None { t.pane.handle_input(.OpenFind, w.clock_ns, mut out) }
+        .FindSelection => t.pane.handle_input(.OpenFind, w.clock_ns, mut out)
+        .FindNext(by) => t.pane.find_next(by)
+        .FindDone => t.pane.cancel_overlay()
+        .Prompt(by) => t.pane.handle_input(.JumpPrompt(by), w.clock_ns, mut out)
+    }
+    w.act_terminal(mut t, move out, true)
+}
+
+/// What is looked for, while that is open.
+fn Term.query(t: Term) -> Option<str> { if t.pane.overlay is .Find(f) { .Some(f.query.clone()) } else { .None } }
+
+priv fn Term.select(mut t: Term, first: u64, last: u64, now: u64) {
+    t.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(first, 0), focus: vt.AbsPoint.new(last, t.pane.term.cols().saturating_sub(1)), kind: .Char })
+    // It takes over the selection when it reads, also if that is nothing.
+    let ignored: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed([], now, mut ignored)
+    t.pane.dirty = true
+}
+
+/// The rows between the last command and the prompt after it.
+fn Term.last_output(t: Term) -> Option<(u64, u64)> {
+    let n = t.pane.term.prompt_marks_len()
+    let end: Option<u64> = .None
+    for k in 0..n {
+        let .Some(m) = t.pane.term.prompt_mark_at(n - 1 - k) else { continue }
+        match m.phase {
+            .Prompt => end = .Some(m.abs_row)
+            .Output { .. } => if end is .Some(e) && e > m.abs_row { return .Some((m.abs_row, e - 1)) }
+            .Input => {}
+        }
+    }
+    .None
+}
+
+/// Does what the terminal wants. Only what the user did may reach the clipboard or another app. Output may not.
+priv fn Workspace.act_terminal(mut w: Workspace, mut t: Term, move actions: Vec<ui.terminal.PaneAction>, by_user: bool) {
+    for a in move actions {
+        match move a {
+            // An answer to a question of the program. A line break in it would run what is before it.
+            .SendBytes(bytes) => if by_user || is_answer(bytes.view_of()) { w.send_terminal(t, bytes.view_of()) }
+            .ResizePty { size, .. } => w.steps_wanted.push(.Size { link: w.term_link(t.attempt), rows: size.rows, cols: size.cols })
+            .CopyText(text) => if by_user { w.copied = .Some(text) }
+            .OpenLink(target) => if by_user { w.open_link(link_text(target)) }
+            .RequestPaste => if by_user { w.pasting_terminal = true }
+            .Bell => w.rings = true
+            .TitleChanged(title) => t.title = plain_line(title, TITLE_CHARS)
+            .CwdChanged(place) => t.folder = plain_line(ui.terminal.strip_file_uri_cwd(place), 1000)
+            .OscExt(.Notification { title, body }) => if w.now >= t.noted + NOTE_S {
+                t.noted = w.now
+                w.said_by.push((w.tab.id, w.term_title(t), plain_line(if title == "" { body } else { "${title}: ${body}" }, NOTE_CHARS)))
+            }
+            // The clipboard, colours, fonts and tmux are not for programs to change here.
+            .OscExt(_) | .TmuxControl(_) => {}
+        }
+    }
+}
+
+/// Whether nothing in it is like pressing Return or stopping a program.
+fn is_answer(bytes: [u8]) -> bool { ![b == 3u8 || b == 4u8 || b == 10u8 || b == 13u8 for b in bytes].contains(true) }
+
+/// What a program says about itself, without what could make it look like something else.
+fn plain_line(text: str, most: u64) -> str {
+    let out = ""
+    for c in text.chars() { if c >= 32u32 && !(c >= 127u32 && c < 160u32) && !(c >= 0x200Bu32 && c <= 0x200Fu32) && !(c >= 0x202Au32 && c <= 0x202Eu32) && !(c >= 0x2066u32 && c <= 0x2069u32) { out.push_char(c) } }
+    shortened(std.text.trim(out), most)
+}
+
+priv fn link_text(target: ui.terminal.LinkTarget) -> str { match target { .Url(address) => address.clone(), .File { path, .. } => path.clone() } }
+
+/// Whether a click may open this: HTTPS, or HTTP on this Mac.
+pub fn can_open(address: str) -> bool {
+    let lower = std.text.lower(address)
+    if [c < 33u32 || c == 127u32 for c in address.chars()].contains(true) { return false }
+    if lower.starts_with("https://") { return lower.len() > 8 }
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let start = "http://${host}"
+        if lower == start || lower.starts_with("${start}/") || lower.starts_with("${start}:") && !lower[start.len()..lower.len()].contains("@") { return true }
+    }
+    false
+}
+
+priv fn Workspace.open_link(mut w: Workspace, address: str) {
+    if can_open(address) { w.file_wish = .Some(.Web(address.clone())) } else if address != "" { w.tab.status = "This link can only be copied. Its menu does that." }
+}
+
+priv fn Workspace.send_terminal(mut w: Workspace, t: Term, bytes: [u8]) {
+    if t.state == .On && bytes.len() > 0 { w.steps_wanted.push(.Send { link: w.term_link(t.attempt), bytes: bytes.to_vec() }) }
+}
+
+/// Pastes text from the clipboard. Text that could run something waits for consent.
+pub fn Workspace.paste_terminal(mut w: Workspace, text: str) {
+    let .Some(t) = std.mem.take(mut w.tab.terminal) else { return }
+    if text.len() > PASTE_BYTES { w.warn("Could not paste the text. A terminal takes at most 4 MB at once. Save it to a file, and let the program read that.") }
+    else if t.query() is .Some(_) { let out: Vec<ui.terminal.PaneAction> = []; t.pane.handle_input(.Paste(plain_line(text, 1000)), w.clock_ns, mut out); t.pane.find_next(-1) }
+    else if t.state != .On || text == "" {}
+    else if vt.check_paste(text) is .Safe { w.send_terminal(t, t.pane.term.encode_paste(text).view_of()) }
+    else { t.paste = .Some(text.clone()) }
+    w.tab.terminal = .Some(move t)
+}
+
+/// Shows it in a tab, or why not.
+fn Workspace.open_terminal(mut w: Workspace, runs: Runs) {
+    if !w.tab.is_blank() { w.add_tab() }
+    w.tab.status = ""
+    w.tab.failed = false
+    w.tab.terminal = .Some(w.run_terminal(runs))
+    w.focus = .Some(.Terminal)
+}
+
+/// A new terminal, whose program is on its way.
+priv fn Workspace.run_terminal(mut w: Workspace, runs: Runs) -> Term {
+    w.terminals_made += 1
+    let size = w.room.metrics.grid_for(w.room.w, w.room.h)
+    let t = Term { runs: runs.clone(), attempt: w.terminals_made, light: w.room.light, pane: ui.terminal.PaneState.new(size.rows, size.cols, if w.room.light { .Light } else { .Dark }) }
+    t.dress(w.room, w.settings.option_meta)
+    let refusal = w.term_refusal(runs)
+    if refusal != "" { t.state = .Refused(refusal); return t }
+    w.terminals.push(t.attempt)
+    match runs {
+        .Shell => w.launch(mut t, bloodtable.clients.shell())
+        .Server => if w.connection.route is .Ssh(s) { w.launch(mut t, bloodtable.clients.server_shell(s)) }
+        .Client { input } => if w.connection.engine.is_file() { if bloodtable.clients.launch(w.connection, "", .None, input) is .Some(l) { w.launch(mut t, l) } }
+            // Another thread looks up the password and finds the way.
+            else { w.calls.push(.Start { link: w.term_link(t.attempt), job: .Open { target: w.target(), writable: true, start: bloodtable.session.Start { quiet: true, holds: true } } }) }
+    }
+    t
+}
+
+priv fn Workspace.launch(mut w: Workspace, mut t: Term, launch: bloodtable.clients.Launch) {
+    let size = t.pane.term.size()
+    w.steps_wanted.push(.Start { link: w.term_link(t.attempt), launch: launch.clone(), rows: size.rows, cols: size.cols })
+}
+
+/// Gives it the letters and the colours of the app.
+priv fn Term.dress(mut t: Term, room: Room, meta: bool) {
+    let kind: ui.terminal.ThemeKind = if room.light { .Light } else { .Dark }
+    let usual = if room.light { ui.terminal.Theme.light() } else { ui.terminal.Theme.dark() }
+    let (ink, paper) = if room.light { (ui.terminal.Srgb { r: 23u8, g: 23u8, b: 23u8 }, ui.terminal.Srgb { r: 255u8, g: 255u8, b: 255u8 }) } else { (ui.terminal.Srgb { r: 250u8, g: 250u8, b: 250u8 }, ui.terminal.Srgb { r: 22u8, g: 22u8, b: 22u8 }) }
+    let accent = if room.light { ui.terminal.Srgb { r: 63u8, g: 100u8, b: 235u8 } } else { ui.terminal.Srgb { r: 107u8, g: 143u8, b: 255u8 } }
+    t.pane.set_custom_theme(ui.terminal.Theme { fg: ink, bg: paper, cursor: ink, cursor_text: paper, selection_bg: accent, selection_alpha: 0.3, ..usual }, kind)
+    t.light = room.light
+    t.pane.mono_face = room.face
+    t.pane.bold_face = room.face
+    t.pane.italic_face = room.face
+    t.pane.bold_italic_face = room.face
+    t.pane.set_metrics(room.metrics, room.pt)
+    t.pane.set_option_as_alt(if meta { .Both } else { .None })
+}
+
+/// Fits the shown terminal into its room. Returns whether anything changed.
+pub fn Workspace.fit_terminal(mut w: Workspace, room: Room) -> bool {
+    w.room = room
+    let .Some(t) = std.mem.take(mut w.tab.terminal) else { return false }
+    let changed = t.light != room.light || t.pane.metrics != room.metrics || t.pane.mono_face != room.face || t.pane.font_size_pt != room.pt
+    if changed { t.dress(room, w.settings.option_meta) }
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.pane.set_option_as_alt(if w.settings.option_meta { .Both } else { .None })
+    t.pane.handle_input(.Resize { width_pt: room.w, height_pt: room.h }, w.clock_ns, mut out)
+    // The size of the window can change often, but this runs only once for each picture.
+    let resized = t.pane.pending_resize is .Some(_)
+    if resized { t.pane.tick(w.clock_ns + 1_000_000_000, mut out) }
+    if t.pane.has_pending_snapshot() { t.pane.flush_snapshot(); changed = true }
+    w.act_terminal(mut t, move out, false)
+    w.tab.terminal = .Some(move t)
+    changed || resized
+}
+
+/// Lets the cursor blink, and the text move while the pointer selects beyond it.
+pub fn Workspace.tick_terminal(mut w: Workspace) {
+    let .Some(t) = std.mem.take(mut w.tab.terminal) else { return }
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.pane.tick(w.clock_ns, mut out)
+    w.act_terminal(mut t, move out, false)
+    w.tab.terminal = .Some(move t)
+}
+
+/// Runs `f` with the terminal of this program, if there still is one, and whether it is shown.
+@inline
+priv fn Workspace.at_terminal(mut w: Workspace, attempt: u64, f: |mut Workspace, mut Term, bool| -> ()) {
+    let shown = w.place()
+    for i in 0..w.count() {
+        w.go(i)
+        let .Some(t) = std.mem.take(mut w.tab.terminal) else { continue }
+        if t.attempt == attempt { f(mut w, mut t, i == shown) }
+        w.tab.terminal = .Some(move t)
+    }
+    w.go(shown)
+}
+
+/// What the thread says that finds the way to the server.
+pub fn Workspace.receive_door(mut w: Workspace, attempt: u64, reply: bloodtable.session.Reply) {
+    w.at_terminal(attempt) { mut w, mut t, _ =>
+        if t.state != .Opening { return }
+        match reply {
+            .Door { url, port } => {
+                let password = try { connections.read_url(url)?.password } catch { e => { t.state = .Refused(e.message.clone()); return } }
+                let input = if t.runs is .Client { input } { input.clone() } else { "" }
+                // It can have been changed while this was on its way.
+                if w.safety == .ReadOnly { t.state = .Refused("The connection is read-only now, so nothing was started.") }
+                else if bloodtable.clients.launch(w.connection, password, port, input) is .Some(l) { w.launch(mut t, l) }
+                else { t.state = .Refused("There is no command-line client for this connection.") }
+            }
+            .Lost(why) | .Failed(why) => t.state = .Refused(why.clone())
+            .New(_) => t.state = .Refused("The way to the server is not trusted any more. Open this connection again from the list.")
+            .AsksCode { host, .. } => t.state = .Refused("The SSH server ${host} wants a code for each connection, so the client cannot get through.")
+            _ => {}
+        }
+    }
+    w.settle_terminals()
+}
+
+/// What happened to a program.
+pub fn Workspace.receive_program(mut w: Workspace, attempt: u64, news: bloodtable.programs.News) {
+    w.at_terminal(attempt) { mut w, mut t, shown =>
+        match news {
+            .Began { .. } => t.state = .On
+            .Missing => t.state = .Refused("No ${w.runs_name(t.runs)} was found, neither in PATH nor in the folders where Homebrew and other installers put it.")
+            .Failed(why) => t.state = .Refused(why.clone())
+            .Said(bytes) => {
+                let out: Vec<ui.terminal.PaneAction> = []
+                if shown { t.pane.feed(bytes, w.clock_ns, mut out) } else { t.pane.feed_deferred(bytes, w.clock_ns, mut out) }
+                w.act_terminal(mut t, move out, false)
+            }
+            .Doing { busy, secret } => { t.busy = busy; t.pane.set_password_input(secret) }
+            .Ended { how, ok } => { t.state = .Ended { how: how.clone(), ok }; t.busy = false }
+        }
+    }
+    w.settle_terminals()
+}
+
+/// Ends the programs of tabs that are closed, or that have another one now.
+fn Workspace.settle_terminals(mut w: Workspace) {
+    if w.terminals.is_empty() { return }
+    let used = w.each({ tab => if tab.terminal is .Some(t) && (t.state == .Opening || t.state == .On) { t.attempt } else { 0 } })
+    for attempt in w.terminals { if !used.contains(attempt) { w.steps_wanted.push(.End(w.term_link(attempt))); w.calls.push(.Cut(w.term_link(attempt))) } }
+    w.terminals = [a for a in w.terminals if used.contains(a)]
+}
+
+/// Whether a client of this connection, or a shell on its server, would be cut off with it. A shell on this Mac goes on.
+fn Workspace.has_client_at_work(w: Workspace) -> bool { w.each({ tab => tab.terminal is .Some(t) && t.runs != .Shell && t.asks() }).contains(true) }
+
+/// Ends the program of the shown tab. What it wrote stays.
+fn Workspace.stop_terminal(mut w: Workspace) {
+    if w.tab.terminal.clone() is .Some(t) { t.state = .Ended { how: "Disconnected.", ok: true }; t.busy = false; w.tab.terminal = .Some(t) }
+    w.settle_terminals()
+}
+
+/// Ends the clients of this connection, and the shells on its server.
+fn Workspace.leave_terminals(mut w: Workspace) {
+    let shown = w.place()
+    let used = w.each({ tab => tab.terminal is .Some(t) && t.runs != .Shell && (t.state == .On || t.state == .Opening) })
+    for i in 0..used.len() { if used[i] { w.go(i); w.stop_terminal() } }
+    w.go(shown)
+}
+
+fn Workspace.has_terminals(w: Workspace) -> bool { w.each({ tab => tab.terminal is .Some(_) }).contains(true) }
+
+/// Closes all of these tabs without asking.
+fn Workspace.end_terminals(mut w: Workspace) {
+    w.opening = .None
+    let has = w.each({ tab => tab.terminal is .Some(_) })
+    for i in 0..has.len() { if has[has.len() - 1 - i] { w.close_tab(has.len() - 1 - i) } }
+    w.settle_terminals()
+}
+
+/// What can be opened in a terminal for this connection.
+fn App.programs_for(app: App, c: connections.Connection) -> Vec<(str, Runs)> {
+    let out: Vec<(str, Runs)> = []
+    if !app.settings.terminal { return out }
+    if bloodtable.clients.name(c) is .Some(name) { out.push(("Open in ${name}", .Client { input: "" })) }
+    if c.route is .Ssh(_) { out.push(("Open SSH shell", .Server)) }
+    out
+}
+
+/// Opens a program for a saved connection, which is opened first if needed.
+fn App.open_program(mut app: App, id: str, runs: Runs) {
+    for i in 0..app.works.len() { if app.works[i].connection.id == id { app.switch(i); app.on(.Work(.Term(.Open(runs.clone())))); return } }
+    if app.find(id) is .Some(c) { app.start(c); app.next_runs = .Some(runs.clone()) }
+}
+
+/// Opens a shell on the SSH server of a connection that did not work, to look after the database there.
+fn App.open_rescue(mut app: App, f: Failure) {
+    if !app.show_open(f.connection) {
+        app.made += 1
+        let w = Workspace.open(app.made, f.connection, f.secrets, app.usable_settings())
+        w.zone = app.zone.clone()
+        w.hotkeys = app.shown_keys.clone()
+        w.close(f.message)
+        // Nothing of it began.
+        w.calls = []
+        app.works.push(move w)
+        app.switch(app.works.len() - 1)
+        app.set_out()
+    }
+    app.on(.Work(.Term(.Open(.Server))))
+}
+
+/// The folder of the shown terminal is worth knowing while other windows are around.
+pub fn App.window_title(app: App) -> str {
+    if app.is_open() && !app.home.shown && app.works[app.current].tab.terminal is .Some(t) && t.folder != "" {
+        let home = app.user_folder
+        return "${if home != "" && (t.folder == home || t.folder.starts_with("${home}/")) { "~${t.folder[home.len()..t.folder.len()]}" } else { t.folder }} · bloodtable"
+    }
+    "bloodtable"
+}
+
+/// When the shown one wants to be looked at again, although nothing happened.
+pub fn App.terminal_deadline(app: App) -> Option<u64> {
+    if !app.is_open() || app.home.shown || !app.front { return .None }
+    if app.works[app.current].tab.terminal is .Some(t) { t.pane.next_tick_deadline_ns(app.works[app.current].clock_ns) } else { .None }
+}
+
+/// Hands on what is known about a program.
+pub fn App.receive_program(mut app: App, link: bloodtable.session.Link, news: bloodtable.programs.News) {
+    for i in 0..app.works.len() { if app.works[i].term_link(link.attempt) == link { app.works[i].now = app.now; app.works[i].receive_program(link.attempt, news); app.collect(i) } }
+}
+
+/// The keys that belong to the app, also while someone writes in a terminal.
+fn App.note_keys(mut app: App) {
+    if !app.is_open() || app.works[app.current].tab.terminal is .None { return }
+    app.works[app.current].app_keys = [key_text(k.0, k.1) for c in app.commands() if c.enabled && c.key is .Some(k)]
+}
+
+/// What a key or the pointer does in a terminal. Nothing leaves it to the app.
+fn term_input(t: Term, input: ui.InputEvent, app_keys: Vec<str>, meta: bool) -> Option<TermMsg> {
+    let mods = vt.KeyMods { shift: input.mods.shift, alt: input.mods.opt, ctrl: input.mods.ctrl, super_key: input.mods.cmd }
+    let (x, y) = (input.x, input.y)
+    let (col, row) = t.pane.metrics.hit_cell(x, y, t.pane.term.size())
+    match input.kind {
+        .Down { button: .Right, .. } => .Some(.Menu { x, y })
+        .Down { button: .Left, .. } if input.mods.ctrl => .Some(.Menu { x, y })
+        .Down { button, clicks } => .Some(.Do(.PointerDown { button: vt_button(button), col, row, x_pt: x, y_pt: y, clicks: match (clicks + 2) % 3 { 0 => .Single, 1 => .Double, _ => .Triple }, mods }))
+        .Up { button } => .Some(.Do(.PointerUp { button: vt_button(button), col, row, x_pt: x, y_pt: y, mods }))
+        .Cancel => .Some(.Do(.PointerUp { button: .Left, col, row, x_pt: x, y_pt: y, mods }))
+        // Only links and programs that asked for it need to know about each cell.
+        .Move => .Some(.Do(.PointerMove { col, row, x_pt: x, y_pt: y, mods }))
+        .Wheel { dy, .. } => .Some(.Wheel { lines: -dy / std.f32.max(t.pane.metrics.cell_h, 1.0), x, y, mods })
+        .Text { text } if text.len() > 0 => .Some(.Do(.Commit { text: text.clone(), composed: !(t.pane.ime is .Inactive) }))
+        .Composing { text, caret } => .Some(.Do(.Preedit { text: text.clone(), cursor: caret }))
+        .Focus => .Some(.Do(.Focus(true)))
+        .Blur => .Some(.Do(.Focus(false)))
+        .Key { key, repeat } => {
+            let finds = t.query() is .Some(_)
+            if input.mods == CMD && key is .Char { ch } {
+                match std.text.ascii_lower(ch.to_u8()) { 'c' => return .Some(.Copy), 'v' => return .Some(.Paste), 'a' if !finds => return .Some(.SelectAll), _ => {} }
+            }
+            if (input.mods.cmd || input.mods.ctrl) && app_keys.contains(key_text(key, input.mods)) { return .None }
+            if finds && key == .Enter { return .Some(.FindNext(if input.mods.shift { 1 } else { -1 })) }
+            if input.mods.cmd && !(finds && key is .Char { .. }) { return .None }
+            // With such a key, a character comes that the keyboard makes with Option.
+            if input.mods.opt && !meta && key is .Char { .. } && !input.mods.ctrl { return .None }
+            let .Some(wanted) = vt_key(key) else { return .None }
+            .Some(.Do(.Key(vt.KeyEvent { key: wanted, mods, action: if repeat { .Repeat } else { .Press } })))
+        }
+        _ => .None
+    }
+}
+
+priv fn vt_button(button: ui.Button) -> vt.MouseButton { match button { .Left => .Left, .Right => .Right, _ => .Middle } }
+
+priv fn vt_key(key: ui.KeyIn) -> Option<vt.Key> {
+    let out: vt.Key = match key {
+        .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace, .Space => .Char(32u32), .Insert => .Insert, .Delete => .Delete
+        .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown, .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .F { n } => .F(n), .Char { ch } => .Char(ch), .Hotkey { .. } => return .None
+    }
+    .Some(out)
+}

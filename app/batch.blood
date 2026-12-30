@@ -30,6 +30,9 @@ pub struct Batch {
     pub lacks: Vec<str> = []
     /// Part of the names to show.
     pub find: str = ""
+    /// What to take of some tables.
+    pub cuts: Vec<Cut> = []
+    pub part: Option<BatchPart> = .None
     pub step: BatchStep = .Choose
     /// Why it could not begin.
     pub problem: str = ""
@@ -59,6 +62,10 @@ pub enum BatchMsg {
     Toggle(u64)
     /// Picks all that are listed, or none of them.
     ToggleAll
+    /// The same for a schema.
+    ToggleSchema(str)
+    Cut(CutMsg)
+    Selection(SelectionMsg)
     Find(str)
     Format(rowtext.Format)
     Content(bloodtable.dump.Content)
@@ -115,6 +122,10 @@ fn Workspace.start_batch(mut w: Workspace, tables: Vec<bloodtable.session.Table>
     w.batch = .Some(Batch { tables: w.own_tables(), picked: [tables.contains(t) for t in w.own_tables()], content: if w.connection.engine.can_dump() { .Both } else { .Rows } })
 }
 
+priv fn Workspace.on_batch_part(mut w: Workspace, move msg: BatchMsg) {
+    match move msg { .Cut(m) => w.on_cut(move m), .Selection(m) => w.on_selection(move m), _ => {} }
+}
+
 fn Workspace.on_batch(mut w: Workspace, move msg: BatchMsg) {
     if msg is .Open {
         let picked = w.picked()
@@ -128,7 +139,9 @@ fn Workspace.on_batch(mut w: Workspace, move msg: BatchMsg) {
         if w.batch.clone() is .Some(b) { w.batch = .Some(Batch { format: .Sql, ..b }) }
         return
     }
+    if msg is .Cut(_) || msg is .Selection(_) { w.on_batch_part(move msg); return }
     let .Some(b) = w.batch.clone() else { return }
+    if msg is .Close && b.part is .Some(_) { w.batch = .Some(Batch { part: .None, problem: "", ..b }); return }
     if msg is .Close {
         if b.step == .Told { b.step = .Choose } else if b.step == .Run { b.hidden = true } else if b.step == .Ask { b.step = .Choose } else { w.batch = .None; return }
         w.batch = .Some(b)
@@ -140,13 +153,25 @@ fn Workspace.on_batch(mut w: Workspace, move msg: BatchMsg) {
     match move msg {
         .Toggle(i) => if i < b.picked.len() { b.picked[i] = !b.picked[i] }
         .ToggleAll => { let on = !b.all_listed(); for i in b.listed() { b.picked[i] = on } }
+        .ToggleSchema(name) => {
+            let own = [i for i in b.listed() if b.tables[i].schema == name]
+            let on = [b.picked[i] for i in own].contains(false)
+            for i in own { b.picked[i] = on }
+        }
         .Find(text) => b.find = text
         .Format(format) => b.format = format
         .Content(content) => b.content = content
         .Drops => b.drops = !b.drops
         .Start => {
             let tables = b.wanted()
-            if tables.is_empty() || b.step != .Choose { return }
+            if tables.is_empty() || b.step != .Choose || b.part is .Some(_) { return }
+            for i in 0..b.tables.len() { if b.picked[i] && b.cut_of(i).problem(w.dialect()) != "" { b.problem = "${table_label(b.tables[i])}: ${b.cut_of(i).problem(w.dialect())}"; w.batch = .Some(b); return } }
+            // A copy to restore with dots in it would be worse than none.
+            if w.connection.hides && (b.is_sql() && b.content != .Structure || w.dialect().has_documents() && (b.format == .Json || b.format == .JsonLines)) {
+                b.problem = if b.is_sql() { "This connection hides values, and SQL needs all of them. Turn that off in the connection first." } else { "This format cannot leave out hidden values. Choose another one." }
+                w.batch = .Some(b)
+                return
+            }
             if !b.is_one() { w.file_wish = .Some(.Folder(file_names(tables, w.ending(b.format)))); return }
             if b.format == .Excel { w.file_wish = .Some(.Export(w.dump_name(b))); return }
             // The file has to be from one moment, so it needs a transaction of its own.
@@ -159,7 +184,7 @@ fn Workspace.on_batch(mut w: Workspace, move msg: BatchMsg) {
         }
         .Go => { if b.step == .Told { w.file_wish = .Some(.Export(w.dump_name(b))) }; return }
         .Replace => { w.batch = .Some(b); w.run_batch(); return }
-        .Open | .OpenAll | .Close | .Show => {}
+        .Open | .OpenAll | .Close | .Show | .Cut(_) | .Selection(_) => {}
     }
     // SQLite and MySQL check them at the end, or not at all.
     if b.is_sql() { b.circle = b.content == .Rows && w.dialect() != .Sqlite && w.dialect() != .Mysql && w.has_circle(w.arriving(b.wanted())) }
@@ -167,7 +192,7 @@ fn Workspace.on_batch(mut w: Workspace, move msg: BatchMsg) {
 }
 
 priv fn Workspace.dump(w: Workspace, b: Batch, path: str) -> bloodtable.session.Dump {
-    bloodtable.session.Dump { path: path.clone(), tables: w.arriving(b.wanted()), content: b.content, drops: b.drops && b.content.has_structure(), ways: rowtext.More { met: if b.content == .Rows { w.settings.ways.met } else { .Fail }, ..w.settings.ways } }
+    bloodtable.session.Dump { path: path.clone(), tables: w.arriving(b.wanted()), content: b.content, cuts: b.cuts.clone(), drops: b.drops && b.content.has_structure(), ways: rowtext.More { met: if b.content == .Rows { w.settings.ways.met } else { .Fail }, ..w.settings.ways } }
 }
 
 /// What to call the file.
@@ -248,10 +273,10 @@ priv fn Workspace.next_job(mut w: Workspace) {
     let job = b.jobs[b.at].clone()
     if b.is_sql() { w.send(.Dump(w.dump(b, b.path)), "Exporting…"); return }
     w.send(.Export(bloodtable.session.Export {
-        sql: bloodtable.look.all_sql(job.table, bloodtable.look.Look {}, d), table: bloodtable.look.table_name(job.table, d)
+        sql: cut_sql(bloodtable.look.all_sql(job.table, bloodtable.look.Look {}, d), job.table, b.cuts, d), table: bloodtable.look.table_name(job.table, d)
         format: b.format, csv: w.settings.csv, ways: w.settings.ways, key: job.table.key.clone(), by_app: d.has_documents(), path: if b.is_one() { b.path.clone() } else { "${b.path}/${job.file}" }
-        sheet: job.table.name.clone()
-        more: if b.is_one() { [bloodtable.session.Sheet { name: other.table.name.clone(), sql: bloodtable.look.all_sql(other.table, bloodtable.look.Look {}, d) } for other in b.jobs[1..b.jobs.len()]] } else { [] }
+        sheet: job.table.name.clone(), hide: w.connection.rules(), source: if w.connection.hides { table_label(job.table) } else { "" }
+        more: if b.is_one() { [bloodtable.session.Sheet { name: other.table.name.clone(), sql: cut_sql(bloodtable.look.all_sql(other.table, bloodtable.look.Look {}, d), other.table, b.cuts, d) } for other in b.jobs[1..b.jobs.len()]] } else { [] }
         // Someone can have made it since we looked.
         fresh: !job.replaces
     }), "Exporting…")

@@ -9,7 +9,7 @@ fn answers(job: bloodtable.session.Job, move requests: Vec<bloodtable.session.Re
     needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } { [a.clone() for a in all_answers(job, move requests)? if !(a.reply is .Catalog(_)) && !(a.reply is .Reached(_)) && !(a.reply is .Moved(_)) && !(a.reply is .Step { .. })] }
 
 fn all_answers(job: bloodtable.session.Job, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Answer>
-    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } { [a.clone() for a in every_answer(job, move requests)? if !(a.reply is .Step { .. }) && !(a.reply is .Said(_))] }
+    needs { std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } { [a.clone() for a in every_answer(job, move requests)? if !(a.reply is .Step { .. }) && !(a.reply is .Said(_)) && !(a.reply is .Timed(_))] }
 
 /// Also the steps of connecting, and what the server said.
 fn every_answer(job: bloodtable.session.Job, move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Answer>
@@ -59,7 +59,7 @@ priv fn answered(from: std.sync.Channel<bloodtable.session.Answer>) -> Option<bl
 
 /// The next answer that is about more than how far connecting is.
 fn next(from: std.sync.Channel<bloodtable.session.Answer>) -> Result<bloodtable.session.Answer, std.sync.ChannelClosed> {
-    loop { match try from.recv() { .Ok(a) => if !(a.reply is .Step { .. }) { return .Ok(a) }, .Err(e) => return .Err(e) } }
+    loop { match try from.recv() { .Ok(a) => if !(a.reply is .Step { .. } || a.reply is .Timed(_)) { return .Ok(a) }, .Err(e) => return .Err(e) } }
 }
 
 /// The reply to a statement that is stopped while it runs. Tests that run together need different
@@ -347,4 +347,95 @@ test "a file whose tables were changed by another program is noticed once, and o
         let answers = ask(.Open { target: .Sqlite(file.clone()), writable: true }, [.Run(["create table a(id)"]), .Tables, .Ping, .Run(["insert into a values (1)"]), .Ping, .Run(["create table b(id)"]), .Ping, .Tables, .Ping])?
         assert [a is .Stale for a in answers if a is .Stale || a == .Alive] == [false, false, true, false]
     }
+}
+
+test "long values are cut to what the connection says" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let targets: Vec<bloodtable.session.Target> = [.Sqlite(dir.join("a.db")?)]
+        bloodtable.session.sqlite_create(dir.join("a.db")?)?
+        if bloodtable.duckdb_tests.place(dir.join("a.duckdb")?)? is .Some(duck) { targets.push(duck) }
+        if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .Some(url) { targets.push(.Postgres(bloodtable.session.Address { url })) }
+        if std.sys.Env.var("BLOODTABLE_TEST_MYSQL") is .Some(url) { targets.push(.Mysql(bloodtable.session.Address { url })) }
+        let long = "x".repeat(3000)
+        for t in targets {
+            let asks: Vec<bloodtable.session.Request> = [.Run(["select '${long}' as a"])]
+            for (cut, there) in [(3000u64, bloodtable.session.Cell.Text(long.clone())), (2000, .Partial("${"x".repeat(2000)}…"))] {
+                let all = ask(.Open { target: t.clone(), writable: false, start: bloodtable.session.Start { cut } }, asks.clone())?
+                assert all[1] is .Rows(r) && r.rows[0][0] == there
+            }
+        }
+    }
+}
+
+test "files are attached to a file, and only those" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (a, b) = (dir.join("a.db")?, dir.join("it's b.db")?)
+        for path in [a.clone(), b.clone()] { bloodtable.session.sqlite_create(path)? }
+        let both = connections.Connection { attached: [connections.Attached { name: "old", path: b.clone() }], ..connections.at_file(a) }
+        let targets: Vec<(bloodtable.session.Target, bloodtable.session.Target)> = [(.Sqlite(b.clone()), bloodtable.target_of(both, connections.Secrets {}))]
+        let (c, d) = (dir.join("c.duckdb")?, dir.join("d.duckdb")?)
+        if bloodtable.duckdb_tests.place(c)? is .Some(_) && bloodtable.duckdb_tests.place(d)? is .Some(second) {
+            targets.push((second, bloodtable.target_of(connections.Connection { attached: [connections.Attached { name: "old", path: d.clone() }], ..connections.at_file(c) }, connections.Secrets {})))
+        }
+        for (second, whole) in targets {
+            assert ask(.Open { target: second.clone(), writable: true }, [.Run(["create table t(id int)", "insert into t values (7)"])])?[1] == .Done(1)
+            assert ask(.Test(whole.clone()), [])?[0] is .Tested { .. }
+            let all = ask(.Open { target: whole.clone(), writable: true }, [.Run(["create table u(id int)", "insert into u select id from old.t"]), .Run(["insert into old.t values (8)"]), .Run(["select count(*) from old.t join u on true"])])?
+            assert all[1] == .Done(1) && all[2] == .Done(1) && all[3] is .Rows(r) && r.rows == [[.Text("2")]]
+            // Read-only is for all of them.
+            let fixed = ask(.Open { target: whole.clone(), writable: false }, [.Run(["insert into old.t values (9)"]), .Run(["select count(*) from old.t"])])?
+            assert fixed[1] is .Failed(_) && fixed[2] is .Rows(r) && r.rows == [[.Text("2")]]
+            if whole is .DuckDb(f) {
+                let out = dir.join("out.csv")?
+                let closed = ask(.Open { target: whole.clone(), writable: true }, [.Run(["copy u to '${out}'"]), .Run(["set enable_external_access = true"]), .Export(bloodtable.session.Export { path: d.clone(), sql: "select 1", table: "u", format: .Csv })])?
+                assert closed[1] is .Failed(_) && closed[2] is .Failed(_) && closed[3] is .Failed(why) && why.contains("the open database itself") && !std.sys.Fs.exists(out)?
+                assert f.attached.len() == 1
+            }
+        }
+        let gone = connections.Connection { attached: [connections.Attached { name: "x", path: "/none/x.db" }], ..connections.at_file(a) }
+        assert ask(.Test(bloodtable.target_of(gone, connections.Secrets {})), [])?[0] is .Failed(why) && why.contains("/none/x.db could not be attached") && !(std.sys.Fs.exists("/none/x.db") ?? true)
+    }
+}
+
+test "an extension is loaded once exactly this file is accepted" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (home, file, db) = (dir.join("home")?, dir.join("answer.dylib")?, dir.join("a.db")?)
+        sqlite_with_answer(file, 42)?
+        bloodtable.session.sqlite_create(db)?
+        let target = bloodtable.target_of(connections.Connection { extensions: [file.clone()], ..connections.at_file(db) }, connections.Secrets {})
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+            let first = ask(.Test(target.clone()), [])?[0].clone()
+            let .New(who) = first else { std.r#test.fail_msg("${first}"); return }
+            assert who is .Extension { path, sum } && path == file && sum.len() == 64
+            bloodtable.store.accept(home, who)?
+            assert ask(.Test(target.clone()), [])?[0] is .Tested { .. }
+            for writable in [true, false] { assert ask(.Open { target: target.clone(), writable }, [.Run(["select answer()"])])?[1] is .Rows(r) && r.rows == [[.Text("42")]] }
+            // Another file with this name is another one, also if the first is loaded.
+            sqlite_with_answer(file, 43)?
+            let second = ask(.Open { target: target.clone(), writable: true }, [])?[0].clone()
+            assert second is .New(who) && who is .Extension { .. }
+            if second is .New(who) { bloodtable.store.accept(home, who)? }
+            assert ask(.Open { target: target.clone(), writable: true }, [.Run(["select answer()"])])?[1] is .Rows(r) && r.rows == [[.Text("43")]]
+            std.sys.Fs.write_atomic(file, "no library")?
+            if bloodtable.extensions.sum_of(file) is .Some(sum) { bloodtable.store.accept(home, .Extension { path: file.clone(), sum })? }
+            assert ask(.Test(target.clone()), [])?[0] is .Failed(why) && why.contains("answer.dylib could not be loaded")
+            std.sys.Fs.remove(file)?
+            assert ask(.Test(target), [])?[0] is .Failed(why) && why.contains("is not there")
+        }
+    }
+}
+
+/// Makes an extension whose function `answer()` gives `n`.
+priv fn sqlite_with_answer(file: str, n: u64) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let source = "${file}.c"
+    std.sys.Fs.write_atomic(source, "#include <sqlite3ext.h>\nstatic const sqlite3_api_routines *a;\nstatic void f(sqlite3_context *c, int n, sqlite3_value **v) { a->result_int(c, ${n}); }\nint sqlite3_answer_init(sqlite3 *db, char **why, const sqlite3_api_routines *api) { a = api; return a->create_function(db, \"answer\", 0, SQLITE_UTF8, 0, f, 0, 0); }\n")?
+    let run = std.sys.command("/usr/bin/cc")
+    run.args = ["-dynamiclib", "-w", "-o", file.clone(), source]
+    let _ = std.sys.Process.run_status(run)?
 }

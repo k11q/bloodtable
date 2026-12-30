@@ -1,0 +1,176 @@
+/// Puts together a query over several tables. It only writes the SQL, and does not run it.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum JoinKind { Left, Inner, Right, Full }
+
+pub fn JoinKind.label(k: JoinKind) -> str { match k { .Left => "Also rows without a match", .Inner => "Only rows with a match", .Right => "All of this table", .Full => "All of both" } }
+
+priv fn JoinKind.sql(k: JoinKind) -> str { match k { .Left => "left join", .Inner => "join", .Right => "right join", .Full => "full join" } }
+
+/// MySQL, MariaDB and TiDB have no full join.
+pub fn join_kinds(dialect: sqltext.Dialect) -> Vec<JoinKind> { if dialect == .Mysql { [.Left, .Inner, .Right] } else { [.Left, .Inner, .Right, .Full] } }
+
+/// `name` is what the table is called in the query. Without a `way`, each of its rows goes with each of the others.
+@derive(Eq, Show)
+pub struct Joined { pub shape: sqltext.Shape, pub name: str, pub columns: Vec<str> = [], pub kind: JoinKind = .Left, pub way: Option<Way> = .None }
+
+/// The table `to` that a table is joined with, and which columns are the same: the own one first.
+@derive(Eq, Show) pub struct Way { pub to: str, pub pairs: Vec<(str, str)> }
+
+@derive(Eq, Show) pub struct JoinFilter { pub table: str, pub condition: bloodtable.look.Condition }
+
+@derive(Copy, Eq, Show) pub enum JoinMenu { Kind(u64), Way(u64), Column(u64), Compare(u64) }
+
+@derive(Eq, Show)
+pub struct JoinForm { pub search: str = "", pub tables: Vec<Joined> = [], pub filters: Vec<JoinFilter> = [], pub menu: Option<JoinMenu> = .None }
+
+pub enum JoinMsg {
+    Open
+    Close
+    Search(str)
+    /// Takes the table at this place of the catalog, or leaves it out again.
+    Table(u64)
+    Column { table: u64, column: str }
+    Menu(Option<JoinMenu>)
+    /// One of `join_items`.
+    Pick(u64)
+    AddFilter
+    DropFilter(u64)
+    Value { at: u64, text: str }
+    /// Opens the query in a tab.
+    Go
+}
+
+/// How a table can be joined with those before it, by the foreign keys of either.
+pub fn JoinForm.ways(f: JoinForm, at: u64) -> Vec<Way> {
+    let own = f.tables[at].shape
+    let out: Vec<Way> = []
+    for i in 0..at {
+        let t = f.tables[i]
+        for l in own.links { if means(l, own, t.shape) { out.push(Way { to: t.name.clone(), pairs: [(l.columns[k].clone(), l.to[k].clone()) for k in 0..std.num.min(l.columns.len(), l.to.len())] }) } }
+        for l in t.shape.links { if means(l, t.shape, own) { out.push(Way { to: t.name.clone(), pairs: [(l.to[k].clone(), l.columns[k].clone()) for k in 0..std.num.min(l.columns.len(), l.to.len())] }) } }
+    }
+    out
+}
+
+/// Whether the foreign key of `from` refers to `to`. Without a schema, it is the one of its own table.
+priv fn means(l: sqltext.Link, from: sqltext.Shape, to: sqltext.Shape) -> bool { l.table == to.name && (if l.schema == "" { from.schema == to.schema } else { l.schema == to.schema }) }
+
+pub fn way_text(own: str, way: Option<Way>) -> str { if way is .Some(w) { std.text.join(["${own}.${a} = ${w.to}.${b}" for (a, b) in w.pairs], " and ") } else { "nothing: each row with each" } }
+
+/// Takes a table along, joined by its first foreign key, or leaves it out.
+fn JoinForm.toggle(mut f: JoinForm, shape: sqltext.Shape) {
+    let kept = [t.clone() for t in f.tables if t.shape.schema != shape.schema || t.shape.name != shape.name]
+    if kept.len() < f.tables.len() {
+        f.tables = kept
+        let names = [t.name.clone() for t in f.tables]
+        f.filters = [x.clone() for x in f.filters if names.contains(x.table)]
+        // Those that were joined with it need another one.
+        for i in 0..f.tables.len() { let ways = f.ways(i); if !(f.tables[i].way is .Some(w) && ways.contains(w)) { f.tables[i].way = if ways.is_empty() { .None } else { .Some(ways[0].clone()) } } }
+        return
+    }
+    let names = [t.name.clone() for t in f.tables]
+    let (name, n) = (shape.name.clone(), 2u64)
+    while names.contains(name) { name = "${shape.name}_${n}"; n += 1 }
+    f.tables.push(Joined { shape: shape.clone(), name })
+    let ways = f.ways(f.tables.len() - 1)
+    if !ways.is_empty() { f.tables[f.tables.len() - 1].way = .Some(ways[0].clone()) }
+}
+
+pub fn JoinForm.sql(f: JoinForm, dialect: sqltext.Dialect) -> str {
+    if f.tables.is_empty() { return "" }
+    let chosen: Vec<(str, str)> = []
+    for t in f.tables { for c in t.columns { chosen.push((t.name.clone(), c.clone())) } }
+    let what: Vec<str> = []
+    for (table, column) in chosen {
+        // Two columns with one name could not be told apart in the result.
+        let twice = [true for (_, c) in chosen if c == column].len() > 1
+        what.push("${sqltext.name_as(table, dialect)}.${sqltext.name_as(column, dialect)}${if twice { " as ${sqltext.name_as("${table}_${column}", dialect)}" } else { "" }}")
+    }
+    let out = "select ${if what.is_empty() { "*" } else { std.text.join(what, ", ") }}"
+    for i in 0..f.tables.len() {
+        let t = f.tables[i]
+        let table = "${if t.shape.schema == "" || is_usual(t.shape.schema) { "" } else { "${sqltext.name_as(t.shape.schema, dialect)}." }}${sqltext.name_as(t.shape.name, dialect)}${if t.name == t.shape.name { "" } else { " as ${sqltext.name_as(t.name, dialect)}" }}"
+        if i == 0 { out.push("\nfrom ${table}"); continue }
+        let .Some(w) = t.way else { out.push("\ncross join ${table}"); continue }
+        out.push("\n${t.kind.sql()} ${table} on ${std.text.join(["${sqltext.name_as(t.name, dialect)}.${sqltext.name_as(a, dialect)} = ${sqltext.name_as(w.to, dialect)}.${sqltext.name_as(b, dialect)}" for (a, b) in w.pairs], " and ")}")
+    }
+    let parts = [bloodtable.look.named_condition("${sqltext.name_as(x.table, dialect)}.${sqltext.name_as(x.condition.column, dialect)}", x.condition, dialect) for x in f.filters if x.condition.is_complete()]
+    if !parts.is_empty() { out.push("\nwhere ${std.text.join(parts, " and ")}") }
+    out
+}
+
+/// All columns of the taken tables.
+pub fn JoinForm.fields(f: JoinForm) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in f.tables { for c in t.shape.columns { out.push((t.name.clone(), c.name.clone())) } }
+    out
+}
+
+pub fn Workspace.can_join(w: Workspace) -> bool { w.dialect().has_sql() && w.dialect() != .Elastic && w.catalog.tables.len() > 0 }
+
+pub fn Workspace.join_items(w: Workspace, f: JoinForm) -> Vec<str> {
+    match f.menu {
+        .Some(.Kind(_)) => [k.label() for k in join_kinds(w.dialect())]
+        .Some(.Way(i)) => { let out = [way_text(f.tables[i].name, .Some(x.clone())) for x in f.ways(i)]; out.push(way_text("", .None)); out }
+        .Some(.Column(_)) => ["${t}.${c}" for (t, c) in f.fields()]
+        .Some(.Compare(_)) => [c.label() for c in join_compares(w.dialect())]
+        .None => []
+    }
+}
+
+/// Those with one value or none.
+priv fn join_compares(dialect: sqltext.Dialect) -> Vec<bloodtable.look.Compare> { [c for c in bloodtable.look.compares(dialect) if c != .Between] }
+
+/// Opens the form with these tables, each after one that it is linked with if there is one.
+fn Workspace.join_tables(mut w: Workspace, tables: [(str, str)]) {
+    let left: Vec<sqltext.Shape> = []
+    for (schema, name) in tables { if w.catalog.find(schema, name) is .Some(shape) { left.push(shape) } }
+    let f = JoinForm {}
+    while !left.is_empty() {
+        let next: u64 = 0
+        for i in 0..left.len() { let tried = f.clone(); tried.toggle(left[i]); if tried.tables[f.tables.len()].way is .Some(_) { next = i; break } }
+        f.toggle(left[next])
+        left = [left[i].clone() for i in 0..left.len() if i != next]
+    }
+    w.join = .Some(f)
+    w.focus = .Some(.JoinSearch)
+}
+
+fn Workspace.on_join(mut w: Workspace, move msg: JoinMsg) {
+    if msg is .Open { if w.can_join() { w.join = .Some(JoinForm {}); w.focus = .Some(.JoinSearch) }; return }
+    let .Some(f) = w.join.clone() else { return }
+    match move msg {
+        .Open => {}
+        .Close => { w.join = .None; return }
+        .Search(text) => f.search = text
+        .Table(i) => if i < w.catalog.tables.len() { f.toggle(w.catalog.tables[i]) }
+        .Column { table, column } => if table < f.tables.len() {
+            // They stay in the order of the table.
+            let old = f.tables[table].columns.clone()
+            f.tables[table].columns = [c.name.clone() for c in f.tables[table].shape.columns if (c.name == column) != old.contains(c.name)]
+        }
+        .Menu(menu) => f.menu = menu
+        .Pick(i) => {
+            match f.menu {
+                .Some(.Kind(at)) => f.tables[at].kind = join_kinds(w.dialect())[i]
+                .Some(.Way(at)) => { let ways = f.ways(at); f.tables[at].way = if i < ways.len() { .Some(ways[i].clone()) } else { .None } }
+                .Some(.Column(at)) => { let (table, column) = f.fields()[i].clone(); f.filters[at].table = table; f.filters[at].condition.column = column }
+                .Some(.Compare(at)) => f.filters[at].condition.compare = join_compares(w.dialect())[i]
+                .None => {}
+            }
+            f.menu = .None
+        }
+        .AddFilter => { let all = f.fields(); if !all.is_empty() { f.filters.push(JoinFilter { table: all[0].0.clone(), condition: bloodtable.look.Condition { column: all[0].1.clone() } }) } }
+        .DropFilter(i) => f.filters = [f.filters[k].clone() for k in 0..f.filters.len() if k != i]
+        .Value { at, text } => if at < f.filters.len() { f.filters[at].condition.value = text }
+        .Go => {
+            let sql = f.sql(w.dialect())
+            if sql == "" { return }
+            w.join = .None
+            w.open_query(Kept { sql })
+            return
+        }
+    }
+    w.join = .Some(f)
+}

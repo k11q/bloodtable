@@ -1,0 +1,136 @@
+/// Finds out which rows of other tables go along when rows are deleted, or stand in the way.
+namespace bloodtable
+
+/// A foreign key of another table that leads to the one with the deleted rows. `rule` is what happens then, in lower case.
+@derive(Eq, Show) pub struct Tether { pub table: bloodtable.session.Table, pub columns: Vec<str>, pub to: Vec<str>, pub rule: str }
+
+/// What is known about the rows that are to be deleted.
+@derive(Eq, Show) pub struct Reach {
+    pub tab: u64
+    pub deleted: Vec<u64>
+    /// Whether the user wanted to be asked anyway.
+    pub ask: bool = false
+    pub tethers: Option<Vec<Tether>> = .None
+    /// Which of them were counted, and the condition for their rows.
+    pub counted: Vec<(u64, str)> = []
+    pub lines: Vec<str> = []
+    /// The rows that are meant, as a name and a query.
+    pub shows: Vec<(str, str)> = []
+    pub done: bool = false
+}
+
+/// Finds the foreign keys that lead to `table`: schema, table, a name for the key, column, the column it leads to, and the rule.
+pub fn tethers_sql(table: bloodtable.session.Table, engine: connections.Engine) -> str {
+    let d = dialect_of(engine)
+    let (name, schema) = (sqltext.literal(table.name, d), sqltext.literal(table.schema, d))
+    match d {
+        .Postgres => "select n.nspname, c.relname, k.conname, a.attname, b.attname, k.confdeltype::text from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = k.confrelid join pg_namespace s on s.oid = r.relnamespace cross join lateral generate_series(1, array_length(k.conkey, 1)) u(i) join pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[u.i] join pg_attribute b on b.attrelid = k.confrelid and b.attnum = k.confkey[u.i] where k.contype = 'f' and r.relname = ${name} and s.nspname = ${if table.schema == "" { "current_schema()" } else { schema }}${if engine == .Cockroach { "" } else { " and not exists (select 1 from pg_inherits h where h.inhrelid = c.oid)" }} order by 1, 2, 3, u.i"
+        .Mysql => "select if(k.table_schema = database(), '', k.table_schema), k.table_name, k.constraint_name, k.column_name, k.referenced_column_name, r.delete_rule from information_schema.key_column_usage k join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name and r.table_name = k.table_name where k.referenced_table_schema = ${if table.schema == "" { "database()" } else { schema }} and k.referenced_table_name = ${name} order by 1, 2, 3, k.ordinal_position"
+        .Sqlite => "select '', m.name, f.id, f.\"from\", coalesce(f.\"to\", ''), f.on_delete from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table' and lower(f.\"table\") = lower(${name}) and (select foreign_keys from pragma_foreign_keys) order by m.name, f.id, f.seq"
+        .DuckDb => "select schema_name, table_name, constraint_index, unnest(constraint_column_names), unnest(referenced_column_names), 'no action' from system.main.duckdb_constraints() where database_name = system.main.current_database() and constraint_type = 'FOREIGN KEY' and referenced_table = ${name} and schema_name = ${if table.schema == "" { "'main'" } else { schema }}"
+        .Mssql => "select schema_name(o.schema_id), o.name, f.name, a.name, b.name, lower(replace(f.delete_referential_action_desc, '_', ' ')) from sys.foreign_key_columns k join sys.foreign_keys f on f.object_id = k.constraint_object_id join sys.objects o on o.object_id = k.parent_object_id join sys.objects r on r.object_id = k.referenced_object_id join sys.columns a on a.object_id = k.parent_object_id and a.column_id = k.parent_column_id join sys.columns b on b.object_id = k.referenced_object_id and b.column_id = k.referenced_column_id where f.is_disabled = 0 and r.name = ${name} and schema_name(r.schema_id) = ${if table.schema == "" { "schema_name()" } else { schema }} order by 1, 2, 3, k.constraint_column_id"
+        _ => ""
+    }
+}
+
+pub fn tethers_of(rows: bloodtable.session.Rows, table: bloodtable.session.Table) -> Vec<Tether> {
+    let out: Vec<Tether> = []
+    let last = ""
+    for row in rows.rows {
+        let texts = [if cell is .Text(text) { text.clone() } else { "" } for cell in row]
+        let same = "${texts[0]}.${texts[1]}.${texts[2]}"
+        if same != last || out.is_empty() {
+            last = same
+            out.push(Tether { table: bloodtable.session.Table { schema: texts[0].clone(), name: texts[1].clone() }, columns: [], to: [], rule: match std.text.lower(texts[5]) { "c" => "cascade", "n" => "set null", "d" => "set default", other => other } })
+        }
+        let at = out.len() - 1
+        // SQLite does not say it if it is the primary key.
+        let to = if texts[4] == "" && out[at].to.len() < table.key.len() { table.key[out[at].to.len()].clone() } else { texts[4].clone() }
+        out[at].columns.push(texts[3].clone())
+        out[at].to.push(to)
+    }
+    out
+}
+
+/// The condition for the rows of the other table that lead to these. `Some("")` if no row can, and `None` if that cannot be told from what is here.
+pub fn Tether.condition(t: Tether, rows: bloodtable.session.Rows, deleted: [u64], dialect: sqltext.Dialect) -> Option<str> {
+    let places: Vec<u64> = []
+    for name in t.to { let at = [i for i in 0..rows.columns.len() if std.text.eq_ignore_ascii_case(rows.columns[i], name)]; if at.is_empty() { return .None }; places.push(at[0]) }
+    // Nothing leads to NULL.
+    let picked = [row for row in deleted if row < rows.rows.len() && ![rows.rows[row][p] is .Null for p in places].contains(true)]
+    if picked.is_empty() { return .Some("") }
+    let there = bloodtable.session.Rows { columns: t.columns.clone(), kinds: [if p < rows.kinds.len() { rows.kinds[p] } else { bloodtable.session.Kind.Text } for p in places], rows: [[rows.rows[row][p].clone() for p in places] for row in picked] }
+    rows_where(there, [i for i in 0..picked.len()], t.columns, dialect)
+}
+
+/// What happens to so many rows, or to all there may be.
+pub fn Tether.line(t: Tether, n: Option<u64>) -> str {
+    let (name, columns) = (table_label(t.table), std.text.join(t.columns, ", "))
+    let one = n == .Some(1)
+    let what = if n is .Some(n) { "${count(n, "row")} of ${name}" } else { "Rows of ${name} that belong to these, if there are any," }
+    match t.rule {
+        "cascade" => "${what} ${if one { "is" } else { "are" }} deleted too, and what depends on ${if one { "it" } else { "them" }}."
+        "set null" => "${what} ${if one { "stays, and loses its" } else { "stay, and lose their" }} value in ${columns}."
+        "set default" => "${what} ${if one { "stays, and gets" } else { "stay, and get" }} the default in ${columns}."
+        _ => "${what} still ${if one { "needs" } else { "need" }} these, so the server will refuse to delete them."
+    }
+}
+
+/// Finds out what else a save of the shown tab would reach. Returns whether that is known now, and what is to be said.
+fn Workspace.reached_rows(mut w: Workspace, table: bloodtable.session.Table, ask: bool) -> Option<Vec<str>> {
+    let deleted = [row for row in w.tab.edits.deleted if row < w.tab.rows.rows.len()]
+    let sql = tethers_sql(table, w.connection.engine)
+    if deleted.is_empty() || sql == "" { w.reach = .None; return .Some([]) }
+    if w.reach.clone() is .Some(r) && r.done && r.tab == w.tab.id && r.deleted == deleted { return .Some(r.lines) }
+    w.send(.Values { column: "", sql }, "Looking for rows that belong to these…")
+    w.reach = .Some(Reach { tab: w.tab.id, deleted, ask })
+    .None
+}
+
+fn Workspace.awaits_reach(w: Workspace) -> bool { w.reach is .Some(r) && !r.done && r.tab == w.tab.id }
+
+/// Takes the foreign keys first, and then how many rows they reach.
+fn Workspace.take_reach(mut w: Workspace, reply: bloodtable.session.Reply) {
+    let (.Some(r), .Some(page)) = (w.reach.clone(), w.tab.page) else { w.reach = .None; return }
+    w.tab.status = ""
+    if reply is .Failed(message) && message == bloodtable.session.STOPPED { w.reach = .None; w.tab.status = "Stopped. Nothing was saved."; return }
+    let tethers = r.tethers.clone() ?? []
+    if reply is .Values { rows, .. } && r.tethers is .None {
+        tethers = tethers_of(rows, w.tables[page.table])
+        r.tethers = .Some(tethers.clone())
+        let counts: Vec<str> = []
+        for i in 0..tethers.len() {
+            let .Some(only) = tethers[i].condition(w.tab.rows, r.deleted, w.dialect()) else { r.lines.push(tethers[i].line(.None)); continue }
+            if only == "" { continue }
+            counts.push("select ${i} as tether, count(*) as reached from ${bloodtable.look.table_name(tethers[i].table, w.dialect())} where ${only}")
+            r.counted.push((i, only))
+        }
+        if !counts.is_empty() {
+            w.send(.Values { column: "", sql: std.text.join(counts, " union all ") }, "Counting rows that belong to these…")
+            w.reach = .Some(r)
+            return
+        }
+    } else if reply is .Values { rows, .. } {
+        for row in rows.rows {
+            let (.Text(at), .Text(n)) = (row[0].clone(), row[1].clone()) else { continue }
+            let (i, found) = (std.num.parse_u64(at) ?? 0, std.num.parse_u64(n) ?? 0)
+            if found == 0 || i >= tethers.len() { continue }
+            r.lines.push(tethers[i].line(.Some(found)))
+            for (k, only) in r.counted { if k == i { r.shows.push((table_label(tethers[i].table), "select * from ${bloodtable.look.table_name(tethers[i].table, w.dialect())} where ${only}")) } }
+        }
+    } else if reply is .Failed(message) {
+        // The user may not be allowed to read all of them.
+        if r.tethers is .None { r.lines = ["It is not known whether rows of other tables belong to these: ${message}"] }
+        else { for (i, _) in r.counted { r.lines.push(tethers[i].line(.None)) } }
+    }
+    r.done = true
+    w.reach = .Some(r)
+}
+
+/// Goes on with the save once all is known, unless the user is somewhere else by now.
+fn Workspace.settle_reach(mut w: Workspace) {
+    let .Some(r) = w.reach.clone() else { return }
+    if !r.done || w.confirm is .Some(_) { return }
+    if w.busy || w.tab.id != r.tab { w.reach = .None; w.warn("The rows were not saved, because you went on with something else. Save them again."); return }
+    w.save_rows(r.ask)
+}

@@ -1,0 +1,137 @@
+/// Making up rows.
+namespace bloodtable.generate_tests
+
+@timeout(ms: 300000)
+test "every server takes rows that were made up, also twice" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let wrong: Vec<str> = []
+        for s in bloodtable.copying_tests.shops(dir, "generate_all")? {
+            let make = if s.engine == .Clickhouse { ["create table p(id Int32) engine = MergeTree order by id", "insert into p values (4), (6)", "create table t(id Int32, p Int32, email String, code String, price Decimal(6,2), ok Bool, made Date, seen DateTime, u UUID) engine = MergeTree order by id"].to_vec() }
+                else { ["create table p(id int not null primary key)", "insert into p values (4), (6)", "create table t(id int not null primary key, p int not null, email varchar(40) not null, code varchar(5) not null, price decimal(6,2) not null, ok boolean not null, made date not null, seen timestamp not null, note varchar(20), unique (email), unique (code), foreign key (p) references p(id))"].to_vec() }
+            let _ = bloodtable.dump_tests.ask(s.target, [.Run([if s.engine == .Mssql { bloodtable.copying_tests.for_mssql(sql) } else { sql.clone() }]) for sql in make])?
+            let table = bloodtable.session.Table { schema: s.schema.clone(), name: "t", key: ["id"] }
+            let d = bloodtable.dialect_of(s.engine)
+            for round in 1..3 {
+                let m = bloodtable.Mould { made: bloodtable.copying_tests.found(s.target, [table.clone()])?[0].clone(), seed: round * 77 }
+                let sql = bloodtable.mould_sql(m, table, d)
+                let known: Vec<(u64, str)> = []
+                if sql != "" { if bloodtable.dump_tests.ask(s.target, [.Values { column: "", sql }])?[0] is .Values { rows, .. } { for row in rows.rows { if row[0] is .Text(at) && row[1] is .Text(v) { known.push((std.num.parse_u64(at) ?? 0, v.clone())) } } } }
+                m.known = .Some(known)
+                let all = m.rows(.None, 700, d)
+                if all.why != "" { wrong.push("${s.name}: ${all.why}"); continue }
+                let part = bloodtable.session.Inlet { table: bloodtable.look.table_name(table, d), columns: all.columns.clone(), kinds: if d == .Clickhouse { [std.text.join([c.kind.clone() for c in m.made.columns if c.name == name], "") for name in all.columns] } else { [] } }
+                let done = bloodtable.session_tests.ask(.Open { target: s.target.clone(), writable: true }, [.Import(bloodtable.session.Import { path: "", feed: .Some(bloodtable.session.Feed { parts: [part] }) }), .Flow(.Rows { part: 0, rows: all.rows.clone() }), .Flow(.End)])?
+                if done[done.len() - 1] != .Imported(bloodtable.session.Tally { added: 700 }) { wrong.push("${s.name}: ${done[done.len() - 1]}") }
+            }
+        }
+        if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n")) }
+    }
+}
+
+/// `t` of a file is about to be filled.
+priv fn begun(sql: str) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.at_file("/a.db"))
+    w.tables = [bloodtable.session.Table { name: "t", key: ["id"] }]
+    w.begin_generate(w.tables[0].clone())
+    w.receive(.Structure { found: structure.parse("create table t(${sql})", .Sqlite) ?? structure.Structure { name: "" }, sql: "" })
+    w
+}
+
+priv fn asked(mut w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> { [request.clone() for c in std.mem.take(mut w.calls) if c is .Ask { request, .. }] }
+
+test "rows are shown before they are added, and Stop or a failure is said" {
+    let w = begun("id integer primary key, name text not null, p int references parent(id)")
+    let first = asked(mut w)
+    let sql = if first[first.len() - 1] is .Values { sql, .. } { sql.replace("\"", "") } else { "${first}" }
+    assert sql == "select 2 as col, cast(x as text) as val from (select distinct id as x from parent limit 30) q2"
+    w.receive(.Values { column: "", rows: bloodtable.session.Rows { columns: ["col", "val"], rows: [[.Text("2"), .Text("41")]] } })
+    assert w.chore.clone() is .Some(c) && !c.busy && c.sql.text().to_owned().replace("\"", "").starts_with("insert into t (name, p) values") && c.sql.text().contains("'41'") && w.chore_stops(c) == ""
+    w.on(.Chore(.Type { field: .Name, text: "20000" }))
+    w.on(.Chore(.Run))
+    assert asked(mut w).is_empty() && w.chore.clone() is .Some(c) && w.chore_stops(c).contains("10,000")
+    w.on(.Chore(.Type { field: .Name, text: "3" }))
+    w.on(.Chore(.Run))
+    let sent = asked(mut w)
+    assert sent.len() == 3 && sent[0] is .Import(_) && sent[1] is .Flow(.Rows { rows, .. }) && rows.len() == 3 && sent[2] == .Flow(.End)
+    w.receive(.Fed(0))
+    assert w.busy
+    w.receive(.Failed("no\nNothing was written."))
+    assert w.chore.clone() is .Some(c) && c.problem == "no\nNothing was written." && !c.busy
+    w.on(.Chore(.Run))
+    let _ = asked(mut w)
+    w.receive(.Imported(bloodtable.session.Tally { added: 3 }))
+    assert w.chore.clone() is .Some(c) && c.said is .Some(said) && said[0].starts_with("Added 3 rows to t.")
+}
+
+test "what cannot be made up is said, and nothing can run" {
+    let w = begun("id integer primary key, p int not null references parent(id)")
+    w.receive(.Values { column: "", rows: bloodtable.session.Rows {} })
+    assert w.chore.clone() is .Some(c) && w.chore_stops(c) == "p needs a row of parent, and there is none."
+    let w = begun("id integer primary key, raw blob not null")
+    assert w.chore.clone() is .Some(c) && w.chore_stops(c).contains("Nothing is known") && w.chore_sql(c).is_empty()
+    let w = begun("id integer primary key")
+    w.safety = .ReadOnly
+    assert !w.can_generate(w.tables[0])
+}
+
+test "each column gets what was chosen for it" {
+    let w = begun("id integer primary key, name varchar(40) not null, code int not null default 5, note text, raw blob not null")
+    assert w.chore.clone() is .Some(c) && w.chore_stops(c).contains("Nothing is known")
+    let choose: [(u64, str); 4] = [(4, "One value for all"), (1, "City"), (2, "Leave it to the server"), (3, "NULL")]
+    for (at, label) in choose {
+        w.on(.Chore(.Fill(at)))
+        let all = if w.chore.clone() is .Some(c) && c.mould is .Some(m) { m.choices(at, .Sqlite) } else { [] }
+        let k = [i for i in 0..all.len() if all[i].1 == label]
+        assert k.len() == 1
+        w.on(.Chore(.TakeFill(k[0])))
+    }
+    w.on(.Chore(.FillWith { at: 4, text: "it's" }))
+    w.on(.Chore(.Type { field: .Name, text: "2" }))
+    w.on(.Chore(.Run))
+    let sent = asked(mut w)
+    let columns = if sent[sent.len() - 3] is .Import(i) && i.feed is .Some(f) { f.parts[0].columns.clone() } else { [] }
+    assert columns == ["name", "note", "raw"]
+    assert sent[sent.len() - 2] is .Flow(.Rows { rows, .. }) && rows.len() == 2 && rows[0][1] == .Null && rows[0][2] == .Text("it's") && rows[0][0] is .Text(city) && !city.contains(" ")
+    // The server counts this one, so there is nothing to choose.
+    assert w.chore.clone() is .Some(c) && c.mould is .Some(m) && m.choices(0, .Sqlite).is_empty()
+    // The next round gets the same.
+    w.receive(.Imported(bloodtable.session.Tally { added: 2 }))
+    assert w.chore.clone() is .Some(c) && c.fills.len() == 4
+}
+
+test "all rows open as SQL in a tab, and nothing runs" {
+    let w = begun("id integer primary key, name varchar(40) not null")
+    w.on(.Chore(.Type { field: .Name, text: "2,000" }))
+    w.on(.Chore(.OpenMade))
+    assert w.chore is .Some(_)
+    w.on(.Chore(.Type { field: .Name, text: "2000" }))
+    let _ = asked(mut w)
+    w.on(.Chore(.OpenMade))
+    let parts = sqltext.statements(w.tab.editor.text(), .Sqlite)
+    assert w.chore is .None && asked(mut w).is_empty() && parts.len() > 1 && ![w.tab.editor.text()[p.start..p.end].starts_with("insert into") for p in parts].contains(false)
+    // Every row is there once.
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("made.db")?
+        sqlite.Db.open(file, .Create)?.close()
+        let all: Vec<str> = [w.tab.editor.text()[p.start..p.end].clone() for p in parts]
+        let r = bloodtable.dump_tests.ask(.Sqlite(file), [.Run(["create table t (id integer primary key, name varchar(40) not null)"]), .Run(all), .Run(["select count(*) from t"])])?
+        assert r[2] is .Rows(x) && x.rows == [[.Text("2000")]]
+    }
+}
+
+test "keys that are hidden in their own table are hidden in the SQL too, but the rows get the real ones" {
+    let w = begun("id integer primary key, name text not null, person text not null references people(email)")
+    w.receive(.Values { column: "", rows: bloodtable.session.Rows { columns: ["col", "val"], rows: [[.Text("2"), .Text("ann@example.com")]] } })
+    let shown = std.text.join(w.generate_sql(w.chore.clone() ?? bloodtable.Chore { duty: .Generate, table: w.tables[0].clone(), sql: codeedit.Editor.new("") }, 5), "\n")
+    assert shown.contains("ann@example.com")
+    w.connection.hides = true
+    w.connection.masks = [masks.Rule { table: "people", column: "email", how: .All }]
+    let hidden = std.text.join(w.generate_sql(w.chore.clone() ?? bloodtable.Chore { duty: .Generate, table: w.tables[0].clone(), sql: codeedit.Editor.new("") }, 5), "\n")
+    assert !hidden.contains("ann@example.com") && hidden.contains(masks.DOTS)
+    w.on(.Chore(.Run))
+    assert w.chore is .Some(c) && c.mould is .Some(m) && m.known == .Some([(2, "ann@example.com")])
+}

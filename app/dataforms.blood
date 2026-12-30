@@ -1,0 +1,393 @@
+/// Changes the columns of a file with rows, and how the file is read.
+namespace bloodtable
+
+/// What can be done with a column of a file, or with all of its rows.
+@derive(Copy, Eq, Show)
+pub enum FileTask { AddLeft, AddRight, Rename, Split, Merge, AsText, AsNumber, AsBool, AsFound, SetAll, FillDown, Trim, Upper, Lower, Title, Replace, Remove, Unique, Reading, Figures, RowAbove, RowBelow, IntoTable }
+
+pub fn FileTask.label(t: FileTask) -> str {
+    match t {
+        .AddLeft => "Add a column to the left…", .AddRight => "Add a column to the right…", .Rename => "Rename…", .Split => "Split…", .Merge => "Merge with another…"
+        .AsText => "Treat as text", .AsNumber => "Treat as numbers", .AsBool => "Treat as yes or no", .AsFound => "Find the type again"
+        .SetAll => "Set all cells…", .FillDown => "Fill empty cells from above", .Trim => "Remove spaces around", .Upper => "UPPER CASE", .Lower => "lower case", .Title => "Title Case"
+        .Replace => "Replace…", .Remove => "Remove the column", .Unique => "Remove repeated rows…", .Reading => "How the file is read…"
+        .Figures => "Figures…", .RowAbove => "Add a row above", .RowBelow => "Add a row below", .IntoTable => "Import into a table…"
+    }
+}
+
+/// Those for one column, in the order of the menu.
+pub const COLUMN_TASKS: [FileTask; 18] = [.Figures, .Rename, .AddLeft, .AddRight, .Split, .Merge, .AsText, .AsNumber, .AsBool, .AsFound, .SetAll, .FillDown, .Trim, .Upper, .Lower, .Title, .Replace, .Remove]
+
+/// Whether a line comes before it in a menu.
+pub fn FileTask.starts(t: FileTask) -> bool { t is .Rename | .AsText | .SetAll | .Trim | .Remove }
+
+/// What is typed for a task.
+pub struct TaskForm {
+    pub task: FileTask
+    pub column: str = ""
+    pub text: str = ""
+    pub other: str = ""
+    pub pattern: bool = false
+    pub any_case: bool = false
+    pub trimmed: bool = false
+    pub chosen: Vec<str> = []
+    pub how: rowtext.How = rowtext.How {}
+    pub problem: str = ""
+}
+
+@derive(Copy, Eq, Show) pub enum Tick { Pattern, AnyCase, Trimmed, Header }
+
+pub enum TaskMsg {
+    Start(FileTask)
+    Close
+    Text(str)
+    Other(str)
+    Tick(Tick)
+    Column(str)
+    Separator(rowtext.Separator)
+    Encoding(rowtext.Encoding)
+    Go
+    /// Shows only the rows with one of the most common values, or all values.
+    Only(str)
+    Values
+    /// The connection that gets the rows.
+    Give(u64)
+    /// Shows the lines that had more or fewer values than the others.
+    Uneven
+    /// Switches whether the first row has the names of the columns.
+    Header
+}
+
+/// A step that can be taken back: the file as it was, and the copy of its rows.
+pub struct FileStep { pub file: bloodtable.datafile.DataFile, pub copy: u64 }
+
+const MOST_STEPS: u64 = 10
+
+/// The place of the shown sheet, and the name of the column at the cursor.
+priv fn Workspace.sheet(w: Workspace) -> Option<u64> {
+    let (.Some(p), .Some(d)) = (w.tab.page, w.data.clone()) else { return .None }
+    for i in 0..d.sheets.len() { if d.sheets[i].table == w.tables[p.table].name { return .Some(i) } }
+    .None
+}
+
+pub fn Workspace.can_rework(w: Workspace) -> bool { w.sheet() is .Some(_) && !w.busy && w.tab.cell is .None && w.tab.design is .None }
+
+fn Workspace.on_task(mut w: Workspace, move msg: TaskMsg) {
+    if msg is .Start(task) { w.start_task(task); return }
+    if msg is .Close { w.task = .None; w.figures = .None; return }
+    if msg is .Uneven {
+        if w.sheet() is .Some(i) && w.data is .Some(d) && w.tab.page is .Some(p) && w.can_rework() { w.browse(Page { offset: 0, ..p }, bloodtable.look.Look { sql: .Some("\"${bloodtable.datafile.KEY}\" in (${std.text.join(["${n}" for n in d.sheets[i].uneven], ", ")})") }) }
+        return
+    }
+    if msg is .Only(_) || msg is .Values {
+        let .Some(f) = std.mem.replace(mut w.figures, .None) else { return }
+        let col: Option<u64> = try w.tab.rows.columns.index_of(f.column)
+        if msg is .Only(value) { w.narrow(bloodtable.look.Condition { column: f.column.clone(), value: value.clone() }) } else if col is .Some(at) { w.list_values(at) }
+        return
+    }
+    if msg is .Give(to) { if w.can_rework() { w.task = .None; w.handing = .Some(to); if w.tab.is_saved() { w.hand_over() } else { w.save() } }; return }
+    if msg is .Header { if w.data is .Some(d) { w.read_anew(rowtext.How { header: !d.how.header, ..d.how }) }; return }
+    let .Some(f) = w.task.clone() else { return }
+    if w.busy { return }
+    f.problem = ""
+    match move msg {
+        .Text(text) => f.text = text
+        .Other(text) => f.other = text
+        .Tick(t) => match t { .Pattern => f.pattern = !f.pattern, .AnyCase => f.any_case = !f.any_case, .Trimmed => f.trimmed = !f.trimmed, .Header => f.how.header = !f.how.header }
+        .Column(name) => if f.task == .Merge { f.chosen = [name] } else { f.chosen = if f.chosen.contains(name) { [c.clone() for c in f.chosen if c != name] } else { let all = f.chosen.clone(); all.push(name); all } }
+        .Separator(s) => f.how.separator = .Some(s)
+        .Encoding(e) => f.how.encoding = .Some(e)
+        .Go => {
+            if f.task == .Reading { w.task = .None; w.read_anew(f.how); return }
+            match w.work_of(f) {
+                .Ready(work) => { w.task = .Some(f); w.rework(work); return }
+                .Lacks(why) => f.problem = why
+            }
+        }
+        .Start(_) | .Close | .Header | .Only(_) | .Values | .Uneven | .Give(_) => {}
+    }
+    w.task = .Some(f)
+}
+
+/// Reads the file in another way. What it does not have yet is lost by that.
+priv fn Workspace.read_anew(mut w: Workspace, how: rowtext.How) {
+    if w.unstored || !w.tab.is_saved() { w.rereading = .Some(how) } else { w.read_again(how) }
+}
+
+priv fn Workspace.start_task(mut w: Workspace, task: FileTask) {
+    let (.Some(sheet), .Some(d)) = (w.sheet(), w.data.clone()) else { return }
+    if !w.can_rework() { return }
+    let cols = w.tab.rows.columns.len()
+    let column = if w.tab.grid.cursor.col < cols { w.tab.rows.columns[w.tab.grid.cursor.col].clone() } else { "" }
+    if task is .RowAbove | .RowBelow && w.tab.grid.cursor.row >= w.tab.rows.ids.len() { w.on(.AddRow(SMALL)); return }
+    if task == .Figures { w.send(.Figures(bloodtable.datafile.FiguresOf { file: d, sheet, column, look: w.tab.look.clone() }), "Counting…"); return }
+    if column == "" && !(task is .AddLeft | .AddRight | .Reading | .IntoTable) { return }
+    let names = [f.column.clone() for f in d.sheets[sheet].fields]
+    let f = TaskForm { task, column: column.clone(), how: d.how }
+    let direct: Option<bloodtable.datafile.Work> = match task {
+        .AsText => .Some(.Kind { column, kind: .Some(.Text) }), .AsNumber => .Some(.Kind { column, kind: .Some(.Number) }), .AsBool => .Some(.Kind { column, kind: .Some(.Bool) })
+        .AsFound => .Some(.Kind { column, kind: .None })
+        .FillDown => .Some(.Cells { column, change: .FillDown }), .Trim => .Some(.Cells { column, change: .Trim }), .Upper => .Some(.Cells { column, change: .Upper })
+        .Lower => .Some(.Cells { column, change: .Lower }), .Title => .Some(.Cells { column, change: .Title })
+        .Remove => .Some(.Drop(column))
+        .RowAbove | .RowBelow => .Some(.Row { beside: w.tab.rows.ids[w.tab.grid.cursor.row].clone(), below: task == .RowBelow })
+        .Rename => { for x in d.sheets[sheet].fields { if x.column == column { f.text = x.name.clone() } }; .None }
+        .Merge => { f.text = " "; let at = names.index_of(column) ?? 0; f.chosen = if at + 1 < names.len() { [names[at + 1].clone()] } else { [] }; .None }
+        .Unique => { f.chosen = names.clone(); .None }
+        .AddLeft | .AddRight | .Split | .SetAll | .Replace | .Reading | .Figures | .IntoTable => .None
+    }
+    if direct is .Some(work) { w.rework(work) } else {
+        w.task = .Some(f)
+        if !(task is .Unique | .Reading | .IntoTable) { w.focus = .Some(.Task) }
+    }
+}
+
+priv enum TaskWork { Ready(bloodtable.datafile.Work), Lacks(str) }
+
+/// What the form asks for, or what is missing.
+priv fn Workspace.work_of(w: Workspace, f: TaskForm) -> TaskWork {
+    let column = f.column.clone()
+    match f.task {
+        .AddLeft | .AddRight => {
+            let at: u64 = 0
+            if w.sheet() is .Some(i) && w.data is .Some(d) { for k in 0..d.sheets[i].fields.len() { if d.sheets[i].fields[k].column == column { at = if f.task == .AddLeft { k } else { k + 1 } } } }
+            .Ready(.Add { name: std.text.trim(f.text).clone(), at })
+        }
+        .Rename => if std.text.trim(f.text) == "" { .Lacks("Give it a name.") } else { .Ready(.Rename { column, name: std.text.trim(f.text).clone() }) }
+        .Split => match (try bloodtable.datafile.splitter(f.text, f.pattern)) { .Ok(_) => .Ready(.Split { column, by: f.text.clone(), pattern: f.pattern }), .Err(e) => .Lacks(e.message.clone()) }
+        .Merge => if f.chosen.len() == 1 && f.chosen[0] != column { .Ready(.Merge { first: column, second: f.chosen[0].clone(), by: f.text.clone() }) } else { .Lacks("Choose another column.") }
+        .SetAll => .Ready(.Cells { column, change: .Set(f.text.clone()) })
+        .Replace => match (try bloodtable.datafile.splitter(f.text, f.pattern)) { .Ok(_) => .Ready(.Cells { column, change: .Replace { find: f.text.clone(), with: f.other.clone(), any_case: f.any_case, pattern: f.pattern } }), .Err(_) => .Lacks(if f.text == "" { "Type what to find." } else { "This is not a pattern." }) }
+        .Unique => if f.chosen.is_empty() { .Lacks("Choose at least one column.") } else { .Ready(.Unique { columns: f.chosen.clone(), any_case: f.any_case, trimmed: f.trimmed }) }
+        _ => .Lacks("")
+    }
+}
+
+/// Does the work, after cells that are not saved yet went to the private file.
+fn Workspace.rework(mut w: Workspace, work: bloodtable.datafile.Work) {
+    if !w.can_rework() { return }
+    if !w.tab.is_saved() { w.next_work = .Some(work.clone()); w.save(); return }
+    let (.Some(sheet), .Some(file)) = (w.sheet(), w.data.clone()) else { return }
+    let copy = w.free_copy()
+    w.stepping = .Some(FileStep { file: file.clone(), copy })
+    w.send(.Rework(bloodtable.datafile.Rework { file: file.clone(), sheet, work: work.clone(), look: w.tab.look.clone(), copy: copy_name(file, copy) }), "Changing…")
+}
+
+priv fn copy_name(file: bloodtable.datafile.DataFile, copy: u64) -> str { "${file.place}.${copy}" }
+
+/// The number of a copy that no step needs.
+priv fn Workspace.free_copy(w: Workspace) -> u64 {
+    let n: u64 = 0
+    while [s.copy == n for s in w.steps_back].contains(true) || [s.copy == n for s in w.steps_on].contains(true) { n += 1 }
+    n
+}
+
+/// Takes back the last step, or does it again.
+fn Workspace.step_file(mut w: Workspace, on: bool) {
+    let from = if on { w.steps_on.clone() } else { w.steps_back.clone() }
+    if from.is_empty() || !w.can_rework() || !w.tab.is_saved() { return }
+    let .Some(now) = w.data.clone() else { return }
+    let last = from[from.len() - 1].clone()
+    let copy = w.free_copy()
+    w.stepping = .Some(FileStep { file: now, copy })
+    w.stepping_on = .Some(on)
+    // The path and the mark are those of the last save.
+    w.send(.Restore(bloodtable.datafile.Restore { file: last.file.clone(), from: copy_name(last.file, last.copy), copy: copy_name(last.file, copy) }), if on { "Doing it again…" } else { "Taking it back…" })
+}
+
+/// After a step. Without a `file`, it was one back or on.
+fn Workspace.reworked(mut w: Workspace, file: Option<bloodtable.datafile.DataFile>, changed: u64) {
+    let .Some(step) = std.mem.replace(mut w.stepping, .None) else { return }
+    let on = std.mem.replace(mut w.stepping_on, .None)
+    w.task = .None
+    let now = step.file.clone()
+    if file is .Some(f) {
+        w.steps_on = []
+        w.steps_back.push(step)
+        if w.steps_back.len() > MOST_STEPS { let _ = (try w.steps_back.remove(0)) is .Ok(_) }
+        now.sheets = f.sheets.clone()
+    } else if on == .Some(true) {
+        if (try w.steps_on.pop()) is .Ok(s) { now.sheets = s.file.sheets.clone() }
+        w.steps_back.push(step)
+    } else {
+        if (try w.steps_back.pop()) is .Ok(s) { now.sheets = s.file.sheets.clone() }
+        w.steps_on.push(step)
+    }
+    w.data = .Some(now.clone())
+    w.unstored = true
+    if w.sheet() is .Some(i) { w.fit_look([f.column.clone() for f in now.sheets[i].fields]) }
+    w.tab.note = if file is .None { "" } else if changed == 0 { "Nothing was different. " } else { "Changed ${count(changed, "row")}. " }
+    w.load_tables()
+}
+
+fn Workspace.rework_failed(mut w: Workspace, message: str) {
+    w.stepping = .None
+    w.stepping_on = .None
+    if w.task.clone() is .Some(f) { w.tab.status = ""; w.task = .Some(TaskForm { problem: message.clone(), ..f }) } else { w.warn(message) }
+}
+
+/// Lets go of filters, orders and places of columns that are gone.
+priv fn Workspace.fit_look(mut w: Workspace, names: Vec<str>) {
+    w.tab.look.sort = [s.clone() for s in w.tab.look.sort if names.contains(s.column)]
+    w.tab.look.conditions = [c.clone() for c in w.tab.look.conditions if names.contains(c.column)]
+    w.tab.filter = .None
+    w.tab.columns.order = []
+    w.tab.columns.hidden = [h.clone() for h in w.tab.columns.hidden if names.contains(h)]
+    if !names.contains(w.tab.columns.frozen) { w.tab.columns.frozen = "" }
+}
+
+/// Some first values, as they are after the task.
+priv fn Workspace.task_preview(w: Workspace, f: TaskForm) -> Vec<str> {
+    let (.Ok(at), .Ok(other)) = (try w.tab.rows.columns.index_of(f.column), if f.chosen.is_empty() { try w.tab.rows.columns.index_of(f.column) } else { try w.tab.rows.columns.index_of(f.chosen[0]) }) else { return [] }
+    let m = try bloodtable.datafile.splitter(f.text, f.pattern)
+    let out: Vec<str> = []
+    for row in w.tab.rows.rows {
+        if out.len() == 4 { break }
+        let .Text(a) = row[at] else { continue }
+        if f.task == .Split { if m is .Ok(m) { out.push(shortened(std.text.join(bloodtable.datafile.pieces(m, a), "  |  "), 80)) } }
+        else { out.push(shortened(if row[other] is .Text(b) && b != "" { "${a}${f.text}${b}" } else { a.clone() }, 80)) }
+    }
+    out
+}
+
+priv fn draw_task(w: Workspace, mut v: ui.View<Msg>, theme: Theme) {
+    let .Some(f) = w.task else { return }
+    if f.task == .IntoTable { return }
+    let name = shortened(f.column, 40)
+    let (title, go) = match f.task {
+        .AddLeft | .AddRight => ("Add a column", "Add"), .Rename => ("Rename ${name}", "Rename"), .Split => ("Split ${name}", "Split"), .Merge => ("Merge ${name} with another column", "Merge")
+        .SetAll => ("Set all cells of ${name}", "Set"), .Replace => ("Replace in ${name}", "Replace all"), .Unique => ("Remove repeated rows", "Remove"), .Reading => ("How the file is read", "Read again")
+        _ => ("", "")
+    }
+    dialog(mut v, "task", title, ROLE_FORM_W, theme, Msg.Work(.Task(.Close))) { mut v =>
+        if w.tab.is_filtered() && f.task is .SetAll | .Replace | .Unique { note(mut v, "some", "Only in rows that the filter shows.", theme) }
+        let field = match f.task { .AddLeft | .AddRight | .Rename => "Name", .Split => "Separator", .Merge => "Between them", .SetAll => "Value", .Replace => "Find", _ => "" }
+        if field != "" {
+            transfer_line(mut v, "first", field, theme) { mut v =>
+                v.field("text", "", f.text, field_spec(mut v, theme, false, false), { move text => Msg.Work(.Task(.Text(text))) })
+                v.on_key(.Enter, ui.Mods {}, Msg.Work(.Task(.Go)))
+                v.describe(0, field)
+            }
+        }
+        if f.task == .Replace {
+            transfer_line(mut v, "second", "Replace with", theme) { mut v =>
+                v.field("text", "", f.other, field_spec(mut v, theme, false, false), { move text => Msg.Work(.Task(.Other(text))) })
+                v.on_key(.Enter, ui.Mods {}, Msg.Work(.Task(.Go)))
+                v.describe(0, "Replace with")
+            }
+        }
+        if f.task == .Reading {
+            if w.data is .Some(d) && d.format is .Csv | .Tsv {
+                transfer_line(mut v, "separator", "Separated by", theme) { mut v => choices(mut v, "pick", [label.clone() for (_, label) in SEPARATORS], [f.how.separator == .Some(x) for (x, _) in SEPARATORS], theme, { i => Msg.Work(.Task(.Separator(SEPARATORS[i].0))) }) }
+                transfer_line(mut v, "encoding", "Encoding", theme) { mut v => choices(mut v, "pick", [label.clone() for (_, label) in ENCODINGS], [f.how.encoding == .Some(x) for (x, _) in ENCODINGS], theme, { i => Msg.Work(.Task(.Encoding(ENCODINGS[i].0))) }) }
+            }
+            draw_tick(mut v, "The first row has the names of the columns", f.how.header, .Header, theme)
+        }
+        if f.task is .Split | .Replace { draw_tick(mut v, "Regular expression", f.pattern, .Pattern, theme) }
+        if f.task is .Replace | .Unique { draw_tick(mut v, "Ignore upper and lower case", f.any_case, .AnyCase, theme) }
+        if f.task == .Unique { draw_tick(mut v, "Ignore spaces around the values", f.trimmed, .Trimmed, theme) }
+        if f.task is .Merge | .Unique {
+            note(mut v, "which", if f.task == .Merge { "The other column, which goes away" } else { "Rows are the same if these columns are. The first one stays." }, theme)
+            let names = [c.clone() for c in w.tab.rows.columns if f.task == .Unique || c != f.column]
+            v.scroll("columns", ui.Box { h: .Fixed(std.f32.min(names.len().to_f32() * 26.0, 200.0)), gap: 4.0 }) { mut v =>
+                for c in names {
+                    v.row("column ${c}", ui.Box { h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+                        switch(mut v, "on", c, f.chosen.contains(c), theme, Msg.Work(.Task(.Column(c.clone()))))
+                        v.text("label", shortened(c, 60), v.style(ui.Style { color: .Some(theme.text) }))
+                    }
+                }
+            }
+        }
+        if f.task is .Split | .Merge { let lines = w.task_preview(f); if !lines.is_empty() { draw_preview(mut v, lines, theme) } }
+        if f.problem != "" { v.text_box("problem", f.problem, .Fill, .Hug, v.style(ui.Style { color: .Some(palette(theme).danger) })) }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("space", .Fill, .Hug)
+            button(mut v, "cancel", "Cancel", .Quiet, true, theme, Msg.Work(.Task(.Close)))
+            button(mut v, "go", "${go} ↩", .Normal, !w.busy, theme, Msg.Work(.Task(.Go)))
+        }
+        v.key(.Enter, ui.Mods {}, Msg.Work(.Task(.Go)))
+    }
+}
+
+priv fn draw_tick(mut v: ui.View<Msg>, label: str, on: bool, tick: Tick, theme: Theme) {
+    v.row("tick ${label}", ui.Box { h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+        switch(mut v, "on", label, on, theme, Msg.Work(.Task(.Tick(tick))))
+        v.text("label", label, v.style(ui.Style { color: .Some(theme.text) }))
+    }
+}
+
+/// Reading a file again takes away what it does not have.
+priv fn draw_rereading(w: Workspace, mut v: ui.View<Msg>, theme: Theme) {
+    if w.rereading is .None { return }
+    dialog(mut v, "rereading", "Read the file again without your changes?", DIALOG_W, theme, Msg.Work(.Data(.Later))) { mut v =>
+        note(mut v, "text", "The file does not have your last changes, and they are lost by this. Save first to keep them.", theme)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("space", .Fill, .Hug)
+            button(mut v, "cancel", "Cancel ⎋", .Quiet, true, theme, Msg.Work(.Data(.Later)))
+            button(mut v, "load", "Read it again", .Danger, true, theme, Msg.Work(.Data(.Reread)))
+        }
+    }
+}
+
+/// Writes the rows to a file that the other connection then imports.
+fn Workspace.hand_over(mut w: Workspace) {
+    let (.Some(_), .Some(sheet), .Some(d)) = (w.handing, w.sheet(), w.data.clone()) else { return }
+    w.send(.Store(bloodtable.session.Store { file: d, sheet, to: "${d.place}.csv", format: .Csv, csv: rowtext.Csv {}, anyway: true }), "Preparing the rows…")
+    w.storing = true
+}
+
+/// Goes to the connection that gets the rows of a file, and opens its import.
+fn App.take_handed(mut app: App, from: u64) {
+    let .Some((to, path)) = std.mem.replace(mut app.works[from].handed, .None) else { return }
+    let title = if app.works[from].data is .Some(d) && app.works[from].sheet() is .Some(at) { let t = d.sheets[at].table.clone(); if d.format == .Excel { t } else { name_for(t) } } else { "rows" }
+    for i in 0..app.works.len() {
+        if app.works[i].link.work != to { continue }
+        app.switch(i)
+        app.works[i].import_as(path, "${title}.csv")
+        app.collect(i)
+        return
+    }
+    app.works[from].warn("That connection is not open any more.")
+}
+
+/// Which open connection gets the rows.
+priv fn draw_handing(app: App, mut v: ui.View<Msg>, theme: Theme) {
+    let w = app.works[app.current]
+    if !(w.task is .Some(f) && f.task == .IntoTable) { return }
+    dialog(mut v, "handing", "Import the rows into a table", DIALOG_W, theme, Msg.Work(.Task(.Close))) { mut v =>
+        let all = [(o.link.work, o.connection.title()) for o in app.works if o.data is .None && o.dialect().has_sql() && o.state == .Ready && o.safety != .ReadOnly]
+        note(mut v, "text", if all.is_empty() { "Open the connection with the table first." } else { "Unsaved changes go along. Which connection has the table?" }, theme)
+        for (work, title) in all { button(mut v, "to ${work}", title, .Normal, !w.busy, theme, Msg.Work(.Task(.Give(work)))) }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("space", .Fill, .Hug)
+            button(mut v, "cancel", "Cancel ⎋", .Quiet, true, theme, Msg.Work(.Task(.Close)))
+        }
+    }
+}
+
+priv fn draw_figures(w: Workspace, mut v: ui.View<Msg>, theme: Theme) {
+    let .Some(f) = w.figures else { return }
+    dialog(mut v, "figures", shortened(f.column, 50), DIALOG_W, theme, Msg.Work(.Task(.Close))) { mut v =>
+        note(mut v, "rows", "In ${count(f.rows, "row")}${if w.tab.is_filtered() { " that the filter shows" } else { "" }}", theme)
+        for (name, text) in f.facts { transfer_line(mut v, "fact ${name}", name, theme) { mut v => v.text_box("value", shortened(text, 60), .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text) })) } }
+        if !f.top.is_empty() { note(mut v, "top", "What most rows have. A click shows only those rows.", theme) }
+        for i in 0..std.num.min(f.top.len(), 6) {
+            let (value, n) = f.top[i].clone()
+            let share = n * 1000 / std.num.max(f.rows, 1)
+            v.row("top ${i}", ui.Box { h: .Fixed(BUTTON_H), gap: 12.0, align: .Center }) { mut v =>
+                button(mut v, "only", shortened(value, 40), .Quiet, true, theme, Msg.Work(.Task(.Only(value.clone()))))
+                v.spacer("space", .Fill, .Hug)
+                v.text("n", "${grouped(n)}   ${share / 10}.${share % 10}%", v.style(ui.Style { color: .Some(theme.muted) }))
+            }
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "all", "All values…", .Quiet, true, theme, Msg.Work(.Task(.Values)))
+            v.spacer("space", .Fill, .Hug)
+            button(mut v, "close", "Done ↩", .Normal, true, theme, Msg.Work(.Task(.Close)))
+        }
+        v.key(.Enter, ui.Mods {}, Msg.Work(.Task(.Close)))
+    }
+}
+
+/// How many lines of the shown sheet had more or fewer values than the others.
+pub fn Workspace.uneven(w: Workspace) -> u64 { if w.sheet() is .Some(i) && w.data is .Some(d) { d.sheets[i].odd } else { 0 } }

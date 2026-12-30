@@ -13,6 +13,8 @@ const HOUSE_SETTINGS: [(str, str); 6] = [("mutations_sync", "1"), ("output_forma
 }
 
 struct House {
+    /// How long the last statement took until its rows began, in milliseconds.
+    first: u64 = 0
     server: httpwire.Server
     door: bloodtable.route.Door
     encrypted: bool
@@ -30,7 +32,7 @@ struct House {
 }
 
 fn house_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
         let (h, database) = house_config(url, door, if errand is .Serve { talk, .. } { house_name(talk.stop) } else { "bloodtable-" })?
         match errand {
@@ -242,20 +244,22 @@ fn is_house_date(name: str) -> bool { (name.starts_with("Date") || name.starts_w
 /// Bytes that are not text arrive as marks for that.
 priv fn is_damaged(text: str) -> bool { text.contains("\u{FFFD}") }
 
-priv fn house_cell(raw: str) -> Cell {
+priv fn house_cell(raw: str, cut: u64) -> Cell {
     let .Some(text) = house_text(raw) else { return .Null }
-    if is_damaged(text) { .Partial(bloodtable.shortened(text, MAX_VALUE_BYTES)) } else { text_cell(text) }
+    if is_damaged(text) { .Partial(bloodtable.shortened(text, cut)) } else { text_cell(text, cut) }
 }
 
-priv fn house_run(mut h: House, sql: str, limit: u64) -> Reply
+priv fn house_run(mut h: House, sql: str, limit: u64, cut: u64 = MAX_VALUE_BYTES) -> Reply
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    let began = std.sys.Clock.now()
     let r = house_start(mut h, sql)?
+    h.first = (std.sys.Clock.now() - began) / 1_000_000
     let out = Rows { columns: r.columns.clone(), kinds: r.kinds.clone() }
     let written = house_written(r.answer.headers)
     let read: Result<(), HouseError> = try {
         while r.next()? is .Some(row) {
             if out.rows.len() == limit { out.more = true; break }
-            out.rows.push([house_cell(raw) for raw in row])
+            out.rows.push([house_cell(raw, cut) for raw in row])
         }
         .Ok(())
     } catch { e => .Err(e) }
@@ -329,7 +333,7 @@ priv fn house_catalog(mut h: House, alone: bool) -> sqltext.Catalog
 }
 
 priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
         match request {
             .Tables => {
@@ -337,19 +341,21 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
                 .Catalog(house_catalog(mut h, alone))
             }
             .Databases => .Databases([row[0].clone() for row in house_texts(mut h, "select name from system.databases order by name")?])
-            .Browse { table, look, offset, rows } => house_run(mut h, "${house_ordered(mut h, table, look)?} limit ${rows + 1} offset ${offset}", rows)?
+            .Browse { table, look, offset, rows } => house_run(mut h, "${house_ordered(mut h, table, look)?} limit ${rows + 1} offset ${offset}", rows, talk.cut)?
             .Values { column, sql } => values_of(column, house_run(mut h, sql, bloodtable.MOST_VALUES)?)
             .Count { table, look, exact } => count_rows(table, look, exact, .Clickhouse) { sql => try { house_run(mut h, sql, 1)? } catch { e => house_failure(e) } }
             .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => {
                 let last = Reply.Done(0)
                 for i in 0..all.len() {
                     send_part(talk, i, last)
-                    last = house_run(mut h, all[i], request.most())?
+                    last = house_run(mut h, all[i], request.most(), talk.cut)?
+                    if last is .Rows(_) { reply(talk, .Timed(Timing { first: .Some(h.first) })) }
                 }
                 last
             }
             .Explain { sql, .. } => house_run(mut h, "explain ${sql}", QUERY_ROWS)?
             .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
+            .Store(_) | .Load(_) | .Rework(_) | .Restore(_) | .Figures(_) => .Failed(NO_ROW_FILES)
             .Put(p) => bloodtable.files.put(talk, p)
             .Export(e) => house_export(mut h, talk, e)?
             .Dump(d) => house_dump(mut h, talk, d)?
@@ -357,7 +363,7 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
             .Structure(table) => house_structure(mut h, table)?
             .Things => .Things([])
             .Thing(_) => .Failed(NOT_SHOWN)
-            .Shapes => .Failed("The structure of this database cannot be compared.")
+            .Shapes { .. } => .Failed("The structure of this database cannot be compared.")
             .Alter { statements, .. } => house_alter(mut h, statements)
             .Whole(sql) => {
                 let found = house_texts(mut h, sql)?
@@ -365,11 +371,13 @@ priv fn house_answer(mut h: House, talk: Talk, alone: bool, request: Request) ->
             }
             .Ping => { let _ = house_run(mut h, "select 1", 1)?; .Alive }
             .Sessions => house_sessions(mut h, talk)?
+            .Vitals { size } => house_vitals(mut h, size)?
             .EndSession { session, .. } => house_end(mut h, session)?
             .Roles | .Grants(_) | .ChangeRole { .. } => .Failed(NO_ROLES)
             .Save(changes) => house_save(mut h, changes)?
             .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Clickhouse)
             .Import(i) => house_import(mut h, talk, i)?
+            .Flow(_) => .Failed(NO_COPY)
             .EndTransaction { commit } => .Ended { commit }
         }
     } catch { e => house_failure(e) }
@@ -389,7 +397,7 @@ priv fn house_database(table: Table) -> str { if table.schema == "" { "currentDa
 
 priv fn house_export(mut h: House, talk: Talk, e: Export) -> Reply
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
-    let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
+    let out = try { bloodtable.files.Out.create(e.path, e.fresh, if e.format == .Sql { e.ways.split } else { 0 }, e.pipe)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
     let parts = e.parts(.Clickhouse)
@@ -403,7 +411,7 @@ priv fn house_dump(mut h: House, talk: Talk, d: Dump) -> Reply
     let made = [bloodtable.dump.plain(t, .Clickhouse) for t in d.tables]
     let out = try { dump_out(d, made, talk, .Clickhouse)? } catch { problem => return .Failed(problem.message) }
     errdefer out.abort()
-    for i in 0..made.len() { reach(talk, i); house_write(mut h, made[i].select, .Sql, d.options(made[i], .Clickhouse), mut out)? }
+    for i in 0..made.len() { reach(talk, i); house_write(mut h, d.rows_of(made[i], .Clickhouse), .Sql, d.options(made[i], .Clickhouse), mut out)? }
     out.finish()
 }
 
@@ -463,13 +471,14 @@ priv fn house_save(mut h: House, changes: [Change]) -> Reply
 
 /// Reads the whole file once without adding anything, because what was added cannot be undone.
 priv fn house_import(mut h: House, talk: Talk, i: Import) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HouseError } {
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Clickhouse)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
+    if i.feed is .Some(_) { return (move file).work({ sql => if (try house_run(mut h, sql, 0)) is .Err(e) { bloodtable.files.Ran.Ended(house_failure(e)) } else { bloodtable.files.Ran.Found(0) } }) }
     if i.into is .Some(into) {
         if into.mode != .Add { return .Failed("ClickHouse has no unique keys, so rows can only be added.") }
-        if into.goes_on { return .Failed("ClickHouse cannot undo a part of an import, so no row can be left out.") }
+        if i.upset != .Undo { return .Failed("ClickHouse cannot undo a part of an import, so no row can be left out.") }
         for sql in into.makes { let _ = house_run(mut h, sql, 0)? }
         let kinds: Vec<str> = ["" for _ in file.columns]
         for row in house_texts(mut h, "describe table ${into.table}")? {
@@ -485,7 +494,11 @@ priv fn house_import(mut h: House, talk: Talk, i: Import) -> Reply
             return if !into.makes.is_empty() && why is .Failed(text) { without_table(text, (try house_run(mut h, "drop table ${into.table}", 0)) is .Ok(_)) } else { why }
         }
         if !(tried is .Done(_)) { return tried }
+        if into.empties { let _ = house_run(mut h, "truncate table ${into.table}", 0)? }
         file.write_after("insert into ${into.table} (${std.text.join([sqltext.quote(c, .Clickhouse) for c in file.columns], ", ")}) ${values}", .Clickhouse)
+    }
+    if i.into is .None && i.upset != .Undo {
+        return (move file).work({ sql => if (try house_run(mut h, sql, 0)) is .Err(e) { bloodtable.files.Ran.Ended(house_failure(e)) } else { bloodtable.files.Ran.Found(0) } })
     }
     let done = house_run_file(mut h, mut file)
     if done is .Failed(message) && file.count > 0 { return file.explain(.Failed("${message}\nWhat came before this did happen, and cannot be undone.")) }
@@ -503,7 +516,7 @@ priv fn house_run_file(mut h: House, mut file: bloodtable.files.In) -> Reply
 }
 
 /// Turns texts into values of these types, and fails for any that would become another one.
-priv fn house_values(columns: [str], kinds: [str]) -> str {
+fn house_values(columns: [str], kinds: [str]) -> str {
     let values: Vec<str> = []
     for i in 0..kinds.len {
         let inner = house_inner(kinds[i])
@@ -544,8 +557,10 @@ priv fn house_refusal(mut h: House, check: RowCheck) -> Option<str>
             if inner == kind && check.fits != "" { return .Some("${name} cannot be NULL.") }
             continue
         }
-        for start in ["Array(", "Map(", "Tuple(", "Nested(", "JSON", "Object(", "Variant(", "Dynamic", "AggregateFunction("] {
-            if inner.starts_with(start) { return .Some("${name} holds ${inner}, which can only be changed with a query.") }
+        let element = inner.clone()
+        while element.starts_with("Array(") { element = house_inner(element[6..element.len() - 1].clone()) }
+        for start in ["Map(", "Tuple(", "Nested(", "JSON", "Object(", "Variant(", "Dynamic", "AggregateFunction("] {
+            if element.starts_with(start) { return .Some("${name} holds ${inner}, which can only be changed with a query.") }
         }
         let stored = try { house_texts(mut h, "select toString(accurateCast(${sqltext.literal(text, .Clickhouse)}, ${sqltext.literal(inner, .Clickhouse)}))")? } catch {
             HouseError.Said(message) => return .Some("${name}: ${message}")
@@ -566,6 +581,17 @@ fn house_inner(kind: str) -> str {
 
 /// Whether `kept` still means `text`. Dates that do not exist become others, and decimals lose digits.
 fn house_keeps(kind: str, text: str, kept: str) -> bool {
+    if kind.starts_with("Array(") {
+        let element = house_inner(kind[6..kind.len() - 1].clone())
+        let (a, b) = (lists.read(text, .House), lists.read(kept, .House))
+        // One that is too long was still read by the server.
+        if a is .None || b is .None { return true }
+        if a is .Some(new) && b is .Some(old) {
+            if new.items.len() != old.items.len() { return false }
+            for i in 0..new.items.len() { match (new.items[i].text.clone(), old.items[i].text.clone()) { (.None, .None) => {}, (.Some(x), .Some(y)) => if !house_keeps(element, x, y) { return false }, _ => return false } }
+        }
+        return true
+    }
     if kind.starts_with("Date") { return kept.starts_with(text) }
     if kind.starts_with("Decimal") { return without_zeros(kept) == without_zeros(text) }
     if kind.starts_with("Float") { return !kept.contains("inf") || std.text.lower(text).contains("inf") }

@@ -1,7 +1,16 @@
 /// The menus of the bar at the top: the database, its schema, what may run, and the connection.
 namespace bloodtable
 
-@derive(Copy, Eq, Show) pub enum BarMenu { Database, Schema, Safety, Connection }
+@derive(Copy, Eq, Show) pub enum BarMenu { Database, Schema, Safety, Connection, Tools }
+
+/// A button of the toolbar that the user can leave out. `Walk` is back and forward.
+@derive(Copy, Eq, Show, std.Json) pub enum BarTool { Walk, Reload, Find, NewTab, History, More, Row, Rewind }
+
+const BAR_TOOLS: [BarTool; 8] = [.Walk, .Reload, .Find, .NewTab, .History, .More, .Row, .Rewind]
+
+fn BarTool.label(t: BarTool) -> str {
+    match t { .Walk => "Back and Forward", .Reload => "Reload", .Find => "Find Table or Query", .NewTab => "New Query", .History => "Earlier Queries", .More => "Copy, Export and Import", .Row => "Whole Row", .Rewind => "Restore Previous Values" }
+}
 
 pub enum BarMsg { Open(BarMenu), Close, Pick(u64) }
 
@@ -22,12 +31,14 @@ pub fn App.bar_items(app: App) -> Vec<(MenuItem, Msg)> {
             let current = w.connection.database.clone()
             // The server has not answered yet, or does not list it.
             let names: Vec<str> = if current != "" && !w.databases.contains(current) { [current.clone()] } else { [] }
-            for n in w.databases { names.push(n.clone()) }
+            for i in w.database_order() { names.push(w.databases[i].clone()) }
+            if current != "" && w.databases.contains(current) && !names.contains(current) { names.push(current.clone()) }
             for inner in [false, true] {
                 let first = inner && !out.is_empty()
                 for n in names { if is_inner(n) == inner { out.push((MenuItem { label: n.clone(), on: n == current, line: first }, Msg.OpenDatabase(n.clone()))); first = false } }
             }
             out.push((MenuItem { label: "Search the databases…", key: w.key("Switch Database"), line: !out.is_empty() }, Msg.Find(.Open(.Databases))))
+            if w.connection.id != "" && w.databases.len() > 1 { out.push((MenuItem { label: "Databases to show…" }, Msg.Databases(.Choose))) }
             if has_holders(w.connection.engine, .Database) { out.push((MenuItem { label: if w.safety == .ReadOnly { "All databases…" } else { "New, rename or drop…" } }, Msg.Work(.Chore(.Show(.Database))))) }
         }
         .Schema => {
@@ -39,11 +50,18 @@ pub fn App.bar_items(app: App) -> Vec<(MenuItem, Msg)> {
             for level in levels { out.push((MenuItem { label: safety_label(level), on: level == w.safety }, Msg.Work(.SetSafety(level)))) }
             if w.connection.engine.can_wait() { out.push((MenuItem { label: "Wait for Commit", on: w.manual, line: true }, Msg.Work(.SetManual(!w.manual)))) }
         }
+        .Tools => for t in BAR_TOOLS { out.push((MenuItem { label: t.label(), on: app.settings.tools.contains(t) }, Msg.Settings(.Tool(t)))) }
         .Connection => {
-            if w.state is .Lost(_) || w.state == .Closed { out.push((MenuItem { label: w.connect_label() }, Msg.Work(.Reconnect))) }
-            out.push(if w.connection.id == "" { (MenuItem { label: "Save this connection…" }, Msg.SaveConnection) } else { (MenuItem { label: "Edit the connection…" }, Msg.Home(.Edit(w.connection.id.clone()))) })
+            if w.server != "" { out.push((MenuItem { label: w.server.clone(), dim: true }, Msg.Bar(.Close))) }
+            for fact in link_facts(w.connection) { out.push((MenuItem { label: fact.clone(), dim: true }, Msg.Bar(.Close))) }
+            if w.state is .Lost(_) || w.state == .Closed { out.push((MenuItem { label: w.connect_label(), line: true }, Msg.Work(.Reconnect))) }
+            out.push(if w.connection.id == "" { (MenuItem { label: "Save this connection…", line: w.state == .Ready }, Msg.SaveConnection) } else { (MenuItem { label: "Edit the connection…", line: w.state == .Ready }, Msg.Home(.Edit(w.connection.id.clone()))) })
             if w.state == .Ready && has_sessions(w.connection.engine) { out.push((MenuItem { label: "Server activity", key: w.key("Server Activity"), line: true }, Msg.Work(.Watch(.Open)))) }
             if w.state == .Ready && has_people(w.connection.engine) { out.push((MenuItem { label: "Users and roles", key: w.key("Users and Roles") }, Msg.Work(.People(.Open)))) }
+            if w.state == .Ready && has_health(w) { out.push((MenuItem { label: "Table health" }, Msg.Work(.Health(.Open)))) }
+            if w.state == .Ready && has_live(w.connection.engine) { out.push((MenuItem { label: "Live messages…" }, Msg.Work(.Live(.Open)))) }
+            for (label, runs) in app.programs_for(w.connection) { out.push((MenuItem { label: label.clone() }, Msg.Work(.Term(.Open(runs.clone()))))) }
+            out.push((MenuItem { label: "Query insights" }, Msg.Work(.Insights(.Open))))
             out.push((MenuItem { label: "All connections", key: w.key("All Connections"), line: true }, Msg.Home(.Show)))
             if w.state != .Closed { out.push((MenuItem { label: "Disconnect", key: w.key("Disconnect") }, Msg.Work(.Disconnect))) }
             out.push((MenuItem { label: "Close the connection", key: w.key("Close Connection") }, Msg.CloseWork(app.current)))
@@ -57,14 +75,43 @@ fn App.on_bar(mut app: App, msg: BarMsg) {
         .Open(menu) => {
             app.bar = .Some(menu)
             if menu == .Database && app.is_open() && app.works[app.current].databases.is_empty() { app.on(.Work(.ShowDatabases)) }
+            if menu == .Connection && app.is_open() { app.works[app.current].greet(); app.collect(app.current) }
         }
         .Close => app.bar = .None
         .Pick(i) => {
             let items = app.bar_items()
+            let menu = app.bar
             app.bar = .None
-            if i < items.len() && !items[i].0.on { app.on(items[i].1.clone()) }
+            if i < items.len() && (menu == .Some(.Tools) || !items[i].0.on) { app.on(items[i].1.clone()) }
         }
     }
+}
+
+/// The `work` of the short connection that asks for the name of the server.
+const GREET: u64 = 1 << 36
+
+fn Workspace.greet_link(w: Workspace) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + GREET, attempt: w.link.attempt } }
+
+/// Asks once what the server is. A file of rows has none, and a server that wants a code for each connection is left alone.
+priv fn Workspace.greet(mut w: Workspace) {
+    if w.server != "" || w.greeting || w.state != .Ready || w.coded || w.data is .Some(_) { return }
+    w.greeting = true
+    w.calls.push(.Start { link: w.greet_link(), job: .Test(w.target()) })
+}
+
+/// A failure is no news, because the connection itself works.
+fn Workspace.receive_name(mut w: Workspace, reply: bloodtable.session.Reply) {
+    w.greeting = false
+    w.calls.push(.End(w.greet_link()))
+    if reply is .Tested { server, .. } { w.server = server.clone() }
+}
+
+/// Where a connection goes and how, for its menu.
+fn link_facts(c: connections.Connection) -> Vec<str> {
+    let out: Vec<str> = [c.summary()]
+    if c.user != "" && !c.engine.is_file() { out.push("As ${c.user}") }
+    if !c.engine.is_file() && c.tls == .Off { out.push("Not encrypted") }
+    out
 }
 
 /// How the connection is, in a few words.

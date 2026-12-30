@@ -25,6 +25,12 @@ pub struct Hunt {
     /// Part of the names of the tables to show.
     pub find: str = ""
     pub text: str = ""
+    /// Contains, Equals or StartsWith.
+    pub way: bloodtable.look.Compare = .Contains
+    /// A and a are not the same.
+    pub cases: bool = false
+    /// Looks in columns with bytes too.
+    pub bytes: bool = false
     pub step: HuntStep = .Choose
     /// Uses the connection of the user, because the file can only be open once.
     pub shares: bool = false
@@ -51,12 +57,18 @@ pub enum HuntMsg {
     Open
     Text(str)
     Find(str)
+    Way(bloodtable.look.Compare)
+    Cases
+    Bytes
     Toggle(u64)
     ToggleAll
     Start
     Stop
     /// Back to the choice of the tables.
     Again
+    /// Searches the tables that were not searched.
+    Retry
+    CopyProblems
     /// Shows what was found in this table, in a new tab.
     Go(u64)
     Close
@@ -95,6 +107,9 @@ fn Workspace.on_hunt(mut w: Workspace, move msg: HuntMsg) {
     match move msg {
         .Text(text) => h.text = text
         .Find(text) => h.find = text
+        .Way(way) => h.way = way
+        .Cases => h.cases = !h.cases
+        .Bytes => h.bytes = !h.bytes
         .Toggle(i) => if i < h.picked.len() { h.picked[i] = !h.picked[i] }
         .ToggleAll => { let on = !h.all_listed(); for i in h.listed() { h.picked[i] = on } }
         .Start => { if h.step == .Choose { w.start_hunt(h) }; return }
@@ -110,9 +125,11 @@ fn Workspace.on_hunt(mut w: Workspace, move msg: HuntMsg) {
             // There can be other tables now.
             let old = h.tables.clone()
             let was = h.picked.clone()
-            h = Hunt { tables: w.own_tables(), picked: [if exact_spot(old, t) is .Some(i) { was[i] } else { !t.is_view } for t in w.own_tables()], text: h.text.clone(), find: h.find.clone(), shares: h.shares }
+            h = Hunt { tables: w.own_tables(), picked: [if exact_spot(old, t) is .Some(i) { was[i] } else { !t.is_view } for t in w.own_tables()], text: h.text.clone(), find: h.find.clone(), way: h.way, cases: h.cases, bytes: h.bytes, shares: h.shares }
             w.focus = .Some(.Hunt)
         }
+        .Retry => { if h.step == .Done { w.retry_hunt(h) }; return }
+        .CopyProblems => { w.copied = .Some(std.text.join(["${name}: ${why}" for (name, why) in h.skipped], "\n")); return }
         .Go(i) => { if i < h.found.len() { w.show_prey(h, i) }; return }
         .Close => { w.leave_hunt(); return }
         .Open => {}
@@ -133,7 +150,31 @@ priv fn Workspace.start_hunt(mut w: Workspace, move h: Hunt) {
     else if !h.shares && w.coded { h.problem = "The SSH server would want another code for a second connection, so this cannot search." }
     if h.problem != "" { w.hunt = .Some(h); return }
     h.jobs = [h.tables[i].clone() for i in 0..h.tables.len() if h.picked[i]]
+    w.run_hunt(h)
+}
+
+/// Searches again what was skipped, and then what was never reached.
+priv fn Workspace.retry_hunt(mut w: Workspace, move h: Hunt) {
+    if w.state != .Ready { h.problem = "There is no connection." }
+    else if h.shares && (w.busy || w.transaction != .None) { h.problem = "The database is busy, or has a transaction that is open. Finish that first." }
+    if h.problem != "" { w.hunt = .Some(h); return }
+    let failed = [name.clone() for (name, _) in h.skipped]
+    let jobs = [h.jobs[i].clone() for i in 0..h.at if !failed.contains(table_label(h.jobs[i]))]
+    let done = jobs.len()
+    for i in 0..h.at { if failed.contains(table_label(h.jobs[i])) { jobs.push(h.jobs[i].clone()) } }
+    for i in h.at..h.jobs.len() { jobs.push(h.jobs[i].clone()) }
+    if done == jobs.len() { w.hunt = .Some(h); return }
+    h.jobs = jobs
+    h.at = done
+    h.skipped = []
+    w.run_hunt(h)
+}
+
+priv fn Workspace.run_hunt(mut w: Workspace, move h: Hunt) {
     h.step = .Run
+    h.stopped = false
+    h.stopping = false
+    h.waited = 0
     h.greeted = h.shares
     let limit = w.start().limit
     w.hunts += 1
@@ -149,7 +190,7 @@ priv fn Workspace.next_hunt(mut w: Workspace) {
     loop {
         if h.stopped || h.at >= h.jobs.len() { w.hunt = .Some(h); w.end_hunt(""); return }
         let table = h.jobs[h.at].clone()
-        match w.hunt_look(table, h.text) {
+        match w.hunt_look(table, h) {
             .Look(look) => h.look = .Some(look)
             .Learn => h.look = .None
             .Skip(why) => { h.skipped.push((table_label(table), why)); h.at += 1; continue }
@@ -171,24 +212,36 @@ priv fn Workspace.next_hunt(mut w: Workspace) {
 enum Aim { Look(bloodtable.look.Look), Learn, Skip(str) }
 
 /// What to ask a table: whether the text is in one of its columns.
-fn Workspace.hunt_look(w: Workspace, table: bloodtable.session.Table, text: str) -> Aim {
-    let d = w.dialect()
+fn Workspace.hunt_look(w: Workspace, table: bloodtable.session.Table, h: Hunt) -> Aim {
+    let (d, text) = (w.dialect(), h.text.clone())
     // Elasticsearch looks in all fields by itself, for whole words.
     if d == .Elastic { return .Look(bloodtable.look.Look { sql: .Some("\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }) }
     let columns: Vec<sqltext.Column> = []
     for t in w.catalog.tables { if t.name == table.name && t.schema == table.schema { columns = t.columns.clone() } }
     if columns.is_empty() { return if d == .Mongo { .Learn } else { .Skip("Its columns are not known yet.") } }
-    let conditions = [bloodtable.look.Condition { column: c.name.clone(), compare: .Contains, value: text.clone() } for c in columns if !is_unreadable(c.kind, d)]
+    if d != .Mongo {
+        let parts = [bloodtable.look.text_sql(c.name, text, h.way, h.cases, is_bytes(c.kind), d) for c in columns if h.bytes && is_bytes(c.kind) || !is_unreadable(c.kind, d)]
+        return if parts.is_empty() { .Skip("It has only columns that are no text.") } else { .Look(bloodtable.look.Look { sql: .Some(std.text.join(parts, " or ")) }) }
+    }
+    let plain = bloodtable.mongolook.escaped(text)
+    let wanted = "${if h.cases { "" } else { "(?i)" }}${if h.way == .Contains { "" } else { "^" }}${plain}${if h.way == .Equals { "\\z" } else { "" }}"
+    let conditions = [if h.way == .Contains && !h.cases { bloodtable.look.Condition { column: c.name.clone(), compare: .Contains, value: text.clone() } } else { bloodtable.look.Condition { column: c.name.clone(), compare: .Matches, value: wanted.clone() } } for c in columns if !is_unreadable(c.kind, d)]
     // Numbers are no texts there.
-    if d == .Mongo && bloodtable.mongolook.readings(text).len() > 1 { for c in columns { conditions.push(bloodtable.look.Condition { column: c.name.clone(), value: text.clone() }) } }
+    if bloodtable.mongolook.readings(text).len() > 1 { for c in columns { conditions.push(bloodtable.look.Condition { column: c.name.clone(), value: text.clone() }) } }
     if conditions.is_empty() { return .Skip("It has only columns that are no text.") }
     .Look(bloodtable.look.Look { sql: .Some(bloodtable.look.as_filter(bloodtable.look.Look { conditions, any: true }, d)) })
+}
+
+fn is_bytes(kind: str) -> bool {
+    let low = std.text.lower(kind)
+    low.contains("blob") || low.contains("bytea") || low.contains("binary") || low == "image"
 }
 
 /// Bytes, shapes and the like, which have no text that someone would look for, or cannot be turned into one.
 fn is_unreadable(kind: str, d: sqltext.Dialect) -> bool {
     let low = std.text.lower(kind)
-    for part in ["blob", "bytea", "binary", "image", "geometry", "geography", "aggregatefunction"] { if low.contains(part) { return true } }
+    if is_bytes(kind) { return true }
+    for part in ["geometry", "geography", "aggregatefunction"] { if low.contains(part) { return true } }
     d == .Mssql && (low == "timestamp" || low == "rowversion" || low == "xml" || low == "sql_variant" || low == "hierarchyid") || d == .Mysql && (low.starts_with("bit") || low == "point" || low == "polygon" || low == "linestring")
 }
 
@@ -218,7 +271,7 @@ pub fn Workspace.receive_hunt(mut w: Workspace, move reply: bloodtable.session.R
                 w.next_hunt()
                 return
             }
-            if !rows.rows.is_empty() { h.found.push(prey(table, look, rows, h.text)) }
+            if !rows.rows.is_empty() { h.found.push(prey(table, look, rows, h.text, w.connection.rules())) }
         }
         .Failed(message) => h.skipped.push((table_label(table), if message != bloodtable.session.STOPPED { message.replace("\n", " ") } else if h.stopped { "Stopped." } else { "It took longer than ${HUNT_SECONDS} seconds." }))
         .Lost(message) => { w.end_hunt(message); return }
@@ -237,7 +290,7 @@ priv fn Workspace.learn_columns(mut w: Workspace, table: bloodtable.session.Tabl
     w.catalog.tables.push(sqltext.Shape { schema: table.schema.clone(), name: table.name.clone(), columns: [sqltext.Column { name: n.clone() } for n in names] })
 }
 
-fn prey(table: bloodtable.session.Table, look: bloodtable.look.Look, rows: bloodtable.session.Rows, text: str) -> Prey {
+fn prey(table: bloodtable.session.Table, look: bloodtable.look.Look, rows: bloodtable.session.Rows, text: str, hide: [masks.Rule] = []) -> Prey {
     let wanted = std.text.lower(text)
     let out: Vec<(str, str, str)> = []
     for row in rows.rows {
@@ -246,8 +299,8 @@ fn prey(table: bloodtable.session.Table, look: bloodtable.look.Look, rows: blood
         let key: Vec<str> = []
         for i in 0..row.len() {
             let .Text(value) | .Partial(value) = row[i] else { continue }
-            if table.key.contains(rows.columns[i]) { key.push(shortened(value, 20)) }
-            if column == "" && std.text.lower(value).contains(wanted) { column = rows.columns[i].clone(); around = snippet(value, wanted) }
+            if table.key.contains(rows.columns[i]) { key.push(shortened(if masks.hiding(hide, table_label(table), rows.columns[i]) is .Some(how) { masks.masked(value, how) } else { value }, 20)) }
+            if column == "" && std.text.lower(value).contains(wanted) { column = rows.columns[i].clone(); around = if masks.hiding(hide, table_label(table), column) is .Some(how) { masks.masked(value, how) } else { snippet(value, wanted) } }
         }
         out.push((column, around, std.text.join(key, ", ")))
     }

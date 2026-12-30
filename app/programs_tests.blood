@@ -1,0 +1,132 @@
+/// Real programs in real pseudo-terminals.
+namespace bloodtable.programs_tests
+
+const LINK: bloodtable.session.Link = bloodtable.session.Link { work: 7, attempt: 1 }
+
+/// All that is said until `until` is part of it, or the program ends. Gives up after ten seconds.
+priv fn hear(mut p: bloodtable.programs.Programs, until: str) -> (str, Vec<bloodtable.programs.News>) needs { std.test.Asserts, std.sys.Poll, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock, macshell.Sys } {
+    let (said, news): (str, Vec<bloodtable.programs.News>) = ("", [])
+    for _ in 0..1000 {
+        for (link, n) in p.look() {
+            if link != LINK { continue }
+            if n is .Said(bytes) { said.push(std.text.from_utf8_lossy(bytes)) } else { news.push(n.clone()) }
+            if n is .Ended { .. } { return (said, news) }
+        }
+        if until != "" && said.contains(until) { return (said, news) }
+        wait(p)
+    }
+    (said, news)
+}
+
+/// Until a program says something, or a moment went by.
+fn wait(p: bloodtable.programs.Programs) needs { std.sys.Poll, std.test.Asserts } {
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        let poll = std.sys.Poll.open()?
+        for fd in p.fds() { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000))?
+        std.sys.Poll.close(mut poll)?
+    } catch { std.sys.IoError { .. } => std.r#test.fail_msg("Could not wait for a program") }
+}
+
+priv fn folder(name: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("TMPDIR") ?? "/tmp/"}bloodtable-programs-${name}" }
+
+priv fn sh(command: str) -> bloodtable.clients.Launch { bloodtable.clients.Launch { names: ["/bin/sh"], args: ["-c", command.clone()] } }
+
+test "a program gets its files, which nobody else can read and which go when it ends" {
+    provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } {
+        let at = folder("files")
+        let p = bloodtable.programs.Programs.new(at)
+        let launch = bloodtable.clients.Launch { secret: "hunter2", env: [("WHERE", bloodtable.clients.SECRET)], ..sh("stat -f %Lp \"$$WHERE\"; cat \"$$WHERE\"; echo; stty size; exit 3") }
+        assert p.take(.Start { link: LINK, launch, rows: 30, cols: 90 }) is .Some(.Began { fd }) && fd > 2
+        let (said, news) = hear(mut p, "")
+        assert said.replace("\r", "") == "600\nhunter2\n30 90\n"
+        assert news[news.len() - 1] == .Ended { how: "Exit code 3.", ok: false }
+        let left = (try std.sys.Fs.list(at)) is .Ok(l) && l.is_empty()
+        assert left && p.is_empty()
+        (move p).leave()
+        assert !std.sys.Fs.exists(at)?
+    }
+}
+
+test "what a tab lets go of ends, also if it does not want to" {
+    provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } {
+        let p = bloodtable.programs.Programs.new(folder("ends"))
+        let _ = p.take(.Start { link: LINK, launch: sh("trap '' HUP; echo $$$$; while true; do sleep 0.1; done"), rows: 24, cols: 80 })
+        let (said, _) = hear(mut p, "\n")
+        let pid = std.text.trim(said).clone()
+        assert is_alive(pid)
+        let _ = p.take(.End(LINK))
+        assert p.is_waiting() && p.look().is_empty()
+        (move p).leave()
+        assert !is_alive(pid)
+    }
+}
+
+priv fn is_alive(pid: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/kill")
+    c.args = ["-0", pid.clone()]
+    (try std.sys.Process.run_status(c)) is .Ok(r) && r.status == .Code { code: 0 }
+}
+
+test "a shell that waits for a line can close, and one that works cannot" {
+    provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } {
+        let p = bloodtable.programs.Programs.new(folder("busy"))
+        let _ = p.take(.Start { link: LINK, launch: bloodtable.clients.Launch { names: ["/bin/zsh"], args: ["-f", "-i"] }, rows: 24, cols: 80 })
+        assert last_busy(mut p, false) == .Some(false)
+        let _ = p.take(.Send { link: LINK, bytes: bloodtable.programs.bytes_of("sleep 5\r") })
+        assert last_busy(mut p, true) == .Some(true)
+        (move p).leave()
+    }
+}
+
+/// What it says about itself, once that is `wanted`.
+priv fn last_busy(mut p: bloodtable.programs.Programs, wanted: bool) -> Option<bool> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock, macshell.Sys } {
+    let last: Option<bool> = .None
+    for _ in 0..500 {
+        for (_, n) in p.look() { if n is .Doing { busy, .. } { last = .Some(busy) } }
+        if last == .Some(wanted) { return last }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    last
+}
+
+test "a program that is not there, and one that is no program" {
+    provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } {
+        let p = bloodtable.programs.Programs.new(folder("missing"))
+        assert p.take(.Start { link: LINK, launch: bloodtable.clients.Launch { names: ["no-such-client"], secret: "x" }, rows: 24, cols: 80 }) == .Some(.Missing)
+        assert p.is_empty()
+        (move p).leave()
+    }
+}
+
+test "sqlite3 opens the file, and runs a whole file of SQL" {
+    provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } {
+        let p = bloodtable.programs.Programs.new(folder("sqlite it's"))
+        let .Some(launch) = bloodtable.clients.launch(connections.at_file(":memory:"), "", .None, "create table t(a);\ninsert into t values (41);\nselect a + 1 from t;\n") else { assert false; return }
+        let _ = p.take(.Start { link: LINK, launch, rows: 24, cols: 80 })
+        let (said, news) = hear(mut p, "")
+        assert said.contains("42") && news[news.len() - 1] == .Ended { how: "Exit code 0.", ok: true }
+        (move p).leave()
+    }
+}
+
+/// Signs the client in to a real server. `check.sh` starts those.
+priv fn signs_in(name: str, engine: connections.Engine, input: str, wanted: str) needs { std.sys.Poll, std.r#test.Asserts, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, macshell.Sys } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_${name}") else { std.r#test.skip("no test server"); return }
+    let .Ok(found) = try connections.read_url(url) else { assert false; return }
+    let .Some(launch) = bloodtable.clients.launch(connections.Connection { engine, ..found.connection }, found.password, .None) else { assert false; return }
+    if bloodtable.clients.find(launch.names, std.sys.Env.var("PATH") ?? "") is .None { std.r#test.skip("no client"); return }
+    let p = bloodtable.programs.Programs.new(folder("in-${name}"))
+    let _ = p.take(.Start { link: LINK, launch, rows: 24, cols: 80 })
+    // What is typed before the client reads keys looks different to it.
+    let _ = hear(mut p, if engine == .Postgres { "=# " } else { "> " })
+    let _ = p.take(.Send { link: LINK, bytes: bloodtable.programs.bytes_of(input) })
+    let (said, _) = hear(mut p, wanted)
+    if !said.contains(wanted) { std.r#test.fail_msg(said) }
+    (move p).leave()
+}
+
+test "psql signs in by itself" { provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } { signs_in("POSTGRES", .Postgres, "select 6 * 7 as answer;\r", "42") } }
+test "mysql signs in by itself" { provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } { signs_in("MYSQL", .Mysql, "select 6 * 7 as answer;\r", "42") } }
+test "redis-cli signs in by itself" { provide { bloodtable.session.Machine, pty.PtySys, std.os.Libc, macshell.Sys } { signs_in("REDIS", .Redis, "ECHO forty-two\r", "\"forty-two\"") } }

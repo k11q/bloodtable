@@ -1,0 +1,267 @@
+/// Folders of SQL files that the list of queries shows, and what Git knows about them. A thread of its own does all this,
+/// because a disk or a server can be slow.
+namespace bloodtable.folders
+
+/// How long Git may take, which may go to a server.
+const WAIT_SECONDS: u64 = 120
+/// More files, or folders further down, are left out.
+const MOST_FILES: u64 = 1000
+const MOST_DEEP: u64 = 8
+/// A larger file is not one with connections.
+const MOST_SOURCE: u64 = 1_000_000
+/// How many earlier versions of a file are read.
+const MOST_VERSIONS: u64 = 30
+/// Longer texts are not compared.
+const MOST_COMPARED: u64 = 262_144
+
+/// What Git says about a file, compared with the last commit.
+@derive(Copy, Eq, Show) pub enum Mark { Same, New, Changed, Gone, Clash }
+
+/// What stands in the first lines of a file, such as `-- name: Late orders`.
+@derive(Eq, Show) pub struct Head { pub name: str = "", pub about: str = "", pub keyword: str = "" }
+
+/// `path` begins at the folder.
+@derive(Eq, Show) pub struct File { pub path: str, pub head: Head = Head {}, pub sql: str = "", pub mark: Mark = .Same }
+
+/// `git` is set if it belongs to a repository. `changes` are the files that differ from the last commit, also those that are gone.
+@derive(Eq, Show)
+pub struct Folder { pub path: str, pub files: Vec<File> = [], pub git: Option<Git> = .None, pub more: bool = false, pub problem: str = "" }
+
+/// `ahead` commits are not pushed yet.
+@derive(Eq, Show) pub struct Git { pub branch: str, pub ahead: u64 = 0, pub changes: Vec<(str, Mark)> = [] }
+
+/// A folder with files that this app exported. `bad` of them could not be read, such as an encrypted one.
+@derive(Eq, Show) pub struct Source { pub path: str, pub connections: Vec<connections.Connection> = [], pub bad: u64 = 0, pub problem: str = "" }
+
+@derive(Eq, Show) pub struct Version { pub commit: str, pub by: str, pub at: u64, pub title: str, pub sql: str }
+
+/// `folder` is a full path, and a `file` begins there.
+@derive(Eq, Show)
+pub enum Job {
+    Read(Vec<str>)
+    /// Reads the files with connections.
+    Connections(Vec<str>)
+    Pull(str)
+    Push(str)
+    Commit { folder: str, files: Vec<str>, message: str }
+    /// Makes the file what it was in the last commit.
+    Discard { folder: str, file: str }
+    Versions { folder: str, file: str }
+    /// The file in the last commit, and now.
+    Compare { folder: str, file: str }
+}
+
+@derive(Eq, Show)
+pub enum Done { Read(Vec<Folder>), Connections(Vec<Source>), Fine, Versions(Vec<Version>), Compared { old: str, new: str }, Failed(str) }
+
+@derive(Eq, Show) pub struct Answer { pub job: Job, pub done: Done }
+
+/// Does what is in `jobs`, until that is closed.
+pub fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let done = run(job)
+        // A closed channel means the window is gone.
+        let _ = answers.send(Answer { job, done })
+    }
+}
+
+pub fn run(job: Job) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    try {
+        match job {
+            .Read(paths) => .Read([read(p) for p in paths])
+            .Connections(paths) => .Connections([source(p) for p in paths])
+            .Pull(folder) => { let _ = git(folder, ["pull", "--no-edit"])?; .Fine }
+            .Push(folder) => { let _ = git(folder, ["push"])?; .Fine }
+            .Commit { folder, files, message } => {
+                let add: Vec<str> = ["add", "--"]
+                let commit: Vec<str> = ["commit", "-m", message.clone(), "--"]
+                for f in files { add.push(f.clone()); commit.push(f.clone()) }
+                let _ = git(folder, add)?
+                // Only these files, also if others are prepared already.
+                let _ = git(folder, commit)?
+                .Fine
+            }
+            .Discard { folder, file } => { let _ = git(folder, ["checkout", "HEAD", "--", file.clone()])?; .Fine }
+            .Versions { folder, file } => .Versions(versions(folder, file)?)
+            .Compare { folder, file } => .Compared { old: git(folder, ["cat-file", "blob", "HEAD:./${file}"]) ?? "", new: std.sys.Fs.read_text("${folder}/${file}") ?? "" }
+        }
+    } catch { bloodtable.commands.Problem { message } => .Failed(message) }
+}
+
+/// Its files, sorted by path.
+priv fn read(path: str) -> Folder needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let out = Folder { path: path.clone() }
+    if (try std.sys.Fs.list(path)) is .Err(_) { out.problem = "This folder is not there, or cannot be read."; return out }
+    let found: Vec<str> = []
+    out.more = collect(path, "", 0, ".sql", mut found)
+    found.sort_by({ a, b => std.text.lower(a).cmp(std.text.lower(b)) })
+    out.git = if has_git(path) { status(path) } else { .None }
+    for file in found {
+        let sql = read_text("${path}/${file}")
+        let mark: Mark = .Same
+        if out.git is .Some(g) { for (name, m) in g.changes { if name == file { mark = m } } }
+        out.files.push(File { path: file.clone(), head: head(sql), sql, mark })
+    }
+    out
+}
+
+/// Somebody else can change these files at any time, so nothing that they want to run or to read here is taken over.
+priv fn source(path: str) -> Source needs { std.sys.Fs } {
+    let out = Source { path: path.clone() }
+    if (try std.sys.Fs.list(path)) is .Err(_) { out.problem = "This folder is not there, or cannot be read."; return out }
+    let files: Vec<str> = []
+    let _ = collect(path, "", 0, ".json", mut files)
+    files.sort_by({ a, b => std.text.lower(a).cmp(std.text.lower(b)) })
+    for file in files {
+        let .Ok(stat) = try std.sys.Fs.stat("${path}/${file}") else { continue }
+        if stat.len > MOST_SOURCE { continue }
+        let text: Option<str> = try std.sys.Fs.read_text("${path}/${file}")
+        if !bloodtable.transfer.is_parcel(text ?? "") { continue }
+        // Trying a password takes long, and there is none.
+        if bloodtable.transfer.is_sealed(text ?? "") { out.bad += 1; continue }
+        let .Ok(all) = try bloodtable.foreign.shared("${path}/${file}", "") else { out.bad += 1; continue }
+        for i in 0..all.found.len() {
+            let f = all.found[i].clone()
+            if f.problem != "" { continue }
+            out.connections.push(connections.Connection { id: "linked ${path}/${file} ${i}", project: "", favourite: false, ..f.without_secrets().connection.without_runs() })
+        }
+    }
+    out
+}
+
+/// Its text, or nothing if it is not a small file of text.
+priv fn read_text(path: str) -> str needs { std.sys.Fs } { if (try bloodtable.read_sql(path)) is .Ok(f) { f.text() } else { "" } }
+
+/// Adds the files below `path` whose names end like this. Whether some were left out.
+priv fn collect(path: str, inside: str, deep: u64, end: str, mut found: Vec<str>) -> bool needs { std.sys.Fs } {
+    if deep > MOST_DEEP { return true }
+    let entries = std.sys.Fs.list(if inside == "" { path.clone() } else { "${path}/${inside}" }) ?? []
+    let more = false
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let name = if inside == "" { e.name.clone() } else { "${inside}/${e.name}" }
+        if e.kind == .Dir { more = collect(path, name, deep + 1, end, mut found) || more; continue }
+        if e.kind != .File || !std.text.ascii_lower_str(e.name).ends_with(end) { continue }
+        if found.len() >= MOST_FILES { return true }
+        found.push(name)
+    }
+    more
+}
+
+/// Whether it is in a repository. Without one Git is not started, because a Mac without Git would offer to install it.
+priv fn has_git(path: str) -> bool needs { std.sys.Fs } {
+    let at = path.clone()
+    loop {
+        if std.sys.Fs.exists("${at}/.git") ?? false { return true }
+        let up = std.path.parent(at) ?? ""
+        if up == "" || up == at { return false }
+        at = up.clone()
+    }
+}
+
+priv fn status(folder: str) -> Option<Git> needs { std.sys.Process, std.sys.Env } {
+    try {
+        let prefix = std.text.trim(git(folder, ["rev-parse", "--show-prefix"])?)
+        .Some(read_status(git(folder, ["status", "--porcelain", "-b", "-z", "--no-renames", "--untracked-files=all", "--", "."])?, prefix))
+    } catch { bloodtable.commands.Problem { .. } => .None }
+}
+
+/// Reads what `git status --porcelain -b -z` prints. Its paths begin at the repository, and the folder is at `prefix` there.
+pub fn read_status(text: str, prefix: str) -> Git {
+    let out = Git { branch: "" }
+    for line in text.split("\0") {
+        if line.starts_with("## ") {
+            let rest = "${line[3..line.len()]}".replace("No commits yet on ", "")
+            out.branch = [p.clone() for p in rest.split("...")][0].clone()
+            if rest.contains("[ahead ") {
+                let n = [p.clone() for p in rest.split("[ahead ")][1].clone()
+                let digits = ""
+                for c in n.chars() { if c < 48 || c > 57 { break }; digits.push_scalar(c) }
+                out.ahead = std.num.parse_u64(digits) ?? 0
+            }
+            continue
+        }
+        if line.len() < 4 { continue }
+        let path = line[3..line.len()].clone()
+        if !path.starts_with(prefix) || !bloodtable.is_sql_path(path) { continue }
+        let mark: Mark = match line[0..2] {
+            "??" | "A " | "AM" => .New
+            "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => .Clash
+            code => if code.contains("D") { .Gone } else { .Changed }
+        }
+        out.changes.push((path[prefix.len()..path.len()].clone(), mark))
+    }
+    out
+}
+
+priv fn versions(folder: str, file: str) -> Vec<Version> needs { std.sys.Process, std.sys.Env } fails { bloodtable.commands.Problem } {
+    let out: Vec<Version> = []
+    for line in git(folder, ["log", "-z", "--format=%H%x1f%an%x1f%at%x1f%s", "-n", "${MOST_VERSIONS}", "--", file.clone()])?.split("\0") {
+        let parts = [p.clone() for p in line.split("\u{1f}")]
+        if parts.len() != 4 { continue }
+        // One that deleted the file has no text.
+        let sql = git(folder, ["cat-file", "blob", "${parts[0]}:./${file}"]) ?? ""
+        out.push(Version { commit: parts[0].clone(), by: parts[1].clone(), at: std.num.parse_u64(parts[2]) ?? 0, title: parts[3].clone(), sql })
+    }
+    out
+}
+
+/// Runs Git in `folder`. It cannot ask anything, and does not run what the settings of the repository want to have run for a look.
+priv fn git(folder: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { bloodtable.commands.Problem } {
+    let run = std.sys.command("/usr/bin/env")
+    run.cwd = folder.clone()
+    run.timeout_ns = WAIT_SECONDS * 1_000_000_000
+    run.args = bloodtable.commands.where_programs_are()
+    for a in ["GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "GIT_LITERAL_PATHSPECS=1", "git", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"] { run.args.push(a.clone()) }
+    for a in args { run.args.push(a.clone()) }
+    let done = try { std.sys.Process.run_status(run)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail bloodtable.commands.Problem { message: "Git took more than ${WAIT_SECONDS} seconds." }
+        e => fail bloodtable.commands.Problem { message: "Git could not be started: ${e}" }
+    }
+    if !(done.status is .Code { code: 0 }) {
+        let said = std.text.trim("${done.stderr}\n${done.stdout}")
+        fail bloodtable.commands.Problem { message: if said == "" { "Git failed and did not say why." } else { bloodtable.shortened(said, 600) } }
+    }
+    done.stdout
+}
+
+/// Whether it can be compared without a long wait.
+pub fn is_small(text: str) -> bool { text.len() <= MOST_COMPARED }
+
+priv const FIELDS: [str; 3] = ["name", "description", "keyword"]
+
+/// The field and the value of a line such as `-- name: Late orders`.
+priv fn field(line: str) -> Option<(u64, str)> {
+    if !line.starts_with("--") { return .None }
+    let rest = std.text.trim(line[2..line.len()])
+    for i in 0..FIELDS.len {
+        let start = "${FIELDS[i]}:"
+        if std.text.ascii_lower_str(rest).starts_with(start) { return .Some((i, std.text.trim(rest[start.len()..rest.len()]))) }
+    }
+    .None
+}
+
+/// The comments at the start say what a file is.
+pub fn head(sql: str) -> Head {
+    let found: Vec<str> = ["", "", ""]
+    for line in sql.split("\n") {
+        if std.text.trim(line) != "" && !line.starts_with("--") { break }
+        if field(line) is .Some((i, value)) && found[i] == "" { found[i] = value }
+    }
+    Head { name: found[0].clone(), about: found[1].clone(), keyword: found[2].clone() }
+}
+
+/// `sql` with these first lines instead of those it has. Other comments stay.
+pub fn with_head(sql: str, h: Head) -> str {
+    let values = [h.name.clone(), h.about.clone(), h.keyword.clone()]
+    let out: Vec<str> = []
+    for i in 0..3 { if values[i] != "" { out.push("-- ${FIELDS[i]}: ${values[i].replace("\n", " ")}") } }
+    let top = true
+    for line in sql.split("\n") {
+        if std.text.trim(line) != "" && !line.starts_with("--") { top = false }
+        if top && field(line) is .Some(_) { continue }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}

@@ -35,6 +35,8 @@ pub struct Look {
     pub off: bool = false
 }
 
+pub fn Look.all_on(l: Look) -> bool { ![c.on for c in l.conditions].contains(false) }
+
 pub fn compares(dialect: sqltext.Dialect) -> Vec<Compare> {
     if dialect == .Redis { return [.Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .InList, .NotInList] }
     let all: Vec<Compare> = [.Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .InListOrNull, .IsNull, .NotNull, .IsEmpty, .NotEmpty]
@@ -137,7 +139,7 @@ pub fn value_sql(table: bloodtable.session.Table, column: str, move conditions: 
 }
 
 priv fn first_sql(table: bloodtable.session.Table, what: str, move conditions: Vec<Condition>, dialect: sqltext.Dialect) -> str {
-    let rest = "${what} from ${table_name(table, dialect)}${where_sql(Look { conditions }, dialect)}"
+    let rest = "${what} from ${table_name(table, dialect)}${where_sql(Look { conditions }, dialect, table.numbers)}"
     if dialect == .Mssql { "select top 1 ${rest}" } else { "select ${rest} limit 1" }
 }
 
@@ -157,14 +159,14 @@ pub fn bytes_sql(table: bloodtable.session.Table, column: str, move conditions: 
 pub fn some_sql(table: bloodtable.session.Table, columns: [str], by: [str], look: Look, dialect: sqltext.Dialect, most: u64) -> str {
     let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
     let names = [sqltext.quote(c, dialect) for c in columns]
-    "select ${top}${std.text.join(names, ", ")} from ${table_name(table, dialect)}${where_sql(look, dialect)} order by ${std.text.join([sqltext.quote(c, dialect) for c in by], ", ")}${limit}"
+    "select ${top}${std.text.join(names, ", ")} from ${table_name(table, dialect)}${where_sql(look, dialect, table.numbers)} order by ${std.text.join([sqltext.quote(c, dialect) for c in by], ", ")}${limit}"
 }
 
 /// The statement that counts what `look` finds.
 pub fn count_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dialect) -> str {
     if dialect == .Mongo { return bloodtable.mongolook.count(table, look) }
     if dialect == .Elastic { return bloodtable.elasticlook.wish(table, look) }
-    "select ${count_word(dialect)} from ${table_name(table, dialect)}${where_sql(look, dialect)}"
+    "select ${count_word(dialect)} from ${table_name(table, dialect)}${where_sql(look, dialect, table.numbers)}"
 }
 
 /// The statement that counts the rows of a table, but not further than `most`.
@@ -180,7 +182,7 @@ pub fn values_sql(table: bloodtable.session.Table, column: str, look: Look, dial
     if dialect == .Elastic { return bloodtable.elasticlook.wish(table, look, column) }
     let (name, count) = (sqltext.quote(column, dialect), count_word(dialect))
     let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
-    "select ${top}${name}, ${count} from ${table_name(table, dialect)}${where_sql(look, dialect)} group by ${name} order by ${count} desc, ${name}${limit}"
+    "select ${top}${name}, ${count} from ${table_name(table, dialect)}${where_sql(look, dialect, table.numbers)} group by ${name} order by ${count} desc, ${name}${limit}"
 }
 
 priv fn count_word(dialect: sqltext.Dialect) -> str { if dialect == .Mssql { "count_big(*)" } else { "count(*)" } }
@@ -205,9 +207,9 @@ pub fn all_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dia
     if dialect == .Mongo { return bloodtable.mongolook.all(table, look) }
     if dialect == .Elastic { return bloodtable.elasticlook.wish(table, look) }
     let names = if columns.is_empty() { "*" } else { std.text.join([sqltext.quote(c, dialect) for c in columns], ", ") }
-    let sql = "select ${names} from ${table_name(table, dialect)}${where_sql(look, dialect)}"
+    let sql = "select ${names} from ${table_name(table, dialect)}${where_sql(look, dialect, table.numbers)}"
     // The key comes last, because rows that are equal could otherwise be on two pages or on none.
-    let order = ["${sqltext.quote(s.column, dialect)}${if s.descending { " desc" } else { "" }}" for s in look.sort]
+    let order = ["${if table.numbers.contains(s.column) { as_number(s.column, dialect) } else { sqltext.quote(s.column, dialect) }}${if s.descending { " desc" } else { "" }}" for s in look.sort]
     for k in table.key { if ![s.column == k for s in look.sort].contains(true) { order.push(sqltext.quote(k, dialect)) } }
     if !order.is_empty() { sql.push(" order by ${std.text.join(order, ", ")}") }
     sql
@@ -219,15 +221,24 @@ pub fn table_name(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> 
     if table.schema == "" { sqltext.quote(table.name, dialect) } else { "${sqltext.quote(table.schema, dialect)}.${sqltext.quote(table.name, dialect)}" }
 }
 
-priv fn where_sql(look: Look, dialect: sqltext.Dialect) -> str {
+priv fn where_sql(look: Look, dialect: sqltext.Dialect, numbers: [str]) -> str {
     if look.off { return "" }
     if look.sql is .Some(sql) { return " where (${sql})" }
-    let parts = [condition_sql(c, dialect) for c in look.conditions if c.on]
+    let parts = [condition_sql(c, dialect, numbers) for c in look.conditions if c.on]
     if parts.is_empty() { "" } else { " where ${std.text.join(parts, if look.any { " or " } else { " and " })}" }
 }
 
-priv fn condition_sql(c: Condition, dialect: sqltext.Dialect) -> str {
-    let whole = sqltext.quote(c.column, dialect)
+/// `numbers` are columns whose texts are numbers.
+priv fn condition_sql(c: Condition, dialect: sqltext.Dialect, numbers: [str] = []) -> str {
+    if c.compare is .Equals | .NotEquals | .Greater | .Less | .AtLeast | .AtMost | .Between && numbers.to_vec().contains(c.column) && is_plain_number(c.value) && (c.compare != .Between || is_plain_number(c.second)) {
+        let sign = match c.compare { .Equals => "=", .NotEquals => "<>", .Greater => ">", .Less => "<", .AtLeast => ">=", .AtMost => "<=", _ => return "(${as_number(c.column, dialect)} between ${c.value} and ${c.second})" }
+        return "${as_number(c.column, dialect)} ${sign} ${c.value}"
+    }
+    named_condition(sqltext.quote(c.column, dialect), c, dialect)
+}
+
+/// The condition for a column that is written like `whole`.
+pub fn named_condition(whole: str, c: Condition, dialect: sqltext.Dialect) -> str {
     let (name, is_number) = if c.path == "" { (whole.clone(), false) } else { field_of(c, whole, dialect) }
     // The others turn numbers and dates into text by themselves.
     let text = if dialect == .Postgres { "${name}::text" } else if dialect == .Clickhouse { "toString(${name})" } else if dialect == .Mssql || dialect == .DuckDb { as_text(name, dialect) } else { name.clone() }
@@ -254,6 +265,36 @@ priv fn condition_sql(c: Condition, dialect: sqltext.Dialect) -> str {
         .NotEmpty => "${as_text(name, dialect)} <> ''"
         .Matches => if dialect == .Postgres { "${text} ~ ${value}" } else if dialect == .Clickhouse { "match(${text}, ${value})" } else if dialect == .DuckDb { "regexp_matches(${text}, ${value})" } else { "${name} regexp ${value}" }
     }
+}
+
+/// Whether the text of a column has `value`: anywhere, at its start, or as all of it. With `cases`, A and a are not the same. In
+/// `bytes` they never are.
+pub fn text_sql(column: str, value: str, way: Compare, cases: bool, bytes: bool, dialect: sqltext.Dialect) -> str {
+    let (name, word) = (sqltext.quote(column, dialect), sqltext.literal(value, dialect))
+    let found = if way == .StartsWith { "= 1" } else { "> 0" }
+    if bytes && dialect == .Postgres { return if way == .Equals { "${name} = convert_to(${word}, 'UTF8')" } else { "position(convert_to(${word}, 'UTF8') in ${name}) ${found}" } }
+    if dialect == .Sqlite && (bytes || cases) {
+        let kind = if bytes { "blob" } else { "text" }
+        return if way == .Equals { "cast(${name} as ${kind}) = cast(${word} as ${kind})" } else { "instr(cast(${name} as ${kind}), cast(${word} as ${kind})) ${found}" }
+    }
+    let wanted = pattern(if way == .Contains { "%" } else { "" }, value, if way == .Equals { "" } else { "%" }, dialect)
+    match dialect {
+        .Mysql => if bytes || cases { "convert(${name} using utf8mb4) collate utf8mb4_bin like ${wanted}" } else { "${name} like ${wanted}" }
+        .Mssql => "${if bytes { "convert(varchar(max), convert(varbinary(max), ${name}))" } else { as_text(name, dialect) }}${if bytes || cases { " collate Latin1_General_BIN2" } else { "" }} like ${wanted}"
+        .Postgres => "${name}::text ${if cases { "like" } else { "ilike" }} ${wanted}"
+        .Sqlite => "${name} like ${wanted}"
+        _ => "${as_text(name, dialect)} ${if cases || bytes { "like" } else { "ilike" }} ${wanted}"
+    }
+}
+
+priv fn as_number(column: str, dialect: sqltext.Dialect) -> str { "cast(${sqltext.quote(column, dialect)} as real)" }
+
+/// Such as -1.50, which SQL reads as it is.
+priv fn is_plain_number(text: str) -> bool {
+    let (digits, dots): (u64, u64) = (0, 0)
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { if bytes[i] >= '0' && bytes[i] <= '9' { digits += 1 } else if bytes[i] == '.' { dots += 1 } else if bytes[i] != '-' || i > 0 { return false } }
+    digits > 0 && dots < 2
 }
 
 /// Dates cannot be compared with an empty text.

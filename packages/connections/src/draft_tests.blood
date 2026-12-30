@@ -39,6 +39,44 @@ test "time limits are whole seconds, and only there where something keeps them" 
     assert file.connection("").statement_limit == 0
 }
 
+test "large values have a limit where a value can be loaded later" {
+    let d = connections.Draft { engine: .Postgres, user: "me", value_limit: "0" }
+    for wrong in ["0", "100001", "-1", "1 kB"] { d.value_limit = wrong.clone(); assert fields(d) == [.ValueLimit] }
+    d.value_limit = " 5000 "
+    assert d.problems().is_empty() && d.connection("").value_limit == 5000 && connections.Draft.edit(d.connection("")).value_limit == "5000"
+    d.engine = .Redis
+    d.value_limit = "x"
+    assert d.problems().is_empty() && d.connection("").value_limit == 0
+    let file = connections.Draft { engine: .Sqlite, file: "/a.db", value_limit: "x" }
+    assert fields(file) == [.ValueLimit] && file.losses(.Mongo) == ["the file", "limit for large values"]
+}
+
+test "files are attached with a name that SQL can use" {
+    let d = connections.Draft { engine: .Sqlite, file: "/a.db" }
+    for path in ["/x/Old orders.db", "/x/2024.db", "/y/old-orders.sqlite", "/x/main.db"] { d.attach(path) }
+    assert [a.name.clone() for a in d.attached] == ["old_orders", "file_2024", "old_orders_2", "main_2"] && d.problems().is_empty()
+    let c = d.connection("1")
+    assert c.attached[1] == connections.Attached { name: "file_2024", path: "/x/2024.db" } && connections.Draft.edit(c).connection("") == c
+    assert c.runs().len() == 4 && c.without_runs().attached.is_empty()
+    for name in ["", "a b", "temp", "Old_Orders", "1a"] { d.attached[1].name = name.clone(); assert fields(d) == [.Attached] }
+    // Only files on this Mac, and only of the same kind.
+    assert connections.Draft { via: .Ssh, ssh_host: "s", ..d.clone() }.connection("").attached.is_empty()
+    assert d.losses(.DuckDb) == ["attached databases"] && d.changed_to(.DuckDb).attached.is_empty()
+}
+
+test "more hosts are for a replica set or a failover, and get no saved password by themselves" {
+    let d = connections.Draft { engine: .Mongo, host: "a", others: " b:27018, [::1]:27019,c " }
+    assert d.problems().is_empty() && d.connection("").others == ["b:27018", "[::1]:27019", "c"] && connections.Draft.edit(d.connection("")).others == "b:27018, [::1]:27019, c"
+    for wrong in ["mongo 3", "b:x", "b:0", "me@b", "b/c", "b:"] { d.others = "ok, ${wrong}"; assert fields(d) == [.Others] }
+    d.others = "b"
+    assert d.losses(.Mysql) == ["other hosts"] && connections.Draft { via: .Ssh, ssh_host: "s", ..d.clone() }.connection("").others.is_empty()
+    let old = d.connection("1")
+    let edited = connections.Draft.edit(old)
+    assert edited.keeps_password()
+    edited.others = "b, evil"
+    assert !edited.keeps_password()
+}
+
 test "a copy is a new connection without the password" {
     let d = connections.Draft.duplicate(saved())
     assert d.connection("new") == connections.Connection { id: "new", name: "Shop copy", ..saved() }
@@ -47,7 +85,7 @@ test "a copy is a new connection without the password" {
 
 test "every field can be read and changed" {
     let d = connections.Draft { engine: .Postgres }
-    for f in [connections.Field.Name, .File, .Host, .Port, .Database, .User, .Password, .Secret, .CaFile, .Options, .Socket, .Proxy, .Command, .SshJumps, .SshHost, .SshPort, .SshUser, .SshPassword, .SshKeyFile, .SshAgent, .Group, .Tags, .FirstSql, .ConnectLimit, .StatementLimit] {
+    for f in [connections.Field.Name, .File, .Host, .Port, .Database, .User, .Password, .Secret, .CaFile, .Options, .Socket, .Proxy, .Command, .SshJumps, .SshHost, .SshPort, .SshUser, .SshPassword, .SshKeyFile, .SshAgent, .Group, .Tags, .FirstSql, .ConnectLimit, .StatementLimit, .ValueLimit] {
         assert d.get(f) == ""
         d.set(f, "x${f}")
         assert d.get(f) == "x${f}"
@@ -272,4 +310,24 @@ test "libSQL needs only a host, and keeps no user or database" {
     fill(mut d, "https://shop.turso.io?authToken=t")?
     assert d.engine == .Libsql && d.host == "shop.turso.io" && d.password == "t" && d.tls == .Required
     for option in ["authToken=x", "tls=0"] { assert connections.Draft { options: option.clone(), ..d.clone() }.problems()[0].field == .Options }
+}
+
+test "SSH can lead to a socket on the server" {
+    let d = connections.Draft { via: .Ssh, ssh_host: "s", ssh_socket: " /run/postgresql/.s.PGSQL.5432 ", ..connections.Draft.edit(saved()) }
+    let c = d.connection("")
+    assert d.problems().is_empty() && c.route is .Ssh(ssh) && ssh.socket == "/run/postgresql/.s.PGSQL.5432" && c.summary().ends_with("through s · /run/postgresql/.s.PGSQL.5432")
+    assert connections.Draft.edit(c).connection("") == c && !d.keeps_password()
+    assert [p.field for p in connections.Draft { ssh_socket: "run/x", ..d.clone() }.problems()] == [.SshSocket]
+    assert d.changed_to(.Mysql).ssh_socket == "" && d.changed_to(.Cockroach).ssh_socket != ""
+    // Another connection takes the way to the server, but not the database there.
+    let other = connections.Connection { id: "b", route: .Direct, route_from: "a", ..c.clone() }
+    assert connections.settled(other, [connections.Connection { id: "a", ..c }]) is .Ok(found) && found.route is .Ssh(ssh) && ssh.host == "s" && ssh.socket == ""
+}
+
+test "only a SQLite file on this Mac has extensions" {
+    let d = connections.Draft { engine: .Sqlite, file: "/a.db", extensions: ["/x/vec0.dylib"] }
+    let c = d.connection("")
+    assert c.extensions == ["/x/vec0.dylib"] && connections.Draft.edit(c).connection("") == c && d.losses(.DuckDb) == ["extensions"]
+    assert c.runs() == [("Loads into the app", "/x/vec0.dylib")] && c.without_runs().extensions.is_empty()
+    assert connections.Draft { via: .Ssh, ssh_host: "s", ..d }.connection("").extensions.is_empty()
 }

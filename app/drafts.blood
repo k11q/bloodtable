@@ -1,0 +1,330 @@
+/// Changes columns and foreign keys in the diagram. Each changed table has a `Design` there, the same as in its own tab, and all
+/// of them are saved together.
+namespace bloodtable
+
+/// `at` is a box, and a number alone is a line.
+@derive(Eq, Show) pub enum DraftMsg {
+    /// Shows a column or a foreign key in the panel at the right.
+    Column { at: u64, name: str }
+    Link(u64)
+    AddColumn(u64)
+    DropColumn { at: u64, name: str }
+    /// Without `to`, the panel asks where it leads.
+    AddLink { at: u64, column: str, to: Option<(u64, str)> = .None }
+    DropLink(u64)
+    /// Goes from a part back to its table.
+    Table
+}
+
+/// Whether no table has changes that wait.
+pub fn Diagram.is_saved(d: Diagram) -> bool { ![x.is_saved() for x in d.drafts].contains(false) }
+
+fn Diagram.draft_of(d: Diagram, schema: str, name: str) -> Option<u64> {
+    for i in 0..d.drafts.len() { if same_table(d.drafts[i].old.schema, d.drafts[i].old.name, schema, name) { return .Some(i) } }
+    .None
+}
+
+/// The draft whose part the panel shows.
+fn Diagram.open_draft(d: Diagram) -> Option<u64> {
+    if !d.part { return .None }
+    let b = d.boxes[d.picked?]
+    d.draft_of(b.schema, b.name)
+}
+
+/// The structure that the parts on screen belong to, in its own tab or in a diagram.
+fn Workspace.shown_design(w: Workspace) -> Option<Design> {
+    let .Some(d) = w.tab.diagram else { return w.tab.design.clone() }
+    .Some(d.drafts[d.open_draft()?].clone())
+}
+
+/// The names in a list of columns, as the database keeps them.
+priv fn names_in(sql: str, dialect: sqltext.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in sqltext.tokens(sql, dialect) {
+        let word = "${sql[t.start..t.end]}"
+        if t.kind == .Space || t.kind == .Comment || word == "," { continue }
+        out.push(if word.starts_with("[") && word.ends_with("]") { "${word[1..word.len() - 1]}" } else { bare_name(word, dialect) })
+    }
+    out
+}
+
+/// A table with its changes, and its key. Foreign keys that are not complete lead nowhere yet.
+fn Workspace.drafted(w: Workspace, d: Design) -> (sqltext.Shape, Vec<str>) {
+    let links: Vec<sqltext.Link> = []
+    for i in 0..d.new.links.len() {
+        let l = d.new.links[i]
+        if l.gone || l.columns == "" { continue }
+        if w.link_place(d, i) is .Some(t) { links.push(sqltext.Link { columns: names_in(l.columns, d.dialect), schema: w.tables[t].schema.clone(), table: w.tables[t].name.clone(), to: names_in(l.to, d.dialect) }) }
+    }
+    let shape = sqltext.Shape { schema: d.old.schema.clone(), name: d.old.name.clone(), columns: [sqltext.Column { name: c.name.clone(), kind: c.kind.clone() } for c in d.new.columns if !c.gone], links }
+    (shape, [c.name.clone() for c in d.new.columns if c.key && !c.gone])
+}
+
+/// Whether columns and keys of a box can be changed here.
+pub fn Workspace.can_draft(w: Workspace, d: Diagram, at: u64) -> bool { at < d.boxes.len() && w.can_drag_parts() && spot_of(w.tables, d.boxes[at].schema, d.boxes[at].name) is .Some(t) && !w.tables[t].is_view }
+
+/// The foreign key of a draft that a line stands for.
+priv fn link_row(x: Design, t: Tie) -> Option<u64> {
+    for i in 0..x.new.links.len() { if !x.new.links[i].gone && names_in(x.new.links[i].columns, x.dialect) == t.columns { return .Some(i) } }
+    .None
+}
+
+/// Shows one part.
+priv fn Design.show_part(mut x: Design, section: structure.Section, row: u64, view: datagrid.Size) {
+    if x.section != .Some(section) { x.section = .Some(section); x.grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)) }
+    x.show_all()
+    x.fit()
+    x.grid.apply(.Select(datagrid.Cell { row, col: 0 }), view)
+}
+
+fn Workspace.on_draft(mut w: Workspace, msg: DraftMsg) {
+    let .Some(d) = w.tab.diagram.clone() else { return }
+    if msg is .Table { d.part = false; w.tab.diagram = .Some(d); return }
+    let tie: Option<Tie> = match msg { .Link(k) | .DropLink(k) => { if k >= d.ties.len() || d.ties[k].via is .Some(_) { return }; .Some(d.ties[k].clone()) }, _ => .None }
+    let at = match msg { .Column { at, .. } | .AddColumn(at) | .DropColumn { at, .. } | .AddLink { at, .. } => at, _ => if tie is .Some(t) { t.link.from } else { return } }
+    if at >= d.boxes.len() { return }
+    let looks = msg is .Column { .. } || msg is .Link(_)
+    if if looks { !w.can_ask() } else { !w.can_design() } { return }
+    let b = d.boxes[at].clone()
+    d.picked = .Some(at)
+    d.also = []
+    d.line = .None
+    let .Some(k) = d.draft_of(b.schema, b.name) else {
+        // It goes on once the structure is here.
+        let .Some(table) = spot_of(w.tables, b.schema, b.name) else { return }
+        d.waits = .Some(msg.clone())
+        w.tab.diagram = .Some(d)
+        w.want(w.tables[table].clone(), .Draft)
+        return
+    }
+    let x = d.drafts[k].clone()
+    let view = w.tab.view
+    if !looks { x.note() }
+    d.part = true
+    match msg {
+        .Column { name, .. } | .DropColumn { name, .. } => {
+            let rows = [i for i in 0..x.new.columns.len() if x.new.columns[i].name == name && !x.new.columns[i].gone]
+            if rows.is_empty() { return }
+            if !looks { x.new.remove(.Columns, rows[0]); d.part = false }
+            x.show_part(.Columns, rows[0], view)
+        }
+        .AddColumn(_) => { x.new.add(.Columns); x.show_part(.Columns, x.new.columns.len() - 1, view) }
+        .AddLink { column, to, .. } => {
+            x.new.add(.Links)
+            let row = x.new.links.len() - 1
+            x.new.links[row].columns = sqltext.name_as(column, x.dialect)
+            if to is .Some((other, end)) {
+                let t = d.boxes[other]
+                x.new.links[row].table = structure.Structure { schema: if t.schema == b.schema { "" } else { t.schema.clone() }, name: t.name.clone() }.named(x.dialect)
+                x.new.links[row].to = sqltext.name_as(end, x.dialect)
+            }
+            x.show_part(.Links, row, view)
+        }
+        _ => {
+            let .Some(t) = tie else { return }
+            let .Some(row) = link_row(x, t) else { return }
+            if !looks { x.new.remove(.Links, row); d.part = false }
+            x.show_part(.Links, row, view)
+        }
+    }
+    d.drafts[k] = x
+    if d.part && w.inspector is .None { w.inspector = .Some("") }
+    if msg is .AddColumn(_) { w.focus = .Some(.PartName) }
+    if !looks { d.done.push([k]); d.undone = []; d = w.renewed(d, d.scope) }
+    w.tab.diagram = .Some(d)
+}
+
+/// Takes a structure that was read for the diagram, and does what waited for it.
+fn Workspace.take_draft(mut w: Workspace, move x: Design) {
+    let .Some(d) = w.tab.diagram.clone() else { return }
+    let waits = std.mem.replace(mut d.waits, .None)
+    if d.draft_of(x.old.schema, x.old.name) is .None { d.drafts.push(x) }
+    w.tab.diagram = .Some(d)
+    if waits is .Some(msg) { w.on_draft(msg) }
+}
+
+/// Does `msg` in one draft, as if it had a tab of its own.
+priv fn Workspace.in_draft(mut w: Workspace, k: u64, move msg: DesignMsg) {
+    let .Some(d) = std.mem.replace(mut w.tab.diagram, .None) else { return }
+    let before = d.drafts[k].before.len()
+    let undoes = msg is .Undo || msg is .Redo
+    w.tab.design = .Some(d.drafts[k].clone())
+    w.on_design(move msg)
+    if std.mem.replace(mut w.tab.design, .None) is .Some(x) {
+        let changed = x.new != d.drafts[k].new
+        if !undoes { for _ in before..std.num.max(x.before.len(), before) { d.done.push([k]); d.undone = [] } }
+        d.drafts[k] = x
+        // shortcut: each key plans the whole picture again, 70 ms with 300 tables. Keep the old plan if that gets in the way.
+        if changed { d = w.renewed(d, d.scope) }
+    }
+    w.tab.diagram = .Some(d)
+}
+
+/// What the panel or a menu does with the shown part, or Undo with the last change of all.
+fn Workspace.on_drafts(mut w: Workspace, move msg: DesignMsg) {
+    let .Some(d) = w.tab.diagram.clone() else { return }
+    if msg is .Undo || msg is .Redo {
+        let undoes = msg is .Undo
+        if w.busy { return }
+        let .Ok(step) = try { if undoes { d.done.pop()? } else { d.undone.pop()? } } else { return }
+        if undoes { d.undone.push(step.clone()) } else { d.done.push(step.clone()) }
+        w.tab.diagram = .Some(d)
+        for k in step { w.in_draft(k, if undoes { .Undo } else { .Redo }) }
+        return
+    }
+    if d.open_draft() is .Some(k) { w.in_draft(k, move msg) } else { w.part_menu = .None; w.design_ask = .None }
+}
+
+/// As one step, which Undo brings back.
+fn Workspace.discard_drafts(mut w: Workspace) {
+    let .Some(d) = w.tab.diagram.clone() else { return }
+    let step = [k for k in 0..d.drafts.len() if !d.drafts[k].is_saved()]
+    if step.is_empty() { return }
+    for k in step {
+        d.drafts[k].end_panel()
+        d.drafts[k].note()
+        d.drafts[k].new = d.drafts[k].old.draft()
+        d.drafts[k].fit()
+    }
+    d.done.push(step)
+    d.undone = []
+    d.part = false
+    w.tab.diagram = .Some(w.renewed(d, d.scope))
+}
+
+/// The changed tables, each after those that must be saved before it: one that its new foreign key leads to, and one that gives
+/// up a foreign key to it.
+priv fn Workspace.save_order(w: Workspace, all: Vec<Design>) -> Vec<Design> {
+    let left = [x.clone() for x in all]
+    let out: Vec<Design> = []
+    while !left.is_empty() {
+        let next: u64 = 0
+        for i in 0..left.len() {
+            let waits = [k != i && (w.leads(left[i], left[k], false) || w.leads(left[k], left[i], true)) for k in 0..left.len()].contains(true)
+            if !waits { next = i; break }
+        }
+        out.push(left[next].clone())
+        left = [left[i].clone() for i in 0..left.len() if i != next]
+    }
+    out
+}
+
+/// Whether `x` gets a foreign key to `to`, or gives one up.
+priv fn Workspace.leads(w: Workspace, x: Design, to: Design, gone: bool) -> bool {
+    for i in 0..x.new.links.len() {
+        let l = x.new.links[i]
+        if (if gone { l.gone } else { l.was is .None }) && w.link_place(x, i) is .Some(t) && same_table(w.tables[t].schema, w.tables[t].name, to.old.schema, to.old.name) { return true }
+    }
+    false
+}
+
+/// A foreign key that still has the old name of a column that gets another one with it. SQLite writes all of them again.
+priv fn Workspace.stale_link(w: Workspace, all: Vec<Design>) -> str {
+    for to in all {
+        for (old, new) in renamed_columns(to) {
+            for x in all {
+                if same_table(x.old.schema, x.old.name, to.old.schema, to.old.name) { continue }
+                for i in 0..x.new.links.len() {
+                    let l = x.new.links[i]
+                    if l.gone || l.was is .Some(_) && x.dialect != .Sqlite || !names_in(l.to, x.dialect).contains(old) { continue }
+                    if w.link_place(x, i) is .Some(t) && same_table(w.tables[t].schema, w.tables[t].name, to.old.schema, to.old.name) { return "${to.old.name}.${old} is called ${new} now. Change that in the foreign key of ${x.old.name} too, or save the new name first." }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Saves all changed tables at once, or asks first as for one table.
+fn Workspace.save_drafts(mut w: Workspace, ask: bool = false) {
+    let .Some(d) = w.tab.diagram.clone() else { return }
+    for k in 0..d.drafts.len() { d.drafts[k].end_panel() }
+    w.tab.diagram = .Some(d.clone())
+    if d.is_saved() || !w.can_ask() || !w.is_settled_for(.Do(.Save)) { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    let all = w.save_order([x.clone() for x in d.drafts if !x.is_saved()])
+    let stale = w.stale_link(all)
+    if stale != "" { w.warn(stale); return }
+    let (sql, last, losses, lines): (Vec<str>, Vec<str>, Vec<str>, Vec<ReviewLine>) = ([], [], [], [])
+    for x in all {
+        let some = try { structure.changes(x.old, x.new, x.dialect)? } catch {
+            structure.Problem { message } => { w.warn("${x.old.name}: ${message}"); return }
+        }
+        // Two new foreign keys can lead to each other's tables.
+        for s in some { if x.dialect == .Postgres && adds_link(s) { last.push(s.clone()) } else { sql.push(s.clone()) } }
+        for text in structure.losses(x.old, x.new) { losses.push("${x.old.name}: ${text}") }
+        for l in x.review_lines() { lines.push(ReviewLine { part: "${x.old.name}, ${l.part}", ..l.clone() }) }
+    }
+    for s in last { sql.push(s.clone()) }
+    if sql.is_empty() { w.discard_drafts(); return }
+    w.send_warned(.Alter { statements: sql.clone(), kind: .Design }, "Saving…", sql.clone(), losses, ask)
+    let .Some(c) = w.confirm.clone() else { return }
+    let review = Review.new(lines, c.sql.clone(), ["", "Part", "Field", "Before", "After"])
+    if structure.rebuilds(sql) { review.script = structure.script(sql) }
+    w.confirm = .Some(Confirm { title: if all.len() == 1 { "Change the structure of ${all[0].old.name}?" } else { "Change the structure of ${all.len()} tables?" }, review: .Some(review), ..c })
+}
+
+/// After a save. The tables are read again, and the picture changes with them.
+fn Workspace.take_drafts(mut w: Workspace) {
+    let .Some(d) = w.tab.diagram.clone() else { return }
+    for x in d.drafts { w.rename_columns(bloodtable.session.Table { schema: x.old.schema.clone(), name: x.old.name.clone() }, renamed_columns(x)) }
+    w.tab.diagram = .Some(Diagram { drafts: [], done: [], undone: [], part: false, waits: .None, ..d })
+    w.tab.status = "Saved"
+    w.expire()
+    w.load_tables()
+}
+
+/// Such as "orders: 1 column added".
+pub fn Diagram.changes_text(d: Diagram) -> str {
+    let all = [x.clone() for x in d.drafts if !x.is_saved()]
+    if all.len() == 1 { "${all[0].old.name}: ${all[0].changes_text()}" } else { "${count(all.len(), "table")} changed" }
+}
+
+/// A part of a table that opens with a click.
+priv fn panel_line(mut v: ui.View<Msg>, key: str, name: str, more: str, theme: Theme, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(BUTTON_H), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: RADIUS, pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(white(theme, 0.06)) }) }) { mut v =>
+        v.text_box("name", name, .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+        v.text("more", more, v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+    }
+    v.on_click(move msg)
+    v.describe(0, "${name} ${more}")
+}
+
+/// The panel at the right, about the picked table, its open part, or the picked line.
+priv fn draw_diagram_panel(w: Workspace, d: Diagram, mut v: ui.View<Msg>, width: f32, h: f32, theme: Theme) {
+    if d.open_draft() is .Some(k) {
+        let x = d.drafts[k].clone()
+        v.col("drafted", ui.Box { w: .Fixed(width), h: .Fixed(h), style: bar(mut v, theme) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(SECTIONS_H), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                tool(mut v, "back", "chevron.left", x.old.name, false, .Quiet, true, theme, Msg.Work(.Diagram(.Draft(.Table))))
+                v.spacer("space", .Fill, .Hug)
+                if !x.kept_parts().is_empty() && w.can_drag_parts() { button(mut v, "remove", "Delete", .Quiet, true, theme, Msg.Work(.Design(.Remove))) }
+            }
+            draw_part_panel(w, x, mut v, width, std.f32.max(h - SECTIONS_H, 0.0), theme)
+        }
+        return
+    }
+    v.scroll("inspector", ui.Box { w: .Fixed(width), h: .Fixed(h), gap: 6.0, pad: ui.Insets.xy(10.0, 8.0), style: bar(mut v, theme) }) { mut v =>
+        if d.line is .Some(k) && k < d.ties.len() {
+            let t = d.ties[k]
+            v.text_box("title", if t.via is .Some((_, name)) { name } else { "Foreign key" }, .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text), font: medium() }))
+            note(mut v, "text", "${d.tie_text(k)}.", theme)
+            if t.via is .Some(_) { return }
+            button(mut v, "open", "All fields", .Normal, !w.busy, theme, Msg.Work(.Diagram(.Draft(.Link(k)))))
+            if w.can_draft(d, t.link.from) { button(mut v, "drop", "Delete this foreign key", .Normal, true, theme, Msg.Work(.Diagram(.Draft(.DropLink(k))))) }
+            return
+        }
+        let .Some(i) = d.picked else { note(mut v, "empty", "Select a table or a line to see it here.", theme); return }
+        let b = d.boxes[i]
+        v.text_box("title", b.name, .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text), font: medium() }))
+        // Boxes can have only some of them.
+        let columns = if d.draft_of(b.schema, b.name) is .Some(k) { w.drafted(d.drafts[k]).0.columns } else if w.catalog.find(b.schema, b.name) is .Some(shape) { shape.columns.clone() } else { [] }
+        let writes = w.can_draft(d, i)
+        v.text("columns", count(columns.len(), "column"), v.style(ui.Style { color: .Some(theme.muted) }))
+        for n in 0..columns.len() { panel_line(mut v, "column ${n}", if columns[n].name == "" { "New column" } else { columns[n].name.clone() }, ui.tokens.fit(columns[n].kind, KIND_CHARS, .Right), theme, Msg.Work(.Diagram(.Draft(.Column { at: i, name: columns[n].name.clone() })))) }
+        if writes { tool(mut v, "add", "plus", "Add a column", false, .Quiet, true, theme, Msg.Work(.Diagram(.Draft(.AddColumn(i))))) }
+        let own = [k for k in 0..d.ties.len() if d.ties[k].link.from == i && d.ties[k].via is .None]
+        v.text("links", count(own.len(), "foreign key"), v.style(ui.Style { color: .Some(theme.muted) }))
+        for k in own { panel_line(mut v, "link ${k}", std.text.join(d.ties[k].columns, ", "), "to ${d.boxes[d.ties[k].link.to].name}", theme, Msg.Work(.Diagram(.Draft(.Link(k))))) }
+    }
+}

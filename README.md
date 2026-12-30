@@ -25,7 +25,10 @@ build/bloodtable                                           # or with a file or a
 build/bloodtable shop.db
 build/bloodtable postgres://user@localhost/shop
 build/bloodtable mysql://user@localhost/shop
+build/bloodtable "Shop production" report.sql              # a saved connection, and a file for its editor
 ```
+
+**Use in Terminal…** in the Help menu shows the line that makes `bloodtable` a command there.
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
@@ -34,7 +37,8 @@ You can also paste an address into **Host**, and **Undo** takes that back. Press
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
-`{host}`, `{port}`, `{user}` and `{database}` become those of the connection. The other details are in
+`{host}`, `{port}`, `{user}` and `{database}` become those of the connection. **Test source** below it only looks whether a
+password is there, and never shows it. The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. **Same as another connection** in
 the form uses what the other one has, so that you change a password or an
 SSH server only once. If you change where a connection goes,
@@ -43,17 +47,31 @@ its saved password is deleted, so that it cannot reach another server.
 **Import…** takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
 Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
 folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
-keep before anything is saved. Passwords come along from DBeaver, Navicat and projects. The app asks for the others,
-because it does not read the Keychain items of other apps. SSH keys that TablePlus copied have to be chosen again.
+keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
+each one. Saved queries come along from Beekeeper Studio and DBeaver. SSH keys that TablePlus copied have to be chosen again.
 What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
 
-**Export…** in the menu of a connection, or **Export Connections…** for all, writes a file for another Mac or a colleague, which **Import…**
-reads. Saved passwords are not in it, but commands, first SQL and options are written as you typed them. When such a file would run something, the app shows it and asks.
+**Export…** in the menu of a connection, or **Export Connections…** for all in the list, writes a file for another Mac or a colleague, which **Import…**
+reads. Saved queries can go along. With a password for the file, all of it is encrypted, and only then are saved passwords in it. Without that password
+nobody can open it, also not you. When such a file would run something, the app shows it and asks.
+
+A **folder of such files** can stay linked, from the menu of **Import…**. Its connections are in the list and follow the files, but only those that are not
+encrypted. You can open them or add them to your own, but not change them, and nothing in the files can run something on your Mac.
 
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
 connection comes back. If it fails, the connection does not open. In a read-only connection, it may only read and change
 settings. There are also time limits for connecting, and for each statement where the server can do it: not for
 SQL Server, Redis and PGlite. MySQL and TiDB only stop queries. The settings have limits for all connections without their own.
+**Large values** says how many bytes of a value come with its row, up to 100,000. The rest is read when you open it. A SQLite or DuckDB file can open others
+with it under **Attached databases**, so that SQL uses the tables of all of them, such as `old.orders`.
+
+PostgreSQL and MongoDB can have **Other hosts** under **Network**. If a PostgreSQL server does not answer, the next one is tried, and a connection that may
+change data prefers the server that takes changes. They only work without a tunnel or a proxy.
+
+With SSH, **Socket there** leads to a socket on the server, such as `/run/postgresql/.s.PGSQL.5432`, instead of a host and port.
+
+A SQLite file on this Mac can load **Extensions**, `.dylib` files with more functions for SQL. They can do everything that you can do on your Mac. A file that you
+choose in the form counts as approved. The app asks about any other one, such as one of an import, and asks again when a file changes.
 
 While it connects, the app shows each step and how long it takes, and you can cancel. If it fails, it says why in plain
 words, with the exact message of the server to copy. You can type a wrong password again right there, or go to the
@@ -65,10 +83,12 @@ SQL and unsaved changes, and tries to connect again for about 8 minutes, or at o
 a statement that was running. If a statement does not react to **Stop**, press it again to connect anew. **Disconnect**, in
 the Database menu and in the list, lets go of the server and leaves everything on screen, and **Connect** brings it back.
 
-Under **General**, a connection can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
-search finds all of these. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
+Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
+search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
-Shift to select several connections, and with Command to choose several tags at the left. After moving or tagging there is an **Undo**.
+Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
+connections to the favourites. A **project** is for all that belongs together: choose one above the list to see only that. The menu of a connection moves
+it to a project, and the same menu above the list orders, renames and deletes them. After moving or tagging there is an **Undo**.
 Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
 the app says why and leaves it alone.
 
@@ -105,6 +125,10 @@ into the app instead.
 | Command-/ | Turn lines into comments and back |
 | Command-] and [ | Move the selected lines right or left. Tab and Shift-Tab do the same if there are several |
 | Shift-Command-D, Shift-Command-K | While you write SQL, duplicate or delete the selected lines |
+| Option-click, Option-drag | While you write SQL, add a caret, or select a block of columns. Escape goes back to one caret |
+| Control-Shift-Up and Down | Add a caret in the line above or below |
+| Control-G, Control-Command-G | Select the next same text too, or all of them |
+| Option-Command-Left | Fold the part of the SQL with the caret, or open it. With Shift, all parts. Shift-Option-Command-Right opens all |
 | Command-Backspace, Option-Forward Delete | Delete to the start of the line, or the next word |
 | Command-E | Find the selected text |
 | Option-Up and Down | Move the selected lines up or down |
@@ -118,7 +142,7 @@ into the app instead.
 | Option-Shift-Command-U | Show its users and roles |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
-| Control-Tab | Go back to the tab you used last |
+| Control-Tab | Go back to the tab you used last. Hold Control for the list of all tabs, also those of other connections, and press Tab to go on or Shift-Tab to go back in it |
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
@@ -176,6 +200,9 @@ If you run several queries, each has its own result, named after the comment abo
 a result to keep it when you run something else, or right-click on it for more. A long result shows its first
 rows, and a click on **more exist** at the bottom runs the query again for all of them.
 
+**Compare with…** in the menu of a result shows what is different between it and another one, also a pinned one or one of another
+tab: rows that only one of them has, and those with other values. Choose the columns that name a row, or compare whole rows.
+
 If a query fails, what the server said takes the place of the rows. **Show in Editor** selects the part it
 is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
 there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
@@ -187,11 +214,13 @@ makes another one.
 
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
-to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
+to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: drag them there, or choose **Move to folder…** in the menu of a table.
+The partitions of a PostgreSQL table are folded below it. **View > List of Tables** can leave them out.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
-The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
-connections, and pauses the history or clears it.
+The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs, those of
+some days or those of all connections, and pauses the history or clears it, or only what is listed. **Show all of it…** in the menu of a run
+has its whole SQL. A saved query keeps its last 20 texts: **Earlier versions…** in its menu shows them beside what it is now, and goes back to one.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
@@ -215,6 +244,26 @@ every five seconds while you see it, over a connection of its own, and leaves no
 statement or end a session, except those of this app. SQL Server can only end sessions, and ClickHouse and MongoDB can
 only stop statements.
 
+Above the list are the numbers that each server knows about itself, such as connections, statements in a second, cache hits and the size
+of the database. **Slow queries** has what runs for more than a second, and for Redis its log of slow commands. A right click copies rows
+as CSV, JSON or Markdown. **Tiles** shows saved queries as a number or a chart. Each tile has its size, its name and how often it runs,
+and moves when you drag its title. Tiles run one after the other over a connection that may only read, only while you see them, and stop
+after 30 seconds. Only a single statement that reads can be a tile, and a connection that asks before everything asks you once first.
+
+**Live Messages…**, in the same menu, listens to channels of PostgreSQL, Redis and Valkey, and shows each message as it comes, over a
+connection of its own. The list can be paused, filtered, cleared, copied and exported, and a JSON payload is laid out to read. It keeps
+the last 10,000 messages or 16 MB, and says how many older ones it dropped. A lost connection comes back by itself, and a row
+shows where messages can be missing. You can also send a message, which follows the safety of the connection.
+
+A tab can also be a terminal. That is off until you turn on **Terminal tabs** in the settings. Then **New Terminal Tab** (⌃⌘T) opens your
+login shell, **Open in psql** in the Database menu opens the database's own client, signed in to the connection, and **Open SSH Shell** a
+shell on the SSH server that leads to the database, also while the database is down. **Run File in psql** in the Query menu runs all the text
+of a tab. The clients are `psql`, `mysql`, `mariadb`, `redis-cli`, `mongosh` and `sqlite3`. Only the last comes with macOS, and you install the
+others yourself. A password is never on a command line: psql and mysql read it from a file that only you can read and that goes when the client ends, and `redis-cli` gets it in
+its environment, which macOS shows only to you and to root. `mongosh` and `ssh` ask you. Safe Mode cannot see what you type there, so it asks
+once before, and a read-only connection has no client and no SSH shell. What a program writes cannot touch the clipboard, open a link or
+press a key, and pasting several lines asks first.
+
 **Users and Roles** is for PostgreSQL, MySQL and MariaDB. It creates and drops users, changes passwords, and gives and
 takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
@@ -222,12 +271,21 @@ gets a scrambled form of the password, so that must be made of English letters, 
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
 CockroachDB, SQL Server and DuckDB. PostgreSQL also changes their owner and comment. You see the SQL before it runs. To drop
-one, type its name. What is in a schema only goes with it if you switch that on. The open database cannot be renamed or
+one, type its name. What is in a schema only goes with it if you switch that on. The form of a PostgreSQL schema also says which roles
+may use it and create in it. The open database cannot be renamed or
 dropped, so open another one first.
 
 **Maintenance…** in the menu of a table cleans up: Vacuum, Analyze and Reindex in PostgreSQL, Optimize, Check and Analyze in
 MySQL and MariaDB, Analyze in CockroachDB and TiDB, Optimize in ClickHouse, and statistics and indexes in SQL Server. It can
 go on while its window is hidden, and be stopped. **Refresh…** fills a materialized view of PostgreSQL or CockroachDB again.
+
+**Table Health**, in the Database menu, looks for problems in the tables of PostgreSQL, MySQL and MariaDB: indexes that are not used or are there
+twice, tables without a primary key, foreign keys without an index, many dead rows, missing statistics, broken indexes, numbers that run
+out, empty space and old table types. Each comes with SQL that fixes it, which the app shows, copies or opens in the editor, but never runs.
+You can ignore a finding, save the list or all fixes, and see what was solved since. A check that the server cannot do says why.
+
+**Query Insights** counts the queries in the history of this Mac: which ran most, which take the most time, which became slower, and which fail.
+Queries that only differ in their values are one.
 
 ## Write SQL
 
@@ -237,6 +295,15 @@ conditions from the foreign keys, and after `=` the values of an enum.
 **Format** gives each clause a line. The settings say whether keywords are in upper or lower case, how far lines go in, and whether commas are in front.
 Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
 editor for a menu with what you need most.
+
+Brackets, `begin` and `case` with their `end`, and long comments can be folded with the arrow beside the line. Point at the dots to see
+what is hidden. Folded SQL still runs, and is copied and saved, as a whole.
+
+Half a second after you stop writing, brackets, quotes and comments without their other half are underlined, and invisible characters
+too. Point at one to see what is wrong. Nothing of this stops you from running it. The menu Query > Tidy changes the case of keywords,
+removes invisible characters outside of quotes, and clears the query.
+
+The settings can also wrap long lines, mark the line with the caret, and show spaces and tabs.
 
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
 are fields, and Tab goes from one to the next.
@@ -249,6 +316,21 @@ names and not the values.
 work, and how many rows it expects. Steps with a large share are coloured, and **Look at** says what stands out, such as a table that is
 read as a whole and an index that may help. SQLite tells only the steps. **Picture** shows how the steps feed each other, **Text** what the
 server said itself, and **Compare** what changed since the last plan of the same statement, or one that you keep in the menu beside it.
+
+**Join Tables…** in the Query menu writes a query over several tables: choose them, their columns and conditions. They are joined by their
+foreign keys, and you can choose another one or another kind of join. The query opens in a tab and does not run by itself.
+
+**Link a Folder of SQL Files…** in the File menu shows a folder in the list of queries, with all SQL files below it. They open in tabs and
+are saved where they are. If the folder belongs to a Git repository, each file says whether it is new or changed, and you can commit, pull,
+push, look at earlier versions and take back changes. The first lines of a file can say what it is:
+
+```sql
+-- name: Late orders
+-- description: Not sent after a week
+-- keyword: late
+```
+
+Type the keyword in the editor to insert the file. Up to 1,000 files of 1 MB are read for each folder.
 
 ## Sort and filter
 
@@ -276,7 +358,8 @@ its values. bloodtable remembers this for each table of a saved connection.
 
 Click the name of a column in a query result to sort the rows that are here. **Choose columns** in the menu of a header
 hides several at once, and **⇧⌘J** goes to a column by its name.
-**Filter by value** in that menu narrows a query result to some values, without running the query again.
+**Filter by value** in that menu narrows a query result to some values, without running the query again. **Clear value filter** takes that back, and
+**Add a condition…** begins one on that column in the filter of a table.
 
 Drag the name of a column to move it: a line shows where it lands. **Move left**, **Move right** and **Reset the order of
 columns** in its menu do the same. The order is remembered for each table, and copies and exports of its rows use it. An export of
@@ -296,29 +379,44 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, only what is changed, or facts about the table, such as its size.
+at once. It can also show the row as JSON, a tree to search and to copy parts from, where the arrow of a foreign key opens the row that it means
+right there, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
-Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON. In a text of
+Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON; in
+other columns, text that was JSON and is not any more is kept only with **Keep as text**. In a text of
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
-time now or a new UUID.
+time now or a new UUID, random or by time (v7). **Custom…** below the values of an enum takes any other text.
 
 **Restore Previous Values…** in the Data menu puts back what the last save of a table replaced, also deleted rows. It shows
 all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
 
 ## Look at whole values
 
-**⌥↩** shows the selected value above the rows. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
+**⌥↩** shows the selected value above the rows. Invisible characters in it, such as a no-break space, have a red line below them. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
 longer, the bar says so. PNG, JPEG, GIF, WebP and BMP are shown as pictures, up to 32 megapixels; an animation shows only its first
-picture. TIFF, HEIC and AVIF are recognised, but only shown as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
+picture. An SVG is drawn by macOS, which loads nothing that it links to; one that takes longer than two seconds stays text. TIFF, HEIC
+and AVIF are recognised, but only shown as hex. A picture can be copied. **Edit** changes bytes as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
 is saved like every other change. ClickHouse, MongoDB, Elasticsearch and Redis cannot take files.
 
 JSON is shown as a tree. Return or a click on an arrow opens and closes a part, the search leaves only what fits and where it is, and
-a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
+a right click copies a value, all of the JSON, a name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
-**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, a UUID (also one that MySQL's
+A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays. Lists and
+objects in a JSON array are changed as text, and **Tree** shows what is in them.
+Return changes an element, Delete removes it, and the buttons add one, move it or set it to NULL. A vector shows its dimensions and
+takes no other number of them.
+
+A web address in a value is opened or copied from the menu of its cell.
+
+Serialized PHP, MessagePack and Avro files are recognised and shown as a tree too. Protobuf is not, because nothing marks it: choose it with
+**Show as…**, and its fields have their numbers. **Protobuf with a schema…** takes the text of a `.proto` file, and then they have their names.
+**Avro with a schema…** takes an `.avsc` file, for values that have no schema in them. A number of a schema registry before the value is skipped,
+but no registry is asked. Files that a `.proto` file imports are not read. Snappy and other packings of Avro are not read.
+
+**Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, PHP, MessagePack, Protobuf, Avro, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
 values are blue, and the name says how they are shown. Only what you see changes: editing, copying, finding, filters and
 exports use the stored value. bloodtable remembers this for each table.
@@ -338,15 +436,28 @@ tables, columns and what happens on delete are offered in a list, which gets sho
 be typed too. Yes and no turn around at once. Under **More** are the parts of a column that have no place of their own.
 
 Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
-to go to the table of a foreign key. MySQL and SQLite can also move columns up and down. **Review** shows every change and
-all SQL before anything runs, and says what gets lost. If something is missing, it says what, and a click goes there.
+to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
+can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The panel at the right (⌥⌘I) shows and
+changes all fields of the selected parts at once. The lists can be
+filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
+and leads to that user. The SQL of a table can have its owner and privileges too. Indexes that are never used, or not valid, have a note. A table of MySQL and all its
+columns can change to another character set. **Review** shows every change and
+all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
 SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
+
+Types of PostgreSQL have a form: the values of an enum, the fields of a composite type, or the default and the checks of a
+domain, each with its name and comment. The SQL is below it while you type. PostgreSQL cannot remove a value of an enum or move
+one that is there, but it can rename it, and new ones can stand anywhere. Ranges are changed with a query.
+
+**Parts** has the files that ClickHouse keeps the rows in, with their partition and size. It merges them, and drops or detaches
+partitions. A detached one stays on the server until a query attaches it again.
 
 **Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
 about it, such as its size.
 
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
-the list, and that of the table is above it. **Edit comment…** in the menu of a table changes that too.
+the list, and that of the table is above it. **Edit comment…** in the menu of a table or view changes that too, and so does the
+panel (⌥⌘I), also for a function, sequence, type or trigger of PostgreSQL.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
@@ -370,9 +481,15 @@ There PostgreSQL can take along what depends on the tables, and MySQL and MariaD
 **Database > Diagram** shows the tables of a schema with lines for their foreign keys. A fork is at the end that can have many rows. For one
 table and those it is linked with, right-click it and choose **Show links in a diagram**. Drag boxes to where you want them: each connection
 keeps that, and the arrow in the bar arranges them automatically again. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
-see what it is linked with, double-click it for its rows, and right-click it for its structure. **⋯** exports an SVG file or copies the diagram as Mermaid.
+see what it is linked with, double-click it for its rows, and right-click it for its structure. Hold Shift or Command to pick several tables,
+and join them in a query with the menu of a right click. **⋯** starts a new table, exports a PNG, PDF, SVG, Mermaid or Graphviz file, and says what is
+shown: views, only the names, lines from table to table instead of column to column, and tables that only link two others as lines.
 
-Views are not shown. Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
+The diagram changes tables too. The panel at the right shows the columns and foreign keys of the picked table, and a click opens one of them. The menu
+of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
+tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
+
+Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -395,6 +512,17 @@ be undone, such as `vacuum`, or `create table` in MySQL and MariaDB.
 
 With **Wait for Commit**, beside the levels of Safe Mode, your first change begins a transaction by itself.
 MySQL and MariaDB do not have this, because they commit some statements on their own.
+
+## Hidden values
+
+**Hide values** in the options of a connection shows dots instead of the values in some columns. It is off at first, and starts with
+rules for columns such as `*email*`, `*phone*`, `*iban*` and `*password*`, which you can change. A rule has a column, a table if it is for one
+only, and what stays: nothing, the last 4 signs, or what follows the @ of an address. The rows, the panel beside them, the review of
+changes, copies and exports all have the dots. **Reveal** in the menu of a cell or column name shows a value, its column or everything until
+you close the tab. You can change a hidden value without seeing the old one. The error messages of the server are not kept in the history.
+
+This guards against looks over your shoulder and careless copies, not against someone who writes queries: in the result of a query, a rule only knows the name that
+the column has there, so `select email as x` shows it. The server's own messages can also have a value.
 
 ## Copy, export and import
 
@@ -426,6 +554,14 @@ In **Excel** files (.xlsx), numbers with more digits than Excel keeps are texts,
 March 1900 or finer than a millisecond. SQLite does not check its types, so its dates are texts too. After 1,048,576 rows
 the rest goes on in another sheet, and texts are cut after 32,767 characters. The window says so whenever that happened.
 
+**Generate rows…** in the menu of a table adds up to 10,000 made-up rows, all or none. Names, addresses, dates and numbers fit
+their columns, foreign keys take rows that are there, and you see the first rows before anything is added. Choose for each column what it gets:
+something made up of another kind, such as a city, one value for all, NULL, or what the server fills in. **Open in a tab** writes all of the rows as SQL there instead of adding them.
+
+Before a save deletes rows, the window says how many rows of other tables go along, lose their value or stand in the way, as the
+foreign keys say, and **Show** opens them. This looks only at tables that refer to the rows directly. Return never confirms a save that deletes rows: click
+**Save** or press Command-Return.
+
 **Export Tables…** in the File menu, or in the menu of the tables that are selected in the list, exports several whole
 tables. SQL goes into one file, all or nothing, with each table after those that its foreign keys lead to. Excel
 gets one file with a sheet for each table. The other formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
@@ -437,14 +573,35 @@ drops tables that are there. All of it is from one moment. Triggers, functions, 
 a table needs of them is named before, and at the top of the file. To bring it back, open an empty database and choose
 **Restore Database…** in the File menu. It says where the file goes and which tables are there already, and only runs files of SQL. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
+**Compare rows with…** in the menu of one or several tables, or **Compare rows…** after a comparison of structure, finds rows that
+only one side has, and those that are different, with the cells marked. Choose the columns that name a row, which columns are compared,
+a condition, and whether only the first rows of each side are read. Both sides come in the order of the key, so tables can be larger than the memory; if a key repeats or the two
+sides sort it differently, the window says so and compares nothing. Up to 1,000 differences of a table are listed, and all are counted. Choose which rows to
+bring over: you read the SQL first, rows that are only there stay unless you choose them, and a row that changed meanwhile stops all of it.
+
+**Duplicate Database…** in the File menu makes a second database with everything in it: PostgreSQL copies it whole while
+nobody else uses it, MySQL and MariaDB get new tables, rows, keys and views, ClickHouse tables and rows, and a SQLite file
+is written to a new place. The window names what does not come along.
+
 **Compare Structure with…** in the Database menu shows what is different between this database and another one of the same
 kind: tables and views that only one has, and for the others each column, key, index, foreign key, check and comment. It
 always says which of the two stays as it is and which one can change, and **Swap** turns that around. Choose what to
 apply, read the SQL, and confirm it. What removes something or can cut values is marked, and not chosen at first. Before
 anything runs, the database is read again, and if it is not as it was compared, nothing happens. It is all or nothing,
-except in MySQL and MariaDB, which stop at the first statement that fails. Triggers, functions, types, users, options of
-tables and the order of columns are not compared or not changed. This works for PostgreSQL, MySQL, MariaDB, SQLite and
+except in MySQL and MariaDB, which stop at the first statement that fails. **Compare also** adds triggers,
+functions and types, and the order of columns, which PostgreSQL cannot change. Sequences, users and options of tables are not compared or not changed.
+The list can be filtered by name and by what happens, and **Definitions** shows the SQL of both side by side. The SQL for what is chosen can be copied,
+saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite and
 libSQL.
+
+**Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
+of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
+keys between the tables that go along, and the window names what cannot be the same. For a table that is there, choose where each
+column goes, by name, by position or as the last time, whether a row with the same key stops the copy, stays or is replaced, and
+whether the rows that are there are deleted first. Give each table a condition or a number of rows, or copy only the structure. You read the SQL before anything runs.
+Rows go over in parts, so tables can be larger than the memory. It is all or nothing, except that new tables stay in MySQL,
+and also the rows so far in ClickHouse, and the window says so. It works between all databases with SQL. To copy to another
+database of the same server, open that database first.
 
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table or in another one, or skip it. Without an open table, the rows go to a new one: its types are guessed from
@@ -457,6 +614,26 @@ has no names. Of formulas only the results are imported. It also runs files of S
 except where the file has its own `begin` and `commit`, where MySQL and MariaDB change a table, or in ClickHouse, which
 cannot undo anything. Documents stay in Elasticsearch, and in MongoDB with more than 10,000 of them, without a replica set, or when
 refused ones are left out. ClickHouse can only add rows, and there and in DuckDB no refused row can be left out.
+
+## CSV, Excel and JSON files
+
+**Open File…** also opens CSV, TSV, JSON, JSON Lines and Excel files, packed with gzip or not, in a tab of their own, without a server.
+Rows can be sorted, filtered, searched, changed, added and deleted as in a table. A click on the name of a column, or **Data > File with Rows**, adds,
+renames, splits, merges and removes columns, treats their values as numbers, text or yes and no, and changes all cells at once: set, replace,
+trim, change the case, or fill empty ones from above. That goes for the rows that the filter shows. **Undo** takes back the last ten of these steps.
+**Figures** shows sums, extremes and the most common values, **Remove Repeated Rows** keeps the first of each, and
+**Import into a Table** gives the rows to an open connection.
+
+Nothing reaches the file before you save. **Save** keeps its separator, encoding, quotes and ends of lines, and asks first if another app
+changed it. Texts stay as they are, so `007` keeps its zeros. Excel and packed files can only be saved as another file. Until then the app works
+with a copy in `~/Library/Application Support/bloodtable/files`, which it deletes a week after the last change to it.
+
+## Themes
+
+**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
+like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
+A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
+name stays as it is in the app.
 
 ## Limits
 
@@ -604,6 +781,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
+| `app/versions.blood` | Earlier texts of a saved query, and one query of the history as a whole |
 | `app/tablefolders.blood`, `app/queryfolders.blood` | Folders in the sidebar |
 | `app/moving.blood` | Moves a query to another connection |
 | `app/rewind.blood` | Puts back what the last save of a table replaced |
@@ -620,6 +798,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
+| `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
+| `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
@@ -629,9 +809,12 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
 | `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/designmenu.blood`, `app/about.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
+| `app/drafts.blood` | Changes columns and foreign keys in the diagram |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
+| `app/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/chart.blood` | A chart of the loaded rows |
+| `app/elements.blood` | The elements of a list in a cell |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
@@ -646,6 +829,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
 | `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
+| `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
@@ -658,7 +842,9 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
 | `packages/textdiff/` | Compares two texts line by line |
+| `packages/lists/` | Reads and writes lists as each database does |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
+| `packages/packed/` | Reads serialized PHP, MessagePack, Protobuf and Avro as JSON |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |

@@ -1,0 +1,166 @@
+/// Importing several files, the rows of each into a table of its own.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum PileStep { Looks, Choose, Edits, Runs, Told }
+
+pub struct Pile {
+    pub items: Vec<Intake>
+    /// The one that is looked at, changed or imported now. It is in `Workspace.intake` for so long.
+    pub at: Option<u64> = .None
+    pub step: PileStep = .Looks
+    /// Files that have no rows.
+    pub left_out: Vec<str> = []
+    pub stopped: bool = false
+    /// The window is closed while it runs.
+    pub hidden: bool = false
+    /// The menu for what a refused row does is open.
+    pub choosing: bool = false
+}
+
+pub enum PileMsg {
+    Edit(u64)
+    /// Reads it again.
+    Again(u64)
+    Leave(u64)
+    ChooseUpset
+    CloseMenu
+    Upset(u64)
+    Start
+    Copy
+    /// From what became of them to the files that are not done.
+    Back
+    Close
+}
+
+/// Looks at files that the user chose. One alone has a window of its own. `format` is for a file whose name does not tell.
+pub fn Workspace.import_all(mut w: Workspace, paths: [str], format: Option<rowtext.Format> = .None, sql: bool = false) {
+    if paths.len == 1 { w.import_as(paths[0], path_name(paths[0]), format, sql); return }
+    if !w.is_free() || paths.len == 0 { return }
+    let p = Pile { items: [] }
+    for path in paths {
+        let name = path_name(path)
+        if format is .None && rowtext.readable(bloodtable.files.unzipped(name)) is .None { p.left_out.push(name) }
+        else if w.intake_of(path, name, format, false, false) is .Some(i) { p.items.push(i) }
+    }
+    if p.items.is_empty() { w.warn("None of these files has rows to import: ${shortened(std.text.join(p.left_out, ", "), 200)}"); return }
+    w.pile = .Some(p)
+    w.settle_pile()
+}
+
+/// Goes on with the next file, once the server is done with the last one.
+fn Workspace.settle_pile(mut w: Workspace) {
+    loop {
+        let .Some(p) = w.pile.clone() else { return }
+        if w.busy || !(p.step is .Looks | .Runs) { return }
+        if p.at is .Some(k) && std.mem.replace(mut w.intake, .None) is .Some(i) { p.items[k] = i }
+        let runs = p.step == .Runs
+        p.at = .None
+        for k in 0..p.items.len() {
+            let i = p.items[k]
+            if p.at is .None && i.problem == "" && (if runs { i.done is .None } else { i.peek is .None }) { p.at = .Some(k) }
+        }
+        if p.stopped { p.at = .None }
+        let .Some(k) = p.at else {
+            if !runs && p.stopped { w.pile = .None; return }
+            p.step = if runs { .Told } else { .Choose }
+            p.hidden = false
+            w.pile = .Some(p)
+            return
+        }
+        w.intake = .Some(p.items[k].clone())
+        w.pile = .Some(p)
+        if runs { w.start_import() } else { w.look_again() }
+        if w.busy { return }
+        // It cannot be asked, such as after the connection was lost.
+        if w.intake.clone() is .Some(i) && i.problem == "" { i.problem = "This could not begin."; w.intake = .Some(i) }
+    }
+}
+
+/// Whether its files are looked at or imported one after another.
+fn Workspace.is_piling(w: Workspace) -> bool { w.pile is .Some(p) && p.step != .Edits }
+
+/// Why they cannot be imported.
+pub fn Workspace.pile_stops(w: Workspace, p: Pile) -> Option<str> {
+    let made = std.Set.new<str>()
+    for i in p.items {
+        if i.fresh is .Some(f) && i.problem == "" && !made.insert(std.text.lower("${f.schema}.${f.name}")) { return .Some("Two files make a ${w.noun()} named ${f.name}.") }
+        if w.stops(i) is .Some(why) && i.problem == "" { return .Some("${i.name}: ${why}") }
+    }
+    if ![i.problem == "" for i in p.items].contains(true) { .Some("No file can be imported.") } else { .None }
+}
+
+fn Workspace.on_pile(mut w: Workspace, msg: PileMsg) {
+    let .Some(p) = w.pile.clone() else { return }
+    if msg is .Close {
+        if p.step == .Runs { p.hidden = true; w.pile = .Some(p); return }
+        // What is still read has no place to come to.
+        if p.step == .Looks { p.stopped = true; w.pile = .Some(p); w.stop(); return }
+        w.pile = .None
+        w.intake = .None
+        return
+    }
+    if msg is .Copy { w.copied = .Some(pile_text(p, w.took_all(p))); w.tab.status = "The report is copied"; return }
+    if w.busy { return }
+    match msg {
+        .Edit(k) => if p.step == .Choose && k < p.items.len() && p.items[k].problem == "" { p.step = .Edits; p.at = .Some(k); w.intake = .Some(p.items[k].clone()) }
+        .Again(k) => if p.step == .Choose && k < p.items.len() { p.items[k].problem = ""; p.items[k].peek = .None; p.step = .Looks; w.pile = .Some(p); w.settle_pile(); return }
+        .Leave(k) => if p.step == .Choose && p.items.len() > 1 { p.items = [p.items[i].clone() for i in 0..p.items.len() if i != k] }
+        .ChooseUpset => p.choosing = p.step == .Choose
+        .CloseMenu => p.choosing = false
+        .Upset(k) => {
+            p.choosing = false
+            let all = w.upsets(p.items[0])
+            if k < all.len() { for i in 0..p.items.len() { p.items[i].upset = all[k] } }
+        }
+        .Start => {
+            if p.step != .Choose || w.pile_stops(p) is .Some(_) || !w.can_ask() { return }
+            p.step = .Runs
+            p.stopped = false
+            w.pile = .Some(p)
+            w.settle_pile()
+            return
+        }
+        .Back => if p.step == .Told {
+            p.items = [i.clone() for i in p.items if i.done is .None]
+            for i in 0..p.items.len() { if p.items[i].peek is .Some(_) { p.items[i].problem = "" } }
+            p.step = .Choose
+        }
+        .Copy | .Close => {}
+    }
+    w.pile = .Some(p)
+}
+
+/// Ends the change of one file. Without `keeps`, it stays as it was.
+fn Workspace.end_edit(mut w: Workspace, keeps: bool) {
+    let .Some(p) = w.pile.clone() else { return }
+    if std.mem.replace(mut w.intake, .None) is .Some(i) && p.at is .Some(k) && keeps { p.items[k] = i }
+    p.at = .None
+    p.step = .Choose
+    w.pile = .Some(p)
+}
+
+fn Workspace.took_all(w: Workspace, p: Pile) -> u64 {
+    let ms: u64 = 0
+    for i in p.items { ms += i.ms }
+    ms
+}
+
+/// Where the rows of a file go.
+pub fn Workspace.goes_to(w: Workspace, i: Intake) -> str { if i.table is .Some(t) { "to ${table_label(t)}" } else if i.fresh is .Some(f) { "to a new ${w.noun()} ${f.name}" } else { "" } }
+
+/// Such as "4,200 rows from 3 files".
+pub fn Pile.summary(p: Pile) -> str {
+    let (rows, files): (u64, u64) = (0, 0)
+    for i in p.items { if i.done is .Some(t) { rows += t.added + t.changed; files += 1 } }
+    "${count(rows, "row")} from ${count(files, "file")}"
+}
+
+/// What became of a file, in one line.
+pub fn told(i: Intake) -> str { if i.done is .Some(t) { "${t.text()}${if t.ended != "" { ". ${t.ended}" } else { "" }}" } else if i.problem != "" { i.problem.clone() } else { "Not imported" } }
+
+priv fn pile_text(p: Pile, ms: u64) -> str {
+    let lines: Vec<str> = ["${p.summary()}${time_text(ms, 1)}"]
+    for i in p.items { lines.push(if i.done is .Some(t) { report_text(i, t) } else { "${i.name}: ${told(i).replace("\n", " ")}" }) }
+    if !p.left_out.is_empty() { lines.push("Left out: ${std.text.join(p.left_out, ", ")}") }
+    std.text.join(lines, "\n")
+}

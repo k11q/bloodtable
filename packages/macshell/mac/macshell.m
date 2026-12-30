@@ -1,6 +1,7 @@
 // Puts the menus of `ui.Menu` (its wire format is in Blood's pkg/ui/menu.blood) into the menu bar that the toolkit made.
 #import <AppKit/AppKit.h>
 #include <fcntl.h>
+#include <objc/runtime.h>
 #include <unistd.h>
 
 static int g_pipe[2] = {-1, -1};
@@ -80,7 +81,21 @@ uint32_t blood_macshell_take(void) {
     return read(g_pipe[0], &id, sizeof id) == (ssize_t)sizeof id ? id : 0;
 }
 
+static NSMenu *g_dock;
+
+static NSMenu *dock_menu(id self, SEL name, NSApplication *app) {
+    (void)self, (void)name, (void)app;
+    return g_dock;
+}
+
+// The toolkit's delegate has no menu for the Dock, so it learns to answer.
+static void add_dock_menu(void) {
+    g_dock = [[BloodMenu alloc] initWithTitle:@"Dock"];
+    if (NSApp.delegate) class_addMethod([NSApp.delegate class], @selector(applicationDockMenu:), (IMP)dock_menu, "@@:@");
+}
+
 static NSMenu *menu_named(NSString *title) {
+    if ([title isEqualToString:@"Dock"]) return g_dock;
     NSMenu *bar = NSApp.mainMenu;
     if ([title isEqualToString:@"App"]) return bar.itemArray.firstObject.submenu;
     for (NSMenuItem *top in bar.itemArray) if (!top.hidden && [top.submenu.title isEqualToString:title]) return top.submenu;
@@ -140,7 +155,7 @@ static void replace_menus(void) {
 void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     @autoreleasepool {
         if (!NSApp.mainMenu) return;
-        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); }
+        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); add_dock_menu(); }
         for (NSMenuItem *item in g_added) [item.menu removeItem:item];
         [g_added removeAllObjects];
         // `outer` is the menu around `menu`, if that is in another one.
@@ -193,4 +208,93 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
             }
         }
     }
+}
+
+int32_t blood_macshell_foreground(int32_t fd) { return tcgetpgrp(fd); }
+
+void blood_macshell_beep(void) {
+    if (NSApp == nil) return;
+    if (NSApp.isActive) NSBeep(); else [NSApp requestUserAttention:NSInformationalRequest];
+}
+
+int32_t blood_macshell_notice_settings(void) {
+    return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Notifications-Settings.extension"]];
+}
+
+int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        return p != nil && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:p] resultingItemURL:nil error:nil];
+    }
+}
+
+// Draws an SVG with `side` as its longer side: four bytes each for the width and the height, then the pixels, whose colours
+// are multiplied with their alpha. Zero if it is damaged, and -1 if it takes too long. macOS loads nothing that it links to.
+// shortcut: one that takes too long goes on in the background until the app ends. Draw in another process if that is a problem.
+int32_t blood_macshell_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint64_t out_len, uint64_t side) {
+    NSData *data = [NSData dataWithBytes:svg length:len];
+    __block NSData *pixels = nil;
+    __block uint32_t w = 0, h = 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSImage *image = [[NSImage alloc] initWithData:data];
+            NSSize size = image.size;
+            if (size.width >= 1 && size.height >= 1) {
+                double scale = side / MAX(size.width, size.height);
+                size_t pw = (size_t)MAX(size.width * scale, 1), ph = (size_t)MAX(size.height * scale, 1);
+                NSMutableData *made = [NSMutableData dataWithLength:pw * ph * 4];
+                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGContextRef to = CGBitmapContextCreate(made.mutableBytes, pw, ph, 8, pw * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+                CGColorSpaceRelease(space);
+                if (to) {
+                    [NSGraphicsContext saveGraphicsState];
+                    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:to flipped:NO];
+                    [image drawInRect:NSMakeRect(0, 0, pw, ph)];
+                    [NSGraphicsContext restoreGraphicsState];
+                    CGContextRelease(to);
+                    w = (uint32_t)pw; h = (uint32_t)ph; pixels = made;
+                }
+            }
+        }
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) return -1;
+    if (!pixels || pixels.length + 8 > out_len) return 0;
+    memcpy(out, &w, 4); memcpy(out + 4, &h, 4); memcpy(out + 8, pixels.bytes, pixels.length);
+    return 1;
+}
+
+// Draws an SVG into a PDF with one page of its size, where texts and lines stay such. Only for those that this app made.
+int32_t blood_macshell_pdf(const uint8_t *svg, uint64_t len, const uint8_t *path, uint64_t path_len) {
+    @autoreleasepool {
+        NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:svg length:len]];
+        NSString *p = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
+        if (image == nil || p == nil || image.size.width < 1 || image.size.height < 1) return 0;
+        CGRect page = CGRectMake(0, 0, image.size.width, image.size.height);
+        NSMutableData *made = [NSMutableData data];
+        CGDataConsumerRef into = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)made);
+        CGContextRef to = CGPDFContextCreate(into, &page, NULL);
+        CGDataConsumerRelease(into);
+        if (to == NULL) return 0;
+        CGPDFContextBeginPage(to, NULL);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:to flipped:NO];
+        [image drawInRect:page];
+        [NSGraphicsContext restoreGraphicsState];
+        CGPDFContextEndPage(to);
+        CGPDFContextClose(to);
+        CGContextRelease(to);
+        return [made writeToFile:p atomically:YES];
+    }
+}
+
+// Quitting and closing arrive as the same event, but only one of them comes from the frame of the window or from Shift-Command-W.
+int32_t blood_macshell_closing(void) {
+    NSEvent *e = NSApp.currentEvent;
+    if (e == nil) return 0;
+    if (e.type == NSEventTypeKeyDown) return [e.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"];
+    if (e.type != NSEventTypeLeftMouseDown && e.type != NSEventTypeLeftMouseUp) return 0;
+    NSWindow *window = e.window;
+    return window != nil && (window.styleMask & NSWindowStyleMaskClosable) && e.locationInWindow.y > window.contentLayoutRect.size.height - 40;
 }
