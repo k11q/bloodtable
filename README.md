@@ -53,7 +53,7 @@ reads. Saved passwords are not in it, but commands, first SQL and options are wr
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
 connection comes back. If it fails, the connection does not open. In a read-only connection, it may only read and change
 settings. There are also time limits for connecting, and for each statement where the server can do it: not for
-SQL Server, Redis and PGlite. MySQL and TiDB only stop queries.
+SQL Server, Redis and PGlite. MySQL and TiDB only stop queries. The settings have limits for all connections without their own.
 
 While it connects, the app shows each step and how long it takes, and you can cancel. If it fails, it says why in plain
 words, with the exact message of the server to copy. You can type a wrong password again right there, or go to the
