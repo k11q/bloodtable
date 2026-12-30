@@ -106,6 +106,7 @@ a group, sets its tags or renames it, and the menu of a group renames, moves or 
 Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
 connections to the favourites. A **project** is for all that belongs together: choose one above the list to see only that. The menu of a connection moves
 it to a project, and the same menu above the list orders, renames and deletes them. After moving or tagging there is an **Undo**.
+Sort the list by **Own order**, and you can drag a connection between two others. A line shows where it lands, and the order is kept.
 Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
 the app says why and leaves it alone.
 
@@ -181,7 +182,7 @@ into the app instead.
 | Command-click, also with a drag | Add cells or rows to the selection, or take them away. Everything that works on a selection works on all blocks. A copy has the rows in order and only the selected columns, empty where nothing is selected. Escape goes back to one cell |
 | Shift-Space | Select the whole rows |
 | Space | Turn yes and no around in all selected cells |
-| Command-C | Copy the selected cells |
+| Command-C | Copy the selected cells. Whole rows can be copied as CSV, JSON, SQL and more, as you choose in the settings |
 | Shift-Command-E | Copy in another format, export or import |
 | Command-Comma | Settings |
 | Option-Command-/ | Show all keys |
@@ -189,7 +190,10 @@ into the app instead.
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 
 The search in the settings looks through all of them, and **Reset all** gives everything its usual value again. SQL and data can have
-their own fonts. Dates can be shown in another form, without changing what you copy or save. Something that takes longer than 20 seconds sends a notification when it ends, if you
+their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
+choose the text that is shown for NULL, whether rows have numbers, whether selecting a row opens the panel at the side, whether a JSON value
+opens as a tree or as text, what copying whole rows gives, up to how many rows a table is counted by itself, how many results of a run
+are kept, and whether the smallest or the largest key comes first. Something that takes longer than 20 seconds sends a notification when it ends, if you
 use another app meanwhile. You can choose another time, or never.
 
 ## Tabs, results and queries
@@ -244,6 +248,7 @@ A query moves to another connection with **Move to connection…** in the menu o
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs, those of
 some days or those of all connections, and pauses the history or clears it, or only what is listed. **Show all of it…** in the menu of a run
 has its whole SQL. A saved query keeps its last 20 texts: **Earlier versions…** in its menu shows them beside what it is now, and goes back to one.
+**Revert To…** in the menu File does the same for the text in the open tab: undo brings the other text back, and only saving changes the saved query. A tab that was never saved has no earlier texts, but what it ran is in the history.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
@@ -412,7 +417,7 @@ that is there but empty shows as **Empty**. Right-click the space below the rows
 
 At the bottom is how many rows there are. For large tables this is what the server estimates; click on it to
 count them all, which can take long and can be stopped. SQLite has no estimate, so there it says "more than
-100,000". For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average, and click on one of these figures to copy it.
+100,000", or another number from the settings. For Redis, only the first 50,000 keys are counted. Select several cells to see their sum and average, and click on one of these figures to copy it.
 
 ## Follow rows
 
@@ -654,7 +659,7 @@ all values, where any doubt gives text, and you can change names, types and the 
 found by the primary key or another unique index, and can be updated or left alone. Documents are found by their `_id`. If you want that,
 rows that the server refuses are left out. The report at the end counts the rows and names the refused ones, and can be saved. Lines that cannot be read, columns that go to the same place, words where numbers
 belong and missing keys are named before anything is written. What separates the
-values and the encoding are guessed, and you can change them, choose the sheet of an Excel file, or say that the first row
+values and the encoding are guessed, and you can change them, choose the sheet of an Excel file, type the text that stands for NULL, or say that the first row
 has no names. Of formulas only the results are imported. It also runs files of SQL, and shows how they begin and whether they drop something. If anything goes wrong, nothing is kept,
 except where the file has its own `begin` and `commit`, where MySQL and MariaDB change a table, or in ClickHouse, which
 cannot undo anything. Documents stay in Elasticsearch, and in MongoDB with more than 10,000 of them, without a replica set, or when
