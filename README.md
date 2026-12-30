@@ -105,6 +105,10 @@ into the app instead.
 | Command-/ | Turn lines into comments and back |
 | Command-] and [ | Move the selected lines right or left. Tab and Shift-Tab do the same if there are several |
 | Shift-Command-D, Shift-Command-K | While you write SQL, duplicate or delete the selected lines |
+| Option-click, Option-drag | While you write SQL, add a caret, or select a block of columns. Escape goes back to one caret |
+| Control-Shift-Up and Down | Add a caret in the line above or below |
+| Control-G, Control-Command-G | Select the next same text too, or all of them |
+| Option-Command-Left | Fold the part of the SQL with the caret, or open it. With Shift, all parts. Shift-Option-Command-Right opens all |
 | Command-Backspace, Option-Forward Delete | Delete to the start of the line, or the next word |
 | Command-E | Find the selected text |
 | Option-Up and Down | Move the selected lines up or down |
@@ -238,6 +242,15 @@ conditions from the foreign keys, and after `=` the values of an enum.
 **Format** gives each clause a line. The settings say whether keywords are in upper or lower case, how far lines go in, and whether commas are in front.
 Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
 editor for a menu with what you need most.
+
+Brackets, `begin` and `case` with their `end`, and long comments can be folded with the arrow beside the line. Point at the dots to see
+what is hidden. Folded SQL still runs, and is copied and saved, as a whole.
+
+Half a second after you stop writing, brackets, quotes and comments without their other half are underlined, and invisible characters
+too. Point at one to see what is wrong. Nothing of this stops you from running it. The menu Query > Tidy changes the case of keywords,
+removes invisible characters outside of quotes, and clears the query.
+
+The settings can also wrap long lines, mark the line with the caret, and show spaces and tabs.
 
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
 are fields, and Tab goes from one to the next.
