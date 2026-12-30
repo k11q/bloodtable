@@ -16,6 +16,25 @@ static int g_pipe[2] = {-1, -1};
 }
 @end
 
+static NSMutableArray<NSString *> *g_dropped;
+
+static NSDragOperation files_over(id self, SEL name, id<NSDraggingInfo> info) {
+    (void)self, (void)name;
+    return info.draggingSourceOperationMask & NSDragOperationCopy;
+}
+
+// The paths wait until the app asks for them.
+static BOOL files_dropped(id self, SEL name, id<NSDraggingInfo> info) {
+    (void)self, (void)name;
+    NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.count == 0) return NO;
+    if (!g_dropped) g_dropped = [NSMutableArray new];
+    for (NSURL *url in urls) [g_dropped addObject:url.path];
+    uint32_t none = 0;
+    (void)!write(g_pipe[1], &none, sizeof none);
+    return YES;
+}
+
 @interface BloodMenuTarget : NSObject <NSMenuItemValidation>
 @end
 @implementation BloodMenuTarget
@@ -29,6 +48,15 @@ static int g_pipe[2] = {-1, -1};
     (void)note;
     uint32_t none = 0;
     (void)!write(g_pipe[1], &none, sizeof none);
+}
+// Its delegate gets what none of the window's views takes, and learns that here.
+- (void)windowShown:(NSNotification *)note {
+    NSWindow *window = note.object;
+    // Not the panels of macOS.
+    if (![window isMemberOfClass:NSWindow.class] || !window.delegate) return;
+    class_addMethod([window.delegate class], @selector(draggingEntered:), (IMP)files_over, "Q@:@");
+    class_addMethod([window.delegate class], @selector(performDragOperation:), (IMP)files_dropped, "B@:@");
+    [window registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     return [item.representedObject boolValue];
@@ -46,6 +74,7 @@ int32_t blood_macshell_fd(void) {
         }
         g_target = [BloodMenuTarget new];
         [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(colorsChanged:) name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        [NSNotificationCenter.defaultCenter addObserver:g_target selector:@selector(windowShown:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
     }
     return g_pipe[0];
 }
@@ -72,6 +101,20 @@ uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
             len += text.length;
         }
         return len;
+    }
+}
+
+// One path at a time, and zero after the last.
+uint64_t blood_macshell_dropped(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        while (g_dropped.count > 0) {
+            NSData *path = [g_dropped.firstObject dataUsingEncoding:NSUTF8StringEncoding];
+            [g_dropped removeObjectAtIndex:0];
+            if (path.length == 0 || path.length > cap) continue;
+            memcpy(out, path.bytes, path.length);
+            return path.length;
+        }
+        return 0;
     }
 }
 

@@ -615,6 +615,10 @@ except where the file has its own `begin` and `commit`, where MySQL and MariaDB 
 cannot undo anything. Documents stay in Elasticsearch, and in MongoDB with more than 10,000 of them, without a replica set, or when
 refused ones are left out. ClickHouse can only add rows, and there and in DuckDB no refused row can be left out.
 
+Files can also be dropped on the window. One that is dropped on an open import or restore takes the place of its file, or joins a list of
+several. Otherwise SQL opens in a tab, a file with rows is imported into the shown table, and a database opens the form for a new
+connection. Without an open database, a file with rows opens in a tab of its own.
+
 ## CSV, Excel and JSON files
 
 **Open File…** also opens CSV, TSV, JSON, JSON Lines and Excel files, packed with gzip or not, in a tab of their own, without a server.
@@ -798,6 +802,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
+| `app/drop.blood` | Files that are dropped on the window |
 | `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
 | `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
