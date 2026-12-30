@@ -38,6 +38,10 @@ pub enum RowAction {
     /// Only says what the colours are for.
     PaintWhat
     Unpaint, Rules
+    AddRow, Reload
+    MoveLeft, MoveRight, ResetOrder
+    /// Wraps long text everywhere, which is a setting of the app.
+    Wrap
 }
 
 @derive(Copy, Eq, Show) pub enum RowMenuMsg { Close, Pick(RowAction) }
@@ -52,6 +56,7 @@ pub fn Workspace.row_items(w: Workspace) -> Vec<(RowAction, MenuItem)> {
         }
         .Row(_) => w.cell_items(.None)
         .Head(col) => w.head_items(col)
+        .Blank => w.blank_items()
     }
 }
 
@@ -69,8 +74,7 @@ priv fn gathered(all: [(RowAction, MenuItem)]) -> Vec<(RowAction, MenuItem)> {
 }
 
 priv fn Workspace.cell_items(w: Workspace, cell: Option<datagrid.Cell>) -> Vec<(RowAction, MenuItem)> {
-    let (rows, _) = w.tab.grid.selection()
-    let many = rows.end - rows.first > 1
+    let many = row_count(picked_rows(w.tab.grid)) > 1
     let out: Vec<(RowAction, MenuItem)> = []
     if !many && cell is .Some(cell) && w.tab.page is .Some(_) && w.safety != .ReadOnly && w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .None { out.push((.Edit, MenuItem { label: "Edit", key: "↩" })) }
     for item in [(RowAction.Copy, MenuItem { label: "Copy", key: "⌘C" }), (.CopyNamed, MenuItem { label: "Copy with column names" })] { out.push(item.clone()) }
@@ -116,6 +120,19 @@ priv fn Workspace.cell_items(w: Workspace, cell: Option<datagrid.Cell>) -> Vec<(
     out
 }
 
+/// Around the rows.
+priv fn Workspace.blank_items(w: Workspace) -> Vec<(RowAction, MenuItem)> {
+    let out: Vec<(RowAction, MenuItem)> = []
+    let acts = w.actions()
+    if w.tab.page is .Some(_) && w.safety != .ReadOnly && !w.is_fixed() {
+        out.push((.AddRow, MenuItem { label: "Add row", key: w.key("Add Row") }))
+        if acts.contains(.Import) { out.push((.As(.Import), MenuItem { label: "Import a file…" })) }
+    }
+    if acts.contains(.Export) { out.push((.As(.Export), MenuItem { label: "Export…", key: w.key("Export Rows") })) }
+    if w.tab.page is .Some(_) { out.push((.Reload, MenuItem { label: "Reload", key: w.key("Reload"), line: !out.is_empty() })) }
+    out
+}
+
 priv fn Workspace.head_items(w: Workspace, col: u64) -> Vec<(RowAction, MenuItem)> {
     let name = w.tab.rows.columns[col].clone()
     let out: Vec<(RowAction, MenuItem)> = []
@@ -139,6 +156,12 @@ priv fn Workspace.head_items(w: Workspace, col: u64) -> Vec<(RowAction, MenuItem
     if w.tab.grid.layout.cols() > 1 { out.push((.FitAll, MenuItem { label: "Fit all widths" })) }
     if w.tab.grid.frozen != col + 1 { out.push((.Freeze, MenuItem { label: "Freeze up to here" })) }
     if w.tab.grid.frozen > 0 { out.push((.Unfreeze, MenuItem { label: "Unfreeze" })) }
+    if w.can_move_columns() {
+        if col > 0 { out.push((.MoveLeft, MenuItem { label: "Move left", line: true })) }
+        if col + 1 < w.tab.grid.layout.cols() { out.push((.MoveRight, MenuItem { label: "Move right", line: col == 0 })) }
+        if !w.tab.columns.order.is_empty() { out.push((.ResetOrder, MenuItem { label: "Reset the order of columns" })) }
+    }
+    out.push((.Wrap, MenuItem { label: "Wrap long text", line: true, on: w.settings.wraps }))
     let can_hide = w.tab.page is .Some(_) || w.tab.query() is .Some(_) && !has_twins(w.tab.rows.columns)
     if can_hide && w.tab.rows.columns.len() > 1 { out.push((.Choose, MenuItem { label: "Choose columns…" })) }
     if can_hide && w.tab.grid.layout.cols() > 1 { out.push((.Hide, MenuItem { label: "Hide" })) }
@@ -176,11 +199,11 @@ fn Workspace.on_row_menu(mut w: Workspace, msg: RowMenuMsg) {
     let .Pick(action) = msg else { return }
     let .Some(RowMenu { on, view, .. }) = menu else { return }
     if action is .Within(inner) { w.row_menu = .Some(RowMenu { on, view, inner: .Some(inner) }); return }
-    let cell = match on { .Cell(cell) => cell, .Head(col) => datagrid.Cell { col, ..w.tab.grid.cursor }, .Row(_) => w.tab.grid.cursor }
+    let cell = match on { .Cell(cell) => cell, .Head(col) => datagrid.Cell { col, ..w.tab.grid.cursor }, .Row(_) | .Blank => w.tab.grid.cursor }
     match action {
         .Copy => w.copy_cells()
         .CopyNamed => w.copy_cells(true)
-        .CopyRows => { w.tab.grid.whole_rows = true; w.copy_cells() }
+        .CopyRows => { w.tab.grid.apply(.SelectRows, view); w.copy_cells() }
         .As(a) => w.act(a)
         .Where(compare) => w.narrow(bloodtable.look.Condition { column: w.tab.rows.columns[cell.col].clone(), compare, value: if w.cell_at(cell) is .Text(text) { text } else { "" } })
         .Follow => w.follow(cell)
@@ -206,13 +229,17 @@ fn Workspace.on_row_menu(mut w: Workspace, msg: RowMenuMsg) {
         .SelectColumn => w.select_column(cell.col, view)
         .FillColumn => w.fill_column(cell.col, view)
         .More => w.choosing_action = true
-        .Within(_) | .PaintWhat => {}
+        .Within(_) | .PaintWhat | .Wrap => {}
+        .MoveLeft => if cell.col > 0 { w.move_column(cell.col, cell.col - 1) }
+        .MoveRight => w.move_column(cell.col, cell.col + 1)
+        .ResetOrder => w.reset_columns()
         .Paint { color, whole_row } => w.paint_value(cell, color, whole_row)
         .Unpaint => w.unpaint(cell)
         .Rules => w.on_rules(.Open)
+        .AddRow => w.add_row(view)
+        .Reload => w.on_side(.Reload)
         .Edit => {
-            let (rows, _) = w.tab.grid.selection()
-            if rows.end - rows.first == 1 { w.open_cell(cell, .Cell) } else {
+            if row_count(picked_rows(w.tab.grid)) == 1 { w.open_cell(cell, .Cell) } else {
                 if w.inspector is .None { w.inspector = .Some("") }
                 w.panel.face = .Fields
                 w.on_inspect(.Edit(cell.col))
