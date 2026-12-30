@@ -441,8 +441,8 @@ refused ones are left out. ClickHouse can only add rows, and there and in DuckDB
 
 ## Limits
 
-- Tables show up to 10,000 rows at a time, as you choose in the settings, and queries their first 10,000. Without the limit it is a
-  million.
+- Tables show up to 10,000 rows at a time, and queries their first 10,000, or up to 100,000 as you choose in the settings. Without
+  the limit it is a million.
 - Values over 1,000 bytes are cut until you open them. Those over 1 MB cannot be edited, and binary values only be replaced by a file.
 - Functions, procedures and triggers are changed as SQL. SQLite has only triggers, and the other databases besides PostgreSQL, MySQL and
   MariaDB have none of this here. PostgreSQL cannot change what is under **More**.
