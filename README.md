@@ -272,6 +272,9 @@ work, and how many rows it expects. Steps with a large share are coloured, and *
 read as a whole and an index that may help. SQLite tells only the steps. **Picture** shows how the steps feed each other, **Text** what the
 server said itself, and **Compare** what changed since the last plan of the same statement, or one that you keep in the menu beside it.
 
+**Join Tables…** in the Query menu writes a query over several tables: choose them, their columns and conditions. They are joined by their
+foreign keys, and you can choose another one or another kind of join. The query opens in a tab and does not run by itself.
+
 ## Sort and filter
 
 Click on the name of a column to sort by it, again to turn the order around, and a third time to stop.
