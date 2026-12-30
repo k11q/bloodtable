@@ -338,7 +338,8 @@ be typed too. Yes and no turn around at once. Under **More** are the parts of a 
 
 Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
 to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
-can be dragged everywhere. Select several cells to give them one value: type it, or paste it. **Review** shows every change and
+can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The lists can be
+filtered, sorted by a click on a header, searched with ⌘F, and copied as CSV, JSON and other text. **Review** shows every change and
 all SQL before anything runs, and says what gets lost. If something is missing, it says what, and a click goes there.
 SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
 
