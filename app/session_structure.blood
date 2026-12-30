@@ -56,6 +56,8 @@ const NO_TABLE: str = "This table is not there any more."
 const PG_COLUMNS: str = "select a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(d.adbin, d.adrelid, true), a.attidentity::text, a.attgenerated::text, case when a.attcollation <> t.typcollation and a.attcollation <> 0 then quote_ident(l.collname) end, col_description(a.attrelid, a.attnum) from pg_attribute a join pg_type t on t.oid = a.atttypid left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum left join pg_collation l on l.oid = a.attcollation where a.attrelid = REL and a.attnum > 0 and not a.attisdropped order by a.attnum"
 const PG_CONSTRAINTS: str = "select o.conname, o.contype::text, pg_get_constraintdef(o.oid), (select array_agg(a.attname order by k.at)::text from unnest(o.conkey) with ordinality k(num, at) join pg_attribute a on a.attrelid = o.conrelid and a.attnum = k.num) from pg_constraint o where o.conrelid = REL and o.contype in ('p', 'f', 'c') order by o.conname"
 const PG_INDEXES: str = "select c.relname, i.indisunique, exists (select 1 from pg_constraint o where o.conindid = c.oid and o.contype = 'u' and o.conrelid = i.indrelid), pg_get_indexdef(c.oid), (select string_agg(pg_get_indexdef(c.oid, k, true) || case when i.indoption[k - 1] & 1 = 1 then ' desc' else '' end, ', ' order by k) from generate_series(1, i.indnkeyatts) k), pg_get_expr(i.indpred, i.indrelid, true), m.amname from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am m on m.oid = c.relam where i.indrelid = REL and not i.indisprimary order by c.relname"
+/// An index that failed while it was built stays there without being of use. One for unique values has a use without being read.
+const PG_NOTES: str = "select * from (select c.relname, case when not i.indisvalid then 'Not valid, and must be made again' when s.idx_scan = 0 and not i.indisunique then 'Not used ' || coalesce('since ' || to_char(d.stats_reset, 'YYYY-MM-DD'), 'yet') end as note from pg_index i join pg_class c on c.oid = i.indexrelid left join pg_stat_all_indexes s on s.indexrelid = i.indexrelid left join pg_stat_database d on d.datname = current_database() where i.indrelid = REL) x where note is not null"
 const PG_TRIGGERS: str = "select tgname, pg_get_triggerdef(oid) from pg_trigger where tgrelid = REL and not tgisinternal order by tgname"
 
 priv fn postgres_structure(mut conn: pg.Conn, table: Table) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
@@ -92,6 +94,7 @@ priv fn postgres_structure(mut conn: pg.Conn, table: Table) -> Reply needs { std
     }
     if is_cockroach(conn) { return .Structure { found: out, sql: "${postgres_texts(mut conn, "show create table ${name}")?[0][1]};" } }
     for row in postgres_texts(mut conn, PG_TRIGGERS.replace("REL", rel))? { out.triggers.push(structure.Trigger { name: row[0].clone(), sql: row[1].clone() }) }
+    out.notes = [(row[0].clone(), row[1].clone()) for row in postgres_texts(mut conn, PG_NOTES.replace("REL", rel))?]
     .Structure { found: out, sql: all_sql(structure.create(out, .Postgres)) }
 }
 
@@ -104,6 +107,8 @@ priv fn mysql_structure(mut conn: mysql.Conn, table: Table) -> Reply needs { std
     let columns = "select column_name, column_type from information_schema.columns where table_schema = ${schema} and table_name = ${sqltext.literal(table.name, .Mysql)} order by ordinal_position"
     let out = structure.parse(sql, .Mysql) ?? structure.Structure { name: table.name.clone(), columns: [structure.Column { name: cell_text(row[0]) ?? "", kind: cell_text(row[1]) ?? "" } for row in conn.query(columns, std.u64.MAX)?.rows] }
     out.schema = table.schema.clone()
+    // Some servers do not count this, and some users may not see it.
+    if (try conn.query("select distinct u.index_name from performance_schema.table_io_waits_summary_by_index_usage u join information_schema.statistics s on s.table_schema = u.object_schema and s.table_name = u.object_name and s.index_name = u.index_name where u.object_schema = ${schema} and u.object_name = ${sqltext.literal(table.name, .Mysql)} and u.count_star = 0 and s.non_unique = 1", std.u64.MAX)) is .Ok(found) { out.notes = [(cell_text(row[0]) ?? "", "Not used since the server started") for row in found.rows] }
     let all: Vec<str> = [sql]
     for row in conn.query("select trigger_name, action_timing, event_manipulation, action_statement from information_schema.triggers where event_object_schema = ${schema} and event_object_table = ${sqltext.literal(table.name, .Mysql)} order by trigger_name", std.u64.MAX)?.rows {
         let trigger = cell_text(row[0]) ?? ""
