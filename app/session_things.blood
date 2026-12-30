@@ -24,7 +24,15 @@ namespace bloodtable.session
     pub inputs: Vec<Input> = []
     /// It can only be called by a trigger.
     pub inner: bool = false
+    /// What a type is made of, if a form can change it.
+    pub shape: Option<TypeShape> = .None
 }
+
+@derive(Copy, Eq, Show) pub enum TypeKind { Enum, Fields, Domain }
+
+/// The `parts` are the values of an enum, the fields of a composite type or the checks of a domain, with a name and SQL. The
+/// rest is only for a domain.
+@derive(Eq, Show) pub struct TypeShape { pub kind: TypeKind, pub parts: Vec<(str, str)> = [], pub base: str = "", pub default: str = "", pub needed: bool = false }
 
 /// An argument. `mode` is `in`, `out`, `inout` or `variadic`.
 @derive(Eq, Show) pub struct Input { pub name: str, pub kind: str, pub mode: str = "in", pub optional: bool = false }
@@ -88,16 +96,15 @@ priv fn postgres_thing(mut conn: pg.Conn, t: Thing) -> Reply needs { std.sys.Net
             .Thing(Definition { sql: "create sequence ${named}\n    as ${row[0]}\n    increment by ${row[1]}\n    minvalue ${row[2]}\n    maxvalue ${row[3]}\n    start with ${row[4]}\n    cache ${row[5]}\n    ${if row[6] == "t" { "cycle" } else { "no cycle" }}${owner};\n\nalter sequence ${named} owner to ${sqltext.name_as(row[7], .Postgres)};", about, comment: row[8].clone(), next })
         }
         .Type => {
-            let sql = match row[1] {
-                "e" => { let labels = [sqltext.literal(l[0], .Postgres) for l in postgres_texts(mut conn, "select enumlabel from pg_enum where enumtypid = ${row[0]} order by enumsortorder")?]; "create type ${named} as enum (\n    ${std.text.join(labels, ",\n    ")}\n)" }
-                "d" => {
-                    let checks = ["\n    constraint ${sqltext.name_as(c[0], .Postgres)} ${c[1]}" for c in postgres_texts(mut conn, "select conname, pg_get_constraintdef(oid) from pg_constraint where contypid = ${row[0]} and contype = 'c' order by conname")?]
-                    "create domain ${named} as ${row[4]}${if row[6] == "" { "" } else { "\n    default ${row[6]}" }}${if row[5] == "t" { "\n    not null" } else { "" }}${std.text.join(checks, "")}"
-                }
-                "r" => "create type ${named} as range (\n    subtype = ${postgres_texts(mut conn, "select format_type(rngsubtype, null) from pg_range where rngtypid = ${row[0]}")?[0][0]}\n)"
-                _ => { let parts = ["${sqltext.name_as(c[0], .Postgres)} ${c[1]}" for c in postgres_texts(mut conn, "select a.attname, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_type t on t.typrelid = a.attrelid where t.oid = ${row[0]} and a.attnum > 0 and not a.attisdropped order by a.attnum")?]; "create type ${named} as (\n    ${std.text.join(parts, ",\n    ")}\n)" }
+            if row[1] == "r" { return .Thing(Definition { sql: "create type ${named} as range (\n    subtype = ${postgres_texts(mut conn, "select format_type(rngsubtype, null) from pg_range where rngtypid = ${row[0]}")?[0][0]}\n)", about: ["owned by ${row[2]}"], comment: row[3].clone() }) }
+            let (kind, query): (TypeKind, str) = match row[1] {
+                "e" => (.Enum, "select enumlabel, '' from pg_enum where enumtypid = ${row[0]} order by enumsortorder")
+                "d" => (.Domain, "select conname, pg_get_expr(conbin, 0) from pg_constraint where contypid = ${row[0]} and contype = 'c' order by conname")
+                _ => (.Fields, "select a.attname, format_type(a.atttypid, a.atttypmod) || case when a.attcollation <> f.typcollation and a.attcollation <> 0 then ' collate ' || a.attcollation::regcollation::text else '' end from pg_attribute a join pg_type t on t.typrelid = a.attrelid join pg_type f on f.oid = a.atttypid where t.oid = ${row[0]} and a.attnum > 0 and not a.attisdropped order by a.attnum")
             }
-            .Thing(Definition { sql, about: ["owned by ${row[2]}"], comment: row[3].clone() })
+            let shape = TypeShape { kind, parts: [(p[0].clone(), p[1].clone()) for p in postgres_texts(mut conn, query)?] }
+            if kind == .Domain { shape.base = row[4].clone(); shape.default = row[6].clone(); shape.needed = row[5] == "t" }
+            .Thing(Definition { sql: bloodtable.type_sql(named, shape), about: ["owned by ${row[2]}"], comment: row[3].clone(), shape: .Some(shape) })
         }
         .Trigger => .Thing(Definition { sql: row[0].clone(), comment: row[2].clone(), state: match row[1] { "D" => "disable", "R" => "enable replica", "A" => "enable always", _ => "" } })
     }

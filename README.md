@@ -346,6 +346,10 @@ columns can change to another character set. **Review** shows every change and
 all SQL before anything runs, and says what gets lost. If something is missing, it says what, and a click goes there.
 SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
 
+Types of PostgreSQL have a form: the values of an enum, the fields of a composite type, or the default and the checks of a
+domain, each with its name and comment. The SQL is below it while you type. PostgreSQL cannot remove a value of an enum or move
+one that is there, but it can rename it, and new ones can stand anywhere. Ranges are changed with a query.
+
 **Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
 about it, such as its size.
 
