@@ -261,6 +261,30 @@ int32_t blood_macshell_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint6
     return 1;
 }
 
+// Draws an SVG into a PDF with one page of its size, where texts and lines stay such. Only for those that this app made.
+int32_t blood_macshell_pdf(const uint8_t *svg, uint64_t len, const uint8_t *path, uint64_t path_len) {
+    @autoreleasepool {
+        NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:svg length:len]];
+        NSString *p = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
+        if (image == nil || p == nil || image.size.width < 1 || image.size.height < 1) return 0;
+        CGRect page = CGRectMake(0, 0, image.size.width, image.size.height);
+        NSMutableData *made = [NSMutableData data];
+        CGDataConsumerRef into = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)made);
+        CGContextRef to = CGPDFContextCreate(into, &page, NULL);
+        CGDataConsumerRelease(into);
+        if (to == NULL) return 0;
+        CGPDFContextBeginPage(to, NULL);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:to flipped:NO];
+        [image drawInRect:page];
+        [NSGraphicsContext restoreGraphicsState];
+        CGPDFContextEndPage(to);
+        CGPDFContextClose(to);
+        CGContextRelease(to);
+        return [made writeToFile:p atomically:YES];
+    }
+}
+
 // Quitting and closing arrive as the same event, but only one of them comes from the frame of the window or from Shift-Command-W.
 int32_t blood_macshell_closing(void) {
     NSEvent *e = NSApp.currentEvent;
