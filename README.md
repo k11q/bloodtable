@@ -390,9 +390,21 @@ tables, columns and what happens on delete are offered in a list, which gets sho
 be typed too. Yes and no turn around at once. Under **More** are the parts of a column that have no place of their own.
 
 Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
-to go to the table of a foreign key. MySQL and SQLite can also move columns up and down. **Review** shows every change and
+to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
+can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The panel at the right (⌥⌘I) shows and
+changes all fields of the selected parts at once. The lists can be
+filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
+and leads to that user. The SQL of a table can have its owner and privileges too. Indexes that are never used, or not valid, have a note. A table of MySQL and all its
+columns can change to another character set. **Review** shows every change and
 all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
 SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
+
+Types of PostgreSQL have a form: the values of an enum, the fields of a composite type, or the default and the checks of a
+domain, each with its name and comment. The SQL is below it while you type. PostgreSQL cannot remove a value of an enum or move
+one that is there, but it can rename it, and new ones can stand anywhere. Ranges are changed with a query.
+
+**Parts** has the files that ClickHouse keeps the rows in, with their partition and size. It merges them, and drops or detaches
+partitions. A detached one stays on the server until a query attaches it again.
 
 **Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
 about it, such as its size.
@@ -505,8 +517,10 @@ kind: tables and views that only one has, and for the others each column, key, i
 always says which of the two stays as it is and which one can change, and **Swap** turns that around. Choose what to
 apply, read the SQL, and confirm it. What removes something or can cut values is marked, and not chosen at first. Before
 anything runs, the database is read again, and if it is not as it was compared, nothing happens. It is all or nothing,
-except in MySQL and MariaDB, which stop at the first statement that fails. Triggers, functions, types, users, options of
-tables and the order of columns are not compared or not changed. This works for PostgreSQL, MySQL, MariaDB, SQLite and
+except in MySQL and MariaDB, which stop at the first statement that fails. **Compare also** adds triggers,
+functions and types, and the order of columns, which PostgreSQL cannot change. Sequences, users and options of tables are not compared or not changed.
+The list can be filtered by name and by what happens, and **Definitions** shows the SQL of both side by side. The SQL for what is chosen can be copied,
+saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite and
 libSQL.
 
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each

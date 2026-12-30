@@ -6,9 +6,15 @@ namespace bloodtable
 @derive(Copy, Eq, Show) pub enum Where { Model, Target, Both }
 
 /// When a statement has its turn. Everything goes before what it needs goes, and comes after what it needs came.
-@derive(Copy, Eq, Show) pub enum Turn { DropViews, Make, Change, DropTables, Link, MakeViews }
+@derive(Copy, Eq, Show) pub enum Turn { DropTriggers, DropViews, Types, Make, Change, DropTables, Link, Routines, MakeViews, Triggers, DropThings }
 
-/// A table or view that is not the same.
+/// What is compared besides tables and views.
+@derive(Copy, Eq, Show, std.Json) pub struct CompareWays { pub triggers: bool = false, pub things: bool = false, pub order: bool = false }
+
+/// Two saved connections, by their ids.
+@derive(Eq, Show, std.Json) pub struct SavedCompare { pub model: str, pub target: str, pub ways: CompareWays = CompareWays {} }
+
+/// A table or view that is not the same, or a function or type.
 @derive(Eq, Show) pub struct Gap {
     pub table: bloodtable.session.Table
     pub at: Where
@@ -22,10 +28,16 @@ namespace bloodtable
     pub picked: bool = false
     /// Those with a higher one can need it.
     pub place: u64 = 0
+    pub thing: Option<bloodtable.session.Thing> = .None
+    /// The SQL that makes it, in the model and in the target.
+    pub here: str = ""
+    pub there: str = ""
 }
 
-/// Another connection to compare with. It is open, or saved.
-@derive(Eq, Show) pub enum Other { Open(u64), Saved(connections.Connection) }
+pub fn Gap.label(g: Gap) -> str { if g.thing is .Some(t) { "${noun_of(t.kind)} ${thing_label(t)}" } else { table_label(g.table) } }
+
+/// Another connection to compare with. It is open, or saved. `Kept` is a comparison that was saved.
+@derive(Eq, Show) pub enum Other { Open(u64), Saved(connections.Connection), Kept(SavedCompare) }
 
 @derive(Eq, Show)
 pub enum CompareStep {
@@ -50,8 +62,26 @@ pub struct Compare {
     pub items: Vec<Gap> = []
     /// The item that is shown.
     pub at: u64 = 0
+    pub ways: CompareWays = CompareWays {}
+    /// Whether the functions and types were read too.
+    pub has_things: bool = false
+    /// Only items with this in their name are listed, and only those that are there.
+    pub find: str = ""
+    pub only: Option<Where> = .None
+    /// Shows both definitions, and not what changes.
+    pub sides: bool = false
+    /// The connection that opens becomes the model.
+    pub flips: bool = false
     pub problem: str = ""
 }
+
+/// The places of the items that are listed.
+pub fn Compare.listed(c: Compare) -> Vec<u64> {
+    let wanted = std.text.lower(std.text.trim(c.find))
+    [i for i in 0..c.items.len() if (c.only is .None || c.only == .Some(c.items[i].at)) && std.text.lower(c.items[i].label()).contains(wanted)]
+}
+
+@derive(Copy, Eq, Show) pub enum CompareWay { Triggers, Things, Order }
 
 @derive(Eq, Show)
 pub enum CompareMsg {
@@ -65,6 +95,17 @@ pub enum CompareMsg {
     /// Shows the SQL for what is picked, and asks.
     Review
     Close
+    /// Gives up on reading.
+    Stop
+    Find(str)
+    Only(Option<Where>)
+    Sides(bool)
+    /// Compares something else too, or not any more.
+    Way(CompareWay)
+    /// Saves the comparison, or forgets it.
+    Keep
+    /// The SQL for what is picked: to copy it, for a file, or as a query.
+    Copy, Export, Script
 }
 
 /// Whether the structure of two such databases can be compared.
@@ -98,6 +139,7 @@ fn App.on_compare(mut app: App, move msg: CompareMsg) {
             if i >= others.len() { return }
             match others[i].clone() {
                 .Open(work) => { c.target = work; app.read_both(c) }
+                .Kept(saved) => app.start_kept(c, saved)
                 .Saved(saved) => {
                     c.step = .Open(saved.clone())
                     app.compare = .Some(c)
@@ -112,11 +154,81 @@ fn App.on_compare(mut app: App, move msg: CompareMsg) {
             c = Compare { model: c.target, target: c.model, model_has: c.target_has.clone(), target_has: c.model_has.clone(), at: 0, problem: "", ..c.clone() }
             app.show_items(mut c)
         }
+        .Stop => {
+            if c.step != .Read { return }
+            for i in 0..app.works.len() { if app.works[i].comparing { app.works[i].stop(); app.collect(i) } }
+            // What still comes is for nobody.
+            c = Compare { step: .Show, problem: "Stopped.", model_has: .None, target_has: .None, items: [], ..c.clone() }
+        }
+        .Find(text) => { c.find = text.clone(); c.go_listed() }
+        .Only(at) => { c.only = at; c.go_listed() }
+        .Sides(on) => c.sides = on
+        .Way(way) => {
+            if c.step != .Show { return }
+            match way { .Triggers => c.ways.triggers = !c.ways.triggers, .Things => c.ways.things = !c.ways.things, .Order => c.ways.order = !c.ways.order }
+            if c.ways.things && !c.has_things { app.read_both(c); return }
+            app.show_items(mut c)
+        }
+        .Keep => {
+            let .Some(saved) = app.kept_as(c) else { return }
+            let s = app.settings.clone()
+            let had = s.compares.contains(saved)
+            s.compares = [k.clone() for k in s.compares if k.model != saved.model || k.target != saved.target]
+            if !had { s.compares.push(saved) }
+            app.keep_settings(s)
+        }
+        .Copy | .Export | .Script => {
+            let .Some(t) = app.place_of(c.target) else { return }
+            let sql = app.picked_sql(c)
+            if sql == "" { return }
+            match msg {
+                .Copy => app.works[t].copied = .Some(sql)
+                .Export => app.works[t].file_wish = .Some(.Text { name: "changes.sql", text: sql })
+                _ => { app.compare = .None; app.switch(t); app.works[t].open_query(Kept { name: "Changes", sql }); return }
+            }
+            app.collect(t)
+        }
         .Toggle(i) => { if i < c.items.len() && c.items[i].problem == "" { c.items[i].picked = !c.items[i].picked }; c.at = i }
         .Look(i) => c.at = i
         .Review => { app.review_match(c); return }
     }
     app.compare = .Some(c)
+}
+
+/// Shows an item that is listed.
+priv fn Compare.go_listed(mut c: Compare) { let all = c.listed(); if !all.contains(c.at) && !all.is_empty() { c.at = all[0] } }
+
+/// What a comparison is saved as, if both connections are saved.
+fn App.kept_as(app: App, c: Compare) -> Option<SavedCompare> {
+    let (model, target) = (app.works[app.place_of(c.model)?].connection.id.clone(), app.works[app.place_of(c.target)?].connection.id.clone())
+    if model == "" || target == "" { return .None }
+    .Some(SavedCompare { model, target, ways: c.ways })
+}
+
+fn App.saved_of(app: App, id: str) -> Option<connections.Connection> {
+    for saved in app.connections { if saved.id == id { return .Some(saved.clone()) } }
+    .None
+}
+
+/// One of the two is the shown connection. The other one opens first if it is not open.
+priv fn App.start_kept(mut app: App, old: Compare, k: SavedCompare) {
+    let c = Compare { ways: k.ways, flips: k.target == app.works[app.current].connection.id, ..old.clone() }
+    let other = if c.flips { k.model.clone() } else { k.target.clone() }
+    for w in app.works { if w.connection.id == other { app.read_both(c.with_other(w.link.work)); return } }
+    let .Some(saved) = app.saved_of(other) else { return }
+    c.step = .Open(saved.clone())
+    app.compare = .Some(c)
+    app.start(saved)
+}
+
+/// `model` is the connection that was there first.
+priv fn Compare.with_other(c: Compare, work: u64) -> Compare { if c.flips { Compare { model: work, target: c.model, flips: false, ..c.clone() } } else { Compare { target: work, ..c.clone() } } }
+
+/// The SQL for what is picked, as in the question before it runs.
+priv fn App.picked_sql(app: App, c: Compare) -> str {
+    let .Some(t) = app.place_of(c.target) else { return "" }
+    let sql = statements([i.clone() for i in c.items if i.picked], app.works[t].dialect())
+    if sql.is_empty() { "" } else { std.text.trim(bloodtable.dump.ended(sql, app.works[t].dialect())).clone() }
 }
 
 /// With what it shares with other connections.
@@ -133,6 +245,7 @@ priv fn App.start_compare(mut app: App) {
         let c = app.whole(saved)
         if is_kin(own, c) && ![w.connection.is_same_place(c) for w in app.works].contains(true) { others.push(.Saved(saved.clone())) }
     }
+    for k in app.settings.compares { if own.id != "" && (k.model == own.id && app.saved_of(k.target) is .Some(_) || k.target == own.id && app.saved_of(k.model) is .Some(_)) { others.push(.Kept(k.clone())) } }
     if others.is_empty() { app.works[app.current].warn("There is no other connection of this kind. Open or save one first."); return }
     app.compare = .Some(Compare { step: .Pick(others), model: app.works[app.current].link.work })
 }
@@ -147,14 +260,15 @@ priv fn App.read_both(mut app: App, c: Compare) {
         let why = if w.state != .Ready { "is not connected" } else if w.busy { "is still busy" } else if w.transaction != .None { "has an open transaction. Commit or roll back first" } else { "" }
         if why != "" { next.problem = "${if c.problem == "" { "" } else { "${c.problem}\n" }}${full_name(w.connection)} ${why}."; app.compare = .Some(next); return }
     }
-    for i in [m, t] { app.works[i].ask_shapes(); app.collect(i) }
+    for i in [m, t] { app.works[i].ask_shapes(c.ways.things); app.collect(i) }
+    next.has_things = c.ways.things
     next.step = .Read
     app.compare = .Some(next)
 }
 
 /// Without touching what its tabs show.
-priv fn Workspace.ask_shapes(mut w: Workspace) {
-    w.calls.push(.Ask { link: w.link, request: .Shapes })
+priv fn Workspace.ask_shapes(mut w: Workspace, things: bool) {
+    w.calls.push(.Ask { link: w.link, request: .Shapes { things } })
     w.busy = true
     w.comparing = true
     w.asker = w.tab.id
@@ -186,9 +300,10 @@ fn App.take_shapes(mut app: App, i: u64, reply: bloodtable.session.Reply) -> boo
 /// Compares, once both are there.
 priv fn App.show_items(app: App, mut c: Compare) {
     let (.Some(model), .Some(target), .Some(t)) = (c.model_has.clone(), c.target_has.clone(), app.place_of(c.target)) else { return }
-    c.items = compare(model, target, app.works[t].dialect())
+    c.items = compare(model, target, app.works[t].dialect(), c.ways)
     c.at = 0
     c.step = .Show
+    c.go_listed()
 }
 
 /// Asks before anything runs, in the workspace that would change.
@@ -198,14 +313,14 @@ priv fn App.review_match(mut app: App, c: Compare) {
     let picked = [i.clone() for i in c.items if i.picked]
     let sql = statements(picked, app.works[t].dialect())
     if sql.is_empty() { return }
-    if !app.works[t].can_alter([i.table.clone() for i in picked]) { app.compare = .Some(Compare { problem: app.works[t].tab.status.clone(), ..c.clone() }); return }
+    if !app.works[t].can_alter([i.table.clone() for i in picked if i.thing is .None]) { app.compare = .Some(Compare { problem: app.works[t].tab.status.clone(), ..c.clone() }); return }
     let losses: Vec<str> = []
-    for i in picked { for risk in i.risks { losses.push(if i.table.is_view || i.at == .Target { risk.clone() } else { "${table_label(i.table)}: ${risk}" }) } }
+    for i in picked { for risk in i.risks { losses.push(if i.thing is .Some(_) || i.table.is_view || i.at == .Target { risk.clone() } else { "${table_label(i.table)}: ${risk}" }) } }
     let (model, target) = app.both_names(c)
     app.switch(t)
     app.works[t].confirm = .Some(Confirm {
-        request: .Alter { statements: sql.clone(), kind: .Match(has) }, status: "Changing the structure…", destroys: !losses.is_empty(), losses
-        title: "Change ${target} to be like ${model}?", sql: codeedit.Editor.new(std.text.trim(bloodtable.dump.ended(sql, app.works[t].dialect()))), statements: sql
+        request: .Alter { statements: sql.clone(), kind: .Match { has, things: c.has_things } }, status: "Changing the structure…", destroys: !losses.is_empty(), losses
+        title: "Change ${target} to be like ${model}?", sql: codeedit.Editor.new(app.picked_sql(c)), statements: sql
     })
     app.compare = .Some(Compare { step: .Ask, problem: "", ..c.clone() })
 }
@@ -217,10 +332,10 @@ fn App.settle_compare(mut app: App) {
     match c.step {
         .Open(saved) => {
             let whole = app.whole(saved)
-            for w in app.works { if w.connection.is_same_place(whole) && w.link.work != c.model { app.read_both(Compare { target: w.link.work, ..c.clone() }); return } }
+            for w in app.works { if w.connection.is_same_place(whole) && w.link.work != c.model { app.read_both(c.with_other(w.link.work)); return } }
         }
         .Ask => if app.place_of(c.target) is .Some(t) && app.works[t].confirm is .None {
-            if app.works[t].busy && app.works[t].altering is .Match(_) { app.compare = .Some(Compare { step: .Run, ..c }) }
+            if app.works[t].busy && app.works[t].altering is .Match { .. } { app.compare = .Some(Compare { step: .Run, ..c }) }
             else { app.compare = .Some(Compare { step: .Show, ..c }) }
         }
         .Run => if app.place_of(c.target) is .Some(t) && !app.works[t].busy { app.read_both(c) }
@@ -235,23 +350,78 @@ fn App.drop_opening(mut app: App) {
 }
 
 /// What is not the same: first what only the model has, then what is different, then what only the target has.
-pub fn compare(model: [bloodtable.session.Shape], target: [bloodtable.session.Shape], dialect: sqltext.Dialect) -> Vec<Gap> {
+pub fn compare(model: [bloodtable.session.Shape], target: [bloodtable.session.Shape], dialect: sqltext.Dialect, ways: CompareWays = CompareWays {}) -> Vec<Gap> {
     let (here, both, there): (Vec<Gap>, Vec<Gap>, Vec<Gap>) = ([], [], [])
     let place: u64 = 0
-    for m in in_order(model, dialect) {
+    let (tables, others) = ([m.clone() for m in model if m.thing is .None], [t.clone() for t in target if t.thing is .None])
+    for m in in_order(tables, dialect) {
         place += 1
-        match shape_at(target, m.made.table, dialect) {
-            .None => here.push(Gap { place, ..made_item(m) })
-            .Some(i) => if different(m, target[i], dialect) is .Some(item) { both.push(Gap { place, ..item }) }
+        match shape_at(others, m.made.table, dialect) {
+            .None => here.push(Gap { place, here: made_text(m, ways), ..made_item(m, ways) })
+            .Some(i) => if different(m, others[i], dialect, ways) is .Some(item) { both.push(Gap { place, here: made_text(m, ways), there: made_text(others[i], ways), ..item }) }
         }
     }
-    for t in in_order(target, dialect) {
+    for t in in_order(others, dialect) {
         place += 1
-        if shape_at(model, t.made.table, dialect) is .None { there.push(Gap { place, ..gone_item(t, dialect) }) }
+        if shape_at(tables, t.made.table, dialect) is .None { there.push(Gap { place, there: made_text(t, ways), ..gone_item(t, dialect) }) }
+    }
+    if ways.things {
+        for m in model {
+            let .Some((thing, new)) = m.thing else { continue }
+            place += 1
+            let table = m.made.table.clone()
+            let old = [d.clone() for d in [definition(t, thing) for t in target] if d is .Some(_)]
+            if old.is_empty() { here.push(Gap { table, at: .Model, place, thing: .Some(thing.clone()), what: ["Adds the ${noun_of(thing.kind)}"], steps: [(make_turn(thing), new.sql.clone())], here: new.sql.clone(), picked: true }); continue }
+            let .Some(was) = old[0].clone() else { continue }
+            if std.text.trim(was.sql) != std.text.trim(new.sql) { both.push(Gap { table, place, here: new.sql.clone(), there: was.sql.clone(), ..changed_thing(thing, was, new, dialect) }) }
+        }
+        for t in target {
+            let .Some((thing, old)) = t.thing else { continue }
+            place += 1
+            if [definition(m, thing) is .Some(_) for m in model].contains(true) { continue }
+            let noun = noun_of(thing.kind)
+            there.push(Gap { table: t.made.table.clone(), at: .Target, place, thing: .Some(thing.clone()), what: ["Drops the ${noun}"], risks: ["The ${noun} ${thing_label(thing)} goes away."], steps: [(.DropThings, drop_thing(thing, dialect))], there: old.sql.clone() })
+        }
     }
     for item in both { here.push(item.clone()) }
     for item in there { here.push(item.clone()) }
     here
+}
+
+/// What `s` says about `thing`, if that is what it is.
+priv fn definition(s: bloodtable.session.Shape, thing: bloodtable.session.Thing) -> Option<bloodtable.session.Definition> { if s.thing is .Some((t, d)) && t == thing { .Some(d.clone()) } else { .None } }
+
+priv fn make_turn(t: bloodtable.session.Thing) -> Turn { if t.kind == .Type { .Types } else { .Routines } }
+
+/// How `was` becomes `new`.
+priv fn changed_thing(thing: bloodtable.session.Thing, was: bloodtable.session.Definition, new: bloodtable.session.Definition, dialect: sqltext.Dialect) -> Gap {
+    let out = Gap { table: bloodtable.session.Table { schema: thing.schema.clone(), name: thing.name.clone() }, at: .Both, thing: .Some(thing.clone()), what: ["Changes the ${noun_of(thing.kind)}"] }
+    let change = ThingChange { statements: [] }
+    if thing.kind != .Type {
+        try { change = change_thing(thing, was, new.sql, dialect, false)? } catch { structure.Problem { message } => out.problem = message }
+    } else if form_of(thing, was) is .Some(old) && form_of(thing, new) is .Some(goal) && old.kind == goal.kind && old.base == goal.base {
+        let parts: Vec<TypePart> = []
+        for p in goal.parts { parts.push(TypePart { was: old.part_named(p.name), ..p.clone() }) }
+        let left = [o.clone() for o in old.parts if goal.part_named(o.name) is .None]
+        if goal.kind == .Enum && !left.is_empty() { out.problem = "PostgreSQL cannot take the value ${left[0].name} out of a type." }
+        for o in left { parts.push(TypePart { gone: true, ..o.clone() }) }
+        change = change_type(thing.schema, old, TypeForm { parts, comment: old.comment.clone(), ..goal })
+        if change.statements.is_empty() { out.problem = "Its parts have another order, which cannot be changed." }
+    } else { out.problem = "This cannot be changed here. Drop one of them first, or write a query." }
+    out.steps = [(make_turn(thing), sql.clone()) for sql in change.statements]
+    out.risks = change.losses.clone()
+    if out.problem != "" { out.steps = []; out.risks = [] }
+    out.picked = out.risks.is_empty() && out.problem == ""
+    out
+}
+
+/// All SQL that makes it.
+priv fn made_text(s: bloodtable.session.Shape, ways: CompareWays) -> str {
+    let all = s.made.make.clone()
+    for sql in s.made.after { all.push(sql.clone()) }
+    for sql in s.made.links { all.push(sql.clone()) }
+    if ways.triggers { for t in s.found.triggers { all.push(t.sql.clone()) } }
+    std.text.join(["${sql};" for sql in all], "\n\n")
 }
 
 /// Tables and then views, each after those that it needs.
@@ -273,14 +443,15 @@ priv fn shape_at(shapes: [bloodtable.session.Shape], table: bloodtable.session.T
     .None
 }
 
-priv fn made_item(m: bloodtable.session.Shape) -> Gap {
+priv fn made_item(m: bloodtable.session.Shape, ways: CompareWays) -> Gap {
     let table = m.made.table.clone()
     let what: Vec<str> = [if table.is_view { "Adds the view" } else { "Adds the table with ${count(m.found.columns.len(), "column")}, without rows" }]
-    for lack in m.made.lacks { what.push("It needs or has the ${lack}, which is not compared") }
+    for lack in m.made.lacks { if !(ways.triggers && lack.starts_with("trigger ")) { what.push("It needs or has the ${lack}, which is not compared") } }
     let steps: Vec<(Turn, str)> = []
     for sql in m.made.make { steps.push((if table.is_view { Turn.MakeViews } else { Turn.Make }, sql.clone())) }
     for sql in m.made.after { steps.push((.Make, sql.clone())) }
     for sql in m.made.links { steps.push((.Link, sql.clone())) }
+    if ways.triggers { for t in m.found.triggers { steps.push((.Triggers, t.sql.clone())); what.push("Adds the trigger ${t.name}") } }
     Gap { table, at: .Model, what, steps, picked: true }
 }
 
@@ -294,7 +465,7 @@ priv fn gone_item(t: bloodtable.session.Shape, dialect: sqltext.Dialect) -> Gap 
     }
 }
 
-priv fn different(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dialect: sqltext.Dialect) -> Option<Gap> {
+priv fn different(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dialect: sqltext.Dialect, ways: CompareWays) -> Option<Gap> {
     let table = t.made.table.clone()
     if m.made.table.is_view != table.is_view || m.made.table.is_stored != table.is_stored {
         return .Some(Gap { table, at: .Both, what: ["One is a table and the other a view, or only one keeps its rows"], problem: "This cannot be changed here. Drop one of them first." })
@@ -305,14 +476,35 @@ priv fn different(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dial
         for sql in m.made.make { steps.push((.MakeViews, sql.clone())) }
         return .Some(Gap { table, at: .Both, what: ["Makes the view again with other SQL"], steps, picked: true })
     }
-    let new = structure.like(t.found, m.found, dialect)
-    let what = structure.differences(t.found, new)
+    let (what, risks, steps): (Vec<str>, Vec<str>, Vec<(Turn, str)>) = ([], [], [])
+    let old = t.found.clone()
+    if ways.triggers {
+        // A table that is built again takes along only those that stay.
+        old.triggers = []
+        for x in t.found.triggers {
+            let there = [g.sql.clone() for g in m.found.triggers if g.name == x.name]
+            if !there.is_empty() && structure.same_text(there[0], x.sql, dialect) { old.triggers.push(x.clone()); continue }
+            steps.push((.DropTriggers, drop_thing(bloodtable.session.Thing { kind: .Trigger, schema: table.schema.clone(), name: x.name.clone(), table: table.name.clone() }, dialect)))
+            if there.is_empty() { what.push("Drops the trigger ${x.name}"); risks.push("The trigger ${x.name} goes away.") } else { what.push("Changes the trigger ${x.name}") }
+        }
+        for g in m.found.triggers {
+            if [x.name == g.name for x in old.triggers].contains(true) { continue }
+            steps.push((.Triggers, g.sql.clone()))
+            if ![x.name == g.name for x in t.found.triggers].contains(true) { what.push("Adds the trigger ${g.name}") }
+        }
+    }
+    let new = structure.like(old, m.found, dialect)
+    if ways.order && new.other_order(m.found) {
+        if dialect == .Postgres { what.push("Its columns have another order, which PostgreSQL cannot change") } else { new.order_as(m.found); what.push("Puts the columns in the same order") }
+    }
+    for text in structure.differences(old, new) { what.push(text.clone()) }
     let options = !structure.same_text(m.found.more, t.found.more, dialect)
     if what.is_empty() && !options { return .None }
-    let out = Gap { table, at: .Both, risks: structure.risks(t.found, new, dialect), what }
-    try { for sql in structure.changes(t.found, new, dialect)? { out.steps.push((if dialect == .Postgres && adds_link(sql) { .Link } else { .Change }, sql.clone())) } } catch { structure.Problem { message } => out.problem = message }
+    for risk in structure.risks(old, new, dialect) { risks.push(risk.clone()) }
+    let out = Gap { table, at: .Both, risks, what, steps }
+    try { for sql in structure.changes(old, new, dialect)? { out.steps.push((if dialect == .Postgres && adds_link(sql) { .Link } else { .Change }, sql.clone())) } } catch { structure.Problem { message } => out.problem = message }
     if options { out.what.push("Its options stay as they are: ${if t.found.more == "" { "none" } else { t.found.more }}, and not ${if m.found.more == "" { "none" } else { m.found.more }}") }
-    if out.steps.is_empty() && out.problem == "" { out.problem = "Options of a table are not changed here." }
+    if out.steps.is_empty() && out.problem == "" { out.problem = if options { "Options of a table are not changed here." } else { "Only the order is different." } }
     out.picked = out.risks.is_empty() && out.problem == ""
     .Some(out)
 }
@@ -329,7 +521,7 @@ pub fn statements(all: [Gap], dialect: sqltext.Dialect) -> Vec<str> {
     let items = all.to_vec()
     items.sort_by({ a, b => a.place.cmp(b.place) })
     let out: Vec<str> = []
-    for turn in [Turn.DropViews, .Make, .Change, .DropTables, .Link, .MakeViews] {
+    for turn in [Turn.DropTriggers, .DropViews, .Types, .Make, .Change, .DropTables, .Link, .Routines, .MakeViews, .Triggers, .DropThings] {
         let some: Vec<str> = []
         for i in 0..items.len() {
             // What came last goes first.
@@ -339,13 +531,15 @@ pub fn statements(all: [Gap], dialect: sqltext.Dialect) -> Vec<str> {
         if some.is_empty() { continue }
         // These can lead to each other.
         if turn == .DropTables && (dialect == .Postgres || dialect == .Mysql) {
-            let tables = [items[items.len() - 1 - i].table.clone() for i in 0..items.len() if items[items.len() - 1 - i].at == .Target && !items[items.len() - 1 - i].table.is_view]
+            let tables = [items[items.len() - 1 - i].table.clone() for i in 0..items.len() if items[items.len() - 1 - i].at == .Target && items[items.len() - 1 - i].thing is .None && !items[items.len() - 1 - i].table.is_view]
             out.push("drop table ${std.text.join([bloodtable.look.table_name(t, dialect) for t in tables], ", ")}")
             continue
         }
         // New tables have no rows, so nothing goes unchecked.
         let circle = turn == .Make && dialect == .Mysql
         if circle { out.push("set foreign_key_checks = 0") }
+        // One can use another that comes later.
+        if turn == .Routines && dialect == .Postgres { out.push("set local check_function_bodies = off") }
         for sql in some { out.push(sql.clone()) }
         if circle { out.push("set foreign_key_checks = 1") }
     }

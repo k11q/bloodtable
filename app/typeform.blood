@@ -1,0 +1,243 @@
+/// A form for a type of PostgreSQL: the values of an enum, the fields of a composite type, or a domain with its checks.
+namespace bloodtable
+
+/// A value, a field or a check. `was` is its place on the server, and `gone` means that it will be removed.
+@derive(Eq, Show) pub struct TypePart { pub name: str = "", pub sql: str = "", pub was: Option<u64> = .None, pub gone: bool = false }
+
+@derive(Eq, Show) pub struct TypeForm {
+    pub kind: bloodtable.session.TypeKind = .Enum
+    pub name: str = ""
+    pub comment: str = ""
+    pub base: str = ""
+    pub default: str = ""
+    pub needed: bool = false
+    pub parts: Vec<TypePart> = []
+}
+
+pub enum TypeMsg {
+    Kind(bloodtable.session.TypeKind)
+    Name(str), Comment(str), Base(str), Default(str)
+    Needed
+    Add
+    PartName { at: u64, text: str }, PartSql { at: u64, text: str }
+    Up(u64), Down(u64)
+    /// Removes it, or keeps it after all.
+    Remove(u64)
+}
+
+const TYPE_KINDS: Vec<bloodtable.session.TypeKind> = [.Enum, .Fields, .Domain]
+
+priv fn kind_label(k: bloodtable.session.TypeKind) -> str { match k { .Enum => "Enum", .Fields => "Composite", .Domain => "Domain" } }
+
+/// What its parts are called.
+priv fn part_noun(k: bloodtable.session.TypeKind) -> str { match k { .Enum => "value", .Fields => "field", .Domain => "check" } }
+
+fn new_form() -> TypeForm { TypeForm { parts: [TypePart {}] } }
+
+fn form_of(t: bloodtable.session.Thing, d: bloodtable.session.Definition) -> Option<TypeForm> {
+    let s = d.shape.clone()?
+    .Some(TypeForm { kind: s.kind, name: t.name.clone(), comment: d.comment.clone(), base: s.base.clone(), default: s.default.clone(), needed: s.needed, parts: [TypePart { name: s.parts[i].0.clone(), sql: s.parts[i].1.clone(), was: .Some(i) } for i in 0..s.parts.len()] })
+}
+
+fn TypeForm.part_named(f: TypeForm, name: str) -> Option<u64> {
+    for i in 0..f.parts.len() { if f.parts[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The statement that makes it, without its comment.
+pub fn type_sql(named: str, s: bloodtable.session.TypeShape) -> str {
+    let lines: Vec<str> = [match s.kind { .Enum => sqltext.literal(name, .Postgres), .Fields => "${sqltext.name_as(name, .Postgres)} ${sql}", .Domain => "\n    ${check_sql(name, sql)}" } for (name, sql) in s.parts]
+    if s.kind == .Domain { return "create domain ${named} as ${s.base}${if s.default == "" { "" } else { "\n    default ${s.default}" }}${if s.needed { "\n    not null" } else { "" }}${std.text.join(lines, "")}" }
+    "create type ${named} as ${if s.kind == .Enum { "enum " } else { "" }}(\n    ${std.text.join(lines, ",\n    ")}\n)"
+}
+
+priv fn check_sql(name: str, sql: str) -> str { "${if name == "" { "" } else { "constraint ${sqltext.name_as(name, .Postgres)} " }}check (${sql})" }
+
+priv fn TypeForm.word(f: TypeForm) -> str { if f.kind == .Domain { "domain" } else { "type" } }
+
+/// What is missing or cannot be, or nothing.
+pub fn TypeForm.flaw(f: TypeForm) -> str {
+    if std.text.trim(f.name) == "" { return "Give the type a name." }
+    if f.kind == .Domain && std.text.trim(f.base) == "" { return "Choose the type that the domain is made of." }
+    let left = [p.clone() for p in f.parts if !p.gone]
+    if f.kind == .Enum && left.is_empty() { return "An enum needs at least one value." }
+    let names: Vec<str> = []
+    for i in 0..left.len() {
+        let p = left[i].clone()
+        if p.name == "" && f.kind != .Domain { return "A ${part_noun(f.kind)} has no ${if f.kind == .Enum { "text" } else { "name" }}." }
+        if p.name != "" && names.contains(p.name) { return "“${p.name}” is there twice." }
+        names.push(p.name.clone())
+        if f.kind != .Enum && std.text.trim(p.sql) == "" { return if f.kind == .Fields { "The field ${p.name} needs a type." } else { "A check has no condition." } }
+        // PostgreSQL has no longer ones.
+        if f.kind == .Enum && p.name.len() > 63 { return "“${shortened(p.name, 20)}” is too long. A value has at most 63 bytes." }
+        if f.kind != .Enum && structure.sql_flaw(p.sql, .Postgres) is .Some(message) { return message }
+    }
+    for sql in [f.base.clone(), f.default.clone()] { if structure.sql_flaw(sql, .Postgres) is .Some(message) { return message } }
+    ""
+}
+
+/// Makes a new type.
+pub fn make_type(schema: str, f: TypeForm) -> ThingChange {
+    let named = thing_named(schema, std.text.trim(f.name), .Postgres)
+    let out: Vec<str> = [type_sql(named, bloodtable.session.TypeShape { kind: f.kind, base: std.text.trim(f.base).clone(), default: std.text.trim(f.default).clone(), needed: f.needed, parts: [(p.name.clone(), std.text.trim(p.sql).clone()) for p in f.parts] })]
+    if f.comment != "" { out.push("comment on ${f.word()} ${named} is ${sqltext.literal(f.comment, .Postgres)}") }
+    ThingChange { statements: out }
+}
+
+/// Turns the type `old` into `f`. New values of an enum can stand anywhere, but none can leave it or move.
+pub fn change_type(schema: str, old: TypeForm, f: TypeForm) -> ThingChange {
+    let named = thing_named(schema, old.name, .Postgres)
+    let alter = "alter ${f.word()} ${named}"
+    let (out, losses): (Vec<str>, Vec<str>) = ([], [])
+    // What goes first can leave its name to another one.
+    for p in f.parts {
+        let .Some(k) = p.was else { continue }
+        let o = old.parts[k].clone()
+        if !p.gone { continue }
+        out.push("${alter} drop ${if f.kind == .Domain { "constraint" } else { "attribute" }} ${sqltext.name_as(o.name, .Postgres)}")
+        if f.kind == .Fields { losses.push("The field ${o.name} goes away, with everything in it.") }
+    }
+    for p in f.parts {
+        let .Some(k) = p.was else { continue }
+        let o = old.parts[k].clone()
+        if p.gone || p.name == o.name { continue }
+        let (from, to) = if f.kind == .Enum { (sqltext.literal(o.name, .Postgres), sqltext.literal(p.name, .Postgres)) } else { (sqltext.name_as(o.name, .Postgres), sqltext.name_as(p.name, .Postgres)) }
+        out.push("${alter} rename ${match f.kind { .Enum => "value", .Fields => "attribute", .Domain => "constraint" }} ${from} to ${to}")
+    }
+    for i in 0..f.parts.len() {
+        let p = f.parts[i]
+        if p.gone { continue }
+        let (name, sql) = (sqltext.name_as(p.name, .Postgres), std.text.trim(p.sql))
+        let before: Option<str> = if p.was is .Some(k) { .Some(old.parts[k].sql.clone()) } else { .None }
+        if f.kind == .Enum {
+            if before is .Some(_) { continue }
+            // Those above it are there by now.
+            let next = [sqltext.literal(q.name, .Postgres) for q in f.parts if q.was is .Some(_)]
+            out.push("${alter} add value ${sqltext.literal(p.name, .Postgres)}${if i > 0 { " after ${sqltext.literal(f.parts[i - 1].name, .Postgres)}" } else if !next.is_empty() { " before ${next[0]}" } else { "" }}")
+            continue
+        }
+        if before == .Some(sql.clone()) { continue }
+        if f.kind == .Fields {
+            out.push("${alter} ${if before is .None { "add attribute ${name}" } else { "alter attribute ${name} type" }} ${sql}")
+            if before is .Some(o) { losses.push("The field ${p.name} changes from ${o} to ${sql}. What does not fit makes this fail, or is cut.") }
+        } else {
+            if before is .Some(_) { out.push("${alter} drop constraint ${name}") }
+            out.push("${alter} add ${check_sql(p.name, sql)}")
+        }
+    }
+    let default = std.text.trim(f.default)
+    if default != old.default { out.push("${alter} ${if default == "" { "drop default" } else { "set default ${default}" }}") }
+    if f.needed != old.needed { out.push("${alter} ${if f.needed { "set" } else { "drop" }} not null") }
+    if f.kind == .Enum && [p.was is .None for p in f.parts].contains(true) { losses.push("PostgreSQL cannot take a value out of a type again.") }
+    if f.comment != old.comment { out.push("comment on ${f.word()} ${named} is ${if f.comment == "" { "null" } else { sqltext.literal(f.comment, .Postgres) }}") }
+    if std.text.trim(f.name) != old.name { out.push("${alter} rename to ${sqltext.name_as(std.text.trim(f.name), .Postgres)}") }
+    ThingChange { statements: out, losses }
+}
+
+/// The statements for what is in the form, or nothing if it is not complete.
+fn ThingTab.type_change(x: ThingTab) -> Option<ThingChange> {
+    let f = x.form.clone()?
+    if f.flaw() != "" { return .None }
+    .Some(if x.is_fresh() { make_type(x.thing.schema, f) } else { change_type(x.thing.schema, x.form_start.clone()?, f) })
+}
+
+fn Workspace.on_type(mut w: Workspace, move msg: TypeMsg) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let .Some(f) = x.form.clone() else { return }
+    if w.busy { return }
+    if w.safety == .ReadOnly { w.warn("Press Read-only to allow changes."); return }
+    let fresh = x.is_fresh()
+    let count = f.parts.len()
+    match move msg {
+        .Kind(kind) => if fresh && kind != f.kind { f.kind = kind; f.parts = if kind == .Domain { [] } else { [TypePart {}] } }
+        .Name(text) => f.name = text
+        .Comment(text) => f.comment = text
+        .Base(text) => if fresh { f.base = text }
+        .Default(text) => f.default = text
+        .Needed => f.needed = !f.needed
+        .Add => f.parts.push(TypePart {})
+        .PartName { at, text } => if at < count { f.parts[at].name = text }
+        .PartSql { at, text } => if at < count { f.parts[at].sql = text }
+        .Up(at) => if f.can_swap(at) { f.swap(at) }
+        .Down(at) => if f.can_swap(at + 1) { f.swap(at + 1) }
+        .Remove(at) => if at < count {
+            if f.parts[at].was is .None { f.parts = [f.parts[i].clone() for i in 0..count if i != at] } else if f.kind != .Enum { f.parts[at].gone = !f.parts[at].gone }
+        }
+    }
+    x.form = .Some(f)
+    x.show_type_sql()
+    w.tab.failed = false
+    w.tab.thing = .Some(x)
+}
+
+/// Whether the part at `at` can change places with the one before it. The order of two that the server has cannot change, and
+/// new fields come last.
+pub fn TypeForm.can_swap(f: TypeForm, at: u64) -> bool {
+    if at == 0 || at >= f.parts.len() || f.kind == .Domain { return false }
+    let (a, b) = (f.parts[at - 1].was is .None, f.parts[at].was is .None)
+    if f.kind == .Enum { a || b } else { a && b }
+}
+
+priv fn TypeForm.swap(mut f: TypeForm, at: u64) {
+    let one = f.parts[at].clone()
+    f.parts[at] = f.parts[at - 1].clone()
+    f.parts[at - 1] = one
+}
+
+/// The SQL below the form: what makes the type as it is, or what a change runs.
+fn ThingTab.show_type_sql(mut x: ThingTab) {
+    let changed = x.is_fresh() || x.form != x.form_start
+    let text = if !changed { x.start.clone() } else if x.type_change() is .Some(c) { "${std.text.join(c.statements, ";\n\n")};" } else { "" }
+    if text != "${x.sql.text()}" { x.sql = codeedit.Editor.new(text) }
+}
+
+fn Workspace.save_type(mut w: Workspace, x: ThingTab, f: TypeForm) {
+    if f.flaw() != "" { w.warn(f.flaw()); return }
+    let .Some(c) = x.type_change() else { return }
+    let now = bloodtable.session.Thing { name: std.text.trim(f.name).clone(), ..x.thing.clone() }
+    let lost = [p.gone for p in f.parts].contains(true) && f.kind == .Fields
+    w.ask_thing(if x.is_fresh() { "Make type ${thing_name(now)}?" } else { "Change type ${thing_name(x.thing)}?" }, c, .Thing { thing: x.thing.clone(), was: x.found.clone(), now: .Some(now) }, lost)
+}
+
+priv fn type_field(w: Workspace, mut v: ui.View<Msg>, key: str, hint: str, text: str, room: ui.Sizing, theme: Theme, change: |str| -> TypeMsg) {
+    v.row(key, ui.Box { w: room }) { mut v => v.field("text", hint, text, field_spec(mut v, theme, text == "", false), { move typed => Msg.Work(.Thing(.Type(change(typed)))) }) }
+}
+
+/// The form for a type, `h` high.
+priv fn draw_type_form(w: Workspace, x: ThingTab, f: TypeForm, mut v: ui.View<Msg>, h: f32, theme: Theme) {
+    let writes = w.safety != .ReadOnly && !w.busy
+    let changed = x.is_fresh() || x.form != x.form_start
+    v.scroll("form", ui.Box { h: .Fixed(h), pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+        if x.is_fresh() { transfer_line(mut v, "kind", "Kind", theme) { mut v => choices(mut v, "kinds", [kind_label(k) for k in TYPE_KINDS], [k == f.kind for k in TYPE_KINDS], theme, { i => Msg.Work(.Thing(.Type(.Kind(TYPE_KINDS[i])))) }) } }
+        transfer_line(mut v, "name", "Name", theme) { mut v => type_field(w, mut v, "field", "Name of the type", f.name, .Fixed(2.0 * PART_W), theme) { text => .Name(text.clone()) } }
+        transfer_line(mut v, "comment", "Comment", theme) { mut v => type_field(w, mut v, "field", "What it is for", f.comment, .Fixed(2.0 * PART_W), theme) { text => .Comment(text.clone()) } }
+        if f.kind == .Domain {
+            transfer_line(mut v, "base", "Made of", theme) { mut v =>
+                if x.is_fresh() { type_field(w, mut v, "field", "Such as text or numeric(12,2)", f.base, .Fixed(2.0 * PART_W), theme) { text => .Base(text.clone()) } }
+                else { v.text("fixed", f.base, v.style(ui.Style { color: .Some(theme.text) })) }
+            }
+            transfer_line(mut v, "default", "Default", theme) { mut v => type_field(w, mut v, "field", "None", f.default, .Fixed(2.0 * PART_W), theme) { text => .Default(text.clone()) } }
+            transfer_line(mut v, "needed", "Not null", theme) { mut v => switch(mut v, "flag", "No value of it can be NULL", f.needed, theme, Msg.Work(.Thing(.Type(.Needed)))) }
+        }
+        v.text("parts", match f.kind { .Enum => "Values", .Fields => "Fields", .Domain => "Checks" }, v.style(ui.Style { color: .Some(theme.text), font: medium() }))
+        for i in 0..f.parts.len() {
+            let p = f.parts[i]
+            v.row("part ${i}", ui.Box { h: .Fixed(BUTTON_H), gap: 6.0, align: .Center }) { mut v =>
+                if p.gone {
+                    v.text_box("gone", "${p.name} goes away", .Fixed(2.0 * PART_W + 6.0), .Hug, v.style(ui.Style { color: .Some(palette(theme).danger) }))
+                    if writes { icon_button(mut v, "keep", "arrow.uturn.backward", "Keep ${p.name}", theme, Msg.Work(.Thing(.Type(.Remove(i))))) }
+                    return
+                }
+                type_field(w, mut v, "name", if f.kind == .Enum { "Value" } else if f.kind == .Fields { "Name" } else { "Name, if you want one" }, p.name, .Fixed(PART_W), theme) { text => .PartName { at: i, text: text.clone() } }
+                if f.kind != .Enum { type_field(w, mut v, "sql", if f.kind == .Fields { "Type" } else { "Condition, such as value > 0" }, p.sql, .Fixed(if f.kind == .Fields { PART_W } else { 1.5 * PART_W }), theme) { text => .PartSql { at: i, text: text.clone() } } }
+                if !writes { return }
+                if f.can_swap(i) { icon_button(mut v, "up", "chevron.up", "Move up", theme, Msg.Work(.Thing(.Type(.Up(i))))) }
+                if f.can_swap(i + 1) { icon_button(mut v, "down", "chevron.down", "Move down", theme, Msg.Work(.Thing(.Type(.Down(i))))) }
+                if f.kind != .Enum || p.was is .None { icon_button(mut v, "remove", "minus", "Remove this ${part_noun(f.kind)}", theme, Msg.Work(.Thing(.Type(.Remove(i))))) }
+            }
+        }
+        if writes { v.row("adding", ui.Box { h: .Fixed(BUTTON_H) }) { mut v => tool(mut v, "add", "plus", "Add a ${part_noun(f.kind)}", false, .Normal, true, theme, Msg.Work(.Thing(.Type(.Add)))) } }
+        if f.kind == .Enum && !x.is_fresh() { note(mut v, "stays", "PostgreSQL cannot remove a value, or move one that is there. New ones can stand anywhere.", theme) }
+        if changed && f.flaw() != "" { note(mut v, "flaw", f.flaw(), theme) }
+    }
+}

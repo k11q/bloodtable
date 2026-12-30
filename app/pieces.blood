@@ -1,0 +1,75 @@
+/// The parts that ClickHouse keeps the rows of a table in, and the partitions they belong to.
+namespace bloodtable
+
+@derive(Eq, Show) pub struct Piece { pub name: str, pub partition: str, pub rows: u64 = 0, pub bytes: u64 = 0, pub changed: str = "", pub active: bool = true, pub id: str = "" }
+
+/// The columns of `pieces_sql`.
+const PIECE_COLUMNS: Vec<str> = ["part_name", "part_partition", "part_rows", "part_bytes", "part_changed", "part_active", "part_id"]
+
+fn Piece.cell(p: Piece, field: u64) -> str {
+    match field { 0 => p.name.clone(), 1 => p.partition.clone(), 2 => grouped(p.rows), 3 => size_text(p.bytes), 4 => p.changed.clone(), _ => if p.active { "Yes" } else { "No" } }
+}
+
+/// The same to sort by, where that is not how it looks.
+fn Piece.weight(p: Piece, field: u64) -> str { match field { 2 => "${p.rows}", 3 => "${p.bytes}", _ => p.cell(field) } }
+
+fn Workspace.has_pieces(w: Workspace, d: Design) -> bool { w.dialect() == .Clickhouse && !d.is_fresh() && !w.is_view() }
+
+pub fn pieces_sql(t: bloodtable.session.Table) -> str {
+    let schema = if t.schema == "" { "currentDatabase()" } else { sqltext.literal(t.schema, .Clickhouse) }
+    "select name as part_name, partition as part_partition, toString(rows) as part_rows, toString(bytes_on_disk) as part_bytes, toString(modification_time) as part_changed, toString(active) as part_active, partition_id as part_id from system.parts where database = ${schema} and table = ${sqltext.literal(t.name, .Clickhouse)} order by active desc, partition, name"
+}
+
+fn Workspace.load_pieces(mut w: Workspace, d: Design) {
+    if d.pieces is .Some(_) || !w.has_pieces(d) || w.busy || !w.can_ask() { return }
+    w.send(.Values { column: "", sql: pieces_sql(bloodtable.session.Table { schema: d.old.schema.clone(), name: d.old.name.clone() }) }, "Loading…")
+}
+
+fn Workspace.take_pieces(mut w: Workspace, old: Design, found: bloodtable.session.Rows) {
+    let d = old.clone()
+    let all: Vec<Piece> = []
+    for row in found.rows {
+        let t = [cell_words(c) for c in row]
+        let (rows, bytes): (Option<u64>, Option<u64>) = (try std.num.parse_u64(t[2]), try std.num.parse_u64(t[3]))
+        all.push(Piece { name: t[0].clone(), partition: t[1].clone(), rows: rows ?? 0, bytes: bytes ?? 0, changed: t[4].clone(), active: t[5] == "1", id: t[6].clone() })
+    }
+    d.pieces = .Some(all)
+    if d.section == .Some(.Parts) { d.fit() }
+    w.tab.design = .Some(d)
+}
+
+/// The partitions of the selected parts, by id, with their name and all their rows.
+fn Design.partitions(d: Design) -> Vec<(str, str, u64)> {
+    let all = d.pieces.clone().unwrap_or([])
+    let out: Vec<(str, str, u64)> = []
+    if d.section != .Some(.Parts) { return out }
+    for i in d.chosen() {
+        let id = all[i].id.clone()
+        if [true for (known, _, _) in out if known == id].contains(true) { continue }
+        let rows: u64 = 0
+        for p in all { if p.id == id && p.active { rows += p.rows } }
+        out.push((id, all[i].partition.clone(), rows))
+    }
+    out
+}
+
+/// Asks before the partitions of the selected parts are dropped, or put aside with `detach`.
+fn Workspace.drop_partitions(mut w: Workspace, d: Design, detach: bool) {
+    let all = d.partitions()
+    let .Some(page) = w.tab.page else { return }
+    let table = w.tables[page.table].clone()
+    if all.is_empty() || !w.can_ask() || !w.can_alter([table]) { return }
+    let (statements, losses): (Vec<str>, Vec<str>) = ([], [])
+    for (id, name, rows) in all {
+        if !is_partition_id(id) { w.warn("The server gave a partition an id that no statement can have, so nothing was run."); return }
+        statements.push("alter table ${d.old.named(.Clickhouse)} ${if detach { "detach" } else { "drop" }} partition id ${sqltext.literal(id, .Clickhouse)}")
+        losses.push(if detach { "The ${count(rows, "row")} of partition ${name} stay on the server, but nobody can read them until it is attached again." } else { "Partition ${name} goes away with its ${count(rows, "row")}." })
+    }
+    let what = if all.len() == 1 { "partition ${all[0].1}" } else { "${all.len()} partitions" }
+    w.ask_thing("${if detach { "Detach" } else { "Drop" }} ${what}?", ThingChange { statements, losses }, .Design, true)
+}
+
+priv fn is_partition_id(id: str) -> bool {
+    for c in id.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false } }
+    id != ""
+}
