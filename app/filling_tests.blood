@@ -1,0 +1,152 @@
+/// Rows that meet others in a table, with real databases.
+namespace bloodtable.filling_tests
+
+priv fn into(p: bloodtable.files_tests.Place, mode: bloodtable.session.Mode, goes_on: bool = false) -> bloodtable.session.Into {
+    bloodtable.session.Into { table: p.copy.clone(), columns: ["id", "code", "note"], format: .Csv, mode, by: if mode == .Add { [] } else { ["id"] }, goes_on }
+}
+
+priv fn import(path: str, into: bloodtable.session.Into) -> bloodtable.session.Request { .Import(bloodtable.session.Import { path: path.clone(), into: .Some(into.clone()) }) }
+
+/// Three rows. With `twice`, the code is unique too.
+priv fn made(p: bloodtable.files_tests.Place, twice: bool) -> bloodtable.session.Request {
+    let text = if p.dialect == .Mssql { "nvarchar(20)" } else { "varchar(20)" }
+    .Run(["drop table if exists ${p.copy}", "create table ${p.copy} (id int not null primary key, code ${text}${if twice { " unique" } else { "" }}, note ${text})", "insert into ${p.copy} (id, code, note) values (1, 'a', 'one'), (2, 'b', 'two'), (3, 'c', null)"])
+}
+
+priv fn rows(p: bloodtable.files_tests.Place) -> bloodtable.session.Request { .Run(["select id, code, note from ${p.copy} order by id"]) }
+
+/// All of a result as text.
+priv fn text(r: bloodtable.session.Reply) -> str {
+    let .Rows(found) = r else { return "${r}" }
+    std.text.join([std.text.join([if c is .Text(t) { t.clone() } else { "-" } for c in row], ",") for row in found.rows], " ")
+}
+
+priv fn name(p: bloodtable.files_tests.Place) -> str { if p.target is .Libsql(_) { "libSQL" } else { "${p.dialect}" } }
+
+/// Says in which database it was, and what came instead.
+priv fn same(p: bloodtable.files_tests.Place, got: str, want: str) needs { std.r#test.Asserts } { if got != want { std.r#test.fail_msg("${name(p)}: ${got}, and not ${want}") } }
+
+priv fn tally(r: bloodtable.session.Reply) -> str { if r is .Imported(t) { "${t.added} ${t.changed} ${t.skipped} ${t.refused}" } else { "${r}" } }
+
+@timeout(ms: 240000)
+test "rows that are there are changed, left alone or the only ones" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        // The 2 comes twice, and the last one wins.
+        std.sys.Fs.write_atomic(path, "id,note\n2,x\n4,new\n2,last\n3,it's\n")?
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "fill_modes")? { for twice in [false, true] {
+            let replies = bloodtable.files_tests.ask(p, [
+                made(p, twice), import(path, into(p, .Both)), rows(p), made(p, twice), import(path, into(p, .Update)), rows(p), made(p, twice), import(path, into(p, .New)), rows(p)
+                .Run(["drop table ${p.copy}"])
+            ])?
+            same(p, tally(replies[1]), "1 3 0 0")
+            same(p, text(replies[2]), "1,a,one 2,b,last 3,c,it's 4,-,new")
+            same(p, tally(replies[4]), "0 3 1 0")
+            same(p, text(replies[5]), "1,a,one 2,b,last 3,c,it's")
+            same(p, tally(replies[7]), "1 0 3 0")
+            same(p, text(replies[8]), "1,a,one 2,b,two 3,c,- 4,-,new")
+        } }
+    }
+}
+
+@timeout(ms: 240000)
+test "another unique column never decides which row is changed" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        std.sys.Fs.write_atomic(path, "id,code,note\n1,a,x\n9,b,wrong\n")?
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "fill_unique")? {
+            let replies = bloodtable.files_tests.ask(p, [made(p, true), import(path, into(p, .Both)), rows(p), import(path, into(p, .New)), rows(p), .Run(["drop table ${p.copy}"])])?
+            if !(replies[1] is .Failed(_)) || !(replies[3] is .Failed(_)) { same(p, "${replies[1]} ${replies[3]}", "failures") }
+            same(p, text(replies[2]), "1,a,one 2,b,two 3,c,-")
+            same(p, text(replies[4]), "1,a,one 2,b,two 3,c,-")
+        }
+    }
+}
+
+@timeout(ms: 240000)
+test "refused rows are left out if the user wants that, and named" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        std.sys.Fs.write_atomic(path, "id,code,note\n${std.text.join(["${i},c${i},x\n" for i in 10..610], "")}2,q,again\n,r,none\n700,s,x\n")?
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "fill_refused")? {
+            // It cannot undo one row of a transaction.
+            if p.dialect == .DuckDb {
+                assert bloodtable.files_tests.ask(p, [made(p, false), import(path, into(p, .Add, true)), rows(p)])?[1] is .Failed(why) && why.contains("DuckDB")
+                continue
+            }
+            let replies = bloodtable.files_tests.ask(p, [
+                made(p, false), import(path, into(p, .Add, true)), .Run(["select count(*), min(id), max(id) from ${p.copy}"])
+                .Run([if p.dialect == .Sqlite { "begin immediate" } else { p.begin() }]), import(path, into(p, .Both, true)), .Run(["select note from ${p.copy} where id = 2"]), .Run(["rollback"]), .Run(["select note from ${p.copy} where id = 2"]), .Run(["drop table ${p.copy}"])
+            ])?
+            same(p, tally(replies[1]), "601 0 0 2")
+            assert replies[1] is .Imported(t) && [r.row for r in t.refusals] == [601, 602] && t.refusals[0].why != "" && t.refusals[0].values == [.Text("2"), .Text("q"), .Text("again")]
+            same(p, text(replies[2]), "604,1,700")
+            same(p, tally(replies[4]), "0 602 0 1")
+            same(p, "${text(replies[5])} ${text(replies[7])}", "again two")
+        }
+    }
+}
+
+@timeout(ms: 240000)
+test "a new table comes with its rows, or not at all" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (path, bad) = (dir.join("a.csv")?, dir.join("b.csv")?)
+        std.sys.Fs.write_atomic(path, "id,code,note\n1,007,12345678901234567890\n2,,x\n")?
+        std.sys.Fs.write_atomic(bad, "id,code,note\n1,007,x\n1,8,y\n")?
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "fill_new")? {
+            let kind = if p.dialect == .Mssql { "nvarchar(255)" } else { "varchar(255)" }
+            let fresh = bloodtable.session.Into { makes: ["create table ${p.copy} (id bigint not null, code ${kind}, note ${kind}, primary key (id))"], ..into(p, .Add) }
+            let replies = bloodtable.files_tests.ask(p, [.Run(["drop table if exists ${p.copy}"]), import(bad, fresh), import(path, fresh), rows(p), import(path, fresh), rows(p), .Run(["drop table ${p.copy}"])])?
+            assert replies[1] is .Failed(_)
+            same(p, tally(replies[2]), "2 0 0 0")
+            same(p, text(replies[3]), "1,007,12345678901234567890 2,-,x")
+            // It is there already, and stays as it is.
+            assert replies[4] is .Failed(_)
+            same(p, text(replies[5]), "1,007,12345678901234567890 2,-,x")
+        }
+    }
+}
+
+/// The statements for two rows, where the server says that `there` of them are there.
+priv fn statements(dialect: sqltext.Dialect, mode: bloodtable.session.Mode, goes_on: bool = false, there: i64 = 1) -> Vec<str> fails { bloodtable.store.Error } {
+    let into = bloodtable.session.Into { table: "t", columns: ["id", "note"], format: .Csv, mode, by: if mode == .Add { [] } else { ["id"] }, goes_on }
+    let file = bloodtable.files.In.new(bloodtable.session.Import { path: "", into: .Some(into) }, std.bytes.of_str("id,note\n1,x\n,y\n"), dialect)?
+    let out: Vec<str> = []
+    let _ = (move file).work({ sql => out.push(sql.clone()); .Found(if sql.starts_with("select") { there } else { 0 }) })
+    out
+}
+
+test "SQL Server and MySQL get statements that they know" {
+    assert statements(.Mssql, .Both)? == ["select count(*) from t where ([id] = N'1') or (1 = 0)", "if exists (select 1 from t where ([id] = N'1')) update t set [note] = N'x' where ([id] = N'1') else insert into t ([id], [note]) values\n  (N'1', N'x');\nif exists (select 1 from t where (1 = 0)) update t set [note] = N'y' where (1 = 0) else insert into t ([id], [note]) values\n  (null, N'y')"]
+    assert statements(.Mssql, .New)?[1].starts_with("if not exists (select 1 from t where ([id] = N'1')) insert into t") && statements(.Mssql, .Update)?[1] == "update t set [note] = N'x' where ([id] = N'1');\nupdate t set [note] = N'y' where (1 = 0)"
+    assert statements(.Mssql, .Add, true)? == ["save transaction bloodtable_row", "insert into t ([id], [note]) values\n  (N'1', N'x'),\n  (null, N'y')"]
+    assert statements(.Mysql, .Both)?[1].ends_with("on duplicate key update `note` = values(`note`)") && statements(.Mysql, .New)?[1].ends_with("on duplicate key update `id` = `id`")
+}
+
+test "a problem that is not about a row ends the import" {
+    let into = bloodtable.session.Into { table: "t", columns: ["id"], format: .Csv, goes_on: true }
+    for (broken, want) in [("insert", "locked"), ("rollback to", "no\nThis ended the whole transaction, so the import could not go on.")] {
+        let file = bloodtable.files.In.new(bloodtable.session.Import { path: "", into: .Some(into.clone()) }, std.bytes.of_str("id\n1\n2\n"), .Sqlite)?
+        assert (move file).work({ sql => if sql.starts_with(broken) { .Ended(.Failed("locked")) } else if sql.starts_with("insert") { .Refused("no") } else { .Found(0) } }) == .Failed(want.clone())
+    }
+}
+
+test "the columns of a file get types and a key" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        for (text, want) in [("ID,zip,n\n1,007,1\n2,1,\n", "bigint key, text, bigint"), ("ID,zip,n\n1,a,1.5\n1,b,2\n", "bigint, text, numeric"), ("ID,zip,n\n1,a,1\n,b,2\n", "bigint, text, bigint"), ("ID,zip,n\n", "text, text, text")] {
+            std.sys.Fs.write_atomic(path, text)?
+            assert bloodtable.files.peek(path, .Some(.Csv), rowtext.How {}, .Postgres) is .Peeked(p) && std.text.join(["${c.kind}${if c.key { " key" } else { "" }}" for c in p.columns], ", ") == want
+        }
+    }
+}

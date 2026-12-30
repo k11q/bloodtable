@@ -277,39 +277,46 @@ priv fn mssql_import(mut conn: tds.Conn, stop: sqlite.Stopper, talk: Talk, i: Im
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Mssql)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
-    let reply = try { mssql_run_file(mut conn, stop, i, mut file)? } catch { e => mssql_failure(e, true) }
-    file.explain(reply)
+    try { mssql_run_file(mut conn, stop, i, move file)? } catch { e => mssql_failure(e, true) }
 }
 
-priv fn mssql_run_file(mut conn: tds.Conn, stop: sqlite.Stopper, i: Import, mut file: bloodtable.files.In) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+priv fn mssql_run_file(mut conn: tds.Conn, stop: sqlite.Stopper, i: Import, move file: bloodtable.files.In) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     if !file.together {
         let alone = !conn.in_transaction()
-        errdefer { if alone { mssql_undo(mut conn, true) } }
-        mssql_all_of(mut conn, stop, mut file, false)?
-        return imported(i, file)
+        let r = mssql_all_of(mut conn, stop, move file, false)
+        if alone && !(r is .RanFile(_)) { mssql_undo(mut conn, true) }
+        return r
     }
     let numbered = if i.into is .Some(into) { mssql_numbers(mut conn, into, file)? } else { "" }
     if numbered != "" { mssql_step(mut conn, "set identity_insert ${numbered} on")? }
-    let done = try mssql_in_one(mut conn, stop, mut file, i.into is .Some(_))
+    let done = try mssql_in_one(mut conn, stop, move file, i.into is .Some(_))
     // Only one table can have this at a time.
     if numbered != "" { let _ = (try mssql_step(mut conn, "set identity_insert ${numbered} off")) is .Ok(_) }
     (move done)?
-    imported(i, file)
 }
 
-priv fn mssql_in_one(mut conn: tds.Conn, stop: sqlite.Stopper, mut file: bloodtable.files.In, scoped: bool) needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+priv fn mssql_in_one(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodtable.files.In, scoped: bool) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     let alone = mssql_begin(mut conn)?
     errdefer mssql_undo(mut conn, alone)
-    mssql_all_of(mut conn, stop, mut file, scoped)?
+    let r = mssql_all_of(mut conn, stop, move file, scoped)
+    if r is .Failed(_) || r is .Lost(_) { mssql_undo(mut conn, alone); return r }
     if alone && conn.in_transaction() { mssql_step(mut conn, "commit")? }
+    r
 }
 
-priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, mut file: bloodtable.files.In, scoped: bool) needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
-    loop {
-        let sql = try { file.next()? } catch { e => fail tds.Error.Config(e.message) }
-        let .Some(sql) = sql else { return }
-        let _ = mssql_read(mut conn, stop, if scoped { mssql_scoped(sql, []) } else { sql }) { _ => true }?
-    }
+/// The values of a row do not fit, or break a rule. Triggers have numbers from 50000 on.
+priv fn mssql_refuses(number: i32) -> bool { number is 220 | 241 | 242 | 245 | 248 | 295 | 515 | 547 | 2601 | 2627 | 2628 | 8114 | 8115 | 8152 | 8169 || number >= 50000 }
+
+priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodtable.files.In, scoped: bool) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    (move file).work({ sql =>
+        let first = ""
+        // A savepoint must not be in a statement of its own scope.
+        let text = if scoped && !sql.contains(" transaction bloodtable_row") { mssql_scoped(sql, []) } else { sql.clone() }
+        let ran = try mssql_read(mut conn, stop, text) { event => if event is .Row(row) && first == "" && !row.is_empty() && row[0] is .Text(n) { first = n.clone() }; true }
+        if ran is .Err(e) {
+            if e is .Server { number, message, .. } && mssql_refuses(number) { bloodtable.files.Ran.Refused(message.clone()) } else { bloodtable.files.Ran.Ended(mssql_failure(e, true)) }
+        } else { bloodtable.files.found(first) }
+    })
 }
 
 /// The table, if the file brings the numbers that the server would count itself.
