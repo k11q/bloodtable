@@ -83,6 +83,9 @@ SQL and unsaved changes, and tries to connect again for about 8 minutes, or at o
 a statement that was running. If a statement does not react to **Stop**, press it again to connect anew. **Disconnect**, in
 the Database menu and in the list, lets go of the server and leaves everything on screen, and **Connect** brings it back.
 
+Through an SSH tunnel or a SOCKS proxy, the menu of the connection also has how much was received and sent. That is what the database gave
+and got, without what SSH adds. Each new connection starts again from zero.
+
 Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
@@ -526,6 +529,9 @@ the column has there, so `select email as x` shows it. The server's own messages
 
 ## Copy, export and import
 
+Drag the number of a selected row to take all selected rows to another app, as the same text as **Copy**. Hidden values stay hidden. In
+Structure this also works, where a column that can move in its list only leaves it to the side.
+
 **Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
 updates or a list for `in`. A single selected cell stands for its whole row.
 
@@ -615,6 +621,10 @@ except where the file has its own `begin` and `commit`, where MySQL and MariaDB 
 cannot undo anything. Documents stay in Elasticsearch, and in MongoDB with more than 10,000 of them, without a replica set, or when
 refused ones are left out. ClickHouse can only add rows, and there and in DuckDB no refused row can be left out.
 
+Files can also be dropped on the window. One that is dropped on an open import or restore takes the place of its file, or joins a list of
+several. Otherwise SQL opens in a tab, a file with rows is imported into the shown table, and a database opens the form for a new
+connection. Without an open database, a file with rows opens in a tab of its own.
+
 ## CSV, Excel and JSON files
 
 **Open File…** also opens CSV, TSV, JSON, JSON Lines and Excel files, packed with gzip or not, in a tab of their own, without a server.
@@ -629,6 +639,12 @@ changed it. Texts stay as they are, so `007` keeps its zeros. Excel and packed f
 with a copy in `~/Library/Application Support/bloodtable/files`, which it deletes a week after the last change to it.
 
 ## Themes
+
+**Icon in the Dock** in Settings, Appearance, puts the icon on white or black while the app is open. Only the usual one follows the icon
+style of macOS.
+
+**Keys of…** in Settings, Keys, gives the commands keys like those of TablePlus, as far as they are free here, or the usual ones again. Keys
+that you changed yourself are replaced, which is asked first.
 
 **Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
 like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
@@ -798,6 +814,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
+| `app/drop.blood` | Files that are dropped on the window |
 | `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
 | `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
@@ -817,6 +834,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/elements.blood` | The elements of a list in a cell |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
+| `app/traffic.blood` | Counts what goes through an SSH tunnel or a proxy |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/link.blood` | The steps while connecting, why it failed, and disconnecting |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
@@ -827,13 +845,15 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
 | `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
+| `app/pull.blood` | Selected rows that are dragged to another app |
+| `app/keysets.blood` | Keys like those of another app |
 | `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
-| `packages/macshell/` | The menu bar of macOS, and whether it is light or dark, with a little Objective-C |
+| `packages/macshell/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
