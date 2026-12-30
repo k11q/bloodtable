@@ -202,11 +202,21 @@ static void replace_menus(void) {
     full.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
 }
 
+// What the toolkit's own menus leave out.
+static void complete_menus(void) {
+    NSMenu *app = menu_named(@"App");
+    NSString *about = [NSString stringWithFormat:@"About %@", app.title];
+    [app insertItemWithTitle:about action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@"" atIndex:0];
+    [app insertItem:NSMenuItem.separatorItem atIndex:1];
+    [NSApp.windowsMenu addItem:NSMenuItem.separatorItem];
+    [NSApp.windowsMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+}
+
 // `wire` comes from `Menu.encode_bytes`, which is always well formed and little endian.
 void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     @autoreleasepool {
         if (!NSApp.mainMenu) return;
-        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); add_dock_menu(); }
+        if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); complete_menus(); add_dock_menu(); }
         for (NSMenuItem *item in g_added) [item.menu removeItem:item];
         [g_added removeAllObjects];
         // `outer` is the menu around `menu`, if that is in another one.
@@ -247,7 +257,8 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
                     outer_at = at;
                     menu = item.submenu;
                 } else menu = menu_named(title) ?: add_menu(title);
-                at = 0;
+                // Below "About".
+                at = !outer && [title isEqualToString:@"App"] ? 2 : 0;
             } else if (outer) {
                 menu = outer;
                 at = outer_at;
