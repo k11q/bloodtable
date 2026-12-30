@@ -528,7 +528,7 @@ the rest goes on in another sheet, and texts are cut after 32,767 characters. Th
 
 **Generate rows…** in the menu of a table adds up to 10,000 made-up rows, all or none. Names, addresses, dates and numbers fit
 their columns, foreign keys take rows that are there, and you see the first rows before anything is added. Choose for each column what it gets:
-something made up of another kind, such as a city, one value for all, NULL, or what the server fills in.
+something made up of another kind, such as a city, one value for all, NULL, or what the server fills in. **Open in a tab** writes all of the rows as SQL there instead of adding them.
 
 Before a save deletes rows, the window says how many rows of other tables go along, lose their value or stand in the way, as the
 foreign keys say, and **Show** opens them. This looks only at tables that refer to the rows directly. Return never confirms a save that deletes rows: click
@@ -569,7 +569,8 @@ libSQL.
 **Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
 of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
 keys between the tables that go along, and the window names what cannot be the same. For a table that is there, choose where each
-column goes, and whether a row with the same key stops the copy, stays or is replaced. You read the SQL before anything runs.
+column goes, by name, by position or as the last time, whether a row with the same key stops the copy, stays or is replaced, and
+whether the rows that are there are deleted first. Give each table a condition or a number of rows, or copy only the structure. You read the SQL before anything runs.
 Rows go over in parts, so tables can be larger than the memory. It is all or nothing, except that new tables stay in MySQL,
 and also the rows so far in ClickHouse, and the window says so. It works between all databases with SQL. To copy to another
 database of the same server, open that database first.
