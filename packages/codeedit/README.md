@@ -6,7 +6,7 @@ It has line numbers, coloured text, mouse and keyboard selection, undo and redo,
 indentation and macOS shortcuts, several carets, and it handles wide characters and emoji. You choose the colours,
 so it works for any language.
 
-`Look` has the font, the width of a tab, and whether there are line numbers.
+`Look` has the font, the width of a tab, whether there are line numbers, and what is said below.
 
 The last two lists are places to mark, such as those that a search found, and parts that can run by
 themselves. Each part has a symbol beside its first line. `pair` frames two characters, such as brackets that belong together.
@@ -19,7 +19,9 @@ With `folds` in `Look`, the `blocks` that you pass can be folded: a symbol in th
 last. `toggle_fold`, `fold_all` and `unfold_all` are for keys, and `pointed_fold` says which hidden lines the pointer is on, to show
 them. Folding never changes the text, and a caret in hidden lines opens them.
 
-Not included yet: line wrapping, and showing text while an input method
+With `wrap` in `Look`, long lines go on in the next row. `light` marks the line with the caret, and `signs` shows spaces and tabs.
+
+Not included yet: showing text while an input method
 is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
 lines.
 

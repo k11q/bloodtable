@@ -234,6 +234,8 @@ editor for a menu with what you need most.
 Brackets, `begin` and `case` with their `end`, and long comments can be folded with the arrow beside the line. Point at the dots to see
 what is hidden. Folded SQL still runs, and is copied and saved, as a whole.
 
+The settings can also wrap long lines, mark the line with the caret, and show spaces and tabs.
+
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
 are fields, and Tab goes from one to the next.
 
