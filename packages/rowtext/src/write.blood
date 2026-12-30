@@ -1,7 +1,7 @@
-/// Turns rows into text or Excel files, one by one, so that there can be any number of them.
+/// Turns rows into text or Excel files, one by one, so that there can be any number of them. Only DuckDB itself writes Parquet.
 namespace rowtext
 
-@derive(Copy, Eq, Show) pub enum Format { Csv, Excel, Tsv, Json, JsonLines, Sql, Markdown }
+@derive(Copy, Eq, Show) pub enum Format { Csv, Excel, Tsv, Json, JsonLines, Sql, Markdown, Mql, Parquet }
 
 @derive(Eq, Show)
 pub enum Value {
@@ -35,6 +35,32 @@ pub struct Csv {
     pub mark: bool = false
     /// Puts a `'` before texts that Excel would run as formulas.
     pub harmless: bool = false
+    pub encoding: Encoding = .Utf8
+    /// Line breaks in a value become spaces.
+    pub one_line: bool = false
+    /// Numbers have a comma where they usually have a point.
+    pub decimal_comma: bool = false
+}
+
+/// What an `insert` does with a row that is there already.
+@derive(Copy, Eq, Show, std.Json) pub enum Met { Fail, Skip, Update }
+
+/// How the other formats are written.
+@derive(Copy, Eq, Show, std.Json)
+pub struct More {
+    /// JSON without spaces and line breaks.
+    pub compact: bool = false
+    /// JSON has no fields for NULL.
+    pub no_nulls: bool = false
+    /// Excel shows the word NULL, and not an empty cell.
+    pub null_word: bool = false
+    /// Markdown has the name of the table above it.
+    pub heading: bool = false
+    /// How many rows are in one `insert`.
+    pub rows: u64 = ROWS_PER_INSERT
+    pub met: Met = .Fail
+    /// The file is made smaller with gzip.
+    pub gzip: bool = false
 }
 
 pub fn Separator.byte(s: Separator) -> u8 { match s { .Comma => ',', .Semicolon => ';', .Tab => '\t', .Bar => '|' } }
@@ -44,7 +70,8 @@ pub fn Null.text(n: Null) -> str { match n { .Empty => "", .Word => "NULL", .Sla
 @derive(Eq, Show)
 pub struct Options {
     pub csv: Csv = Csv {}
-    /// What a sheet of Excel is called.
+    pub more: More = More {}
+    /// What a sheet of Excel, or a table of Markdown, is called.
     pub sheet: str = ""
     /// Which columns can have dates, or none if that is not certain.
     pub dates: Vec<bool> = []
@@ -53,21 +80,28 @@ pub struct Options {
     pub dialect: sqltext.Dialect = .Sqlite
     /// What SQL says between the names of the columns and the values.
     pub words: str = ""
+    /// The columns that tell which row it is, for `More.met`.
+    pub key: Vec<str> = []
     /// Each row gets an `insert` of its own.
     pub one_by_one: bool = false
 }
 
-/// Rows in one `insert`. SQLite and MySQL refuse very long ones.
-const ROWS_PER_INSERT: u64 = 500
+/// SQLite and MySQL refuse very long statements.
+pub const ROWS_PER_INSERT: u64 = 500
 const MAX_INSERT: u64 = 1048576
 
 pub struct Writer {
     priv format: Format
     priv csv: Csv
+    priv more: More
     priv columns: Vec<str>
+    /// The collection that commands for MongoDB add to.
+    priv table: str
     priv rows: u64 = 0
     /// How many texts look like formulas.
     priv formulas: u64 = 0
+    /// How many characters the encoding does not have.
+    priv lost: u64 = 0
     priv inserts: Inserts
     priv book: xlsx.Book = xlsx.Book.new()
     priv dates: Vec<bool> = []
@@ -80,32 +114,34 @@ pub fn formats() -> Vec<Format> { [.Csv, .Tsv, .Json, .JsonLines, .Sql, .Markdow
 pub fn file_formats() -> Vec<Format> { [.Csv, .Excel, .Tsv, .Json, .JsonLines, .Sql, .Markdown] }
 
 pub fn Format.label(f: Format) -> str {
-    match f { .Csv => "CSV", .Excel => "Excel", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown" }
+    match f { .Csv => "CSV", .Excel => "Excel", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown", .Mql => "Commands", .Parquet => "Parquet" }
 }
 
 /// The usual ending of a file's name.
 pub fn Format.ending(f: Format) -> str {
-    match f { .Csv => "csv", .Excel => "xlsx", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md" }
+    match f { .Csv => "csv", .Excel => "xlsx", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md", .Mql => "js", .Parquet => "parquet" }
 }
 
 /// Starts with what comes before the first row.
 pub fn Writer.new(format: Format, columns: [str], options: Options) -> Writer {
-    let w = Writer { format, csv: options.csv, columns: columns.to_vec(), inserts: Inserts.new(columns, options) }
+    let w = Writer { format, csv: options.csv, more: options.more, table: options.table.clone(), columns: columns.to_vec(), inserts: Inserts.new(columns, options) }
     match format {
         .Csv | .Tsv => {
-            if options.csv.mark { w.out.push_str("\u{feff}") }
+            // Without it, nobody knows which of the two UTF-16 it is.
+            if options.csv.mark && options.csv.encoding == .Utf8 || options.csv.encoding is .Utf16Low | .Utf16High { w.out.push_str("\u{feff}") }
             if options.csv.header { w.separated([Value.Text(c.clone()) for c in columns]) }
         }
         .Excel => w.sheet(columns, options)
         .Json => w.out.push_str("[")
         .Markdown => {
+            if options.more.heading && options.sheet != "" { w.out.push_str("## ${markdown(options.sheet)}\n\n") }
             w.out.push_str("|")
             for c in columns { w.out.push_str(" ${markdown(c)} |") }
             w.out.push_str("\n|")
             for _ in columns { w.out.push_str(" --- |") }
             w.out.push_str("\n")
         }
-        .JsonLines | .Sql => {}
+        .JsonLines | .Sql | .Mql | .Parquet => {}
     }
     w
 }
@@ -125,11 +161,8 @@ pub fn Writer.problem(w: Writer) -> Option<str> { w.book.problem.clone() }
 pub fn Writer.row(mut w: Writer, values: [Value]) {
     match w.format {
         .Csv | .Tsv => w.separated(values)
-        .Excel => w.book.row([excel(values[i], i < w.dates.len() && w.dates[i]) for i in 0..values.len])
-        .Json => {
-            w.out.push_str(if w.rows == 0 { "\n  " } else { ",\n  " })
-            w.object(values)
-        }
+        .Excel => w.book.row([if values[i] == .Null && w.more.null_word { xlsx.Cell.Text("NULL") } else { excel(values[i], i < w.dates.len() && w.dates[i]) } for i in 0..values.len])
+        .Json | .Mql => { w.before_object(); w.object(values) }
         .JsonLines => { w.object(values); w.out.push_str("\n") }
         .Sql => if w.inserts.add(values) is .Some(sql) { w.out.push_str("${sql};\n") }
         .Markdown => {
@@ -137,15 +170,23 @@ pub fn Writer.row(mut w: Writer, values: [Value]) {
             for v in values { w.out.push_str(" ${if v == .Null { "NULL" } else { markdown(plain(v)) }} |") }
             w.out.push_str("\n")
         }
+        .Parquet => {}
     }
     w.rows += 1
 }
 
-/// Adds a row that is JSON already. Only for JSON and JSON lines.
+/// What stands between a list and its next object.
+priv fn Writer.before_object(mut w: Writer) {
+    let first = if w.format == .Mql { w.rows % w.more.rows == 0 } else { w.rows == 0 }
+    if w.format == .Mql && first { w.out.push_str("${if w.rows == 0 { "" } else { "\n]);\n" }}${w.table}.insertMany([") }
+    w.out.push_str(if w.more.compact && w.format == .Json { if first { "" } else { "," } } else if first { "\n  " } else { ",\n  " })
+}
+
+/// Adds a row that is written already. Only for JSON, JSON lines and commands for MongoDB.
 pub fn Writer.object_text(mut w: Writer, text: str) {
-    w.out.push_str(if w.format != .Json { "" } else if w.rows == 0 { "\n  " } else { ",\n  " })
+    if w.format != .JsonLines { w.before_object() }
     w.out.push_str(text)
-    if w.format != .Json { w.out.push_str("\n") }
+    if w.format == .JsonLines { w.out.push_str("\n") }
     w.rows += 1
 }
 
@@ -155,7 +196,8 @@ pub fn Writer.push(mut w: Writer, text: str) { w.out.push_str(text) }
 /// Adds what comes after the last row.
 pub fn Writer.finish(mut w: Writer) {
     if w.format == .Excel { w.book.finish() }
-    if w.format == .Json { w.out.push_str(if w.rows == 0 { "]\n" } else { "\n]\n" }) }
+    if w.format == .Json { w.out.push_str(if w.rows == 0 || w.more.compact { "]\n" } else { "\n]\n" }) }
+    if w.format == .Mql && w.rows > 0 { w.out.push_str("\n]);\n") }
     if w.inserts.finish() is .Some(sql) { w.out.push_str("${sql};\n") }
 }
 
@@ -163,7 +205,16 @@ pub fn Writer.finish(mut w: Writer) {
 pub fn Writer.waiting(w: Writer) -> u64 { if w.format == .Excel { w.book.waiting() } else { w.out.len() } }
 
 /// What there is since the last time.
-pub fn Writer.take(mut w: Writer) -> std.bytes.Bytes { if w.format == .Excel { w.book.take() } else { std.mem.replace(mut w.out, std.bytes.Bytes.new()) } }
+pub fn Writer.take(mut w: Writer) -> std.bytes.Bytes {
+    if w.format == .Excel { return w.book.take() }
+    let out = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    if !w.is_separated() || w.csv.encoding == .Utf8 { return out }
+    let (encoded, lost) = encode(std.text.from_utf8_lossy(out.view_of()), w.csv.encoding)
+    w.lost += lost
+    encoded
+}
+
+priv fn Writer.is_separated(w: Writer) -> bool { w.format == .Csv || w.format == .Tsv }
 
 priv fn excel(v: Value, is_date: bool) -> xlsx.Cell {
     match v { .Null => .Empty, .Text(text) => if is_date { .Date(text.clone()) } else { .Text(text.clone()) }, .Number(text) => .Number(text.clone()), .Bool(yes) => .Bool(yes), .Bytes(_) => .Text(plain(v)) }
@@ -211,6 +262,8 @@ priv fn Writer.separated(mut w: Writer, values: [Value]) {
             continue
         }
         let text = plain(values[i])
+        if w.csv.one_line { text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+        if w.csv.decimal_comma && values[i] is .Number(_) { text = text.replace(".", ",") }
         if values[i] is .Text(_) && is_formula(text) {
             w.formulas += 1
             if w.csv.harmless { text = "'${text}" }
@@ -234,18 +287,24 @@ pub fn is_formula(text: str) -> bool {
 /// What one should know about the file, as sentences.
 pub fn Writer.notes(w: Writer) -> Vec<str> {
     if w.format == .Excel { return w.book.notes() }
-    if w.formulas == 0 { return [] }
+    let out: Vec<str> = []
+    if w.lost > 0 { out.push("${w.lost} ${if w.lost == 1 { "character is" } else { "characters are" }} not in Windows-1252, and became a question mark.") }
+    if w.formulas == 0 { return out }
     let one = w.formulas == 1
-    if w.csv.harmless { return ["${w.formulas} ${if one { "text that begins" } else { "texts that begin" }} with =, +, - or @ got a ' in front, so that Excel does not run ${if one { "it" } else { "them" }}."] }
-    ["${w.formulas} ${if one { "text begins" } else { "texts begin" }} with =, +, - or @. Excel runs such texts as formulas."]
+    if w.csv.harmless { out.push("${w.formulas} ${if one { "text that begins" } else { "texts that begin" }} with =, +, - or @ got a ' in front, so that Excel does not run ${if one { "it" } else { "them" }}.") }
+    else { out.push("${w.formulas} ${if one { "text begins" } else { "texts begin" }} with =, +, - or @. Excel runs such texts as formulas.") }
+    out
 }
 
 priv fn Writer.object(mut w: Writer, values: [Value]) {
     w.out.push_str("{")
+    let first = true
     for i in 0..values.len {
-        if i > 0 { w.out.push_str(", ") }
+        if w.more.no_nulls && values[i] == .Null { continue }
+        if !first { w.out.push_str(if w.more.compact { "," } else { ", " }) }
+        first = false
         std.json.push_str(mut w.out, w.columns[i])
-        w.out.push_str(": ")
+        w.out.push_str(if w.more.compact { ":" } else { ": " })
         match values[i] {
             .Null => w.out.push_str("null")
             .Bool(_) => w.out.push_str(plain(values[i]))
@@ -288,6 +347,8 @@ priv fn digits(text: str, at: u64) -> u64 {
 /// Collects rows into `insert` statements that are not too long for a server.
 pub struct Inserts {
     priv head: str
+    /// What comes after the rows.
+    priv tail: str = ""
     priv dialect: sqltext.Dialect
     priv most: u64 = ROWS_PER_INSERT
     /// The statement so far, and how many rows it has.
@@ -297,7 +358,28 @@ pub struct Inserts {
 
 pub fn Inserts.new(columns: [str], options: Options) -> Inserts {
     let names = std.text.join([sqltext.quote(c, options.dialect) for c in columns], ", ")
-    Inserts { head: "insert into ${options.table} (${names}) ${if options.words == "" { "" } else { "${options.words} " }}values\n", dialect: options.dialect, most: if options.one_by_one { 1 } else { ROWS_PER_INSERT } }
+    Inserts { head: "insert into ${options.table} (${names}) ${if options.words == "" { "" } else { "${options.words} " }}values\n", tail: meeting(columns, options), dialect: options.dialect, most: if options.one_by_one { 1 } else { std.num.max(options.more.rows, 1) } }
+}
+
+/// Whether an `insert` can say what happens to rows that are there.
+pub fn can_meet(dialect: sqltext.Dialect) -> bool { dialect is .Sqlite | .Postgres | .Mysql | .DuckDb }
+
+priv fn meeting(columns: [str], options: Options) -> str {
+    let d = options.dialect
+    // An update has to know which row is meant.
+    let known = !options.key.is_empty() && ![columns.to_vec().contains(k) for k in options.key].contains(false)
+    if options.more.met == .Fail || !can_meet(d) || columns.len == 0 || options.more.met == .Update && !known { return "" }
+    let sets = if options.more.met == .Skip { [] } else { [sqltext.quote(c, d) for c in columns if !options.key.contains(c)] }
+    // MySQL wants something to set, even if that changes nothing.
+    let keys = if known { options.key.clone() } else if d == .Mysql { columns[0..1].to_vec() } else { [] }
+    on_meeting([sqltext.quote(k, d) for k in keys], sets, d)
+}
+
+/// What an `insert` says about rows with the same `keys`: change `sets`, or nothing if there are none. All are quoted.
+pub fn on_meeting(keys: [str], sets: [str], dialect: sqltext.Dialect) -> str {
+    // It has no word for doing nothing, apart from one that also hides wrong values.
+    if dialect == .Mysql { return "\non duplicate key update ${if sets.len == 0 { "${keys[0]} = ${keys[0]}" } else { std.text.join(["${n} = values(${n})" for n in sets], ", ") }}" }
+    "\non conflict ${if keys.len == 0 { "" } else { "(${std.text.join(keys.to_vec(), ", ")}) " }}do ${if sets.len == 0 { "nothing" } else { "update set ${std.text.join(["${n} = excluded.${n}" for n in sets], ", ")}" }}"
 }
 
 /// With `head` instead of the usual start of each statement.
@@ -317,6 +399,7 @@ pub fn Inserts.add(mut s: Inserts, values: [Value]) -> Option<str> {
 pub fn Inserts.finish(mut s: Inserts) -> Option<str> {
     if s.rows == 0 { return .None }
     s.rows = 0
+    s.sql.push(s.tail)
     .Some(std.mem.replace(mut s.sql, ""))
 }
 

@@ -403,9 +403,20 @@ begin. It shows how far it is, can be stopped, and shows the file in Finder at t
 only once it is complete.
 
 For CSV you choose what separates the values, the quotes, what stands for NULL, the ends of lines, the names in the first
-row and a mark that tells Excel that the file is UTF-8. Copies are written the same way, and it is remembered. Texts that
+row, and the encoding: UTF-8, with a mark for Excel if you like, UTF-16 or Windows-1252. Line breaks can become spaces, and
+numbers can have a decimal comma. Copies are written the same way, but always as UTF-8. Texts that
 begin with `=`, `+`, `-` or `@` can run as formulas in Excel. bloodtable says when there are some, and only changes them
 if you turn that on.
+
+The other formats have choices too: JSON without spaces or without the fields that are NULL, the name of the table above
+Markdown, the word NULL in Excel, and for SQL how many rows each `insert` has and what happens to rows that exist: it fails,
+skips or updates them. That last one is for PostgreSQL, MySQL, MariaDB, TiDB, SQLite, libSQL and DuckDB, and updating needs a
+primary key. DuckDB also writes Parquet files if the connection may use other files, and MongoDB commands with `insertMany`. **Compress**
+packs a text file with gzip, and importing and restoring read such files. All of this is remembered, and **Usual options** sets it back.
+
+**Export Description as Markdown…** and **as HTML…** in the File menu write a file for people about all tables: their
+columns, types, keys, comments, and where foreign keys lead. The SQL of a table, function or trigger has buttons that save it as
+a file or open it in a new tab.
 
 In **Excel** files (.xlsx), numbers with more digits than Excel keeps are texts, and so are dates with a time zone, before
 March 1900 or finer than a millisecond. SQLite does not check its types, so its dates are texts too. After 1,048,576 rows
@@ -598,6 +609,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/exporting.blood` | The window for exports |
 | `app/batch.blood` | Exports several tables |
+| `app/csv.blood`, `app/draw_csv.blood` | The choices for each format of a file |
+| `app/dictionary.blood` | A file that describes the tables |
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |

@@ -143,10 +143,10 @@ test "the search finds settings of all topics by any of their words" {
         app.on(.Settings(.Search(text.clone())))
         assert adjusting(app).shown() == want
     }
-    app.on(.Settings(.Search("commas")))
+    app.on(.Settings(.Search("commas large")))
     let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
     bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("settings").child("pane").child("card").child("list").child("0").child("pick"))
-    assert app.settings.commas && adjusting(app).search == "commas"
+    assert app.settings.commas && adjusting(app).search == "commas large"
 }
 
 test "a menu leads to its setting, and Back to where the user was" {
@@ -211,4 +211,91 @@ test "the list of keys can show only the changed ones" {
     assert found == ["Reload", "Run"]
     app.on(.Settings(.Keys(.Usual("Run"))))
     assert adjusting(app).list.changed && app.found_commands("", true).len() == 1
+}
+
+/// The window that exports the shown table.
+priv fn exporting() -> bloodtable.App {
+    let app = dated(bloodtable.Settings {})
+    app.on(.Work(.Act(.Export)))
+    app
+}
+
+test "a file can be packed, also in parts, and is read back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("rows.sql.gz")?
+        let out = bloodtable.files.Out.create(path)?
+        out.push("create table t (a int);\n")
+        out.start(.Sql, ["a"], rowtext.Options { table: "t" })
+        out.row([.Number("1")])
+        assert (move out).finish() == .Exported(1)
+        assert std.sys.Fs.read(path)?[0..2].to_vec() == [0x1fu8, 0x8b]
+        assert std.text.from_utf8_lossy(bloodtable.files.read(path)?) == "create table t (a int);\ninsert into t (\"a\") values\n  (1);\n"
+        assert bloodtable.files.write(path, "x", 3) == .Exported(3) && std.text.from_utf8_lossy(bloodtable.files.read(path)?) == "x"
+        std.sys.Fs.write_atomic(path, "no gzip")?
+        assert (try bloodtable.files.read(path)) is .Err(e) && e.message.contains("damaged")
+    }
+    assert bloodtable.files.unzipped("/a/B.SQL.GZ") == "/a/B.SQL"
+}
+
+test "the options of a format reach the file, and can be set back" {
+    let app = exporting()
+    app.on(.Work(.Exporting(.Format(.Sql))))
+    app.on(.Settings(.Csv(.Choose(.Met))))
+    app.on(.Settings(.Csv(.Pick(2))))
+    app.on(.Settings(.Csv(.Gzip)))
+    app.on(.Settings(.Csv(.DecimalComma)))
+    app.on(.Work(.Exporting(.Start)))
+    let name = "${app.works[0].tables[0].name}.sql.gz"
+    assert [n.clone() for wish in app.wishes if wish is .WorkFile(.Export(n))] == [name]
+    app.works[0].calls = []
+    app.works[0].export("/x/a.sql.gz")
+    assert bloodtable.workspace_tests.asked(app.works[0])[0] is .Export(x) && x.ways == (rowtext.More { met: .Update, gzip: true }) && x.key == app.works[0].tables[0].key && x.csv.decimal_comma
+    app.on(.Settings(.Csv(.Usual)))
+    assert app.settings.csv == rowtext.Csv {} && app.settings.ways == rowtext.More {}
+}
+
+test "every option of a format is its own" {
+    let app = exporting()
+    let seen: Vec<bloodtable.Settings> = []
+    for msg in [bloodtable.CsvMsg.OneLine, .DecimalComma, .Compact, .NoNulls, .NullWord, .Heading, .Gzip] {
+        app.on(.Settings(.Csv(.Usual)))
+        app.on(.Settings(.Csv(msg)))
+        assert !seen.contains(app.settings) && app.settings != bloodtable.Settings {}
+        seen.push(app.settings.clone())
+    }
+}
+
+test "only DuckDB writes Parquet, if it may use files, and MongoDB has commands" {
+    let w = exporting().works[0].clone()
+    assert !w.formats_for(.All).contains(.Parquet) && !w.formats_for(.All).contains(.Mql)
+    w.connection = connections.Connection { id: "d", engine: .DuckDb, place: .File("/a.db") }
+    assert !w.formats_for(.All).contains(.Parquet)
+    w.connection.files = true
+    assert w.formats_for(.All).contains(.Parquet) && !w.formats_for(.Shown).contains(.Parquet)
+    w.connection.engine = .Mongo
+    assert w.formats_for(.All).contains(.Mql) && !w.formats_for(.All).contains(.Sql)
+}
+
+test "a file describes the tables, and names cannot break it" {
+    let w = bloodtable.workspace_tests.editing()
+    w.tables = [bloodtable.session.Table { name: "a_b", key: ["id"] }]
+    w.catalog = sqltext.Catalog { tables: [sqltext.Shape { name: "a_b", columns: [sqltext.Column { name: "id", kind: "int" }, sqltext.Column { name: "x|y", kind: "enum<1>", values: ["p", "q"] }], links: [sqltext.Link { columns: ["x|y"], table: "c", to: ["z"] }], facts: sqltext.Facts { comment: "All & more" } }] }
+    let text = w.dictionary(false)
+    assert text.contains("## a\\_b\n\nAll & more\n\n| Column | Type | Key | Leads to |") && text.contains("| id | int | Key |  |") && text.contains("| x\\|y | enum<1>: p, q |  | c.z |")
+    let page = w.dictionary(true)
+    assert page.contains("<h2>a_b</h2>\n<p>All &amp; more</p>") && page.contains("<td>enum&lt;1&gt;: p, q</td>")
+    w.on(.Dictionary { html: true })
+    assert w.file_wish is .Some(.Text { name, .. }) && name.ends_with(".html")
+}
+
+test "the SQL of a function can be saved, and opened as a query" {
+    let w = bloodtable.workspace_tests.editing()
+    let thing = bloodtable.session.Thing { kind: .Function, name: "f/g" }
+    w.tab.thing = .Some(bloodtable.ThingTab { thing, sql: codeedit.Editor.new("create function f"), start: "" })
+    w.on(.Thing(.Export))
+    assert w.file_wish == .Some(.Text { name: "f-g.sql", text: "create function f\n" })
+    w.on(.Thing(.OpenSql))
+    assert w.tab.thing is .None && w.tab.editor.text() == "create function f"
 }
