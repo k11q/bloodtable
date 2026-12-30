@@ -71,38 +71,113 @@ priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) 
         if into.takes.is_empty() { let _ = to.insert(names[at].clone(), names[at].clone()) }
         else if at < into.takes.len() && into.takes[at] is .Some(col) && col < into.columns.len() { let _ = to.insert(names[at].clone(), into.columns[col].clone()) }
     }
-    let together = count <= bloodtable.docfile.TOGETHER && conn.has_transactions()
-    let done: u64 = 0
+    if into.mode != .Add {
+        if into.by != ["_id"] { return .Failed("Documents that are there are only found by their _id.") }
+        if !into.goes_on {
+            let why = try { mongo_unfit_one(into, data, to)? } catch { e => return .Failed(e.message) }
+            if why != "" { return .Failed("${why}\nNothing was added.") }
+        }
+    }
+    // A refused document would end the transaction.
+    let together = count <= bloodtable.docfile.TOGETHER && conn.has_transactions() && !into.goes_on
+    let t = Tally {}
     if together { conn.begin()? }
     let problem: Option<mongo.Error> = try {
         let file = try { bloodtable.docfile.Reader.new(into.format, data, into.how)? } catch { e => fail mongo.Error.Config(e.message) }
         loop {
-            let (docs, size): (Vec<mongo.Value>, u64) = ([], 0)
+            let (docs, rows, size): (Vec<mongo.Doc>, Vec<(u64, mongo.Doc)>, u64) = ([], [], 0)
             while docs.len() < MONGO_BATCH && size < MONGO_BATCH_BYTES {
                 let .Some(d) = try { file.next()? } catch { e => fail mongo.Error.Config(e.message) } else { break }
                 let one = bloodtable.docfile.renamed(d, to)
+                let why = mongo_unfit(one, into.mode)
+                if why != "" { t.refuse(file.count, why, mongo_row(d, names)); continue }
                 size += one.to_text(.Relaxed).len()
-                docs.push(.Doc(one))
+                docs.push(one)
+                if into.goes_on { rows.push((file.count, d)) }
             }
             if docs.is_empty() { break }
             if m.stop.is_stopped() { fail mongo.Error.Config(STOPPED) }
-            let added = docs.len()
-            let _ = mongo_read(mut conn, m, place.database, mongo.Doc { fields: [("insert", place.command.fields[0].1.clone()), ("documents", .List(docs))] }) { _ => true }?
-            done += added
-            reply(talk, .Moved(done))
+            let at: u64 = 0
+            while at < docs.len() {
+                // shortcut: one at a time, because the driver does not say which update of many was refused. Send more when it does.
+                let end = if into.goes_on && into.mode != .Add { at + 1 } else { docs.len() }
+                let put = try mongo_put(mut conn, m, place, docs[at..end], into.mode, mut t)
+                if put is .Err(e) {
+                    let .Server { code, message, changed, .. } = e else { fail e.clone() }
+                    if !into.goes_on || !mongo_refuses(code) { fail e.clone() }
+                    if into.mode == .Add { at += changed; t.added += changed }
+                    if at < rows.len() { t.refuse(rows[at].0, message, mongo_row(rows[at].1, names)) }
+                    at += 1
+                } else { at = end }
+            }
+            reply(talk, .Moved(file.count))
         }
         if together { conn.commit()? }
         .None
     } catch { e => .Some(e) }
-    let .Some(e) = problem else { return .Imported(Tally { added: done }) }
+    let .Some(e) = problem else { return .Imported(t) }
     if conn.in_transaction() { let _ = (try conn.abort()) is .Ok(_) }
     let (why, more): (str, u64) = match e { .Server { code: MONGO_STOPPED, .. } => (STOPPED, 0), .Server { message, changed, .. } => (message.clone(), changed), _ => {
         let r = mongo_failure(e, true)
-        let .Failed(text) = r else { return r }
+        let .Failed(text) = r else { return if together { r } else if r is .Lost(text) { .Lost("${text}\n${t.so_far()}") } else { r } }
         (text.clone(), 0)
     } }
-    .Failed(if together || done + more == 0 { "${why}\nNothing was added." } else { "${why}\nThe first ${bloodtable.count(done + more, "document")} of the file ${if done + more == 1 { "is" } else { "are" }} there now, and the others are not." })
+    if together { return .Failed("${why}\nNothing was added.") }
+    if into.mode == .Add { t.added += more } else { t.changed += more }
+    .Failed("${why}\n${t.so_far()}")
 }
+
+/// Whether the document is the problem: its key, its fields, its size or a rule of the collection.
+priv fn mongo_refuses(code: i32) -> bool { code is 2 | 9 | 52 | 53 | 56 | 57 | 66 | 121 | 10334 | 11000 | 17280 | 17419 }
+
+/// Adds or changes documents, and counts them.
+priv fn mongo_put(mut conn: mongo.Conn, m: MongoWork, place: mongosh.Request, docs: [mongo.Doc], mode: Mode, mut t: Tally)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mongo.Error } {
+    let name = place.command.fields[0].1.clone()
+    if mode == .Add {
+        let _ = mongo_read(mut conn, m, place.database, mongo.Doc { fields: [("insert", name), ("documents", .List([mongo.Value.Doc(d.clone()) for d in docs]))] }) { _ => true }?
+        t.added += docs.len()
+        return
+    }
+    // With `$eq`, a pattern as the key does not find others. The key is also in the new fields, because there must be one.
+    let updates = [mongo.Value.Doc(mongo.Doc { fields: [
+        ("q", .Doc(mongo.Doc { fields: [("_id", .Doc(mongo.Doc { fields: [("$$eq", d.get("_id") ?? .Null)] }))] }))
+        ("u", .Doc(mongo.Doc { fields: [(if mode == .New { "$$setOnInsert" } else { "$$set" }, .Doc(d.clone()))] }))
+        ("upsert", .Bool(mode != .Update))
+    ] }) for d in docs]
+    let (found, added): (u64, u64) = (0, 0)
+    let _ = mongo_read(mut conn, m, place.database, mongo.Doc { fields: [("update", name), ("updates", .List(updates))] }) { event =>
+        if event is .Reply(r) {
+            if r.get_view("n") is .Some(n) { found = (n.as_i64() ?? 0).to_u64() }
+            if r.get_view("upserted") is .Some(.List(all)) { added = all.len() }
+        }
+        true
+    }?
+    t.added += added
+    t.skipped += docs.len() - std.num.min(found, docs.len())
+    if mode == .New { t.skipped += found - added } else { t.changed += found - added }
+}
+
+/// Why this document cannot be found or changed, or nothing.
+priv fn mongo_unfit(d: mongo.Doc, mode: Mode) -> str {
+    if mode == .Add { return "" }
+    if d.get_view("_id") is .None | .Some(.Null) { return "It has no _id, which tells whether it is there already." }
+    for (name, _) in d.fields { if name.contains(".") || name.starts_with("$$") { return "MongoDB cannot change the field ${name}, because of the ${if name.contains(".") { "dot" } else { "dollar sign" }} in its name." } }
+    ""
+}
+
+/// The first problem of that kind in the file.
+priv fn mongo_unfit_one(into: Into, data: [u8], to: Map<str, str>) -> str fails { bloodtable.store.Error } {
+    let file = bloodtable.docfile.Reader.new(into.format, data, into.how)?
+    while file.next()? is .Some(d) {
+        let why = mongo_unfit(bloodtable.docfile.renamed(d, to), into.mode)
+        if why != "" { return "Document ${file.count}: ${why}" }
+    }
+    ""
+}
+
+/// A document as a row of the file.
+priv fn mongo_row(d: mongo.Doc, names: [str]) -> Vec<rowtext.Value> { [if d.get_view(n) is .Some(v) { mongo_plain(v) } else { rowtext.Value.Null } for n in names] }
 
 /// The fields that a file has, and how many documents.
 priv fn mongo_names(format: rowtext.Format, data: [u8], how: rowtext.How) -> (Vec<str>, u64) fails { bloodtable.store.Error } {
