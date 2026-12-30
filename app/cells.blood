@@ -152,7 +152,7 @@ fn Workspace.open_cell(mut w: Workspace, cell: datagrid.Cell, place: Place) {
     // Moving to another cell keeps what was typed, as in a spreadsheet.
     w.apply_cell()
     if !w.can_change(cell.row) { return }
-    if w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(reason) { w.warn(reason); return }
+    if w.refusal(one_row(cell.row), cell.col) is .Some(reason) { w.warn(reason); return }
     let text = match w.cell_at(cell) {
         .Null | .Missing => ""
         .Text(text) => text
@@ -192,7 +192,7 @@ pub fn Workspace.ticked(w: Workspace, cell: datagrid.Cell) -> Vec<bool> {
 fn Workspace.open_choices(mut w: Workspace, cell: datagrid.Cell) {
     w.apply_cell()
     if !w.can_change(cell.row) { return }
-    if w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .Some(reason) { w.warn(reason); return }
+    if w.refusal(one_row(cell.row), cell.col) is .Some(reason) { w.warn(reason); return }
     w.tab.choosing = .Some(cell)
 }
 
@@ -207,15 +207,16 @@ priv fn Workspace.choose(mut w: Workspace, i: u64) {
         w.tab.choosing = .Some(cell)
         let ticked = w.ticked(cell)
         let text = std.text.join([all[k].1.clone() for k in 0..all.len() if ticked[k] != (k == i)], ",")
-        let _ = w.set_cells(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col, .Some(text))
+        let _ = w.set_cells(one_row(cell.row), cell.col, .Some(text))
         return
     }
     let value: Option<str> = if i < all.len() { .Some(all[i].1.clone()) } else { .None }
-    let _ = w.set_cells(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col, value)
+    let _ = w.set_cells(one_row(cell.row), cell.col, value)
 }
 
 /// Starts to change the cell at the cursor with this text instead of its value.
 fn Workspace.type_cell(mut w: Workspace, text: str) {
+    if w.tab.cell is .None && text == " " && w.turn_cells() { return }
     // Space alone is too easily pressed. On a foreign key, it looks at the row there.
     if w.tab.cell is .None && text == " " { let cell = w.tab.grid.cursor; w.glance(cell); return }
     if w.tab.cell is .None && text != " " { let cell = w.tab.grid.cursor; w.open_cell(cell, .Cell) }
@@ -238,11 +239,10 @@ fn Workspace.apply_cell(mut w: Workspace) {
         if text == c.was || w.set_document(c.cell.row, text) { w.close_cell() }
         return
     }
-    let rows = c.rows ?? datagrid.Span { first: c.cell.row, end: c.cell.row + 1 }
     let number = c.cell.col < w.tab.rows.kinds.len() && w.tab.rows.kinds[c.cell.col] == .Number
     if text != c.was && w.json_problem(c.cell.col, text) is .Some(problem) { w.warn(problem); return }
     // Opening a value and leaving it as it was is not a change, also if it was NULL.
-    if text == c.was || w.set_cells(rows, c.cell.col, if text == "" && number { .None } else { .Some(text) }) { w.close_cell() }
+    if text == c.was || w.set_bands(w.targets(), if text == "" && number { .None } else { .Some(text) }) { w.close_cell() }
 }
 
 /// Why a column that only takes JSON refuses `text`. SQLite takes everything.
@@ -255,33 +255,50 @@ priv fn Workspace.json_problem(w: Workspace, col: u64, text: str) -> Option<str>
 }
 
 /// Gives a column of these rows a value, or says why none of them can have it.
-fn Workspace.set_cells(mut w: Workspace, rows: datagrid.Span, col: u64, value: Option<str>) -> bool {
-    if w.refusal(rows, col) is .Some(reason) { w.warn(reason); return false }
-    if w.dialect().has_documents() { return w.set_fields([bloodtable.edits.Edit { row, col, value: value.clone() } for row in rows.first..rows.end]) }
-    w.change { mut e, loaded => for row in rows.first..rows.end { e.set(loaded, row, col, value) } }
+fn Workspace.set_cells(mut w: Workspace, rows: datagrid.Span, col: u64, value: Option<str>) -> bool { w.set_bands([datagrid.Band { rows, cols: [one_row(col)] }], value) }
+
+/// The same for all of these cells.
+fn Workspace.set_bands(mut w: Workspace, bands: Vec<datagrid.Band>, value: Option<str>) -> bool {
+    for b in bands { for col in cols_of(b) { if w.refusal(b.rows, col) is .Some(reason) { w.warn(reason); return false } } }
+    if w.dialect().has_documents() { return w.set_fields([bloodtable.edits.Edit { row: c.row, col: c.col, value: value.clone() } for c in cells_in(bands)]) }
+    w.change { mut e, loaded => for c in cells_in(bands) { e.set(loaded, c.row, c.col, value) } }
+    true
+}
+
+/// Space turns the selected cells on, or off if all of them are. Only where each column is yes or no.
+priv fn Workspace.turn_cells(mut w: Workspace) -> bool {
+    let bands = w.tab.grid.bands()
+    if bands.is_empty() || w.tab.page is .None { return false }
+    for b in bands { for col in cols_of(b) { if col >= w.tab.rows.kinds.len() || w.tab.rows.kinds[col] != .Bool { return false } } }
+    if !w.can_change(bands[0].rows.first) { return true }
+    let values = w.choices(bands[0].cols[0].first)
+    let (yes, no) = (values[0].1.clone(), values[1].1.clone())
+    let all_on = ![w.cell_at(c) == .Text(yes.clone()) for c in cells_in(bands)].contains(false)
+    let _ = w.set_bands(bands, .Some(if all_on { no } else { yes }))
     true
 }
 
 /// The cells that the next command is about.
-priv fn Workspace.targets(w: Workspace) -> (datagrid.Span, datagrid.Span) {
-    let .Some(c) = w.tab.cell else { return w.tab.grid.selection() }
-    (c.rows ?? datagrid.Span { first: c.cell.row, end: c.cell.row + 1 }, datagrid.Span { first: c.cell.col, end: c.cell.col + 1 })
+priv fn Workspace.targets(w: Workspace) -> Vec<datagrid.Band> {
+    let .Some(c) = w.tab.cell else { return w.tab.grid.bands() }
+    let all: Vec<datagrid.Span> = if c.rows.is_empty() { [one_row(c.cell.row)] } else { c.rows.clone() }
+    [datagrid.Band { rows, cols: [one_row(c.cell.col)] } for rows in all]
 }
 
 /// Why the selected cells cannot be set to this, if they cannot. For menus.
 pub fn Workspace.cannot_set(w: Workspace, fill: Fill) -> Option<str> {
-    let (rows, cols) = w.targets()
-    if w.tab.grid.layout.rows() == 0 || cols.is_empty() { return .Some("Select a cell first.") }
+    let bands = w.targets()
+    if bands.is_empty() { return .Some("Select a cell first.") }
     if w.safety == .ReadOnly { return .Some("Press Read-only to allow changes.") }
-    if fill == .Default && rows.first < w.tab.rows.rows.len() {
+    if fill == .Default && bands[0].rows.first < w.tab.rows.rows.len() {
         match w.dialect() {
             .Sqlite | .Clickhouse => return .Some("This database only sets defaults in new rows.")
             .Redis => return .Some("Redis has no defaults.")
             _ => {}
         }
     }
-    for col in cols.first..cols.end {
-        if w.refusal(rows, col) is .Some(reason) { return .Some(reason) }
+    for b in bands { for col in cols_of(b) { if w.refusal(b.rows, col) is .Some(reason) { return .Some(reason) } } }
+    for col in picked_cols(bands, w.tab.rows.columns.len()) {
         let kind = if w.tab.page is .Some(p) { w.kind_of(w.tables[p.table], w.tab.rows.columns[col]) } else { "" }
         if fill == .Now && (date_kind(kind) is .None || w.clock.len() != 19) { return .Some("${w.tab.rows.columns[col]} is not a date.") }
         if fill == .Uuid && (!holds_uuid(kind) || w.uuid == "") { return .Some("${w.tab.rows.columns[col]} is not for UUIDs.") }
@@ -293,22 +310,22 @@ pub fn Workspace.cannot_set(w: Workspace, fill: Fill) -> Option<str> {
 fn Workspace.set_value(mut w: Workspace, fill: Fill) {
     if w.busy || w.tab.design is .Some(_) || w.tab.cell is .Some(c) && c.document { return }
     if w.cannot_set(fill) is .Some(reason) { w.warn(reason); return }
-    let (rows, cols) = w.targets()
+    let bands = w.targets()
     // What was typed in the cell gives way to this.
     if w.tab.cell is .Some(_) { w.close_cell() }
     if w.dialect().has_documents() {
         let all: Vec<bloodtable.edits.Edit> = []
-        for row in rows.first..rows.end { for col in cols.first..cols.end { all.push(bloodtable.edits.Edit { row, col, value: if fill == .Empty { .Some("") } else { .None }, is_default: fill == .Default }) } }
+        for c in cells_in(bands) { all.push(bloodtable.edits.Edit { row: c.row, col: c.col, value: if fill == .Empty { .Some("") } else { .None }, is_default: fill == .Default }) }
         w.tab.failed = !w.set_fields(all)
         return
     }
     let uuid = w.uuid.clone()
-    let nows = [if fill == .Now && w.tab.page is .Some(p) && date_kind(w.kind_of(w.tables[p.table], w.tab.rows.columns[col])) == .Some(false) { w.clock[0..10].clone() } else { w.clock.clone() } for col in cols.first..cols.end]
+    let nows = [if fill == .Now && w.tab.page is .Some(p) && date_kind(w.kind_of(w.tables[p.table], w.tab.rows.columns[col])) == .Some(false) { w.clock[0..10].clone() } else { w.clock.clone() } for col in 0..w.tab.rows.columns.len()]
     w.change { mut e, loaded =>
-        for row in rows.first..rows.end {
-            for col in cols.first..cols.end {
-                match fill { .Null => e.set(loaded, row, col, .None), .Empty => e.set(loaded, row, col, .Some("")), .Default => e.set_default(loaded, row, col), .Now => e.set(loaded, row, col, .Some(nows[col - cols.first].clone())), .Uuid => e.set(loaded, row, col, .Some(uuid_after(uuid, (row - rows.first) * (cols.end - cols.first) + col - cols.first))) }
-            }
+        let n: u64 = 0
+        for datagrid.Cell { row, col } in cells_in(bands) {
+            match fill { .Null => e.set(loaded, row, col, .None), .Empty => e.set(loaded, row, col, .Some("")), .Default => e.set_default(loaded, row, col), .Now => e.set(loaded, row, col, .Some(nows[col].clone())), .Uuid => e.set(loaded, row, col, .Some(uuid_after(uuid, n))) }
+            n += 1
         }
     }
     w.tab.failed = false
@@ -369,7 +386,7 @@ fn Workspace.refusal(w: Workspace, rows: datagrid.Span, col: u64) -> Option<str>
 /// Whether the text of a cell can be changed where it is.
 priv fn Workspace.fits_cell(w: Workspace, cell: datagrid.Cell) -> bool {
     let fits = match w.cell_at(cell) { .Null | .Missing => true, .Text(text) => !text.contains("\n") && text.len() <= LONG, .Partial(_) | .Blob { .. } => false }
-    fits && w.refusal(datagrid.Span { first: cell.row, end: cell.row + 1 }, cell.col) is .None
+    fits && w.refusal(one_row(cell.row), cell.col) is .None
 }
 
 fn Workspace.close_cell(mut w: Workspace) {
@@ -382,36 +399,37 @@ fn Workspace.delete_rows(mut w: Workspace) {
     w.apply_cell()
     if w.tab.grid.layout.rows() == 0 { return }
     // All selected rows go the way of the cursor's.
-    let (rows, _) = w.tab.grid.selection()
+    let rows = each_row(picked_rows(w.tab.grid))
     let deleted = w.tab.edits.is_deleted(w.tab.grid.cursor.row)
-    for row in rows.first..rows.end { if !w.can_change(row) { return } }
-    w.change { mut e, _ => for row in rows.first..rows.end { if e.is_deleted(row) == deleted { e.toggle_deleted(row) } } }
+    for row in rows { if !w.can_change(row) { return } }
+    w.change { mut e, _ => for row in rows { if e.is_deleted(row) == deleted { e.toggle_deleted(row) } } }
 }
 
 /// Adds the selected rows once more, without a key that the database makes.
 priv fn Workspace.repeat_rows(mut w: Workspace) {
     if w.tab.grid.layout.rows() == 0 || !w.can_change(w.tab.rows.rows.len()) { return }
-    let (rows, _) = w.tab.grid.selection()
+    let rows = each_row(picked_rows(w.tab.grid))
     if w.dialect().has_documents() { w.repeat_documents(rows); return }
     let columns = w.tab.rows.columns.clone()
-    let kept = [!w.is_made(rows.first, col) for col in 0..columns.len()]
+    let kept = [!w.is_made(rows[0], col) for col in 0..columns.len()]
     let from = w.tab.grid.layout.rows()
     let copies: Vec<(u64, u64, Option<str>)> = []
-    for row in rows.first..rows.end {
+    for i in 0..rows.len() {
+        let row = rows[i]
         for col in 0..columns.len() {
             // What an added row leaves to the database, its copy does too.
             let edit = w.tab.edits.get(row, col)
             if !kept[col] || row >= w.tab.rows.rows.len() && edit is .None || edit is .Some(e) && e.is_default { continue }
             match w.cell_at(datagrid.Cell { row, col }) {
-                .Null | .Missing => copies.push((from + row - rows.first, col, .None))
-                .Text(text) => copies.push((from + row - rows.first, col, .Some(text)))
+                .Null | .Missing => copies.push((from + i, col, .None))
+                .Text(text) => copies.push((from + i, col, .Some(text)))
                 .Blob { .. } => { w.warn("${columns[col]} has bytes, which a copy of the row cannot take over."); return }
                 .Partial(_) => { w.warn("Only the start of ${columns[col]} is here. Open it once to load all of it, then copy the row."); return }
             }
         }
     }
     w.change { mut e, loaded =>
-        e.added += rows.end - rows.first
+        e.added += rows.len()
         for (row, col, value) in copies { e.set(loaded, row, col, value) }
     }
     w.tab.grid.apply(.Select(datagrid.Cell { row: from, col: 0 }), w.tab.view)

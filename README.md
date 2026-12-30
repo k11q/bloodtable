@@ -128,6 +128,9 @@ into the app instead.
 | Command-D | Save the query under a name |
 | Shift-Command-F | Show or hide the filter |
 | Shift-click, Shift with arrows, or dragging | Select several cells. Command-A selects all |
+| Command-click, also with a drag | Add cells or rows to the selection, or take them away. Everything that works on a selection works on all blocks. A copy has the rows in order and only the selected columns, empty where nothing is selected. Escape goes back to one cell |
+| Shift-Space | Select the whole rows |
+| Space | Turn yes and no around in all selected cells |
 | Command-C | Copy the selected cells |
 | Shift-Command-E | Copy in another format, export or import |
 | Command-Comma | Settings |
