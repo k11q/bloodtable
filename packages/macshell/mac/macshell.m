@@ -212,6 +212,11 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
 
 int32_t blood_macshell_foreground(int32_t fd) { return tcgetpgrp(fd); }
 
+void blood_macshell_raise(const uint8_t *title, uint64_t len) {
+    NSString *wanted = [[NSString alloc] initWithBytes:title length:len encoding:NSUTF8StringEncoding];
+    for (NSWindow *w in NSApp.windows) if (w.visible && [w.title isEqualToString:wanted]) { [w makeKeyAndOrderFront:nil]; return; }
+}
+
 void blood_macshell_beep(void) {
     if (NSApp == nil) return;
     if (NSApp.isActive) NSBeep(); else [NSApp requestUserAttention:NSInformationalRequest];
