@@ -421,6 +421,17 @@ be undone, such as `vacuum`, or `create table` in MySQL and MariaDB.
 With **Wait for Commit**, beside the levels of Safe Mode, your first change begins a transaction by itself.
 MySQL and MariaDB do not have this, because they commit some statements on their own.
 
+## Hidden values
+
+**Hide values** in the options of a connection shows dots instead of the values in some columns. It is off at first, and starts with
+rules for columns such as `*email*`, `*phone*`, `*iban*` and `*password*`, which you can change. A rule has a column, a table if it is for one
+only, and what stays: nothing, the last 4 signs, or what follows the @ of an address. The rows, the panel beside them, the review of
+changes, copies and exports all have the dots. **Reveal** in the menu of a cell or column name shows a value, its column or everything until
+you close the tab. You can change a hidden value without seeing the old one. The error messages of the server are not kept in the history.
+
+This guards against looks over your shoulder and careless copies, not against someone who writes queries: in the result of a query, a rule only knows the name that
+the column has there, so `select email as x` shows it. The server's own messages can also have a value.
+
 ## Copy, export and import
 
 **Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
@@ -656,6 +667,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/designmenu.blood`, `app/about.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
+| `app/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/chart.blood` | A chart of the loaded rows |
 | `app/elements.blood` | The elements of a list in a cell |
@@ -673,6 +685,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
 | `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
+| `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
