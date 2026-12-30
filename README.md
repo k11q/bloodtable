@@ -53,7 +53,7 @@ reads. Saved passwords are not in it, but commands, first SQL and options are wr
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
 connection comes back. If it fails, the connection does not open. In a read-only connection, it may only read and change
 settings. There are also time limits for connecting, and for each statement where the server can do it: not for
-SQL Server, Redis and PGlite. MySQL and TiDB only stop queries.
+SQL Server, Redis and PGlite. MySQL and TiDB only stop queries. The settings have limits for all connections without their own.
 
 While it connects, the app shows each step and how long it takes, and you can cancel. If it fails, it says why in plain
 words, with the exact message of the server to copy. You can type a wrong password again right there, or go to the
@@ -147,6 +147,10 @@ into the app instead.
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 
+The search in the settings looks through all of them, and **Reset all** gives everything its usual value again. SQL and data can have
+their own fonts. Dates can be shown in another form, without changing what you copy or save. Something that takes longer than 20 seconds sends a notification when it ends, if you
+use another app meanwhile. You can choose another time, or never.
+
 ## Tabs, results and queries
 
 Each connection has its own tabs. A click on a table opens it with a slanted title, and the next table takes its
@@ -184,6 +188,7 @@ makes another one.
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
 to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
+**View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
 connections, and pauses the history or clears it.
@@ -229,6 +234,7 @@ go on while its window is hidden, and be stopped. **Refresh…** fills a materia
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
 conditions from the foreign keys, and after `=` the values of an enum.
 
+**Format** gives each clause a line. The settings say whether keywords are in upper or lower case, how far lines go in, and whether commas are in front.
 Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
 editor for a menu with what you need most.
 
@@ -249,7 +255,8 @@ server said itself, and **Compare** what changed since the last plan of the same
 Click on the name of a column to sort by it, again to turn the order around, and a third time to stop.
 Hold Option to sort by several columns.
 
-**Filter** shows only some rows of the whole table, not just of the page you see. Combine conditions, or
+**Filter** shows only some rows of the whole table, not just of the page you see. For a column with JSON, a condition
+can be about a field inside it, such as `address.city`. Combine conditions, or
 press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode, and suggests columns and words while you type: Tab takes one. **Turn off** keeps the filter for later.
 
@@ -400,9 +407,20 @@ begin. It shows how far it is, can be stopped, and shows the file in Finder at t
 only once it is complete.
 
 For CSV you choose what separates the values, the quotes, what stands for NULL, the ends of lines, the names in the first
-row and a mark that tells Excel that the file is UTF-8. Copies are written the same way, and it is remembered. Texts that
+row, and the encoding: UTF-8, with a mark for Excel if you like, UTF-16 or Windows-1252. Line breaks can become spaces, and
+numbers can have a decimal comma. Copies are written the same way, but always as UTF-8. Texts that
 begin with `=`, `+`, `-` or `@` can run as formulas in Excel. bloodtable says when there are some, and only changes them
 if you turn that on.
+
+The other formats have choices too: JSON without spaces or without the fields that are NULL, the name of the table above
+Markdown, the word NULL in Excel, and for SQL how many rows each `insert` has and what happens to rows that exist: it fails,
+skips or updates them. That last one is for PostgreSQL, MySQL, MariaDB, TiDB, SQLite, libSQL and DuckDB, and updating needs a
+primary key. DuckDB also writes Parquet files if the connection may use other files, and MongoDB commands with `insertMany`. **Compress**
+packs a text file with gzip, and importing and restoring read such files. All of this is remembered, and **Usual options** sets it back.
+
+**Export Description as Markdown…** and **as HTML…** in the File menu write a file for people about all tables: their
+columns, types, keys, comments, and where foreign keys lead. The SQL of a table, function or trigger has buttons that save it as
+a file or open it in a new tab.
 
 In **Excel** files (.xlsx), numbers with more digits than Excel keeps are texts, and so are dates with a time zone, before
 March 1900 or finer than a millisecond. SQLite does not check its types, so its dates are texts too. After 1,048,576 rows
@@ -442,8 +460,8 @@ refused ones are left out. ClickHouse can only add rows, and there and in DuckDB
 
 ## Limits
 
-- Tables show up to 10,000 rows at a time, as you choose in the settings, and queries their first 10,000. Without the limit it is a
-  million.
+- Tables show up to 10,000 rows at a time, and queries their first 10,000, or up to 100,000 as you choose in the settings. Without
+  the limit it is a million.
 - Values over 1,000 bytes are cut until you open them. Those over 1 MB cannot be edited, and binary values only be replaced by a file.
 - Functions, procedures and triggers are changed as SQL. SQLite has only triggers, and the other databases besides PostgreSQL, MySQL and
   MariaDB have none of this here. PostgreSQL cannot change what is under **More**.
@@ -592,11 +610,13 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
-| `app/look.blood` | Which rows of a table to show, and the SQL for that |
+| `app/look.blood`, `app/lookinside.blood` | Which rows of a table to show, and the SQL for that |
 | `app/actions.blood` | Copying, and the menu for that, exports and imports |
 | `app/files.blood` | Writes exported files safely, and reads imported ones |
 | `app/exporting.blood` | The window for exports |
 | `app/batch.blood` | Exports several tables |
+| `app/csv.blood`, `app/draw_csv.blood` | The choices for each format of a file |
+| `app/dictionary.blood` | A file that describes the tables |
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
@@ -637,6 +657,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
+| `packages/textdiff/` | Compares two texts line by line |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
 | `packages/plans/` | Reads query plans |
