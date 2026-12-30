@@ -1,0 +1,126 @@
+/// Changes several cells of a structure at once, and moves columns with the mouse.
+namespace bloodtable
+
+/// Goes on with a drag of a column by its number, or begins one. False if the list has to do its part itself.
+fn Workspace.drag_part(w: Workspace, mut d: Design, action: datagrid.Action, view: datagrid.Size) -> bool {
+    let .Some(s) = d.section else { return false }
+    match action {
+        .PressRow { row, extend: false } => {
+            let near = d.new.can_move(s, row, true, d.dialect) || d.new.can_move(s, row, false, d.dialect)
+            d.held = if near && w.can_drag_parts() { .Some((row, row)) } else { .None }
+            false
+        }
+        .Drag(at) => {
+            let .Some((row, _)) = d.held else { return false }
+            let y = std.f64.clamp(at.y, 0.0, view.h)
+            d.grid.apply(.Scroll { dx: 0.0, dy: at.y - y }, view)
+            let before = std.num.min(std.f64.floor((y + d.grid.scroll.y) / ROW_H + 0.5).to_u64(), d.new.count(s))
+            let to = if before > row { before - 1 } else { before }
+            d.held = .Some((row, if d.new.can_put(s, row, to, d.dialect) { to } else { row }))
+            true
+        }
+        .Drop => {
+            let .Some((row, to)) = std.mem.replace(mut d.held, .None) else { return false }
+            d.grid.apply(.Drop, view)
+            if to == row { return true }
+            d.note()
+            d.new.put_column(row, to)
+            d.fit()
+            d.grid.apply(.PressRow { row: to, extend: false }, view)
+            d.grid.apply(.Drop, view)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Workspace.can_drag_parts(w: Workspace) -> bool { !w.busy && w.safety != .ReadOnly && !w.is_view() && w.connection.engine.can_design() && !(w.tab.page is .Some(p) && w.tables[p.table].is_system) }
+
+/// The row that a dragged column would stand before, if it would move.
+fn Design.landing(d: Design) -> Option<u64> { if d.held is .Some((row, to)) && row != to { .Some(if to > row { to + 1 } else { to }) } else { .None } }
+
+/// The selected cells below and above the cursor with it, if they can have the same text.
+pub fn Design.column_cells(d: Design) -> Vec<datagrid.Cell> { [c for c in d.text_cells() if c.col == d.grid.cursor.col && !d.grid.whole_rows] }
+
+/// The selected cells with text, but not of parts that go away.
+fn Design.text_cells(d: Design) -> Vec<datagrid.Cell> {
+    let .Some(s) = d.section else { return [] }
+    if s == .Triggers { return [] }
+    [c for c in cells_in(d.grid.bands()) if !structure.is_switch(s, d.field(c.col)) && !d.new.is_gone(s, c.row)]
+}
+
+/// The selected cells that can be empty and are not. A part needs its name.
+fn Design.full_cells(d: Design) -> Vec<datagrid.Cell> { [c for c in d.text_cells() if d.field(c.col) != 0 && d.cell(c.row, c.col) != ""] }
+
+/// Lets the user type into all selected cells of the cursor's column.
+fn Workspace.open_parts(mut w: Workspace, text: Option<str>) {
+    let .Some(d) = w.tab.design.clone() else { return }
+    let cell = d.grid.cursor
+    w.open_part(cell, text)
+    let .Some(now) = w.tab.design.clone() else { return }
+    let .Some(t) = now.typing.clone() else { return }
+    t.also = [c for c in d.column_cells() if c != cell]
+    if t.also.is_empty() { return }
+    w.tab.status = "What you type goes into ${t.also.len() + 1} cells"
+    now.typing = .Some(t)
+    w.tab.design = .Some(now)
+}
+
+/// Writes into cells. A switch takes yes or no.
+fn Design.set_cells(mut d: Design, s: structure.Section, all: Vec<(datagrid.Cell, str)>) {
+    let old = d.new.clone()
+    for (c, text) in all {
+        if d.cell(c.row, c.col) == text { continue }
+        if !structure.is_switch(s, d.field(c.col)) { d.new.set(s, c.row, d.field(c.col), text.clone(), d.dialect) }
+        else if is_yes(text) is .Some(on) && on != (d.cell(c.row, c.col) == "Yes") { d.new.toggle(s, c.row, d.field(c.col), d.dialect) }
+    }
+    d.noted(old)
+}
+
+/// Remembers how it was before a change that is done.
+fn Design.noted(mut d: Design, old: structure.Structure) { if d.new != old { d.before.push((d.section, old.clone())); d.after = [] } }
+
+priv fn is_yes(text: str) -> Option<bool> {
+    let word = std.text.lower(std.text.trim(text))
+    match word { "yes" | "true" | "1" | "y" | "on" => .Some(true), "no" | "false" | "0" | "n" | "off" | "" => .Some(false), _ => .None }
+}
+
+fn Workspace.clear_parts(mut w: Workspace) {
+    let .Some(d) = w.tab.design.clone() else { return }
+    let .Some(s) = d.section else { return }
+    if !w.can_design() { return }
+    d.set_cells(s, [(c, "") for c in d.full_cells()])
+    d.fit()
+    w.tab.design = .Some(d)
+}
+
+/// One value goes into every selected cell. Several start at the first one, and add parts if there are too few.
+fn Workspace.paste_values(mut w: Workspace, d: Design, text: str) {
+    let .Some(s) = d.section else { return }
+    let cells = cells_of(text)
+    let (tall, wide) = (cells.len(), cells[0].len())
+    let all: Vec<(datagrid.Cell, str)> = []
+    let now = d.clone()
+    if tall == 1 && wide == 1 {
+        for c in cells_in(d.grid.bands()) { if !d.new.is_gone(s, c.row) { all.push((c, cells[0][0].clone() ?? "")) } }
+    } else {
+        let at = d.grid.bands()[0]
+        let (first, from) = (at.rows.first, at.cols[0].first)
+        for i in 0..tall { if cells[i].len() != wide { w.warn("Nothing was pasted: line 1 has ${count(wide, "value")}, but line ${i + 1} has ${cells[i].len()}."); return } }
+        if from + wide > d.grid.layout.cols() { w.warn("Nothing was pasted: there are ${count(wide, "column")} to paste, but only ${d.grid.layout.cols() - from} from here on."); return }
+        while now.new.count(s) < first + tall { now.new.add(s) }
+        for i in 0..tall { for k in 0..wide { all.push((datagrid.Cell { row: first + i, col: from + k }, cells[i][k].clone() ?? "")) } }
+    }
+    for (c, value) in all { if structure.is_switch(s, d.field(c.col)) && is_yes(value) is .None { w.warn("Nothing was pasted: ${d.header(c.col)} is only yes or no."); return } }
+    if !w.can_design(![d.field(c.col) == structure.COMMENT for (c, _) in all].contains(false) && s == .Columns) { return }
+    let old = d.new.clone()
+    now.set_cells(s, all)
+    now.before = d.before.clone()
+    now.noted(old)
+    now.fit()
+    now.grid.apply(.Select(all[0].0), w.tab.view)
+    now.grid.apply(.Extend(all[all.len() - 1].0), w.tab.view)
+    now.renew_sql()
+    w.tab.design = .Some(now)
+    w.tab.status = "Pasted ${count(all.len(), "value")}"
+}
