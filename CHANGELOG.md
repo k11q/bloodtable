@@ -2,6 +2,8 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- Table health with fixes to read, and insights from the history of queries
+- A list of all used tabs while Control is held
 - Open, change and save CSV, TSV, JSON and Excel files
 - Copy tables and rows to another connection, compare rows and results, and make up test rows
 - Several carets, folding and long lines that wrap in the editor

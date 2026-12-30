@@ -234,6 +234,14 @@ dropped, so open another one first.
 MySQL and MariaDB, Analyze in CockroachDB and TiDB, Optimize in ClickHouse, and statistics and indexes in SQL Server. It can
 go on while its window is hidden, and be stopped. **Refresh…** fills a materialized view of PostgreSQL or CockroachDB again.
 
+**Table Health**, in the Database menu, looks for problems in the tables of PostgreSQL, MySQL and MariaDB: indexes that are not used or are there
+twice, tables without a primary key, foreign keys without an index, many dead rows, missing statistics, broken indexes, numbers that run
+out, empty space and old table types. Each comes with SQL that fixes it, which the app shows, copies or opens in the editor, but never runs.
+You can ignore a finding, save the list or all fixes, and see what was solved since. A check that the server cannot do says why.
+
+**Query Insights** counts the queries in the history of this Mac: which ran most, which take the most time, which became slower, and which fail.
+Queries that only differ in their values are one.
+
 ## Write SQL
 
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
