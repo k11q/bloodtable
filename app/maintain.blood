@@ -1,0 +1,364 @@
+/// What is done to a whole table, schema or database: its form, the SQL, and how it went.
+namespace bloodtable
+
+@derive(Copy, Eq, Show) pub enum Care { Vacuum, Analyze, Reindex, Optimize, Check, Statistics, Rebuild }
+
+@derive(Eq, Show)
+pub enum Duty {
+    Create(HolderKind)
+    Change(HolderKind)
+    Drop(HolderKind)
+    Care(Care)
+    /// Fills a view that keeps its rows again.
+    Refresh
+    Comment
+    /// Runs this file of SQL.
+    Restore(str)
+}
+
+/// One of these is open at a time. The text fields are for some of them only.
+pub struct Chore {
+    pub duty: Duty
+    pub table: bloodtable.session.Table = bloodtable.session.Table { name: "" }
+    /// The database or schema as it is now.
+    pub was: Holder = Holder {}
+    pub name: str = ""
+    pub owner: str = ""
+    pub comment: str = ""
+    pub charset: str = ""
+    /// Its name once more, before it is dropped.
+    pub typed: str = ""
+    pub options: Vec<str> = []
+    /// The statements, to be read.
+    pub sql: codeedit.Editor
+    /// The server is doing it.
+    pub busy: bool = false
+    /// It goes on without the window.
+    pub hidden: bool = false
+    pub problem: str = ""
+    /// It is done, and the server said this.
+    pub said: Option<Vec<str>> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum ChoreField { Name, Owner, Comment, Charset, Typed }
+
+pub enum ChoreMsg {
+    /// The list of databases or schemas.
+    Show(HolderKind)
+    Look
+    At(u64)
+    CloseList
+    Begin(Duty)
+    /// Asks which file to restore.
+    ChooseBackup
+    Type { field: ChoreField, text: str }
+    Option(str)
+    Read(codeedit.Event)
+    Run
+    /// Closes it. What runs goes on.
+    Close
+}
+
+/// What can be done there for a table.
+pub fn cares(e: connections.Engine) -> Vec<Care> {
+    match e {
+        .Postgres | .Pglite => [.Vacuum, .Analyze, .Reindex]
+        .Mysql | .Mariadb => [.Optimize, .Check, .Analyze]
+        .Cockroach | .Tidb => [.Analyze]
+        .Mssql => [.Statistics, .Rebuild]
+        .Clickhouse => [.Optimize]
+        _ => []
+    }
+}
+
+pub fn Care.label(c: Care) -> str { match c { .Vacuum => "Vacuum", .Analyze => "Analyze", .Reindex => "Reindex", .Optimize => "Optimize", .Check => "Check", .Statistics => "Update statistics", .Rebuild => "Rebuild indexes" } }
+
+pub fn Care.note(c: Care, e: connections.Engine) -> str {
+    match c {
+        .Vacuum => "Makes room of old rows free again."
+        .Analyze | .Statistics => "Looks at the rows again, so that queries are planned well."
+        .Reindex | .Rebuild => "Builds all indexes of the table again."
+        .Optimize => if e == .Clickhouse { "Merges the parts of the table now." } else { "Writes the table again without gaps. This can take long." }
+        .Check => "Looks for damage. It repairs nothing."
+    }
+}
+
+/// What can be switched on, as it is in the SQL and in words.
+pub fn Workspace.chore_options(w: Workspace, c: Chore) -> Vec<(str, str)> {
+    match c.duty {
+        .Drop(kind) => drop_options(w.connection.engine, kind)
+        .Refresh => [("concurrently", "Let others read it meanwhile. It needs a unique index")]
+        .Care(.Vacuum) => [("full", "Write the whole table again. Nobody can use it meanwhile"), ("analyze", "Also look at the rows for planning")]
+        .Care(.Reindex) => [("concurrently", "Let others change rows meanwhile. It takes longer")]
+        .Care(.Check) => [("extended", "Look at every key of every row. It takes much longer")]
+        .Care(.Statistics) => [("fullscan", "Read every row, and not only some")]
+        .Care(.Optimize) if w.connection.engine == .Clickhouse => [("final", "Merge everything into one part. It takes longer")]
+        _ => []
+    }
+}
+
+priv fn if_on(options: [str], option: str, text: str) -> str { if options.to_vec().contains(option) { text.clone() } else { "" } }
+
+pub fn care_sql(care: Care, table: bloodtable.session.Table, options: Vec<str>, dialect: sqltext.Dialect) -> str {
+    let name = short_name(table, table.name, dialect)
+    match care {
+        .Vacuum => "vacuum ${if options.is_empty() { "" } else { "(${std.text.join(options, ", ")}) " }}${name}"
+        .Analyze => if dialect == .Mysql { "analyze table ${name}" } else { "analyze ${name}" }
+        .Reindex => "reindex table ${if_on(options, "concurrently", "concurrently ")}${name}"
+        .Optimize => "optimize table ${name}${if_on(options, "final", " final")}"
+        .Check => "check table ${name}${if_on(options, "extended", " extended")}"
+        .Statistics => "update statistics ${name}${if_on(options, "fullscan", " with fullscan")}"
+        .Rebuild => "alter index all on ${name} rebuild"
+    }
+}
+
+/// The statements for what is filled in. None if there is nothing to do.
+pub fn Workspace.chore_sql(w: Workspace, c: Chore) -> Vec<str> {
+    match c.duty {
+        .Create(kind) | .Change(kind) | .Drop(kind) => holder_sql(c, kind, w.connection.engine, w.dialect())
+        .Care(care) => [care_sql(care, c.table, c.options, w.dialect())]
+        .Refresh => ["refresh materialized view ${if c.options.is_empty() { "" } else { "concurrently " }}${short_name(c.table, c.table.name, w.dialect())}"]
+        .Comment => if c.comment == c.was.comment { [] } else { [structure.comment_sql(structure.Structure { schema: c.table.schema.clone(), name: c.table.name.clone() }, "", c.was.comment, c.comment, w.dialect())] }
+        .Restore(_) => []
+    }
+}
+
+/// Why it cannot run yet. Empty if it can.
+pub fn Workspace.chore_stops(w: Workspace, c: Chore) -> str {
+    if w.safety == .ReadOnly { return "This connection is read-only." }
+    match c.duty {
+        .Create(_) if std.text.trim(c.name) == "" => "Give it a name."
+        .Change(_) if std.text.trim(c.name) == "" => "Give it a name."
+        .Drop(_) if c.typed != c.was.name => "Type ${c.was.name} to drop it."
+        .Restore(_) => ""
+        _ => if w.chore_sql(c).is_empty() { "Nothing is changed yet." } else { "" }
+    }
+}
+
+/// In a few words, for the title of its window.
+pub fn Workspace.chore_title(w: Workspace, c: Chore) -> str {
+    match c.duty {
+        .Create(kind) => "New ${kind.noun()}"
+        .Change(kind) => "${if holder_changes(w.connection.engine, kind).1 { "Edit" } else { "Rename" }} ${c.was.name}"
+        .Drop(kind) => "Drop the ${kind.noun()} ${c.was.name}?"
+        .Care(_) => "Maintenance of ${table_label(c.table)}"
+        .Refresh => "Refresh ${table_label(c.table)}"
+        .Comment => "Comment of ${table_label(c.table)}"
+        .Restore(path) => "Restore ${std.path.file_name(path) ?? path}"
+    }
+}
+
+/// What is said while it runs, and once it is done.
+fn Chore.words(c: Chore) -> (str, str) {
+    let table = table_label(c.table)
+    match c.duty {
+        .Create(_) => ("Creating ${std.text.trim(c.name)}…", "Created ${std.text.trim(c.name)}.")
+        .Change(_) => ("Changing ${c.was.name}…", if std.text.trim(c.name) == c.was.name { "Changed ${c.was.name}." } else { "${c.was.name} is ${std.text.trim(c.name)} now." })
+        .Drop(_) => ("Dropping ${c.was.name}…", "Dropped ${c.was.name}.")
+        .Care(care) => ("${care.label()}: ${table}…", "${care.label()}: ${table} is done.")
+        .Refresh => ("Refreshing ${table}…", "Refreshed ${table}.")
+        .Comment => ("Changing the comment of ${table}…", "Changed the comment of ${table}.")
+        .Restore(_) => ("", "")
+    }
+}
+
+/// Whether the next answer is for this.
+fn Workspace.awaits_chore(w: Workspace) -> bool { w.holders is .Some(h) && h.loading || w.chore is .Some(c) && c.busy }
+
+/// What the menu of a table has besides.
+pub fn Workspace.table_duties(w: Workspace, tables: [bloodtable.session.Table]) -> Vec<TableAction> {
+    let out: Vec<TableAction> = []
+    if tables.len != 1 || w.safety == .ReadOnly || tables[0].is_system { return out }
+    let t = tables[0].clone()
+    let postgres = w.dialect() == .Postgres
+    if t.is_stored && postgres { out.push(.Refresh) }
+    if (!t.is_view || t.is_stored && postgres) && !cares(w.connection.engine).is_empty() { out.push(.Maintain) }
+    if !t.is_view && structure.has_comments(w.dialect()) { out.push(.Comment) }
+    out
+}
+
+/// Opens the form for one of the `table_duties`.
+fn Workspace.begin_duty(mut w: Workspace, table: bloodtable.session.Table, action: TableAction) {
+    if !w.table_duties([table.clone()]).contains(action) || !w.can_ask() { return }
+    let c = Chore { duty: .Refresh, table: table.clone(), sql: codeedit.Editor.new("") }
+    if action == .Maintain { c.duty = .Care(cares(w.connection.engine)[0]) }
+    if action == .Comment {
+        let .Some(shape) = w.catalog.find(table.schema, table.name) else { w.warn("The comment of ${table_label(table)} is not known yet. Try again in a moment."); return }
+        // SQL Server only gave the start of a long one, which must not take the place of all of it.
+        if w.dialect() == .Mssql && shape.facts.comment.len() >= 1000 { w.warn("This comment is too long to edit here. Use the structure of the table."); return }
+        c.duty = .Comment
+        c.comment = shape.facts.comment.clone()
+        c.was.comment = c.comment.clone()
+        w.focus = .Some(.Chore)
+    }
+    w.keep_chore(c)
+}
+
+priv fn Workspace.keep_chore(mut w: Workspace, chore: Chore) {
+    let c = chore.clone()
+    let statements = w.chore_sql(c)
+    c.sql = codeedit.Editor.new(if statements.is_empty() { "" } else { "${std.text.join(statements, ";\n")};" })
+    w.chore = .Some(c)
+}
+
+fn Workspace.on_chore(mut w: Workspace, move msg: ChoreMsg) {
+    match move msg {
+        .Show(kind) => { w.show_holders(kind); return }
+        .Look => { w.load_holders(); return }
+        .At(i) => { if w.holders.clone() is .Some(h) { h.at = i; w.holders = .Some(h) }; return }
+        .CloseList => { if w.holders is .Some(h) && !h.loading { w.holders = .None }; return }
+        .Begin(duty) => { w.begin_chore(duty); return }
+        .ChooseBackup => { if w.can_restore() && w.is_free_for(.Do(.Chore(.ChooseBackup)), "The rows are loaded again after a restore.") { w.file_wish = .Some(.Restore) }; return }
+        .Close => { if w.chore.clone() is .Some(c) { if c.busy { c.hidden = true; w.chore = .Some(c) } else { w.chore = .None } }; return }
+        .Run => { w.run_chore(); return }
+        .Read(event) => { if w.chore.clone() is .Some(c) && w.may_read(event, c.sql.selected()) { c.sql.apply(event.action, event.frame); w.chore = .Some(c) }; return }
+        .Type { field, text } => if w.chore.clone() is .Some(c) && !c.busy {
+            match field { .Name => c.name = text, .Owner => c.owner = text, .Comment => c.comment = text, .Charset => c.charset = text, .Typed => c.typed = text }
+            c.problem = ""
+            w.keep_chore(c)
+        }
+        .Option(option) => if w.chore.clone() is .Some(c) && !c.busy {
+            // In the order of the list, whatever was switched on first.
+            c.options = [name.clone() for (name, _) in w.chore_options(c) if (name == option) != c.options.contains(name)]
+            c.problem = ""
+            w.keep_chore(c)
+        }
+    }
+}
+
+priv fn Workspace.begin_chore(mut w: Workspace, duty: Duty) {
+    // Goes between what can be done for the same table.
+    if duty is .Care(care) {
+        if w.chore.clone() is .Some(c) && c.duty is .Care(_) && !c.busy && cares(w.connection.engine).contains(care) { w.keep_chore(Chore { duty: duty.clone(), options: [], problem: "", said: .None, ..c }) }
+        return
+    }
+    if w.safety == .ReadOnly || !w.can_ask() { return }
+    let c = Chore { duty: duty.clone(), sql: codeedit.Editor.new("") }
+    match duty {
+        .Create(kind) => if !has_holders(w.connection.engine, kind) { return }
+        .Change(_) | .Drop(_) => {
+            let .Some(h) = w.holders else { return }
+            let .Some(was) = h.chosen() else { return }
+            if !w.can_touch(was, duty) { return }
+            c.name = was.name.clone()
+            c.owner = if duty is .Change(kind) && holder_changes(w.connection.engine, kind).1 { was.about.clone() } else { "" }
+            c.comment = was.comment.clone()
+            c.was = was
+        }
+        _ => return
+    }
+    w.keep_chore(c)
+    w.focus = .Some(.Chore)
+}
+
+/// Whether the chosen one can be changed or dropped from this connection.
+pub fn Workspace.can_touch(w: Workspace, h: Holder, duty: Duty) -> bool {
+    if w.safety == .ReadOnly { return false }
+    match duty {
+        .Change(kind) => { let (name, owner, comment) = holder_changes(w.connection.engine, kind); (name || owner || comment) && !(kind == .Database && h.open) }
+        // It would pull the ground from under this connection.
+        .Drop(kind) => !(kind == .Database && h.open)
+        _ => false
+    }
+}
+
+pub fn Workspace.can_restore(w: Workspace) -> bool { w.safety != .ReadOnly && w.dialect().has_sql() }
+
+/// Says where the file goes and what is there, before anyone looks at it.
+fn Workspace.restore_from(mut w: Workspace, path: str) {
+    if !w.can_restore() || !w.is_free() { return }
+    if !std.text.lower(path).ends_with(".sql") { w.warn("Only files of SQL can be restored. Copies in the own format of a server need its own tools."); return }
+    w.chore = .Some(Chore { duty: .Restore(path.clone()), sql: codeedit.Editor.new("") })
+}
+
+/// What a restore goes into.
+pub fn Workspace.restore_note(w: Workspace) -> str {
+    let own = w.own_tables()
+    if own.is_empty() { return "No tables are there yet." }
+    let shown = [table_label(own[i]) for i in 0..std.num.min(own.len(), 5)]
+    "${things(own)} ${if own.len() == 1 { "is" } else { "are" }} there already${if own.len() == 1 { "" } else { ": ${std.text.join(shown, ", ")}${if own.len() > shown.len() { " and more" } else { "" }}" }}. The file can add to them, change them or drop them, as its SQL says."
+}
+
+priv fn Workspace.run_chore(mut w: Workspace) {
+    let .Some(c) = w.chore.clone() else { return }
+    if c.busy || w.chore_stops(c) != "" || !w.can_ask() { return }
+    if c.duty is .Restore(path) { w.chore = .None; w.import(path); return }
+    // What is not saved would have no table to go to.
+    let touched: Vec<bloodtable.session.Table> = match c.duty { .Comment => [c.table.clone()], .Change(.Schema) | .Drop(.Schema) => [t.clone() for t in w.own_tables() if t.schema == c.was.name], _ => [] }
+    if !touched.is_empty() && !w.can_alter(touched) {
+        c.problem = if w.transaction != .None { "Commit or roll back first." } else { w.tab.status.clone() }
+        w.chore = .Some(c)
+        return
+    }
+    let statements = w.chore_sql(c)
+    c.busy = true
+    c.problem = ""
+    c.said = .None
+    let alone = !(c.duty is .Create(.Schema) || c.duty is .Change(.Schema) || c.duty is .Drop(.Schema) || c.duty is .Comment)
+    w.chore = .Some(c.clone())
+    w.send(.Alter { statements, kind: if alone { .Alone } else { .Design } }, c.words().0)
+}
+
+fn Workspace.take_chore(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    if w.holders is .Some(h) && h.loading { w.take_holders(move reply); return }
+    let .Some(c) = w.chore.clone() else { return }
+    if reply is .Failed(message) { w.chore_failed(message); return }
+    let done = c.words().1
+    w.tab.status = "${done}${time_text(w.took, 1)}"
+    let lines: Vec<str> = [w.tab.status.clone()]
+    if reply is .Rows(rows) {
+        // MySQL answers with a table, also when it did not work.
+        let said = [std.text.join([cell_words(row[i]) for i in 2..row.len()], ": ") for row in rows.rows if row.len() == 4]
+        if [true for row in rows.rows if row.len() == 4 && std.text.lower(cell_words(row[2])) == "error"].contains(true) { w.chore_failed(std.text.join(said, "\n")); return }
+        for line in said { lines.push(line.clone()) }
+    }
+    c.busy = false
+    c.said = .Some(lines)
+    match c.duty {
+        .Care(_) | .Refresh => {
+            w.chore = if c.hidden { .None } else { .Some(c.clone()) }
+            if c.duty == .Refresh { w.expire() }
+            w.load_tables()
+        }
+        .Comment => {
+            w.chore = .None
+            // It shows the old comment.
+            w.on_page_of(c.table) { mut tab => tab.design = .None }
+            w.load_tables()
+        }
+        .Create(kind) | .Change(kind) | .Drop(kind) => w.settle_holders(c, kind, done)
+        .Restore(_) => {}
+    }
+}
+
+priv fn Workspace.settle_holders(mut w: Workspace, c: Chore, kind: HolderKind, done: str) {
+    w.chore = .None
+    if kind == .Database { w.databases = [] }
+    let to = std.text.trim(c.name).clone()
+    // Names are still looked up in the old one.
+    if kind == .Schema && w.schema != "" && w.schema == c.was.name && (c.duty is .Drop(_) || to != c.was.name) {
+        w.schema = if c.duty is .Drop(_) { "" } else { to.clone() }
+        w.holders = .None
+        w.reopen()
+        return
+    }
+    if w.holders.clone() is .Some(h) {
+        w.holders = .Some(Holders { status: done.clone(), wanted: if c.duty is .Drop(_) { "" } else { to.clone() }, stale: kind == .Schema, ..h })
+        w.load_holders()
+    } else if kind == .Schema { w.load_tables() }
+}
+
+fn cell_words(c: bloodtable.session.Cell) -> str { match c { .Text(text) | .Partial(text) => text.clone(), _ => "" } }
+
+/// It did not work, or nobody knows. The window says so, and nothing is sent again by itself.
+priv fn Workspace.chore_failed(mut w: Workspace, message: str) {
+    if w.holders.clone() is .Some(h) && h.loading { h.loading = false; h.problem = message.clone(); w.holders = .Some(h) }
+    let .Some(c) = w.chore.clone() else { return }
+    if !c.busy { return }
+    c.busy = false
+    c.problem = if message == bloodtable.session.STOPPED && c.duty is .Care(_) { "Stopped. The server may keep a part of what it did." } else { message.clone() }
+    if c.hidden { w.chore = .None; w.warn(message) } else { w.tab.status = ""; w.chore = .Some(c) }
+}
+
+/// The connection is gone, so nobody knows how far it came.
+fn Workspace.lose_chore(mut w: Workspace) { w.chore_failed("The connection was lost. It may have worked or not, so look before you try again.") }
