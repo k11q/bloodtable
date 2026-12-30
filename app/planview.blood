@@ -1,0 +1,136 @@
+/// The ways to look at a query plan, and earlier plans to compare it with.
+namespace bloodtable
+
+/// How many earlier plans are there to compare with. Pinned ones do not count.
+const PAST_PLANS: u64 = 30
+
+@derive(Copy, Eq, Show) pub enum PlanFace { Steps, Picture, Text, Compare }
+
+/// `at` is the time when it was made. Only pinned ones come back the next time.
+@derive(Eq, Show, std.Json) pub struct PastPlan { pub sql: str, pub at: str, pub steps: Vec<plans.Step>, pub pinned: bool = false }
+
+@derive(Copy)
+pub enum PlanMsg {
+    Show(PlanFace)
+    Menu(bool)
+    /// One of `plan_items`.
+    Pick(u64)
+    /// Selects a step in the picture.
+    Step(u64)
+    Copy
+}
+
+@derive(Copy, Eq, Show) enum PlanStep { CopyText, SavePicture, Pin, Against(u64) }
+
+pub fn PlanFace.label(f: PlanFace) -> str { match f { .Steps => "Steps", .Picture => "Picture", .Text => "Text", .Compare => "Compare" } }
+
+/// The plan that is shown, if the shown result is one.
+pub fn Tab.plan(t: Tab) -> Option<bloodtable.session.Plan> { if t.page is .None && t.result < t.results.len() { t.results[t.result].rows.plan.clone() } else { .None } }
+
+pub fn Tab.plan_face(t: Tab) -> PlanFace { if t.result < t.results.len() { t.results[t.result].face } else { .Steps } }
+
+/// SQLite has nothing to say besides the steps.
+pub fn plan_faces(p: bloodtable.session.Plan) -> Vec<PlanFace> { if p.raw == "" { [.Steps, .Picture, .Compare] } else { [.Steps, .Picture, .Text, .Compare] } }
+
+/// The rows of a plan in the way that it is looked at.
+fn Result.faced(r: Result) -> bloodtable.session.Rows {
+    let .Some(p) = r.rows.plan else { return r.rows.clone() }
+    match r.face {
+        .Steps | .Picture => r.rows.clone()
+        .Text => bloodtable.session.Rows { columns: ["Plan"], kinds: [.Text], rows: [[.Text(line.clone())] for line in p.raw.split("\n")], ..r.rows.clone() }
+        .Compare => {
+            let t = if r.base is .Some(base) { plans.compare(base.steps, p.steps) } else { plans.Table { columns: ["Compare"], rows: [["There is no earlier plan of this statement. Explain it again after you changed something."]] } }
+            bloodtable.session.Rows { columns: t.columns.clone(), kinds: [.Text for _ in t.columns], rows: [[bloodtable.session.Cell.Text(text.clone()) for text in row] for row in t.rows], ..r.rows.clone() }
+        }
+    }
+}
+
+/// Keeps a plan that just came, and compares it with the last one of the same statement, or a pinned one.
+fn Workspace.note_plan(mut w: Workspace, sql: str) {
+    let .Some(p) = w.tab.plan() else { return }
+    let base: Option<PastPlan> = .None
+    for old in w.plans { if old.sql == sql && (old.pinned || !(base is .Some(b) && b.pinned)) { base = .Some(old.clone()) } }
+    w.tab.results[w.tab.result].base = base
+    w.tab.results[w.tab.result].planned = sql.clone()
+    w.plans.push(PastPlan { sql: sql.clone(), at: w.clock.clone(), steps: p.steps.clone() })
+    let extra = [true for old in w.plans if !old.pinned].len().saturating_sub(PAST_PLANS)
+    let left: Vec<PastPlan> = []
+    for old in w.plans { if !old.pinned && extra > 0 { extra -= 1 } else { left.push(old.clone()) } }
+    w.plans = left
+}
+
+/// Those that come back the next time. SQL that may have a password in it is not written down.
+fn Workspace.pinned_plans(w: Workspace) -> Vec<PastPlan> { [p.clone() for p in w.plans if p.pinned && !queries.is_secret(p.sql)] }
+
+/// The place of the shown plan in `plans`.
+priv fn Workspace.this_plan(w: Workspace) -> Option<u64> {
+    let .Some(p) = w.tab.plan() else { return .None }
+    let sql = w.tab.results[w.tab.result].planned.clone()
+    for k in 0..w.plans.len() { let i = w.plans.len() - 1 - k; if w.plans[i].sql == sql && w.plans[i].steps == p.steps { return .Some(i) } }
+    .None
+}
+
+fn Workspace.plan_items(w: Workspace) -> Vec<(PlanStep, MenuItem)> {
+    let .Some(p) = w.tab.plan() else { return [] }
+    let r = w.tab.results[w.tab.result]
+    let here = w.this_plan()
+    let out: Vec<(PlanStep, MenuItem)> = [
+        (.CopyText, MenuItem { label: if p.raw == "" { "Copy the steps" } else { "Copy what the server said" } }), (.SavePicture, MenuItem { label: "Save the picture…" })
+        (.Pin, MenuItem { label: "Keep to compare with", on: here is .Some(i) && w.plans[i].pinned, dim: here is .None })
+    ]
+    let first = true
+    for k in 0..w.plans.len() {
+        let i = w.plans.len() - 1 - k
+        let old = w.plans[i]
+        if here == .Some(i) || old.sql != r.planned && !old.pinned { continue }
+        let (cost, ms) = plans.totals(old.steps)
+        let what = if ms > 0.0 { ", ${plans.short(ms)} ms" } else if cost > 0.0 { ", cost ${plans.short(cost)}" } else { "" }
+        out.push((.Against(i), MenuItem { label: "Compare with ${old.at}${what}${if old.sql == r.planned { "" } else { ": ${shortened(one_line(old.sql), 30)}" }}", on: r.base == .Some(old.clone()), line: first }))
+        first = false
+    }
+    out
+}
+
+fn Workspace.on_plan(mut w: Workspace, msg: PlanMsg) {
+    let .Some(p) = w.tab.plan() else { return }
+    let i = w.tab.result
+    match msg {
+        .Show(face) => w.show_plan_as(face)
+        .Menu(on) => w.tab.plan_menu = on
+        .Step(at) => { let view = w.tab.view; w.tab.grid.apply(.Select(datagrid.Cell { row: at, col: 0 }), view) }
+        .Copy => w.copied = .Some(if p.raw == "" { std.text.join(["${"  ".repeat(s.depth)}${s.name}" for s in p.steps], "\n") } else { p.raw.clone() })
+        .Pick(k) => {
+            let items = w.plan_items()
+            w.tab.plan_menu = false
+            if k >= items.len() { return }
+            match items[k].0 {
+                .CopyText => w.on_plan(.Copy)
+                .SavePicture => w.file_wish = .Some(.Text { name: "query-plan.svg", text: plans.svg(p.steps) })
+                .Pin => if w.this_plan() is .Some(at) { w.plans[at].pinned = !w.plans[at].pinned }
+                .Against(at) => { w.tab.results[i].base = .Some(w.plans[at].clone()); w.show_plan_as(.Compare) }
+            }
+        }
+    }
+}
+
+priv fn Workspace.show_plan_as(mut w: Workspace, face: PlanFace) {
+    let i = w.tab.result
+    w.tab.put_down()
+    w.tab.results[i].face = face
+    w.tab.results[i].sort = .None
+    w.tab.results[i].only = []
+    w.tab.results[i].columns = Columns {}
+    w.tab.bring_up(i)
+    // Each way has its own columns.
+    w.tab.grid = grid_for(w.tab.rows)
+}
+
+/// How a step stands out by its share of all work.
+fn heat_of(share: f64) -> connections.Color { if share >= 0.5 { .Red } else if share >= 0.25 { .Orange } else { .None } }
+
+/// The colour of a share in the list of steps.
+fn Workspace.plan_color(w: Workspace, cell: datagrid.Cell) -> connections.Color {
+    if w.tab.page is .Some(_) || w.tab.rows.columns[cell.col] != "Share" || w.tab.plan() is .None { return .None }
+    let .Text(text) = w.cell_at(cell) else { return .None }
+    heat_of((std.num.parse_f64(text.replace("%", "")) ?? 0.0) / 100.0)
+}

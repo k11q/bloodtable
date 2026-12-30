@@ -212,7 +212,9 @@ appears below the editor. Its menu has text, a number, a date, yes or no, and NU
 names and not the values.
 
 **Explain** shows how the database would run a statement, without running it: each step, its share of the
-work, and how many rows it expects. ▲ marks steps with a large share. SQLite tells only the steps.
+work, and how many rows it expects. Steps with a large share are coloured, and **Look at** says what stands out, such as a table that is
+read as a whole and an index that may help. SQLite tells only the steps. **Picture** shows how the steps feed each other, **Text** what the
+server said itself, and **Compare** what changed since the last plan of the same statement, or one that you keep in the menu beside it.
 
 ## Sort and filter
 
