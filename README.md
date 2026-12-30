@@ -25,7 +25,10 @@ build/bloodtable                                           # or with a file or a
 build/bloodtable shop.db
 build/bloodtable postgres://user@localhost/shop
 build/bloodtable mysql://user@localhost/shop
+build/bloodtable "Shop production" report.sql              # a saved connection, and a file for its editor
 ```
+
+**Use in Terminal…** in the Help menu shows the line that makes `bloodtable` a command there.
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
