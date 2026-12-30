@@ -21,12 +21,16 @@ priv struct Links {
     /// What to do with linked folders, and what came of it.
     folders: view std.sync.Channel<bloodtable.folders.Job>
     folded: view std.sync.Channel<bloodtable.folders.Answer>
+    /// Where to listen for other apps, what they ask, and what they get.
+    ports: view std.sync.Channel<Option<u16>>
+    news: view std.sync.Channel<bloodtable.mcp_server.News>
+    said: view Vec<std.sync.Channel<bloodtable.mcp_server.Said>>
     /// Where the saved connections are.
     file: str
 }
 
 pub fn main() -> u8 {
-    provide { bloodtable.session.Machine, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, macshell.Sys, pty.PtySys, std.os.Libc } {
+    provide { bloodtable.session.Machine, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, macshell.Sys, macshell.Waker, pty.PtySys, std.os.Libc } {
         let board = try { bloodtable.lines.Board.new((std.rand.below(std.rand.Bound(1 << 58)) ?? 0) * bloodtable.lines.LINES)? } catch { sqlite.Error { .. } => return 1 }
         let stops = [board.stop(i) for i in 0..bloodtable.lines.LINES]
         let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
@@ -41,6 +45,12 @@ pub fn main() -> u8 {
         defer folders.release()
         let folded = std.sync.Channel.unbounded<bloodtable.folders.Answer>()
         defer folded.release()
+        let ports = std.sync.Channel.unbounded<Option<u16>>()
+        defer ports.release()
+        let news = std.sync.Channel.unbounded<bloodtable.mcp_server.News>()
+        defer news.release()
+        let said: Vec<std.sync.Channel<bloodtable.mcp_server.Said>> = []
+        for _ in 0..bloodtable.mcp_server.SLOTS { said.push(std.sync.Channel.unbounded<bloodtable.mcp_server.Said>()) }
         let app = App.new()
         let args = std.os.args()
         app.user_folder = std.sys.Env.var("HOME") ?? ""
@@ -63,21 +73,25 @@ pub fn main() -> u8 {
             }
             let halter = fork { bloodtable.session.work_halts(halts) }
             let folder_worker = fork { bloodtable.folders.work(folders, folded) }
+            let doorman = fork { bloodtable.mcp_server.keep(ports, news, said) }
             app.read_folders()
             app.read_sources()
             app.wishes.push(.ReadThemes)
             let programs = bloodtable.programs.Programs.new("${std.path.parent(file) ?? "."}/terminals")
-            run_window(move app, mut board, mut programs, Links { orders, answers, meters, halts, folders, folded, file })
+            run_window(move app, mut board, mut programs, Links { orders, answers, meters, halts, folders, folded, ports, news, said, file })
             (move programs).leave()
             for o in orders { o.close() }
             halts.close()
             folders.close()
+            ports.close()
+            doorman.join_ok()
             for worker in move workers { (move worker).join_ok() }
             halter.join_ok()
             // A pull is not cut off in its middle.
             folder_worker.join_ok()
         }
         for o in move orders { (move o).release() }
+        for s in move said { (move s).release() }
         for m in move meters { (move m).release() }
         0
     }
@@ -92,6 +106,7 @@ priv fn read_connections(mut app: App, file: str) needs { std.sys.Fs } {
 priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys, pty.PtySys, std.os.Libc } {
     let ws = Windows.new(move first)
     post(mut ws.all[0], mut board, links)
+    try { ws.desk.log = bloodtable.papers.load_app_notes(std.path.parent(links.file) ?? ".")? } catch { e => ws.all[0].warn(e.message) }
     let menus = macshell.Bar.new<Msg>()
     let chosen = macshell.chosen_fd()
     ws.all[0].light_mac = !macshell.is_dark()
@@ -112,6 +127,8 @@ priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut progr
                 let id = ws.all[ws.in_front()].id
                 handle(mut ws, mut board, mut programs, sent_by(id, move wanted), mut cmds, links, false)
             }
+            // Other apps wake it the same way.
+            handle(mut ws, mut board, mut programs, .MenuBar, mut cmds, links)
         } else { handle(mut ws, mut board, mut programs, move msg, mut cmds, links) }
     }) {
         menus.show(ws.all[ws.in_front()].menus())
@@ -202,7 +219,7 @@ priv fn declare(ws: Windows, mut shell: ui.app.Shell<Screen, Msg>, chosen: i32) 
         }
     }
     shell.fd(chosen, .MenuBar)
-    if [app.is_waiting() || app.focus is .Some(_) for app in ws.all].contains(true) { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
+    if ws.desk.is_waiting() || [app.is_waiting() || app.focus is .Some(_) for app in ws.all].contains(true) { shell.every("poll", std.time.millis(POLL_MS), .Poll) }
     else if [app.is_listening() for app in ws.all].contains(true) { shell.every("poll", std.time.millis(LISTEN_POLL_MS), .Poll) }
     // Without output, a program that has ended is noticed here.
     for fd in ws.all[0].fds { shell.fd(fd, .Programs) }
@@ -212,7 +229,7 @@ priv fn declare(ws: Windows, mut shell: ui.app.Shell<Screen, Msg>, chosen: i32) 
     if soon is .Some(at) { shell.at("terminal", at, .Programs) }
     // A click on a notification brings the app to the front first.
     if [app.front && !app.notes.is_empty() && app.ticks < app.fronted + NOTE_CLICK_MS for app in ws.all].contains(true) { shell.every("notes", std.time.millis(LISTEN_POLL_MS), .Programs) }
-    if [app.is_watching() for app in ws.all].contains(true) { shell.every("beat", std.time.millis(BEAT_MS), .Beat) }
+    if ws.desk.is_watching() || [app.is_watching() for app in ws.all].contains(true) { shell.every("beat", std.time.millis(BEAT_MS), .Beat) }
     if [!app.works.is_empty() for app in ws.all].contains(true) { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
 }
 
@@ -235,6 +252,7 @@ priv fn handle(mut ws: Windows, mut board: bloodtable.lines.Board, mut programs:
         while links.folded.try_recv() is .Ok(answer) { for i in 0..ws.all.len() { ws.all[i].receive_folders(answer.clone()) } }
     }
     for i in 0..ws.all.len() { let k = ws.all[i].current; if ws.all[i].is_open() && ws.all[i].bar == .Some(.Connection) { ws.all[i].works[k].passed = board.passed(ws.all[i].works[k].link, links.meters) } }
+    let msg_is_beat = msg is .Beat
     match move msg {
         .In { window, then } => if ws.place(window) is .Some(i) { for m in then { ws.say(i, m.clone(), mut cmds, is_here) } }
         .Poll => ws.say_all(.Poll, mut cmds)
@@ -244,6 +262,8 @@ priv fn handle(mut ws: Windows, mut board: bloodtable.lines.Board, mut programs:
         one => if ws.place(0) is .Some(i) { ws.say(i, move one, mut cmds, true) }
     }
     if [app.front && !app.notes.is_empty() for app in ws.all].contains(true) { while (try ui.desktop.poll_notification_click()) is .Ok(.Some(id)) { for i in 0..ws.all.len() { ws.all[i].show_note(id) } } }
+    if msg_is_beat { ws.desk.beat(ws.all[0]) }
+    serve_apps(mut ws, mut board, links)
     if ws.note_open() { let settings = ws.all[0].settings.clone(); ws.all[0].wishes.push(.SaveSettings(settings)) }
     for i in 0..ws.all.len() { carry_out(mut ws, i, links) }
     let i = ws.all.len()
@@ -267,6 +287,25 @@ priv fn handle(mut ws: Windows, mut board: bloodtable.lines.Board, mut programs:
     ws.all[0].fds = programs.fds()
     ws.all[0].programs_wait = programs.is_waiting()
     if ws.ended { cmds.quit() }
+}
+
+/// Does what other apps on this Mac ask for.
+priv fn serve_apps(mut ws: Windows, mut board: bloodtable.lines.Board, links: Links) needs { ui.desktop.CredentialHost, std.sys.Fs, sqlite.Sys } {
+    let mcp = ws.all[0].settings.mcp
+    let port: Option<u16> = if mcp.on { .Some(mcp.port) } else { .None }
+    if port != ws.desk.ordered { ws.desk.ordered = port; ws.desk.port = .None; ws.desk.problem = ""; let _ = links.ports.send(port) }
+    let news: Vec<bloodtable.mcp_server.News> = []
+    while links.news.try_recv() is .Ok(n) { news.push(move n) }
+    if ws.serve_apps(move news) { let settings = ws.all[0].settings.clone(); ws.all[0].wishes.push(.SaveSettings(settings)) }
+    for (id, c) in std.mem.take(mut ws.desk.wants) {
+        let secrets: std.Result<connections.Secrets, str> = if ws.lend(c.id) is .Some(open) { .Ok(open) }
+            else if c.password == .Ask { .Err("The app asks for the password of this connection each time. Open it there first.") }
+            else { try { .Ok(saved_secrets(c)?) } catch { e => .Err(e.message) } }
+        ws.desk.open(id, secrets, ws.all[0])
+    }
+    for call in std.mem.take(mut ws.desk.orders) { board.place(call, links.orders, links.answers, links.halts) }
+    for (slot, said) in std.mem.take(mut ws.desk.replies) { let _ = links.said[slot].send(said.clone()) }
+    for n in std.mem.take(mut ws.desk.notes) { try { bloodtable.papers.note_app(std.path.parent(links.file) ?? ".", n)? } catch { e => ws.all[0].warn(e.message) } }
 }
 
 /// Gives a window a message. Without `is_here`, its keyboard waits until the window can be asked.
@@ -311,6 +350,7 @@ priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.d
                 for next in std.mem.take(mut app.wishes) { grant(mut app, next, links) }
             }
             .KeepToken { id, token } => bloodtable.store.set_password(bloodtable.store.token_id(id), token)?
+            .MakeToken => try { app.made_token(new_id()?, std.enc.hex_str(std.sys.Random.bytes(32)?)) } catch { std.os.Errno { .. } => fail bloodtable.store.Error { message: "This Mac has no random numbers now." }, bloodtable.store.Error { message } => fail bloodtable.store.Error { message } }
             .OpenPage(address) => try { ui.desktop.open_url(address)? } catch { e => fail bloodtable.store.Error { message: "Could not open the address: ${e}" } }
             .Test => if app.form.clone() is .Some(form) { match connections.settled(with_full_path(form.draft.connection("")), app.connections) {
                 .Ok(c) => {

@@ -307,6 +307,22 @@ You can ignore a finding, save the list or all fixes, and see what was solved si
 **Query Insights** counts the queries in the history of this Mac: which ran most, which take the most time, which became slower, and which fail.
 Queries that only differ in their values are one.
 
+## AI apps (MCP)
+
+bloodtable can let AI apps on this Mac use your connections, without giving them a password. It is off until you make a token under **Connect AI
+Apps…** in the app menu. For OpenCode, copy the command there, run it in Terminal and start OpenCode again. Other apps that speak MCP over HTTP need the address
+and the header that are shown. bloodtable has to be running, and only programs on this Mac can reach it.
+
+An app can list connections, databases, schemas and tables, look at a table, read and count its rows, and run or explain one statement at a time. What it may do is the least of these:
+
+- Its token: **Read**, **Read and write** or **Full access**. Only full access can delete for good, and that asks you each time.
+- **Other apps** in the form of the connection, under Safety: blocked, read, or read and write. It starts with read.
+- You: the app asks before a connection is used, once for each or every time.
+- Safe Mode, which shows you the statement before it runs.
+
+Queries of apps run over connections of their own, so they never touch your transactions. A connection that hides values runs no SQL for apps, and its hidden
+columns stay hidden. Data files and new SSH servers have to be opened in bloodtable. What apps read can go to the maker of their AI. **Activity** lists what they did, without the SQL.
+
 ## Write SQL
 
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole

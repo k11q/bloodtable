@@ -2,6 +2,8 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- AI apps such as OpenCode can use your connections over MCP, as far as you let them
+- Log in with Microsoft Entra, AWS IAM or Kerberos, and find the databases of an AWS account
 - Several windows, for tabs, connections and single values
 - Drop files on the window, and drag rows to other apps
 - Terminal tabs with a shell, the client of the database, or a shell on its SSH server

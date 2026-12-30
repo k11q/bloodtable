@@ -81,6 +81,12 @@ int32_t blood_macshell_fd(void) {
     return g_pipe[0];
 }
 
+// From any thread. Before there is a pipe, or once it is full, nobody needs it.
+void blood_macshell_wake(void) {
+    uint32_t none = 0;
+    (void)!write(g_pipe[1], &none, sizeof none);
+}
+
 int32_t blood_macshell_dark(void) {
     return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
 }

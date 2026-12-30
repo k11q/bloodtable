@@ -1,0 +1,80 @@
+namespace bloodtable.mcp_server_tests
+
+const GOOD: str = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:23509\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAuthorization: Bearer bt_x\r\nMcp-Method: ping"
+
+test "only a whole request of an app on this Mac is taken" {
+    assert bloodtable.mcp_server.head(GOOD, 23509) == .Ok(("bt_x", [("mcp-method", "ping")], 2))
+    for (from, to, status) in [
+        ("127.0.0.1:23509", "evil.example:23509", 403u16), ("Host: 127.0.0.1:23509\r\n", "", 403), ("127.0.0.1:23509", "127.0.0.1:1", 403)
+        ("Mcp-Method: ping", "Origin: https://evil.example", 403), ("Mcp-Method: ping", "Host: localhost:23509", 403)
+        ("POST", "GET", 405), ("/mcp", "/", 404), ("application/json", "text/plain", 415), ("application/json", "application/jsonp", 415)
+        ("Content-Length: 2", "Content-Length: 1000001", 413), ("Content-Length: 2", "Content-Length: x", 413), ("Content-Length: 2\r\n", "", 411)
+        ("Content-Length: 2", "Transfer-Encoding: chunked", 411), ("Mcp-Method: ping", "Content-Length: 3", 400), ("Mcp-Method: ping", "nothing", 400), (" HTTP/1.1", "", 400)
+    ] { assert bloodtable.mcp_server.head(GOOD.replace(from, to), 23509) == .Err(status) }
+    assert bloodtable.mcp_server.head(GOOD.replace("127.0.0.1", "LOCALHOST"), 23509) is .Ok(_)
+}
+
+/// Runs `client` with a server on a free port, whose requests go to `news`.
+@inline
+priv fn with_server(client: |u16, std.sync.Channel<bloodtable.mcp_server.News>, Vec<std.sync.Channel<bloodtable.mcp_server.Said>>| -> ()) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, macshell.Waker } {
+    let ports = std.sync.Channel.unbounded<Option<u16>>()
+    let news = std.sync.Channel.unbounded<bloodtable.mcp_server.News>()
+    let answers: Vec<std.sync.Channel<bloodtable.mcp_server.Said>> = []
+    for _ in 0..2 { answers.push(std.sync.Channel.unbounded<bloodtable.mcp_server.Said>()) }
+    let _ = ports.send(.Some(0u16))
+    scope {
+        let keeper = fork { bloodtable.mcp_server.keep(ports, news, answers) }
+        if soon(news) is .Some(.Listening(port)) { client(port, news, answers) } else { assert false }
+        ports.close()
+        keeper.join_ok()
+    }
+    for a in move answers { (move a).release() }
+    news.release()
+    ports.release()
+}
+
+priv fn soon(news: std.sync.Channel<bloodtable.mcp_server.News>) -> Option<bloodtable.mcp_server.News> { match news.recv_timeout(5_000_000_000) { .Ok(n) => .Some(move n), .Err(_) => .None } }
+
+priv fn post(port: u16, body: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let a = httpwire.send(httpwire.Server { host: "127.0.0.1", port }, .None, .None, httpwire.Request { path: "/mcp", headers: [("Content-Type", "application/json"), ("Authorization", "Bearer bt_x")], body: body.clone() })?
+        defer a.close()
+        let out = std.bytes.Bytes.new()
+        while a.read(mut out)? {}
+        "${a.status} ${std.text.from_utf8_lossy(out.view_of())}"
+    } catch { e => "${e}" }
+}
+
+test "a request reaches the window, and its answer comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, macshell.Waker } {
+        with_server { port, news, answers =>
+            scope {
+                let client = fork { post(port, "{\"a\":\"ü\"}") }
+                if soon(news) is .Some(.Asked(asked)) {
+                    assert asked.token == "bt_x" && asked.body == "{\"a\":\"ü\"}"
+                    // One for somebody who is gone is not for this one.
+                    let _ = answers[asked.slot].send(bloodtable.mcp_server.Said { n: asked.n + 7, reply: bloodtable.mcp.Reply { status: 200, body: "wrong" } })
+                    let _ = answers[asked.slot].send(bloodtable.mcp_server.Said { n: asked.n, reply: bloodtable.mcp.Reply { status: 200, body: "right" } })
+                } else { assert false }
+                assert client.join_ok() == "200 right"
+            }
+        }
+    }
+}
+
+test "who hangs up is not waited for, and the place is free again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, macshell.Waker } {
+        with_server { port, news, _ =>
+            for _ in 0..3 {
+                let gone: Result<(), std.sys.IoError> = try {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+                    let sent = try std.sys.Net.send(fd, std.bytes.of_str("${GOOD.replace("23509", "${port}")}\r\n\r\n{}"))
+                    let asked = soon(news)
+                    std.sys.Net.close_quiet(move fd)
+                    assert sent is .Ok(_) && asked is .Some(.Asked(_))
+                }
+                assert gone is .Ok(_) && soon(news) is .Some(.Gone { .. })
+            }
+        }
+    }
+}
