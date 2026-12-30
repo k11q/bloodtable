@@ -1,50 +1,136 @@
-/// Taking over the connections of other apps: first which app, then which connections.
+/// Taking over connections of other apps or of a file: first from where, then which ones, and writing such a file.
 namespace bloodtable
 
-pub struct Offer { pub found: imports.Found, pub taken: bool }
+/// `known` is the connection that is the same one, or has its name.
+pub struct Offer { pub found: imports.Found, pub taken: bool, pub known: Option<connections.Connection> = .None, pub replaces: bool = false }
+
+/// With `asks`, the dialog shows what the chosen ones would run or read.
+pub struct Offers { pub all: Vec<Offer>, pub asks: bool = false }
+
+/// What to do with one that is known.
+@derive(Copy, Eq, Show) pub enum How { Skip, Add, Replace }
+
+/// What to import. It takes the place of the connection with the id `replaces`, if there is one.
+@derive(Eq, Show) pub struct Taken { pub found: imports.Found, pub replaces: str = "" }
 
 pub enum Importing {
     /// Which app is still to be chosen.
-    Choosing
-    Offers(Vec<Offer>)
+    Choosing(Vec<(bloodtable.foreign.Source, bloodtable.foreign.Seen)>)
+    Offers(Offers)
 }
 
-pub enum ImportMsg { Start, Read(bloodtable.foreign.Source), Toggle(u64), ToggleAll, Keep, Cancel }
+pub enum ImportMsg {
+    Start
+    Read(bloodtable.foreign.Source)
+    Toggle(u64)
+    ToggleAll
+    How { i: u64, how: How }
+    Keep
+    /// After the question. Without `runs`, nothing comes along that runs or reads something.
+    KeepAll { runs: bool }
+    /// Writes the selected connections to a file, or all.
+    Export { all: bool }
+    Cancel
+}
 
 fn App.on_import(mut app: App, move msg: ImportMsg) {
+    let now: Option<Offers> = if app.importing.clone() is .Some(.Offers(o)) { .Some(o) } else { .None }
     match move msg {
-        .Start => if app.home.broken is .None { app.importing = .Some(.Choosing) }
+        .Start => if app.home.broken is .None {
+            app.home.shown = true
+            app.importing = .Some(.Choosing([(s, bloodtable.foreign.Seen.There) for s in bloodtable.foreign.sources()]))
+            app.wishes.push(.LookForApps)
+        }
         .Read(source) => { app.importing = .None; app.wishes.push(.ReadApp(source)) }
-        .Toggle(i) => if app.importing.clone() is .Some(.Offers(all)) && i < all.len() && all[i].found.problem == "" {
-            all[i].taken = !all[i].taken
-            app.importing = .Some(.Offers(all))
+        .Toggle(i) => if now is .Some(o) && i < o.all.len() && o.all[i].found.problem == "" { app.on_import(.How { i, how: if o.all[i].taken { .Skip } else { .Add } }) }
+        .How { i, how } => if app.ways(i).contains(how) && now is .Some(o) {
+            o.all[i].taken = how != .Skip
+            o.all[i].replaces = how == .Replace
+            app.importing = .Some(.Offers(o))
         }
-        .ToggleAll => if app.importing.clone() is .Some(.Offers(all)) {
-            let on = !all_taken(all)
-            app.importing = .Some(.Offers([Offer { found: o.found.clone(), taken: on && o.found.problem == "" } for o in all]))
+        .ToggleAll => if now is .Some(o) {
+            let on = !all_taken(o.all)
+            app.importing = .Some(.Offers(Offers { all: [Offer { found: f.found.clone(), taken: on && f.found.problem == "", known: f.known.clone(), replaces: on && f.replaces } for f in o.all] }))
         }
-        .Keep => if app.importing.clone() is .Some(.Offers(all)) {
-            let taken = [o.found.clone() for o in all if o.taken]
-            app.importing = .None
-            if !taken.is_empty() { app.wishes.push(.KeepFound(taken)) }
+        .Keep => if now is .Some(o) {
+            if [f.taken && !f.runs().is_empty() for f in o.all].contains(true) { app.importing = .Some(.Offers(Offers { asks: true, ..o })) } else { app.take(o, true) }
         }
-        .Cancel => app.importing = .None
+        .KeepAll { runs } => if now is .Some(o) { app.take(o, runs) }
+        .Export { all } => {
+            let chosen = if all { app.connections.clone() } else { app.chosen() }
+            let out = [connections.Connection { id: "", login_from: "", route_from: "", used_at: 0, ..match connections.settled(c, app.connections) { .Ok(whole) => whole, .Err(_) => c.clone() } } for c in chosen]
+            if !out.is_empty() { app.wishes.push(.ExportConnections(out)) }
+        }
+        .Cancel => app.importing = if now is .Some(o) && o.asks { .Some(.Offers(Offers { asks: false, ..o })) } else { .None }
     }
 }
+
+priv fn App.take(mut app: App, o: Offers, runs: bool) {
+    let chosen: Vec<Taken> = []
+    for f in o.all {
+        if !f.taken { continue }
+        let found = f.found.clone()
+        if !runs { found.connection = found.connection.without_runs() }
+        chosen.push(Taken { found, replaces: if f.replaces && f.known is .Some(c) { c.id.clone() } else { "" } })
+    }
+    app.importing = .None
+    if !chosen.is_empty() { app.wishes.push(.KeepFound(chosen)) }
+}
+
+/// What it would run or read on this Mac. One that is replaced keeps its own first SQL.
+fn Offer.runs(o: Offer) -> Vec<(str, str)> { connections.Connection { first_sql: if o.replaces { "" } else { o.found.connection.first_sql.clone() }, ..o.found.connection.clone() }.runs() }
 
 fn all_taken(all: [Offer]) -> bool {
     for o in all { if !o.taken && o.found.problem == "" { return false } }
     true
 }
 
-/// Offers what was found, except what is here already.
+/// What can be done with this one.
+pub fn App.ways(app: App, i: u64) -> Vec<How> {
+    let .Some(.Offers(o)) = app.importing else { return [] }
+    if i >= o.all.len() || o.all[i].found.problem != "" { return [] }
+    let .Some(c) = o.all[i].known else { return [.Skip, .Add] }
+    // Those that borrow from it would get something else too, and only one can take its place.
+    let others = [j for j in 0..o.all.len() if j != i && o.all[j].replaces && o.all[j].known is .Some(k) && k.id == c.id]
+    if others.is_empty() && connections.borrowers(c.id, app.connections).is_empty() { [.Skip, .Add, .Replace] } else { [.Skip, .Add] }
+}
+
+/// Offers what was found. What is here already is not ticked.
 pub fn App.offer(mut app: App, found: Vec<imports.Found>) {
     let all: Vec<Offer> = []
     for f in found {
-        let known = false
-        for c in app.connections { if c.is_same_place(f.connection) { known = true } }
-        for o in all { if o.found.connection.is_same_place(f.connection) { known = true } }
-        all.push(Offer { found: f.clone(), taken: f.problem == "" && !known })
+        let twice = [o.found.connection.is_same_place(f.connection) for o in all].contains(true)
+        let known: Option<connections.Connection> = if f.problem == "" { app.same_as(f.connection) } else { .None }
+        all.push(Offer { found: f.clone(), taken: f.problem == "" && known is .None && !twice, known })
     }
-    app.importing = .Some(.Offers(all))
+    app.importing = .Some(.Offers(Offers { all }))
+}
+
+/// The saved connection that leads to the same place, or else one with the same name and kind of database.
+priv fn App.same_as(app: App, c: connections.Connection) -> Option<connections.Connection> {
+    for own in app.connections { if connections.settled(own, app.connections) is .Ok(whole) && whole.is_same_place(c) { return .Some(own.clone()) } }
+    for own in app.connections { if c.name != "" && std.text.lower(own.name) == std.text.lower(c.name) && own.engine == c.engine { return .Some(own.clone()) } }
+    .None
+}
+
+/// Shows the new connections in the list and selects them. `replaced` of them were there before.
+pub fn App.imported(mut app: App, ids: Vec<str>, replaced: u64) {
+    app.home.shown = true
+    app.home.search = ""
+    app.home.only = .All
+    let groups = [c.group.clone() for c in app.connections if ids.contains(c.id)]
+    app.home.closed = [p.clone() for p in app.home.closed if !(p is .Group(name) && [g == name || g.starts_with("${name}/") for g in groups].contains(true)) && !(p == .Rest && groups.contains(""))]
+    let y: f32 = 0.0
+    app.home.at = .None
+    for r in app.home_rows() {
+        if r is .Entry { key, .. } && ids.contains(key) {
+            app.home.at = .Some(key.clone())
+            app.home.scroll = std.f32.max(y - HEAD_H, 0.0)
+            break
+        }
+        y += r.height()
+    }
+    app.home.arrange.also = ids.clone()
+    app.failed = false
+    app.status = "Imported ${ids.len()} connection${if ids.len() == 1 { "" } else { "s" }}${if replaced == 0 { "" } else { ", ${replaced} of them in place of an old one" }}"
 }
