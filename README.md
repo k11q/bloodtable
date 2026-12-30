@@ -350,6 +350,9 @@ Types of PostgreSQL have a form: the values of an enum, the fields of a composit
 domain, each with its name and comment. The SQL is below it while you type. PostgreSQL cannot remove a value of an enum or move
 one that is there, but it can rename it, and new ones can stand anywhere. Ranges are changed with a query.
 
+**Parts** has the files that ClickHouse keeps the rows in, with their partition and size. It merges them, and drops or detaches
+partitions. A detached one stays on the server until a query attaches it again.
+
 **Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
 about it, such as its size.
 
