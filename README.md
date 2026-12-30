@@ -310,14 +310,14 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, only what is changed, or facts about the table, such as its size.
+at once. It can also show the row as JSON, a tree to search and to copy parts from, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
 Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON; in
 other columns, text that was JSON and is not any more is kept only with **Keep as text**. In a text of
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
-time now or a new UUID.
+time now or a new UUID, random or by time (v7). **Custom…** below the values of an enum takes any other text.
 
 **Restore Previous Values…** in the Data menu puts back what the last save of a table replaced, also deleted rows. It shows
 all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
