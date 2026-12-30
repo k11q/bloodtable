@@ -188,6 +188,7 @@ makes another one.
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
 to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
+**View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
 connections, and pauses the history or clears it.
@@ -656,6 +657,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
+| `packages/textdiff/` | Compares two texts line by line |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
 | `packages/plans/` | Reads query plans |
