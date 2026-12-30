@@ -1,0 +1,84 @@
+namespace bloodtable.mcp_tests
+
+fn body(method: str, params: str, id: str = "1") -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}" }
+
+const NOW: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+fn answer(h: bloodtable.mcp.Heard) -> bloodtable.mcp.Reply { match h { .Answer(r) => r.clone(), .Call(c) => bloodtable.mcp.Reply { status: 0, body: "${c}" } } }
+
+fn call(name: str, args: str) -> bloodtable.mcp.Heard { bloodtable.mcp.hear([], body("tools/call", "{\"name\":\"${name}\",\"arguments\":${args}}"), false) }
+
+test "an older client says hello and gets the version it knows" {
+    let r = answer(bloodtable.mcp.hear([], body("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"x\",\"version\":\"1\"}}", "\"a\\\"b\""), false))
+    assert r.status == 200 && r.body.contains("\"id\":\"a\\\"b\"") && r.body.contains("\"protocolVersion\":\"2025-06-18\"") && r.body.contains("\"tools\":{}") && !r.body.contains("resultType")
+    assert answer(bloodtable.mcp.hear([], body("initialize", "{\"protocolVersion\":\"1999-01-01\"}"), false)).body.contains("\"protocolVersion\":\"2025-11-25\"")
+    assert answer(bloodtable.mcp.hear([], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", false)) == bloodtable.mcp.Reply { status: 202 }
+    assert answer(bloodtable.mcp.hear([("mcp-protocol-version", "2025-06-18")], body("ping", "{}"), false)).body.contains("\"result\":{}")
+}
+
+test "a newer client needs no hello, but its headers must fit" {
+    let headers = [("mcp-protocol-version", "2026-07-28"), ("mcp-method", "server/discover")]
+    let r = answer(bloodtable.mcp.hear(headers, body("server/discover", "{${NOW}}"), false))
+    assert r.status == 200 && r.body.contains("\"supportedVersions\":[\"2026-07-28\"") && r.body.contains("\"resultType\":\"complete\"") && r.body.contains("serverInfo")
+    let wrong = answer(bloodtable.mcp.hear(headers, body("tools/list", "{${NOW}}"), false))
+    assert wrong.status == 400 && wrong.body.contains("-32020")
+    let list = [("mcp-protocol-version", "2026-07-28"), ("mcp-method", "tools/call"), ("mcp-name", "list_databases")]
+    assert answer(bloodtable.mcp.hear(list, body("tools/call", "{\"name\":\"execute_query\",${NOW}}"), false)).body.contains("-32020")
+    assert bloodtable.mcp.hear(list, body("tools/call", "{\"name\":\"list_databases\",\"arguments\":{\"connection_id\":\"c\"},${NOW}}"), false) is .Call(c) && c.modern && c.tool == .Databases && c.connection == "c"
+    let old = answer(bloodtable.mcp.hear([("mcp-protocol-version", "2024-01-01")], body("tools/list", "{}"), false))
+    assert old.status == 400 && old.body.contains("-32022") && old.body.contains("\"supported\":[")
+}
+
+test "what is no request gets the right error" {
+    for (sent, status, code) in [("{", 400u16, "-32700"), ("[]", 400, "-32600"), ("{\"id\":1}", 400, "-32600"), (body("tools/fly", "{}"), 404, "-32601"), (body("tools/list", "3"), 400, "-32602"), ("{\"id\":{},\"method\":\"ping\"}", 400, "-32600")] {
+        let r = answer(bloodtable.mcp.hear([], sent, false))
+        assert r.status == status && r.body.contains(code)
+    }
+}
+
+test "each tool is offered with a schema, and only to those who can use it" {
+    let all = answer(bloodtable.mcp.hear([], body("tools/list", "{}"), false)).body
+    let v = std.json.Value.parse(all)?
+    assert v.get("result")?.get("tools")?.len() == 10
+    for name in ["list_connections", "describe_table", "browse_table", "execute_query", "confirm_destructive_operation"] { assert all.contains("\"name\":\"${name}\"") }
+    let few = answer(bloodtable.mcp.hear([], body("tools/list", "{}"), true)).body
+    assert !few.contains("\"name\":\"confirm_destructive_operation\"") && few.contains("\"name\":\"execute_query\"")
+}
+
+test "arguments become a call, and wrong ones are refused by name" {
+    assert call("execute_query", "{\"connection_id\":\"c\",\"query\":\"select 1\",\"max_rows\":5,\"database\":\"shop\"}") is .Call(c) && c.tool == .Run { sql: "select 1", rows: 5, reads: false, destroys: false } && c.database == "shop"
+    assert call("confirm_destructive_operation", "{\"connection_id\":\"c\",\"query\":\"drop table a\"}") is .Call(c) && c.tool is .Run { destroys: true, .. }
+    assert call("browse_table", "{\"connection_id\":\"c\",\"table\":\"a\",\"filters\":[{\"column\":\"id\",\"operator\":\"at_least\",\"value\":\"3\"}],\"logic\":\"or\",\"sort\":[{\"column\":\"id\",\"direction\":\"descending\"}],\"columns\":[\"id\"]}") is .Call(c) &&
+        c.tool is .Browse { look, columns, .. } && look.any && look.conditions[0].compare == .AtLeast && look.conditions[0].value == "3" && look.sort[0].descending && columns == ["id"]
+    for (name, args, why) in [
+        ("fly", "{}", "There is no tool fly.")
+        ("execute_query", "{\"connection_id\":\"c\"}", "query is missing.")
+        ("execute_query", "{\"connection_id\":\"c\",\"query\":\"select 1\",\"sql\":\"x\"}", "execute_query has no argument sql.")
+        ("execute_query", "{\"connection_id\":\"c\",\"query\":7}", "query has the wrong type.")
+        ("execute_query", "{\"connection_id\":\"c\",\"query\":\"select 1\",\"max_rows\":10001}", "max_rows must be between 1 and 10000.")
+        ("browse_table", "{\"connection_id\":\"c\",\"table\":\"a\",\"limit\":0}", "limit must be between 1 and 1000.")
+        ("browse_table", "{\"connection_id\":\"c\",\"table\":\"a\",\"filters\":[{\"column\":\"id\",\"value\":3}]}", "The value of a filter has to be text.")
+        ("browse_table", "{\"connection_id\":\"c\",\"table\":\"a\",\"filters\":[{\"column\":\"id\",\"operator\":\"like\"}]}", "There is no operator like.")
+    ] {
+        let r = answer(call(name, args))
+        assert r.status == 400 && r.body.contains("-32602") && r.body.contains(why)
+    }
+}
+
+test "rows keep what they mean, and say when some are missing" {
+    let found = bloodtable.session.Rows { columns: ["id", "big", "ok", "name", "file"], kinds: [.Number, .Number, .Bool, .Text, .Bytes], rows: [
+        [.Text("7"), .Text("12345678901234567890"), .Text("t"), .Text("a\"b\n"), .Blob { start: [1], size: 9 }]
+        [.Null, .Text("NaN"), .Text("f"), .Partial("long"), .Missing]
+    ] }
+    assert bloodtable.mcp.rows(found, [], 500, 3) == "{\"columns\":[\"id\",\"big\",\"ok\",\"name\",\"file\"],\"rows\":[[7,\"12345678901234567890\",true,\"a\\\"b\\n\",\"[9 bytes]\"],[null,\"NaN\",false,\"long [bloodtable cut this value]\",null]],\"row_count\":2,\"is_truncated\":false,\"execution_time_ms\":3}"
+    let one = bloodtable.mcp.rows(found, ["name", "id"], 1, 0)
+    assert one.contains("\"columns\":[\"id\",\"name\"]") && one.contains("\"row_count\":1,\"is_truncated\":true")
+}
+
+test "a call that fails is an answer that the model can read" {
+    let .Call(c) = call("list_databases", "{\"connection_id\":\"c\"}") else { assert false; return }
+    let r = c.failed(.Denied, "No \"way\".")
+    assert r.status == 200 && r.body.contains("\"isError\":true") && r.body.contains("denied: No \\\"way\\\".") && (try std.json.Value.parse(r.body)) is .Ok(_)
+    let good = c.found("{\"databases\":[\"a\"]}")
+    assert good.body.contains("\"structuredContent\":{\"databases\":[\"a\"]}") && good.body.contains("\"text\":\"{\\\"databases\\\":[\\\"a\\\"]}\"")
+}

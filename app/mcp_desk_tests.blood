@@ -1,0 +1,213 @@
+namespace bloodtable.mcp_desk_tests
+
+const TOKEN: str = "bt_secret"
+
+fn shop() -> connections.Connection { connections.Connection { id: "c1", name: "Shop", ..connections.at_file("/tmp/shop.db") } }
+
+fn run(sql: str, reads: bool = false, destroys: bool = false) -> bloodtable.mcp.Tool { .Run { sql: sql.clone(), rows: 0, reads, destroys } }
+
+/// An app with one connection and one token.
+fn office(c: connections.Connection, level: bloodtable.McpLevel, ask: bloodtable.McpAsk) -> bloodtable.App {
+    let app = bloodtable.App.new()
+    app.now = 1000
+    app.connections = [c.clone()]
+    app.settings.mcp = bloodtable.McpSettings { on: true, ask, tokens: [bloodtable.McpToken { id: "t1", name: "opencode", hash: bloodtable.mcp_hash(TOKEN), start: "bt_secre", level, made: 1, used: 1000 }] }
+    app
+}
+
+fn asked(n: u64, name: str, args: str, token: str = "bt_secret") -> bloodtable.mcp_server.Asked {
+    bloodtable.mcp_server.Asked { slot: 3, n, token: token.clone(), headers: [], body: bloodtable.mcp_tests.body("tools/call", "{\"name\":\"${name}\",\"arguments\":${args}}") }
+}
+
+/// The last answer, whose number has to be `n`.
+fn told(mut d: bloodtable.McpDesk, n: u64) -> str {
+    let all = std.mem.take(mut d.replies)
+    if all.len() != 1 || all[0].0 != 3 || all[0].1.n != n { return "${all.len()} answers" }
+    "${all[0].1.reply.status} ${all[0].1.reply.body}"
+}
+
+/// Lets the connection that the desk wants open.
+fn opens(mut d: bloodtable.McpDesk, app: bloodtable.App) -> bloodtable.session.Link {
+    for (id, _) in std.mem.take(mut d.wants) { d.open(id, .Ok(connections.Secrets { password: "pw" }), app) }
+    let link = bloodtable.session.Link { work: 0, attempt: 0 }
+    for o in std.mem.take(mut d.orders) { if o is .Start { link: l, .. } { link = l } }
+    d.receive(bloodtable.session.Answer { link, reply: .Alive }, app)
+    link
+}
+
+fn request(mut d: bloodtable.McpDesk) -> Option<bloodtable.session.Request> {
+    // The last one, because the tables may have come first.
+    let out: Option<bloodtable.session.Request> = .None
+    for o in std.mem.take(mut d.orders) { if o is .Ask { request, .. } { out = .Some(request.clone()) } }
+    out
+}
+
+test "every one of token, connection and Safe Mode can say no" {
+    let open = connections.Connection { outside: .Changes, safety: .Off, ..shop() }
+    let insert = run("insert into a values (1)")
+    let drop = run("drop table a", false, true)
+    let cases: Vec<(connections.Connection, bloodtable.McpLevel, bloodtable.mcp.Tool, str)> = [
+        (open.clone(), .Reads, run("select 1"), "reads")
+        (open.clone(), .Changes, insert.clone(), "writes")
+        (open.clone(), .Reads, insert.clone(), "This token can only read.")
+        (connections.Connection { outside: .Reads, ..open.clone() }, .All, insert.clone(), "Other apps can only read")
+        (connections.Connection { safety: .ReadOnly, ..open.clone() }, .All, insert.clone(), "This connection is read-only.")
+        (connections.Connection { safety: .AskChanges, ..open.clone() }, .All, insert.clone(), "writes, asks")
+        (connections.Connection { safety: .AskChanges, ..open.clone() }, .All, run("select 1"), "reads")
+        (connections.Connection { safety: .AskAll, ..open.clone() }, .All, run("select 1"), "reads, asks")
+        (connections.Connection { manual_commit: true, ..open.clone() }, .All, insert.clone(), "wait until the person commits")
+        (open.clone(), .All, run("insert into a values (1)", true), "read_only was set")
+        (open.clone(), .All, run("drop table a"), "Use confirm_destructive_operation")
+        (open.clone(), .All, run("delete from a"), "Use confirm_destructive_operation")
+        (open.clone(), .Changes, drop.clone(), "needs full access")
+        (open.clone(), .All, drop.clone(), "writes, asks, destroys")
+        (open.clone(), .All, run("select 1", false, true), "Use execute_query")
+        (open.clone(), .All, run("select 1; drop table a"), "exactly one statement")
+        (open.clone(), .All, run(""), "exactly one statement")
+        (open.clone(), .All, run("begin"), "cannot run here")
+        (open.clone(), .All, run("/* x */ commit"), "cannot run here")
+        (open.clone(), .Reads, .Explain { sql: "delete from a", measure: false }, "reads")
+        (open.clone(), .Reads, .Explain { sql: "delete from a where id = 1", measure: true }, "This token can only read.")
+        (connections.Connection { hides: true, ..open.clone() }, .All, run("select email as x from a"), "This connection hides values")
+        (connections.Connection { hides: true, ..open.clone() }, .All, .Tables { schema: "" }, "reads")
+        (connections.Connection { safety: .AskAll, ..open.clone() }, .All, .Tables { schema: "" }, "reads")
+    ]
+    for (c, level, tool, want) in cases {
+        let got = match bloodtable.judge(c, level, tool) { .Go { writable, asks, destroys } => "${if writable { "writes" } else { "reads" }}${if asks { ", asks" } else { "" }}${if destroys { ", destroys" } else { "" }}", .No { text, .. } => text }
+        if want.starts_with("reads") || want.starts_with("writes") { assert got == want } else { assert got.contains(want) }
+    }
+}
+
+test "without a good token nobody hears anything" {
+    let app = office(shop(), .All, .Never)
+    let d = bloodtable.McpDesk.new()
+    for token in ["", "bt_other", bloodtable.mcp_hash(TOKEN)] {
+        assert d.hear(asked(1, "list_connections", "{}", token), app) is .None
+        let said = told(mut d, 1)
+        assert said.starts_with("401 ") && !said.contains("Shop")
+    }
+    app.settings.mcp.tokens[0].until = 999
+    let _ = d.hear(asked(2, "list_connections", "{}"), app)
+    assert told(mut d, 2).contains("This token has expired.") && d.log.is_empty()
+}
+
+test "the list has no passwords, and no connections that are blocked" {
+    let app = office(shop(), .Reads, .Once)
+    app.connections.push(connections.Connection { id: "c2", name: "Hidden", outside: .Blocked, ..shop() })
+    let d = bloodtable.McpDesk.new()
+    app.settings.mcp.tokens[0].used = 0
+    assert d.hear(asked(1, "list_connections", "{}"), app) is .Some(s) && s.tokens[0].used == 1000
+    let said = told(mut d, 1)
+    assert said.starts_with("200 ") && said.contains("Shop") && said.contains("read only") && !said.contains("Hidden")
+    let _ = d.hear(asked(2, "list_tables", "{\"connection_id\":\"c2\"}"), app)
+    assert told(mut d, 2).contains("not_found: There is no such connection")
+    assert d.log.len() == 2 && d.log[1].outcome == "Failed" && d.log[1].who == "opencode"
+}
+
+test "an app is allowed once, and then its call runs over a connection that cannot write" {
+    let app = office(shop(), .Reads, .Once)
+    let d = bloodtable.McpDesk.new()
+    let _ = d.hear(asked(1, "execute_query", "{\"connection_id\":\"c1\",\"query\":\"select 7\"}"), app)
+    assert d.replies.is_empty() && d.wants.is_empty()
+    let .Some(q) = d.question(app.settings.mcp) else { assert false; return }
+    assert q.who == "opencode" && q.connection.name == "Shop" && q.sql == "" && q.level == .Reads
+    let .Some(s) = d.answer(q, true, app) else { assert false; return }
+    assert s.allowed == [bloodtable.McpLeave { token: "t1", connection: "c1" }] && d.wants.len() == 1
+    app.settings.mcp = s
+    let (id, _) = std.mem.take(mut d.wants)[0].clone()
+    let link = bloodtable.session.Link { work: (1 << 39) + id, attempt: 0 }
+    d.open(id, .Ok(connections.Secrets {}), app)
+    assert d.orders[0] is .Start { link: l, job: .Open { writable: false, manual: false, start, .. } } && l == link && start.quiet && start.limit == 30
+    d.receive(bloodtable.session.Answer { link, reply: .Alive }, app)
+    assert request(mut d) == .Some(.RunSome { statements: ["select 7"], rows: 10000 })
+    d.receive(bloodtable.session.Answer { link, reply: .Rows(bloodtable.session.Rows { columns: ["x"], kinds: [.Number], rows: [[.Text("7")]] }), ms: 2 }, app)
+    assert told(mut d, 1).contains("\\\"rows\\\":[[7]]") && d.log[0].outcome == "Done"
+    // The next one is not asked about, and uses the same connection.
+    let _ = d.hear(asked(2, "list_databases", "{\"connection_id\":\"c1\"}"), app)
+    assert d.question(app.settings.mcp) is .None && d.wants.is_empty() && request(mut d) == .Some(.Databases)
+}
+
+test "a no lasts a minute, and a statement is shown before it runs" {
+    let app = office(connections.Connection { outside: .Changes, ..shop() }, .All, .Always)
+    let d = bloodtable.McpDesk.new()
+    let insert = "{\"connection_id\":\"c1\",\"query\":\"insert into a values (1)\"}"
+    let _ = d.hear(asked(1, "execute_query", insert), app)
+    let .Some(q) = d.question(app.settings.mcp) else { assert false; return }
+    assert d.answer(q, false, app) is .None && told(mut d, 1).contains("denied: The person said no.")
+    let _ = d.hear(asked(2, "execute_query", insert), app)
+    assert told(mut d, 2).contains("Do not ask again now.") && d.question(app.settings.mcp) is .None
+    app.now += 61
+    let _ = d.hear(asked(3, "execute_query", insert), app)
+    let .Some(q) = d.question(app.settings.mcp) else { assert false; return }
+    assert d.answer(q, true, app) is .None
+    let .Some(q) = d.question(app.settings.mcp) else { assert false; return }
+    assert q.sql == "insert into a values (1)" && !q.destroys && d.wants.is_empty()
+    let _ = d.answer(q, true, app)
+    let link = opens(mut d, app)
+    d.receive(bloodtable.session.Answer { link, reply: .Done(1) }, app)
+    assert told(mut d, 3).contains("\\\"rows_affected\\\":1")
+    // A question that nobody answers is a no.
+    let _ = d.hear(asked(4, "execute_query", insert), app)
+    app.now += 300
+    d.beat(app)
+    assert told(mut d, 4).contains("timeout: The person did not answer.")
+}
+
+test "a table is looked up first, and its hidden columns stay hidden" {
+    let app = office(connections.Connection { hides: true, ..shop() }, .Reads, .Never)
+    let d = bloodtable.McpDesk.new()
+    let tables: bloodtable.session.Reply = .Tables([bloodtable.session.Table { name: "people", key: ["id"] }])
+    let _ = d.hear(asked(1, "browse_table", "{\"connection_id\":\"c1\",\"table\":\"people\"}"), app)
+    let link = opens(mut d, app)
+    d.receive(bloodtable.session.Answer { link, reply: tables.clone() }, app)
+    assert request(mut d) is .Some(.Browse { table, look, rows, .. }) && table.name == "people" && look.sort.len() == 1 && look.sort[0].column == "id" && rows == 500
+    d.receive(bloodtable.session.Answer { link, reply: .Rows(bloodtable.session.Rows { columns: ["id", "email"], kinds: [.Number, .Text], rows: [[.Text("1"), .Text("ann@example.com")]] }) }, app)
+    let said = told(mut d, 1)
+    assert said.contains("[[1,") && !said.contains("ann@example.com")
+    for (n, args, want) in [
+        (2u64, "{\"connection_id\":\"c1\",\"table\":\"people\",\"filters\":[{\"column\":\"email\",\"value\":\"ann@example.com\"}]}", "denied: The values of email are hidden")
+        (3, "{\"connection_id\":\"c1\",\"table\":\"people\",\"sort\":[{\"column\":\"email\"}]}", "denied: The values of email are hidden")
+        (4, "{\"connection_id\":\"c1\",\"table\":\"gone\"}", "not_found: There is no table gone.")
+    ] {
+        let _ = d.hear(asked(n, "browse_table", args), app)
+        d.receive(bloodtable.session.Answer { link, reply: tables.clone() }, app)
+        assert told(mut d, n).contains(want)
+    }
+    // What the server says can have values in it.
+    let _ = d.hear(asked(5, "count_rows", "{\"connection_id\":\"c1\",\"table\":\"people\"}"), app)
+    d.receive(bloodtable.session.Answer { link, reply: tables.clone() }, app)
+    d.receive(bloodtable.session.Answer { link, reply: .Failed("bad value ann@example.com") }, app)
+    assert !told(mut d, 5).contains("ann@")
+}
+
+test "who leaves, a revoked token and a changed connection end what runs" {
+    let app = office(shop(), .Reads, .Never)
+    let d = bloodtable.McpDesk.new()
+    let call = "{\"connection_id\":\"c1\",\"query\":\"select 1\"}"
+    let _ = d.hear(asked(1, "execute_query", call), app)
+    let link = opens(mut d, app)
+    d.leave(3, 1, app.now)
+    assert d.replies.is_empty() && d.orders[d.orders.len() - 1] is .Stop { .. }
+    d.receive(bloodtable.session.Answer { link, reply: .Failed(bloodtable.session.STOPPED) }, app)
+    assert d.replies.is_empty() && !d.is_waiting()
+    // The connection is free again.
+    let _ = d.hear(asked(2, "execute_query", call), app)
+    assert d.is_waiting() && d.wants.is_empty()
+    app.settings.mcp.tokens = []
+    d.follow(app)
+    assert told(mut d, 2).contains("denied: The person changed what this app may use.")
+    app.connections[0].place = .File("/tmp/other.db")
+    d.follow(app)
+    assert d.orders[d.orders.len() - 1] is .Cut(l) && l == link && !d.is_watching()
+}
+
+test "a server that hangs is given up" {
+    let app = office(shop(), .Reads, .Never)
+    let d = bloodtable.McpDesk.new()
+    let _ = d.hear(asked(1, "execute_query", "{\"connection_id\":\"c1\",\"query\":\"select 1\"}"), app)
+    let _ = opens(mut d, app)
+    for _ in 0..33 { d.beat(app) }
+    assert d.orders[d.orders.len() - 1] is .Stop { .. } && d.replies.is_empty()
+    for _ in 0..21 { d.beat(app) }
+    assert told(mut d, 1).contains("timeout: ") && !d.is_waiting()
+}

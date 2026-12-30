@@ -44,6 +44,9 @@ For PostgreSQL, MySQL and SQL Server in Azure, choose **Entra** to log in with M
 browser, and then it connects, always encrypted. The login is kept in the Keychain, so that the code is only needed again once it has ended. The user is your
 name in the database, such as `me@example.com`. Some organizations do not allow logins with a code. Azure in China and for the US government is left out.
 
+For PostgreSQL, **Kerberos** uses the ticket that `kinit` or the network of your company gave you, and never a password. The host has to be the name that the
+ticket is for, and the service has to be called `postgres`, as usual. Kerberos only logs you in: what is encrypted is up to **Encryption**.
+
 The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. **Same as another connection** in
 the form uses what the other one has, so that you change a password or an
@@ -98,7 +101,7 @@ Through an SSH tunnel or a SOCKS proxy, the menu of the connection also has how 
 and got, without what SSH adds. Each new connection starts again from zero.
 
 Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
-search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
+search finds all of these. Right-click a tag beside the list to rename it, give it a colour, or take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
 Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
 connections to the favourites. A **project** is for all that belongs together: choose one above the list to see only that. The menu of a connection moves
@@ -288,6 +291,9 @@ press a key, and pasting several lines asks first.
 takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
+**This Database…** in the Database menu makes the open database a favourite, for development, staging or production if you like. Its name in
+the menu of the toolbar then says so.
+
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
 CockroachDB, SQL Server and DuckDB. PostgreSQL also changes their owner and comment. You see the SQL before it runs. To drop
@@ -306,6 +312,22 @@ You can ignore a finding, save the list or all fixes, and see what was solved si
 
 **Query Insights** counts the queries in the history of this Mac: which ran most, which take the most time, which became slower, and which fail.
 Queries that only differ in their values are one.
+
+## AI apps (MCP)
+
+bloodtable can let AI apps on this Mac use your connections, without giving them a password. It is off until you make a token under **Connect AI
+Apps…** in the app menu. For OpenCode, copy the command there, run it in Terminal and start OpenCode again. Other apps that speak MCP over HTTP need the address
+and the header that are shown. bloodtable has to be running, and only programs on this Mac can reach it.
+
+An app can list connections, databases, schemas and tables, look at a table, read and count its rows, and run or explain one statement at a time. What it may do is the least of these:
+
+- Its token: **Read**, **Read and write** or **Full access**. Only full access can delete for good, and that asks you each time.
+- **Other apps** in the form of the connection, under Safety: blocked, read, or read and write. It starts with read.
+- You: the app asks before a connection is used, once for each or every time.
+- Safe Mode, which shows you the statement before it runs.
+
+Queries of apps run over connections of their own, so they never touch your transactions. A connection that hides values runs no SQL for apps, and its hidden
+columns stay hidden. Data files and new SSH servers have to be opened in bloodtable. What apps read can go to the maker of their AI. **Activity** lists what they did, without the SQL.
 
 ## Write SQL
 
@@ -563,10 +585,10 @@ numbers can have a decimal comma. Copies are written the same way, but always as
 begin with `=`, `+`, `-` or `@` can run as formulas in Excel. bloodtable says when there are some, and only changes them
 if you turn that on.
 
-The other formats have choices too: JSON without spaces or without the fields that are NULL, the name of the table above
-Markdown, the word NULL in Excel, and for SQL how many rows each `insert` has and what happens to rows that exist: it fails,
+The other formats have choices too: JSON without spaces, without the fields that are NULL, or with all values as texts, the name of the table above
+Markdown and nothing for its NULL, the word NULL in Excel, and for SQL how many rows each `insert` has and what happens to rows that exist: it fails,
 skips or updates them. That last one is for PostgreSQL, MySQL, MariaDB, TiDB, SQLite, libSQL and DuckDB, and updating needs a
-primary key. DuckDB also writes Parquet files if the connection may use other files, and MongoDB commands with `insertMany`. **Compress**
+primary key. DuckDB also writes Parquet files if the connection may use other files, packed as you choose, and MongoDB commands with `insertMany`. **Compress**
 packs a text file with gzip, and importing and restoring read such files. All of this is remembered, and **Usual options** sets it back.
 
 **Export Description as Markdown…** and **as HTML…** in the File menu write a file for people about all tables: their
@@ -627,7 +649,7 @@ and also the rows so far in ClickHouse, and the window says so. It works between
 database of the same server, open that database first.
 
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
-one goes in the open table or in another one, or skip it. Without an open table, the rows go to a new one: its types are guessed from
+one goes in the open table or in another one, or skip it. They can also all go by name, by position or as the last time. Without an open table, the rows go to a new one: its types are guessed from
 all values, where any doubt gives text, and you can change names, types and the key before it is made. Rows that are there already are
 found by the primary key or another unique index, and can be updated or left alone. Documents are found by their `_id`. If you want that,
 rows that the server refuses are left out. The report at the end counts the rows and names the refused ones, and can be saved. Lines that cannot be read, columns that go to the same place, words where numbers
@@ -860,6 +882,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
 | `app/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
+| `app/kerberos.blood`, `packages/gss/` | Logs in to PostgreSQL with a Kerberos ticket |
 | `app/entra.blood` | Logs in to Microsoft Entra |
 | `app/aws.blood`, `app/cloud.blood`, `app/web.blood` | Finds the databases of an AWS account, asks for that, and speaks with services on the internet |
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |

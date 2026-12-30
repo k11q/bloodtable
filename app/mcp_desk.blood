@@ -1,0 +1,435 @@
+/// Decides what other apps on this Mac may do, and does it over connections of their own. Those are never shared with a window, so
+/// nothing here touches a transaction of the user.
+namespace bloodtable
+
+/// The number of the first connection for other apps.
+const MCP: u64 = 1 << 39
+const MCP_LINES: u64 = 4
+/// Seconds: until a connection with nothing to do ends, that a server may take to let us in or to stop, that a refusal lasts, and
+/// that a question waits.
+const MCP_IDLE: u64 = 60
+const MCP_PATIENCE: u64 = 20
+const MCP_REFUSAL: u64 = 60
+const MCP_QUESTION: u64 = 300
+/// How many entries of the log are shown and kept.
+pub const MCP_LOG: u64 = 500
+const NO_CONNECTION: str = "There is no such connection, or other apps may not use it."
+
+/// What a token is good for. `All` can also delete for good.
+@derive(Copy, Eq, Show, std.Json) pub enum McpLevel { Reads, Changes, All }
+
+/// When the user is asked whether an app may use a connection.
+@derive(Copy, Eq, Show, std.Json) pub enum McpAsk { Always, Once, Never }
+
+/// Only the SHA-256 of a token is kept, and how it `start`s. `until` and `used` are in seconds since 1970, or 0 for always and never.
+@derive(Eq, Show, std.Json) pub struct McpToken { pub id: str, pub name: str, pub hash: str, pub start: str, pub level: McpLevel, pub made: u64, pub until: u64 = 0, pub used: u64 = 0 }
+
+/// The user allowed this token to use this connection.
+@derive(Eq, Show, std.Json) pub struct McpLeave { pub token: str, pub connection: str }
+
+@derive(Eq, Show, std.Json) pub struct McpSettings {
+    pub on: bool = false
+    pub port: u16 = 23509
+    pub ask: McpAsk = .Once
+    /// Rows of an answer if the app does not say how many, and the seconds a statement may take.
+    pub rows: u64 = 500
+    pub seconds: u64 = 30
+    pub tokens: Vec<McpToken> = []
+    pub allowed: Vec<McpLeave> = []
+}
+
+/// One call in the log. It has no SQL, because that can have values in it.
+@derive(Eq, Show, std.Json) pub struct McpNote { pub at: u64, pub who: str, pub tool: str, pub connection: str = "", pub outcome: str }
+
+/// What the user has to say yes or no to. Without `sql`, it is about the connection as a whole.
+@derive(Eq, Show) pub struct McpQuestion { pub slot: u64, pub n: u64, pub who: str, pub connection: connections.Connection, pub sql: str = "", pub destroys: bool = false, pub level: McpLevel = .Reads, pub ask: McpAsk = .Once }
+
+/// What a connection and a token let a tool do. `asks` is whether the user has to see its SQL first.
+@derive(Eq, Show) pub enum Verdict { Go { writable: bool, asks: bool, destroys: bool }, No { why: bloodtable.mcp.Why, text: str } }
+
+@derive(Eq, Show) enum McpStep { Access, Statement, Queued, Running }
+
+struct McpCall { slot: u64, n: u64, token: McpToken, call: bloodtable.mcp.Call, connection: connections.Connection, writable: bool, asks: bool, destroys: bool, since: u64, step: McpStep }
+
+/// A connection to a server. Its `view` is never shown, but knows how to reach the server and what to hide.
+struct McpLine { id: u64, connection: connections.Connection, writable: bool, view: Workspace, tables: Vec<bloodtable.session.Table> = [], open: bool = false, greeted: bool = false, running: Option<(u64, u64)> = .None, waited: u64 = 0, stopping: bool = false }
+
+pub struct McpDesk {
+    priv calls: Vec<McpCall> = []
+    priv lines: Vec<McpLine> = []
+    priv made: u64 = 0
+    /// Which token was refused which connection, and until when.
+    priv refused: Vec<(str, str, u64)> = []
+    /// What `main` still has to do: answers to send, orders for the workers, lines whose passwords are to be looked up, and new entries of the log.
+    pub replies: Vec<(u64, bloodtable.mcp_server.Said)> = []
+    pub orders: Vec<bloodtable.lines.Call> = []
+    pub wants: Vec<(u64, connections.Connection)> = []
+    pub notes: Vec<McpNote> = []
+    /// The port that was asked for, and the one there is.
+    pub ordered: Option<u16> = .None
+    pub port: Option<u16> = .None
+    pub problem: str = ""
+    pub log: Vec<McpNote> = []
+}
+
+pub fn McpDesk.new() -> McpDesk { McpDesk {} }
+
+pub fn mcp_hash(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token))) }
+
+/// Whether `tool` may run on `c` with a token of this `level`.
+pub fn judge(c: connections.Connection, level: McpLevel, tool: bloodtable.mcp.Tool) -> Verdict {
+    if bloodtable.datafile.is_data(c) { return .No { why: .Unsupported, text: "This is a file with rows. Only the app itself can open it." } }
+    let d = dialect_of(c.engine)
+    let (sql, runs) = match tool { .Run { sql, .. } => (sql.clone(), true), .Explain { sql, measure } => (sql.clone(), measure), _ => {
+        let reads = tool is .Browse { .. } || tool is .Count { .. }
+        return .Go { writable: false, asks: reads && c.safety == .AskAll, destroys: false }
+    } }
+    // A column can get another name in a query, and then nobody knows that it is one to hide.
+    if c.hides { return .No { why: .Denied, text: "This connection hides values, so no SQL can run here. Use browse_table and count_rows." } }
+    if sqltext.statements(sql, d).len() != 1 { return .No { why: .Argument, text: "Send exactly one statement." } }
+    if changes_session(sql, d) { return .No { why: .Denied, text: "Statements for transactions and settings of the session cannot run here. Each call is on its own." } }
+    let effect = if runs { sqltext.effect(sql, d) } else { sqltext.Effect.Reads }
+    let destroys = effect == .Destroys
+    if tool is .Run { destroys: true, .. } && !destroys { return .No { why: .Argument, text: "This does not delete for good. Use execute_query." } }
+    if effect == .Reads { return .Go { writable: false, asks: c.safety == .AskAll, destroys } }
+    if tool is .Run { reads: true, .. } { return .No { why: .Denied, text: "This can change something, and read_only was set." } }
+    if level == .Reads { return .No { why: .Denied, text: "This token can only read." } }
+    if c.outside != .Changes { return .No { why: .Denied, text: "Other apps can only read this connection. The person can change that in its form, under Safety." } }
+    if c.safety == .ReadOnly { return .No { why: .Denied, text: "This connection is read-only." } }
+    if c.manual_commit && c.engine.can_wait() { return .No { why: .Denied, text: "On this connection, changes wait until the person commits them, so they only run in the app." } }
+    if destroys && !(tool is .Run { destroys: true, .. }) { return .No { why: .Denied, text: "This deletes for good. Use confirm_destructive_operation." } }
+    if destroys && level != .All { return .No { why: .Denied, text: "This token cannot delete for good. That needs full access." } }
+    .Go { writable: true, asks: destroys || c.safety != .Off, destroys }
+}
+
+/// Whether anything is under way, so that the app has to look for answers.
+pub fn McpDesk.is_waiting(d: McpDesk) -> bool { [l.running is .Some(_) || l.open && !l.greeted for l in d.lines].contains(true) }
+
+/// Whether time matters to something.
+pub fn McpDesk.is_watching(d: McpDesk) -> bool { !d.lines.is_empty() || !d.calls.is_empty() }
+
+priv fn McpDesk.place(d: McpDesk, slot: u64, n: u64) -> Option<u64> { for i in 0..d.calls.len() { if d.calls[i].slot == slot && d.calls[i].n == n { return .Some(i) } }; .None }
+
+priv fn McpDesk.line_at(d: McpDesk, id: u64) -> Option<u64> { for i in 0..d.lines.len() { if d.lines[i].id == id { return .Some(i) } }; .None }
+
+priv fn McpDesk.note(mut d: McpDesk, note: McpNote) {
+    d.notes.push(note.clone())
+    d.log.push(note.clone())
+    if d.log.len() > MCP_LOG { let _ = (try d.log.remove(0)) is .Ok(_) }
+}
+
+/// Ends a call with its answer. `outcome` is for the log.
+priv fn McpDesk.end(mut d: McpDesk, slot: u64, n: u64, reply: bloodtable.mcp.Reply, outcome: str, now: u64) {
+    let .Some(i) = d.place(slot, n) else { return }
+    d.replies.push((slot, bloodtable.mcp_server.Said { n, reply: reply.clone() }))
+    if (try d.calls.remove(i)) is .Ok(c) { d.note(McpNote { at: now, who: c.token.name.clone(), tool: c.call.name.clone(), connection: c.connection.title(), outcome: outcome.clone() }) }
+}
+
+priv fn McpDesk.refuse(mut d: McpDesk, slot: u64, n: u64, why: bloodtable.mcp.Why, text: str, now: u64) {
+    let .Some(i) = d.place(slot, n) else { return }
+    let reply = d.calls[i].call.failed(why, text)
+    d.end(slot, n, reply, if why == .Denied { "Refused" } else { "Failed" }, now)
+}
+
+priv fn McpDesk.say(mut d: McpDesk, asked: bloodtable.mcp_server.Asked, reply: bloodtable.mcp.Reply) { d.replies.push((asked.slot, bloodtable.mcp_server.Said { n: asked.n, reply: reply.clone() })) }
+
+/// A request came. Returns the settings if they are different now.
+pub fn McpDesk.hear(mut d: McpDesk, asked: bloodtable.mcp_server.Asked, app: App) -> Option<McpSettings> {
+    let s = app.settings.mcp.clone()
+    let at = [t.hash.clone() for t in s.tokens].index_of(mcp_hash(asked.token)) ?? s.tokens.len()
+    if asked.token == "" || at == s.tokens.len() { d.say(asked, bloodtable.mcp.broken(401, -33009, "This token is not known. Make one in the settings of bloodtable, under MCP.")); return .None }
+    let token = s.tokens[at].clone()
+    if token.until != 0 && token.until <= app.now { d.say(asked, bloodtable.mcp.broken(401, -33008, "This token has expired.")); return .None }
+    match bloodtable.mcp.hear(asked.headers, asked.body, token.level == .Reads) {
+        .Answer(reply) => d.say(asked, reply)
+        .Call(call) => d.take(asked, call, token, app)
+    }
+    // Every request would write the file otherwise.
+    if app.now < token.used + 60 { return .None }
+    s.tokens[at].used = app.now
+    .Some(s)
+}
+
+priv fn McpDesk.take(mut d: McpDesk, asked: bloodtable.mcp_server.Asked, call: bloodtable.mcp.Call, token: McpToken, app: App) {
+    let c = connections.at_file("")
+    let known = false
+    for saved in app.connections { if saved.id == call.connection && call.connection != "" && saved.outside != .Blocked && connections.settled(saved, app.connections) is .Ok(whole) { c = connections.Connection { used_at: 0, ..whole }; known = true } }
+    let one = McpCall { slot: asked.slot, n: asked.n, token: token.clone(), call: call.clone(), connection: c.clone(), writable: false, asks: false, destroys: false, since: app.now, step: .Queued }
+    d.calls.push(move one)
+    if call.tool == .Connections { d.end(asked.slot, asked.n, call.found(app.mcp_connections()), "Done", app.now); return }
+    if !known { d.refuse(asked.slot, asked.n, .Missing, NO_CONNECTION, app.now); return }
+    let i = d.calls.len() - 1
+    match judge(c, token.level, call.tool) {
+        .No { why, text } => { d.refuse(asked.slot, asked.n, why, text, app.now); return }
+        .Go { writable, asks, destroys } => { d.calls[i].writable = writable; d.calls[i].asks = asks; d.calls[i].destroys = destroys }
+    }
+    if [t == token.id && id == c.id && until > app.now for (t, id, until) in d.refused].contains(true) { d.refuse(asked.slot, asked.n, .Denied, "The person did not allow this app to use the connection. Do not ask again now.", app.now); return }
+    if c.engine.has_databases() == false && call.database != "" { d.refuse(asked.slot, asked.n, .Unsupported, "This kind of connection has only one database.", app.now); return }
+    if call.database != "" { d.calls[i].connection = c.in_database(call.database) }
+    let s = app.settings.mcp
+    let free = s.ask == .Never || s.ask == .Once && s.allowed.contains(McpLeave { token: token.id.clone(), connection: c.id.clone() })
+    d.calls[i].step = if !free { .Access } else if d.calls[i].asks { .Statement } else { .Queued }
+    d.pump(app)
+}
+
+/// The connections as other apps see them.
+priv fn App.mcp_connections(app: App) -> str {
+    let all: Vec<str> = []
+    for saved in app.connections {
+        if saved.outside == .Blocked || bloodtable.datafile.is_data(saved) { continue }
+        let c = app.whole(saved)
+        all.push(bloodtable.mcp.object([
+            ("id", bloodtable.mcp.text(c.id)), ("name", bloodtable.mcp.text(c.title())), ("type", bloodtable.mcp.text(c.engine.info().label)), ("database", bloodtable.mcp.text(c.database)), ("environment", bloodtable.mcp.text(c.environment.label()))
+            ("access", bloodtable.mcp.text(if c.outside == .Changes && c.safety != .ReadOnly { "read and write" } else { "read only" })), ("hides_values", bloodtable.mcp.json(c.hides))
+        ]))
+    }
+    bloodtable.mcp.object([("connections", bloodtable.mcp.list(all))])
+}
+
+/// The question that waits the longest.
+pub fn McpDesk.question(d: McpDesk, s: McpSettings) -> Option<McpQuestion> {
+    for c in d.calls {
+        if c.step != .Access && c.step != .Statement { continue }
+        let sql = if c.step == .Access { "" } else { match c.call.tool { .Run { sql, .. } | .Explain { sql, .. } => sql.clone(), .Browse { table, .. } => "Read rows of ${table}", .Count { table, .. } => "Count the rows of ${table}", _ => c.call.name.clone() } }
+        return .Some(McpQuestion { slot: c.slot, n: c.n, who: c.token.name.clone(), connection: c.connection.clone(), sql, destroys: c.destroys && c.step == .Statement, level: if c.connection.outside == .Changes && c.connection.safety != .ReadOnly { c.token.level } else { .Reads }, ask: s.ask })
+    }
+    .None
+}
+
+/// The user said yes or no. Returns the settings if they are different now.
+pub fn McpDesk.answer(mut d: McpDesk, q: McpQuestion, yes: bool, app: App) -> Option<McpSettings> {
+    let i = d.place(q.slot, q.n)?
+    let about_access = q.sql == ""
+    // It changed below the pointer.
+    if about_access != (d.calls[i].step == .Access) { return .None }
+    let (token, connection) = (d.calls[i].token.id.clone(), d.calls[i].connection.id.clone())
+    if !yes {
+        if about_access { d.refused = [(t.clone(), id.clone(), until) for (t, id, until) in d.refused if until > app.now]; d.refused.push((token, connection, app.now + MCP_REFUSAL)) }
+        d.refuse(q.slot, q.n, .Denied, "The person said no.", app.now)
+        return .None
+    }
+    let s = app.settings.mcp.clone()
+    if !about_access || s.ask != .Once {
+        d.calls[i].step = if about_access && d.calls[i].asks { .Statement } else { .Queued }
+        d.pump(app)
+        return .None
+    }
+    // Others of this app wait for the same answer.
+    for k in 0..d.calls.len() { if d.calls[k].step == .Access && d.calls[k].token.id == token && d.calls[k].connection.id == connection { d.calls[k].step = if d.calls[k].asks { .Statement } else { .Queued } } }
+    s.allowed.push(McpLeave { token, connection })
+    d.pump(app)
+    .Some(s)
+}
+
+/// Whoever asked is gone.
+pub fn McpDesk.leave(mut d: McpDesk, slot: u64, n: u64, now: u64) {
+    d.end(slot, n, bloodtable.mcp.Reply { status: 0 }, "Gone", now)
+    // Nobody listens in that slot.
+    d.replies = [r.clone() for r in d.replies if !(r.0 == slot && r.1.n == n)]
+    for i in 0..d.lines.len() { if d.lines[i].running == .Some((slot, n)) { d.stop(i) } }
+}
+
+priv fn McpDesk.stop(mut d: McpDesk, i: u64) {
+    if d.lines[i].stopping || !d.lines[i].connection.engine.can_stop() { return }
+    d.lines[i].stopping = true
+    d.lines[i].waited = 0
+    d.orders.push(.Stop { link: d.lines[i].link(), target: d.lines[i].view.target() })
+}
+
+priv fn McpLine.link(l: McpLine) -> bloodtable.session.Link { bloodtable.session.Link { work: MCP + l.id, attempt: 0 } }
+
+/// Ends a connection. What ran there does not come back.
+priv fn McpDesk.drop_line(mut d: McpDesk, i: u64) {
+    if d.lines[i].open { d.orders.push(.Cut(d.lines[i].link())) }
+    let id = d.lines[i].id
+    d.wants = [w.clone() for w in d.wants if w.0 != id]
+    if (try d.lines.remove(i)) is .Ok(_) {}
+}
+
+/// Gives calls to connections, and opens those that are missing.
+priv fn McpDesk.pump(mut d: McpDesk, app: App) {
+    for i in 0..d.calls.len() {
+        if d.calls[i].step != .Queued { continue }
+        let (c, writable) = (d.calls[i].connection.clone(), d.calls[i].writable)
+        let at: Option<u64> = .None
+        for k in 0..d.lines.len() { if d.lines[k].writable == writable && d.lines[k].connection == c { at = .Some(k) } }
+        if at is .Some(k) {
+            if d.lines[k].greeted && d.lines[k].running is .None { d.begin(k, i) }
+            continue
+        }
+        if d.lines.len() >= MCP_LINES {
+            let idle = [k for k in 0..d.lines.len() if d.lines[k].greeted && d.lines[k].running is .None]
+            if idle.is_empty() { continue }
+            d.drop_line(idle[0])
+        }
+        d.made += 1
+        d.lines.push(McpLine { id: d.made, connection: c.clone(), writable, view: Workspace.open(MCP + d.made, c, connections.Secrets {}, app.settings) })
+        d.wants.push((d.made, c))
+    }
+}
+
+/// Opens the connection of a line, now that its passwords are known. Those of an open window come first, because they can be typed ones.
+pub fn McpDesk.open(mut d: McpDesk, id: u64, secrets: std.Result<connections.Secrets, str>, app: App) {
+    let .Some(i) = d.line_at(id) else { return }
+    let secrets = match secrets { .Ok(s) => s.clone(), .Err(why) => { d.fail_line(i, .Failed, why, app); return } }
+    let view = Workspace.open(MCP + id, d.lines[i].connection, secrets, app.settings)
+    view.calls = []
+    let limit = view.start().limit
+    let seconds = app.settings.mcp.seconds
+    let start = bloodtable.session.Start { quiet: true, limit: if limit == 0 { seconds } else { std.num.min(limit, seconds) }, ..view.start() }
+    d.orders.push(.Start { link: d.lines[i].link(), job: .Open { target: view.target(), writable: d.lines[i].writable, start } })
+    d.lines[i].view = move view
+    d.lines[i].open = true
+}
+
+/// No call can use this line.
+pub fn McpDesk.fail_line(mut d: McpDesk, i: u64, why: bloodtable.mcp.Why, text: str, app: App) {
+    let (c, writable, running) = (d.lines[i].connection.clone(), d.lines[i].writable, d.lines[i].running)
+    d.drop_line(i)
+    for (slot, n) in [(one.slot, one.n) for one in d.calls if one.step == .Queued && one.writable == writable && one.connection == c || running == .Some((one.slot, one.n))] { d.refuse(slot, n, why, text, app.now) }
+    d.pump(app)
+}
+
+/// Asks the server for the call at place `k`.
+priv fn McpDesk.begin(mut d: McpDesk, i: u64, k: u64) {
+    d.calls[k].step = .Running
+    d.lines[i].running = .Some((d.calls[k].slot, d.calls[k].n))
+    d.lines[i].waited = 0
+    d.lines[i].stopping = false
+    let request: bloodtable.session.Request = match d.calls[k].call.tool {
+        .Databases => .Databases
+        .Run { sql, .. } => .RunSome { statements: [sql.clone()], rows: bloodtable.mcp.MOST_ROWS }
+        .Explain { sql, measure } => .Explain { sql: sql.clone(), measure }
+        // The tables come first, because each has to be known.
+        _ => .Tables
+    }
+    d.orders.push(.Ask { link: d.lines[i].link(), request })
+}
+
+/// The one table that is meant, or why there is none.
+priv fn McpLine.table(l: McpLine, schema: str, name: str) -> std.Result<bloodtable.session.Table, str> {
+    let all = [t.clone() for t in l.tables if t.name == name && (schema == "" || t.schema == schema)]
+    if all.is_empty() { return .Err("There is no table ${name}${if schema == "" { "" } else { " in ${schema}" }}.") }
+    if all.len() > 1 { return .Err("${name} is in several schemas: ${std.text.join([t.schema.clone() for t in all], ", ")}. Say which one.") }
+    .Ok(all[0].clone())
+}
+
+/// What to ask about a table, or why not.
+priv fn McpLine.request(l: McpLine, tool: bloodtable.mcp.Tool, rows: u64) -> std.Result<bloodtable.session.Request, (bloodtable.mcp.Why, str)> {
+    let (schema, name, look) = match tool {
+        .Describe { schema, table } => (schema.clone(), table.clone(), bloodtable.look.Look {})
+        .Browse { schema, table, look, .. } | .Count { schema, table, look, .. } => (schema.clone(), table.clone(), look.clone())
+        _ => return .Err((.Unsupported, "This is not about a table."))
+    }
+    let table = match l.table(schema, name) { .Ok(t) => t, .Err(why) => return .Err((.Missing, why)) }
+    // Whoever may ask for the rows where a hidden value is this one can guess it.
+    let used = [c.column.clone() for c in look.conditions]
+    for s in look.sort { used.push(s.column.clone()) }
+    for column in used { if l.view.hiding(table_label(table), column) is .Some(_) { return .Err((.Denied, "The values of ${column} are hidden, so nothing can be filtered or sorted by them.")) } }
+    .Ok(match tool {
+        .Browse { rows: wanted, offset, .. } => {
+            // Otherwise a row could be on two pages.
+            if look.sort.is_empty() { look.sort = [bloodtable.look.Sort { column: k.clone() } for k in table.key] }
+            .Browse { table, look, offset, rows: std.num.min(if wanted == 0 { rows } else { wanted }, bloodtable.session.PAGE_ROWS) }
+        }
+        .Count { exact, .. } => .Count { table, look, exact }
+        _ => .Structure(table)
+    })
+}
+
+/// An answer of a server for other apps.
+pub fn McpDesk.receive(mut d: McpDesk, answer: bloodtable.session.Answer, app: App) {
+    let .Some(i) = d.line_at(answer.link.work - MCP) else { return }
+    if !d.lines[i].greeted {
+        match answer.reply {
+            .Alive | .Tables(_) => { d.lines[i].greeted = true; d.lines[i].waited = 0; d.pump(app) }
+            .Failed(message) | .Lost(message) => d.fail_line(i, .Failed, "The connection did not open: ${message}", app)
+            .New(_) | .AsksCode { .. } | .SignIn { .. } | .NeedsSso { .. } | .NoLibrary => d.fail_line(i, .Failed, "This connection needs the person. Open it in bloodtable once, and try again.", app)
+            _ => {}
+        }
+        return
+    }
+    let .Some((slot, n)) = d.lines[i].running else { if answer.reply is .Lost(_) { d.drop_line(i) }; return }
+    let .Some(k) = d.place(slot, n) else {
+        // Whoever asked is gone, but the server was still at it.
+        match answer.reply {
+            .Lost(_) => d.drop_line(i)
+            .Tables(_) | .Databases(_) | .Rows(_) | .Done(_) | .Failed(_) | .Structure { .. } | .Counted { .. } => { d.lines[i].running = .None; d.lines[i].waited = 0 }
+            _ => {}
+        }
+        d.pump(app)
+        return
+    }
+    let call = d.calls[k].call.clone()
+    let hides = d.lines[i].connection.hides
+    let rows = app.settings.mcp.rows
+    let found: std.Result<str, (bloodtable.mcp.Why, str)> = match answer.reply {
+        .Tables(all) => {
+            d.lines[i].tables = all.clone()
+            match call.tool {
+                .Schemas => .Ok(bloodtable.mcp.schemas(all))
+                .Tables { schema } => .Ok(bloodtable.mcp.tables(all, schema))
+                _ => match d.lines[i].request(call.tool, rows) {
+                    .Ok(request) => { d.orders.push(.Ask { link: d.lines[i].link(), request }); return }
+                    .Err(e) => .Err(e)
+                }
+            }
+        }
+        .Databases(all) => .Ok(bloodtable.mcp.object([("databases", bloodtable.mcp.list([bloodtable.mcp.text(name) for name in all]))]))
+        .Structure { found, sql } => .Ok(bloodtable.mcp.structure(found, sql))
+        .Rows(all) => {
+            let every: Vec<str> = []
+            let (shown, columns, most) = match call.tool {
+                .Browse { schema, table, columns, .. } => (d.lines[i].view.hidden_rows(match d.lines[i].table(schema, table) { .Ok(t) => table_label(t), .Err(_) => table.clone() }, all), columns.clone(), bloodtable.session.PAGE_ROWS)
+                .Run { rows: wanted, .. } => (all.clone(), every, if wanted == 0 { rows } else { wanted })
+                _ => (all.clone(), every, bloodtable.mcp.MOST_ROWS)
+            }
+            .Ok(bloodtable.mcp.rows(shown, columns, most, answer.ms))
+        }
+        .Done(changed) => .Ok(bloodtable.mcp.object([("rows_affected", "${changed}"), ("execution_time_ms", "${answer.ms}")]))
+        .Counted { total, .. } => {
+            let (n, about) = match total { .Some(.Exact(n)) => ("${n}", false), .Some(.About(n)) | .Some(.Over(n)) => ("${n}", true), .None => ("null", true) }
+            .Ok(bloodtable.mcp.object([("row_count", n), ("is_approximate", bloodtable.mcp.json(about))]))
+        }
+        .Failed(message) | .Lost(message) => {
+            let late = message == bloodtable.session.STOPPED || message == bloodtable.session.TOO_LONG
+            .Err((if late { .Late } else { .Failed }, if late { "It took longer than ${app.settings.mcp.seconds} seconds." } else if hides { "The server refused this. Its message is left out, because this connection hides values." } else { message.clone() }))
+        }
+        _ => return
+    }
+    match found {
+        .Ok(json) => d.end(slot, n, call.found(json), "Done", app.now)
+        .Err((why, text)) => d.refuse(slot, n, why, text, app.now)
+    }
+    if answer.reply is .Lost(_) { d.drop_line(i) } else { d.lines[i].running = .None; d.lines[i].waited = 0 }
+    d.pump(app)
+}
+
+/// A second went by.
+pub fn McpDesk.beat(mut d: McpDesk, app: App) {
+    for (slot, n) in [(c.slot, c.n) for c in d.calls if (c.step == .Access || c.step == .Statement) && app.now >= c.since + MCP_QUESTION] { d.refuse(slot, n, .Late, "The person did not answer.", app.now) }
+    let i = d.lines.len()
+    while i > 0 {
+        i -= 1
+        d.lines[i].waited += 1
+        let waited = d.lines[i].waited
+        if !d.lines[i].greeted { if waited > MCP_PATIENCE { d.fail_line(i, .Late, "The server did not let the app in within ${MCP_PATIENCE} seconds.", app); return }; continue }
+        if d.lines[i].running is .None { if waited > MCP_IDLE { d.drop_line(i) }; continue }
+        if !d.lines[i].stopping && waited > app.settings.mcp.seconds + 2 && d.lines[i].connection.engine.can_stop() { d.stop(i); continue }
+        if waited > (if d.lines[i].stopping { MCP_PATIENCE } else { app.settings.mcp.seconds + 2 }) { d.fail_line(i, .Late, "It took longer than ${app.settings.mcp.seconds} seconds. If it changes something, look whether it did.", app); return }
+    }
+}
+
+/// Follows what the user changed: tokens that are gone, connections that lead elsewhere now, or no server at all.
+pub fn McpDesk.follow(mut d: McpDesk, app: App) {
+    let s = app.settings.mcp
+    let known = [if connections.settled(c, app.connections) is .Ok(whole) { connections.Connection { used_at: 0, ..whole } } else { c.clone() } for c in app.connections if c.outside != .Blocked]
+    for (slot, n) in [(c.slot, c.n) for c in d.calls if !s.on || ![t.id == c.token.id && t.level == c.token.level for t in s.tokens].contains(true) || ![k == c.connection || k.in_database(c.connection.database) == c.connection for k in known].contains(true)] { d.refuse(slot, n, .Denied, "The person changed what this app may use.", app.now) }
+    let i = d.lines.len()
+    while i > 0 {
+        i -= 1
+        let c = d.lines[i].connection.clone()
+        if s.on && [k == c || k.in_database(c.database) == c for k in known].contains(true) { if d.lines[i].running is .Some((slot, n)) && d.place(slot, n) is .None { d.stop(i) }; continue }
+        d.drop_line(i)
+    }
+}

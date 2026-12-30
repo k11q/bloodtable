@@ -1,0 +1,331 @@
+/// The Model Context Protocol, over which other apps on this Mac use databases. This part only reads requests and writes answers.
+namespace bloodtable.mcp
+
+/// It has no sessions. The others begin with `initialize`.
+const MODERN: str = "2026-07-28"
+const VERSIONS: [str; 3] = [MODERN, "2025-11-25", "2025-06-18"]
+const VERSION_FIELD: str = "io.modelcontextprotocol/protocolVersion"
+/// The most rows of one answer.
+pub const MOST_ROWS: u64 = 10000
+/// The most bytes of the rows of one answer.
+const MOST_BYTES: u64 = 4_000_000
+const HOW_TO: str = "bloodtable is a database client on this Mac. Begin with list_connections. list_tables and describe_table say what there is, before you write a query. The person may have to allow a call in the app, so it can take a while."
+
+@derive(Eq, Show) pub struct Reply { pub status: u16, pub body: str = "" }
+
+/// What a request is. `Call` still needs a database, or the person.
+@derive(Eq, Show) pub enum Heard { Answer(Reply), Call(Call) }
+
+/// `id` is JSON, and goes back as it came. `connection` is empty only for the list of them, and `database` for the usual one.
+@derive(Eq, Show) pub struct Call { pub id: str, pub modern: bool, pub name: str, pub tool: Tool, pub connection: str = "", pub database: str = "" }
+
+/// `rows` of 0 is as many as the settings say.
+@derive(Eq, Show)
+pub enum Tool {
+    Connections
+    Databases
+    Schemas
+    Tables { schema: str }
+    Describe { schema: str, table: str }
+    Browse { schema: str, table: str, columns: Vec<str>, look: bloodtable.look.Look, rows: u64, offset: u64 }
+    Count { schema: str, table: str, look: bloodtable.look.Look, exact: bool }
+    /// With `reads`, it must not change anything, and with `destroys`, it is meant to.
+    Run { sql: str, rows: u64, reads: bool, destroys: bool }
+    /// To `measure` the steps, it runs.
+    Explain { sql: str, measure: bool }
+}
+
+/// Why a call did not work. The first word is for programs.
+@derive(Copy, Eq, Show) pub enum Why { Argument, Missing, Denied, Late, Unsupported, Failed }
+
+priv fn Why.word(w: Why) -> str { match w { .Argument => "invalid_argument", .Missing => "not_found", .Denied => "denied", .Late => "timeout", .Unsupported => "unsupported", .Failed => "query_failed" } }
+
+priv struct Arg { name: str, kind: str, about: str, needed: bool = false }
+
+/// `args` are names of `ARGS`, with `!` after those that are needed.
+priv struct Spec { name: str, about: str, args: str = "", changes: bool = false, destroys: bool = false }
+
+priv const COMPARES: [(str, bloodtable.look.Compare); 16] = [
+    ("equals", .Equals), ("not_equals", .NotEquals), ("contains", .Contains), ("not_contains", .NotContains), ("starts_with", .StartsWith), ("ends_with", .EndsWith)
+    ("greater", .Greater), ("less", .Less), ("at_least", .AtLeast), ("at_most", .AtMost), ("between", .Between), ("in", .InList), ("not_in", .NotInList)
+    ("is_null", .IsNull), ("is_not_null", .NotNull), ("matches", .Matches)
+]
+
+/// What tools can be told: the name, a type of JSON or `names`, `conditions` or `order`, and what it means.
+priv const ARGS: [(str, str, str); 15] = [
+    ("connection_id", "string", "The id from list_connections")
+    ("database", "string", "Another database on the same server")
+    ("schema", "string", "The schema, if several have a table with this name")
+    ("table", "string", "The name of the table, without quotes")
+    ("query", "string", "One statement, in the language of the database")
+    ("max_rows", "integer", "1 to 10000. Leave it out for what the person chose")
+    ("read_only", "boolean", "Refuse the statement if it could change something")
+    ("analyze", "boolean", "Also run it, to measure the steps")
+    ("columns", "names", "Only these columns")
+    ("filters", "conditions", "Only rows for which these are true")
+    ("logic", "string", "Between the filters: and, which is usual, or or")
+    ("sort", "order", "The columns to sort by")
+    ("limit", "integer", "1 to 1000")
+    ("offset", "integer", "How many rows to leave out first")
+    ("exact", "boolean", "Otherwise it can be an estimate")
+]
+
+/// Every tool, as it is offered.
+priv fn specs() -> Vec<Spec> {
+    [
+        Spec { name: "list_connections", about: "The saved connections that can be used, with their ids" }
+        Spec { name: "list_databases", about: "The databases on the server of a connection", args: "connection_id!" }
+        Spec { name: "list_schemas", about: "The schemas that have tables", args: "connection_id! database" }
+        Spec { name: "list_tables", about: "The tables and views", args: "connection_id! database schema" }
+        Spec { name: "describe_table", about: "The columns, keys, indexes and SQL of a table. Use it before you write a query", args: "connection_id! table! database schema" }
+        Spec { name: "browse_table", about: "Rows of a table, without SQL", args: "connection_id! table! columns filters logic sort limit offset database schema" }
+        Spec { name: "count_rows", about: "How many rows a table has", args: "connection_id! table! exact filters logic database schema" }
+        Spec { name: "execute_query", about: "Runs one statement. What deletes for good needs confirm_destructive_operation", args: "connection_id! query! max_rows read_only database", changes: true }
+        Spec { name: "explain_query", about: "The plan of a statement, which is given without EXPLAIN", args: "connection_id! query! analyze database", changes: true }
+        Spec { name: "confirm_destructive_operation", about: "Runs one statement that drops something or changes every row of a table. The person is always asked", args: "connection_id! query! database", changes: true, destroys: true }
+    ]
+}
+
+priv fn Spec.all_args(s: Spec) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for word in s.args.split(" ") { for (name, kind, about) in ARGS { if word == name || word == "${name}!" { out.push(Arg { name: name.clone(), kind: kind.clone(), about: about.clone(), needed: word != name }) } } }
+    out
+}
+
+/// Text as JSON.
+fn text(t: str) -> str { std.json.encode(t) }
+fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+fn json(b: bool) -> str { if b { "true" } else { "false" } }
+/// The values are JSON already.
+fn object(members: [(str, str)]) -> str { "{${std.text.join(["${text(name)}:${value}" for (name, value) in members], ",")}}" }
+
+priv fn named(about: str) -> str { object([("type", text("string")), ("description", text(about))]) }
+priv fn one_of(names: [str]) -> str { object([("type", text("string")), ("enum", list([text(n) for n in names]))]) }
+/// Something about a column.
+priv fn with_column(members: Vec<(str, str)>) -> str {
+    let all = members.clone()
+    all.push(("column", named("The column")))
+    object([("type", text("object")), ("properties", object(all)), ("required", list([text("column")])), ("additionalProperties", "false")])
+}
+
+priv fn Arg.schema(a: Arg) -> str {
+    match a.kind {
+        "names" => object([("type", text("array")), ("description", text(a.about)), ("items", object([("type", text("string"))]))])
+        "conditions" => object([("type", text("array")), ("description", text(a.about)), ("items", with_column([
+            ("operator", one_of([name.clone() for (name, _) in COMPARES])), ("value", named("What to compare with. For in and not_in, values with commas between them")), ("second_value", named("The other end of between"))
+        ]))])
+        "order" => object([("type", text("array")), ("description", text(a.about)), ("items", with_column([("direction", one_of(["ascending", "descending"]))]))])
+        kind => object([("type", text(kind)), ("description", text(a.about))])
+    }
+}
+
+/// A token that can only read is not offered what cannot read.
+priv fn tools(reads_only: bool) -> str {
+    let out: Vec<str> = []
+    for s in specs() {
+        if s.destroys && reads_only { continue }
+        let args = s.all_args()
+        let needed = [text(a.name) for a in args if a.needed]
+        out.push(object([
+            ("name", text(s.name)), ("description", text(s.about))
+            ("inputSchema", object([("type", text("object")), ("properties", object([(a.name.clone(), a.schema()) for a in args])), ("required", list(needed)), ("additionalProperties", "false")]))
+            ("annotations", object([("readOnlyHint", json(!s.changes)), ("destructiveHint", json(s.destroys)), ("openWorldHint", "false")]))
+        ]))
+    }
+    list(out)
+}
+
+priv fn server() -> str { object([("name", text("bloodtable")), ("title", text("bloodtable")), ("version", text("1.0"))]) }
+
+priv fn wrapped(id: str, result: str) -> Reply { Reply { status: 200, body: object([("jsonrpc", text("2.0")), ("id", id.clone()), ("result", result.clone())]) } }
+
+/// Something is wrong with the request itself.
+pub fn broken(status: u16, code: i64, why: str, id: str = "null", data: str = "") -> Reply {
+    let error: Vec<(str, str)> = [("code", "${code}"), ("message", text(why))]
+    if data != "" { error.push(("data", data.clone())) }
+    Reply { status, body: object([("jsonrpc", text("2.0")), ("id", id.clone()), ("error", object(error))]) }
+}
+
+/// Newer clients want to know more. `ttl` is how many milliseconds they can keep it, or 0.
+priv fn result(id: str, modern: bool, members: Vec<(str, str)>, ttl: u64 = 0) -> Reply {
+    let all = members.clone()
+    if modern {
+        all.push(("resultType", text("complete")))
+        if ttl > 0 { all.push(("ttlMs", "${ttl}")); all.push(("cacheScope", text("private"))) }
+        all.push(("_meta", object([("io.modelcontextprotocol/serverInfo", server())])))
+    }
+    wrapped(id, object(all))
+}
+
+/// The answer to a call that worked. `found` is JSON.
+pub fn Call.found(c: Call, found: str) -> Reply { result(c.id, c.modern, [("content", list([object([("type", text("text")), ("text", text(found))])])), ("structuredContent", found.clone()), ("isError", "false")]) }
+
+/// The answer to one that did not. That is no error of the protocol, so that the model can read it.
+pub fn Call.failed(c: Call, why: Why, message: str) -> Reply { result(c.id, c.modern, [("content", list([object([("type", text("text")), ("text", text("${why.word()}: ${message}"))])])), ("isError", "true")]) }
+
+/// `headers` have small letters in their names.
+priv fn header(headers: [(str, str)], name: str) -> Option<str> { for (n, value) in headers { if n == name { return .Some(value.clone()) } }; .None }
+
+/// Reads a request of someone who may ask. `reads_only` is whether that one can never change anything.
+pub fn hear(headers: [(str, str)], body: str, reads_only: bool) -> Heard {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .Answer(broken(400, -32700, "This is not JSON.")) }
+    let method = said(v, "method")
+    if !v.is_object() || method == "" { return .Answer(broken(400, -32600, "This is not a request.")) }
+    let id = match v.get_view("id") {
+        .Some(.Str { value }) => text(value)
+        .Some(.Number { value }) => std.json.encode(value)
+        // Nobody waits for an answer.
+        .None => return .Answer(Reply { status: 202 })
+        .Some(_) => return .Answer(broken(400, -32600, "The id has to be text or a number."))
+    }
+    let params = member(v, "params")
+    if !params.is_object() { return .Answer(broken(400, -32602, "The params have to be an object.", id)) }
+    let version: Option<str> = if params.get_view("_meta") is .Some(meta) { if meta.get_view(VERSION_FIELD) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } } else { .None }
+    let told = header(headers, "mcp-protocol-version")
+    let supported = object([("supported", list([text(v) for v in VERSIONS]))])
+    if !VERSIONS.to_vec().contains(version ?? told ?? MODERN) { return .Answer(broken(400, -32022, "This version is not supported.", id, supported)) }
+    let modern = version == .Some(MODERN)
+    let name = said(params, "name")
+    if modern && (told != version || (header(headers, "mcp-method") ?? "") != method || method == "tools/call" && (header(headers, "mcp-name") ?? "") != name) || !modern && told == .Some(MODERN) {
+        return .Answer(broken(400, -32020, "The headers do not say the same as the request.", id))
+    }
+    match method {
+        "server/discover" if modern => .Answer(result(id, true, [("supportedVersions", list([text(v) for v in VERSIONS])), ("capabilities", object([("tools", "{}")])), ("instructions", text(HOW_TO))], 3_600_000))
+        "initialize" if !modern => {
+            let wanted = said(params, "protocolVersion")
+            let agreed = if wanted != MODERN && VERSIONS.to_vec().contains(wanted) { wanted } else { VERSIONS[1].clone() }
+            .Answer(wrapped(id, object([("protocolVersion", text(agreed)), ("capabilities", object([("tools", "{}")])), ("serverInfo", server()), ("instructions", text(HOW_TO))])))
+        }
+        "ping" if !modern => .Answer(wrapped(id, "{}"))
+        "tools/list" => .Answer(result(id, modern, [("tools", tools(reads_only))], 300_000))
+        "tools/call" => {
+            match read_tool(name, member(params, "arguments")) {
+                .Ok((tool, connection, database)) => .Call(Call { id, modern, name, tool, connection, database })
+                .Err(why) => .Answer(broken(400, -32602, why, id))
+            }
+        }
+        _ => .Answer(broken(404, -32601, "There is no method ${method}.", id))
+    }
+}
+
+priv fn said(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(.Str { value }) { value.clone() } else { "" } }
+/// Without it, an object with nothing in it.
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { return found.to_owned() }
+    let nothing = std.json.object()
+    nothing.finish()
+}
+priv fn yes(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(.Bool { value }) { value } else { false } }
+priv fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+/// The arguments of a tool, or what is wrong with them.
+priv fn read_tool(name: str, given: std.json.Value) -> Result<(Tool, str, str), str> {
+    let args: Vec<Arg> = []
+    let is_there = false
+    for s in specs() { if s.name == name { args = s.all_args(); is_there = true } }
+    if !is_there { return .Err("There is no tool ${name}.") }
+    let .Object { keys, .. } = given else { return .Err("The arguments have to be an object.") }
+    for i in 0..keys.len() { let key = keys[i]; if ![a.name == key for a in args].contains(true) { return .Err("${name} has no argument ${key}.") } }
+    for a in args {
+        let .Some(v) = given.get_view(a.name) else { if a.needed { return .Err("${a.name} is missing.") }; continue }
+        let fits = match a.kind { "string" => v.is_str(), "integer" => v.as_u64() is .Some(_), "boolean" => v.is_bool(), _ => v.is_array() }
+        if !fits { return .Err("${a.name} has the wrong type.") }
+    }
+    let most = if name == "browse_table" { ("limit", bloodtable.session.PAGE_ROWS) } else { ("max_rows", MOST_ROWS) }
+    if given.get_view(most.0) is .Some(_) && (number(given, most.0) == 0 || number(given, most.0) > most.1) { return .Err("${most.0} must be between 1 and ${most.1}.") }
+    let look = match read_look(given, said(given, "logic")) { .Ok(l) => l, .Err(why) => return .Err(why) }
+    let (schema, table, sql) = (said(given, "schema"), said(given, "table"), said(given, "query"))
+    let tool: Tool = match name {
+        "list_connections" => .Connections
+        "list_databases" => .Databases
+        "list_schemas" => .Schemas
+        "list_tables" => .Tables { schema }
+        "describe_table" => .Describe { schema, table }
+        "browse_table" => {
+            let columns: Vec<str> = []
+            if given.get_view("columns") is .Some(.List { items }) { for i in 0..items.len() { if items[i].as_str() is .Some(c) { columns.push(c) } else { return .Err("columns has something that is not a name.") } } }
+            .Browse { schema, table, columns, look, rows: number(given, "limit"), offset: number(given, "offset") }
+        }
+        "count_rows" => .Count { schema, table, look, exact: yes(given, "exact") }
+        "explain_query" => .Explain { sql, measure: yes(given, "analyze") }
+        _ => .Run { sql, rows: number(given, "max_rows"), reads: yes(given, "read_only"), destroys: name == "confirm_destructive_operation" }
+    }
+    .Ok((tool, said(given, "connection_id"), said(given, "database")))
+}
+
+priv fn read_look(given: std.json.Value, logic: str) -> Result<bloodtable.look.Look, str> {
+    if logic != "" && logic != "and" && logic != "or" { return .Err("logic must be and or or.") }
+    let look = bloodtable.look.Look { any: logic == "or" }
+    if given.get_view("filters") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let one = items[i]
+            let operator = if said(one, "operator") == "" { "equals" } else { said(one, "operator") }
+            let compare = [c for (name, c) in COMPARES if name == operator]
+            if said(one, "column") == "" { return .Err("A filter has no column.") }
+            if compare.is_empty() { return .Err("There is no operator ${operator}.") }
+            // Left out, it would silently find other rows.
+            for key in ["value", "second_value"] { if one.get_view(key) is .Some(v) && !v.is_str() { return .Err("The ${key} of a filter has to be text.") } }
+            look.conditions.push(bloodtable.look.Condition { column: said(one, "column"), compare: compare[0], value: said(one, "value"), second: said(one, "second_value") })
+        }
+    }
+    if given.get_view("sort") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let one = items[i]
+            if said(one, "column") == "" { return .Err("A sort has no column.") }
+            look.sort.push(bloodtable.look.Sort { column: said(one, "column"), descending: said(one, "direction") == "descending" })
+        }
+    }
+    .Ok(look)
+}
+
+/// A value as JSON. Numbers that JavaScript would round stay text.
+priv fn cell(c: bloodtable.session.Cell, kind: bloodtable.session.Kind) -> str {
+    match c {
+        .Null | .Missing => "null"
+        .Text(t) => match kind {
+            .Bool if t == "t" || t == "true" || t == "1" => "true"
+            .Bool if t == "f" || t == "false" || t == "0" => "false"
+            .Number => { let v: Option<std.json.Value> = if t.len() <= 15 { try std.json.Value.parse(t) } else { .None }; if v is .Some(.Number { .. }) { t.clone() } else { text(t) } }
+            _ => text(t)
+        }
+        .Partial(t) => text("${t} [bloodtable cut this value]")
+        .Blob { size, .. } => text("[${size} bytes]")
+    }
+}
+
+/// Rows as an answer, only with `columns` if there are any, and at most `most` of them.
+pub fn rows(found: bloodtable.session.Rows, columns: Vec<str>, most: u64, ms: u64) -> str {
+    let shown = if columns.is_empty() { [i for i in 0..found.columns.len()] } else { [i for i in 0..found.columns.len() if columns.contains(found.columns[i])] }
+    let out: Vec<str> = []
+    let bytes = 0u64
+    for row in found.rows {
+        if out.len() == most || bytes > MOST_BYTES { break }
+        let one = list([cell(row[i], if i < found.kinds.len() { found.kinds[i] } else { bloodtable.session.Kind.Text }) for i in shown])
+        bytes += one.len()
+        out.push(one)
+    }
+    object([
+        ("columns", list([text(found.columns[i]) for i in shown])), ("rows", list(out)), ("row_count", "${out.len()}")
+        ("is_truncated", json(found.more || out.len() < found.rows.len())), ("execution_time_ms", "${ms}")
+    ])
+}
+
+pub fn tables(all: [bloodtable.session.Table], schema: str) -> str {
+    object([("tables", list([object([("name", text(t.name)), ("schema", text(t.schema)), ("type", text(if t.is_stored { "materialized view" } else if t.is_view { "view" } else { "table" })), ("primary_key", list([text(k) for k in t.key]))]) for t in all if !t.is_system && (schema == "" || t.schema == schema)]))])
+}
+
+pub fn schemas(all: [bloodtable.session.Table]) -> str {
+    let out: Vec<str> = []
+    for t in all { if t.schema != "" && !t.is_system && !out.contains(text(t.schema)) { out.push(text(t.schema)) } }
+    object([("schemas", list(out))])
+}
+
+pub fn structure(s: structure.Structure, sql: str) -> str {
+    object([
+        ("table", text(s.name)), ("schema", text(s.schema)), ("comment", text(s.comment)), ("primary_key", list([text(k) for k in s.key]))
+        ("columns", list([object([("name", text(c.name)), ("type", text(c.kind)), ("is_nullable", json(c.nullable)), ("default", if c.default == "" { "null" } else { text(c.default) }), ("comment", text(c.comment))]) for c in s.columns]))
+        ("indexes", list([object([("name", text(i.name)), ("columns", text(i.columns)), ("is_unique", json(i.unique))]) for i in s.indexes]))
+        ("foreign_keys", list([object([("name", text(l.name)), ("columns", text(l.columns)), ("references", text("${l.table} (${l.to})")), ("on_delete", text(l.on_delete))]) for l in s.links]))
+        ("ddl", text(sql))
+    ])
+}
