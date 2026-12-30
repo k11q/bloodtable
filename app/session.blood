@@ -139,6 +139,8 @@ pub enum Request {
     /// Says what is in a file, and writes nothing. Without a `format` it is SQL.
     Peek { path: str, format: Option<rowtext.Format>, how: rowtext.How = rowtext.How {} }
     Import(Import)
+    /// For the copy that is running. This has no `Reply`.
+    Flow(Flow)
     /// Finds out whether the server still answers.
     Ping
     /// Who is connected to the server, and what runs there.
@@ -152,12 +154,25 @@ pub enum Request {
     ChangeRole { role: Role, change: RoleChange, password: Secret }
 }
 
+/// What goes to the two sides of a copy while it runs.
+@derive(Eq, Show) pub enum Flow {
+    /// For this one of the parts of the `Feed`.
+    Rows { part: u64, rows: Vec<Vec<rowtext.Value>> }
+    /// There are no more.
+    End
+    /// A `Batch` of the `Export` was taken.
+    More
+    /// Ends either side. What was written is undone where that can be.
+    Stop
+}
+
 /// What an `Alter` is for. A `Match` only runs while the database is still made of this, and a `Thing` only while the server
 /// still says what it `was`. Then it is `now` this, or gone. `Alone` cannot be in a transaction.
 @derive(Eq, Show) pub enum Altering { Design, Alone, Create(Table), Rename { table: Table, to: str }, Marked(Vec<bloodtable.Mark>), Match(Vec<Shape>), Thing { thing: Thing, was: Option<Definition>, now: Option<Thing> } }
 
 /// Writes all rows of a query to a file. If it is `fresh`, no file may be there yet. With `by_app`, no user wrote it, so `use` does not matter. `table` is what SQL adds them to, quoted if needed.
-@derive(Eq, Show) pub struct Export { pub sql: str, pub format: rowtext.Format, pub table: str, pub path: str, pub csv: rowtext.Csv = rowtext.Csv {}, pub by_app: bool = false, pub fresh: bool = false, pub sheet: str = "", pub more: Vec<Sheet> = [] }
+/// With `pipe`, there is no file, and each `Batch` waits for a `Flow.More`.
+@derive(Eq, Show) pub struct Export { pub sql: str, pub format: rowtext.Format, pub table: str, pub path: str, pub csv: rowtext.Csv = rowtext.Csv {}, pub by_app: bool = false, pub fresh: bool = false, pub sheet: str = "", pub more: Vec<Sheet> = [], pub pipe: bool = false }
 
 /// Another query whose rows go into another sheet of the same Excel file.
 @derive(Eq, Show) pub struct Sheet { pub name: str, pub sql: str }
@@ -181,7 +196,48 @@ fn Export.each(e: Export, talk: Talk, i: u64) { if !e.more.is_empty() { reach(ta
 @derive(Eq, Show) pub struct Dump { pub path: str, pub tables: Vec<Table>, pub content: bloodtable.dump.Content = .Both, pub drops: bool = false }
 
 /// Runs the SQL in a file, or adds its rows to a table. With a `mark` from a `Peek`, the file must still be the same.
-@derive(Eq, Show) pub struct Import { pub path: str, pub into: Option<Into> = .None, pub mark: Vec<u8> = [] }
+@derive(Eq, Show) pub struct Import { pub path: str, pub into: Option<Into> = .None, pub mark: Vec<u8> = [], pub feed: Option<Feed> = .None }
+
+fn Import.is_sql(i: Import) -> bool { i.into is .None && i.feed is .None }
+
+/// Rows from another connection. `before` makes the new tables, and `after` runs once all rows are there. With `foreign`, they
+/// are from another kind of database.
+@derive(Eq, Show) pub struct Feed { pub before: Vec<str> = [], pub parts: Vec<Inlet>, pub after: Vec<str> = [], pub clash: Clash = .Stop, pub foreign: bool = false }
+
+/// What happens to a row whose key is there already.
+@derive(Copy, Eq, Show) pub enum Clash { Stop, Skip, Replace }
+
+/// Where the rows of one table go. `table` is quoted if needed. With `numbered`, SQL Server would count one of the columns
+/// itself. `kinds` are only for ClickHouse, and `words` stand before `values`.
+@derive(Eq, Show) pub struct Inlet { pub table: str, pub columns: Vec<str>, pub key: Vec<str> = [], pub numbered: bool = false, pub kinds: Vec<str> = [], pub words: str = "" }
+
+/// How a statement for these rows begins.
+fn Inlet.head(p: Inlet, clash: Clash, dialect: sqltext.Dialect) -> str {
+    let names = p.names(p.columns, dialect)
+    if dialect == .Clickhouse { return "insert into ${p.table} (${names}) ${house_values(p.columns, p.kinds)}" }
+    if dialect == .Mssql && clash != .Stop && !p.key.is_empty() { return "merge into ${p.table} with (holdlock) as t using (values\n" }
+    "insert into ${p.table} (${names}) ${if p.words == "" { "" } else { "${p.words} " }}values\n"
+}
+
+/// And how it ends.
+fn Inlet.tail(p: Inlet, clash: Clash, dialect: sqltext.Dialect) -> str {
+    if clash == .Stop || p.key.is_empty() { return "" }
+    let others = [c.clone() for c in p.columns if !p.key.contains(c)]
+    let replaces = clash == .Replace && !others.is_empty()
+    match dialect {
+        .Mysql => "\non duplicate key update ${if replaces { p.sets(others, "values(", ")", dialect) } else { p.sets([p.key[0].clone()], "", "", dialect) }}"
+        .Mssql => {
+            let names = p.names(p.columns, dialect)
+            let same = std.text.join(["t.${sqltext.quote(k, dialect)} = s.${sqltext.quote(k, dialect)}" for k in p.key], " and ")
+            ") as s (${names}) on ${same}${if replaces { "\nwhen matched then update set ${p.sets(others, "s.", "", dialect)}" } else { "" }}\nwhen not matched then insert (${names}) values (${std.text.join(["s.${sqltext.quote(c, dialect)}" for c in p.columns], ", ")});"
+        }
+        _ => if replaces { "\non conflict (${p.names(p.key, dialect)}) do update set ${p.sets(others, "excluded.", "", dialect)}" } else { "\non conflict (${p.names(p.key, dialect)}) do nothing" }
+    }
+}
+
+priv fn Inlet.names(p: Inlet, columns: [str], dialect: sqltext.Dialect) -> str { std.text.join([sqltext.quote(c, dialect) for c in columns], ", ") }
+
+priv fn Inlet.sets(p: Inlet, columns: [str], from: str, end: str, dialect: sqltext.Dialect) -> str { std.text.join(["${sqltext.quote(c, dialect)} = ${from}${sqltext.quote(c, dialect)}${end}" for c in columns], ", ") }
 
 /// `table` is quoted if needed, and `columns` are those it has. `takes` has the place of one of them for each column of the
 /// file, or `None` to skip it. If it is empty, the names say where they go.
@@ -345,6 +401,10 @@ pub enum Reply {
     /// Such as `type mood, for orders`.
     Lacks(Vec<str>)
     Peeked(Peek)
+    /// Rows of an `Export` without a file, from this one of its queries.
+    Batch { part: u64, rows: Vec<Vec<rowtext.Value>> }
+    /// The rows of one `Flow` were taken. So many were written before them.
+    Fed(u64)
     /// How many rows were added.
     Imported(u64)
     /// How many statements a file had.
@@ -497,7 +557,17 @@ priv fn serve(talk: Talk, answer: |Request| -> (Reply, Transaction)) -> Option<R
 }
 
 /// `None` once there will be no more.
-priv fn next_request(talk: Talk) -> Option<Request> { try { .Some(talk.requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+priv fn next_request(talk: Talk) -> Option<Request> {
+    loop {
+        let r = next_order(talk)
+        // These came too late for a copy that is over.
+        if r is .Some(.Flow(_)) { continue }
+        return r
+    }
+}
+
+/// The same, with what is for a copy.
+fn next_order(talk: Talk) -> Option<Request> { try { .Some(talk.requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
 
 /// Answers one request. Returns the reply that says that the connection is lost.
 @inline
@@ -521,10 +591,12 @@ fn may_change(request: Request, dialect: sqltext.Dialect) -> bool {
         .Run(all) | .RunFully(all) | .RunTogether(all) => [sqltext.effect(sql, dialect) == .Reads for sql in all].contains(false)
         .Explain { sql, measure } => measure && sqltext.effect(sql, dialect) != .Reads
         .Export(e) => !e.by_app && sqltext.effect(e.sql, dialect) != .Reads
-        .Tables | .Databases | .Browse { .. } | .Count { .. } | .Values { .. } | .EndTransaction { .. } | .Structure(_) | .Things | .Thing(_) | .Dump(_) | .Lacks(_) | .Shapes | .Whole(_) | .Write { .. } | .Put(_) | .Peek { .. } | .Ping | .Sessions | .Roles | .Grants(_) => false
+        .Tables | .Databases | .Browse { .. } | .Count { .. } | .Values { .. } | .EndTransaction { .. } | .Structure(_) | .Things | .Thing(_) | .Dump(_) | .Lacks(_) | .Shapes | .Whole(_) | .Write { .. } | .Put(_) | .Peek { .. } | .Flow(_) | .Ping | .Sessions | .Roles | .Grants(_) => false
     }
 }
 
+/// These only come while a copy runs, which reads them itself.
+const NO_COPY: str = "No copy is running."
 const STOPPED: str = "Stopped."
 const TOO_LONG: str = "Stopped, because it took longer than the time limit of this connection."
 const TWINS: str = "There are several rows with exactly these values, so this one cannot be changed by itself."
@@ -559,4 +631,4 @@ fn plan_rows(steps: [plans.Step], raw: str) -> Reply {
 }
 
 /// What to answer once `file` is done.
-priv fn imported(i: Import, file: bloodtable.files.In) -> Reply { if i.into is .Some(_) { .Imported(file.count) } else { .RanFile(file.count) } }
+priv fn imported(i: Import, file: bloodtable.files.In) -> Reply { if !i.is_sql() { .Imported(file.count) } else { .RanFile(file.count) } }

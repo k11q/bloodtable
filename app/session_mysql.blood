@@ -124,6 +124,7 @@ priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply ne
             .Dump(d) | .Lacks(d) => mysql_dump(mut conn, talk, d, request is .Dump(_))?
             .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Mysql)
             .Import(i) => mysql_import(mut conn, talk, i)
+            .Flow(_) => .Failed(NO_COPY)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.query("show databases", std.u64.MAX)?.rows])
             .Ping => { let _ = conn.query("select 1", 1)?; .Alive }
             .Sessions => mysql_sessions(mut conn, talk)?
@@ -207,16 +208,22 @@ priv fn mysql_save(mut conn: mysql.Conn, changes: [Change]) -> Reply needs { std
 
 priv fn mysql_kind(c: mysql.Column) -> Kind { if c.is_number() { .Number } else { .Text } }
 
+/// Another server can have another zone, and `timestamp` is written without one.
+const UTC_SQL: str = "set @bloodtable_time_zone = @@time_zone, time_zone = '+00:00'"
+const OWN_ZONE_SQL: str = "set time_zone = @bloodtable_time_zone"
+
 priv fn mysql_export(mut conn: mysql.Conn, talk: Talk, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
     let _ = conn.query(NO_LIMIT_SQL, 0)?
+    if e.pipe { let _ = conn.query(UTC_SQL, 0)? }
     let reply = try { mysql_write(mut conn, talk, e)? } catch { problem => mysql_failure(problem, true) }
     if reply is .Lost(_) { return reply }
+    if e.pipe { let _ = conn.query(OWN_ZONE_SQL, 0)? }
     let _ = conn.query(SELECT_LIMIT_SQL, 0)?
     reply
 }
 
 priv fn mysql_write(mut conn: mysql.Conn, talk: Talk, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
-    let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
+    let out = try { bloodtable.files.Out.create(e.path, e.fresh, e.pipe)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
     let parts = e.parts(.Mysql)
@@ -242,13 +249,16 @@ priv fn mysql_import(mut conn: mysql.Conn, talk: Talk, i: Import) -> Reply needs
     let file = try { bloodtable.files.In.new(i, data, .Mysql)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
     // A file of SQL turns settings around, and sets them back only if it gets to its end.
-    if i.into is .None && (try conn.query("set @bloodtable_mode = @@sql_mode, @bloodtable_time_zone = @@time_zone, @bloodtable_links = @@foreign_key_checks, @bloodtable_unique = @@unique_checks", 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.is_sql() && (try conn.query("set @bloodtable_mode = @@sql_mode, @bloodtable_time_zone = @@time_zone, @bloodtable_links = @@foreign_key_checks, @bloodtable_unique = @@unique_checks", 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.feed is .Some(_) && (try conn.query(UTC_SQL, 0)) is .Err(e) { return mysql_failure(e, true) }
     let reply = try { mysql_run_file(mut conn, mut file)?; imported(i, file) } catch { e => mysql_failure(e, true) }
-    if i.into is .None && !(reply is .Lost(_)) && (try conn.query("set sql_mode = @bloodtable_mode, time_zone = @bloodtable_time_zone, foreign_key_checks = @bloodtable_links, unique_checks = @bloodtable_unique", 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.feed is .Some(_) && !(reply is .Lost(_)) && (try conn.query(OWN_ZONE_SQL, 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.is_sql() && !(reply is .Lost(_)) && (try conn.query("set sql_mode = @bloodtable_mode, time_zone = @bloodtable_time_zone, foreign_key_checks = @bloodtable_links, unique_checks = @bloodtable_unique", 0)) is .Err(e) { return mysql_failure(e, true) }
     file.explain(reply)
 }
 
 priv fn mysql_run_file(mut conn: mysql.Conn, mut file: bloodtable.files.In) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    for sql in file.early() { let _ = conn.query(sql, 0)? }
     let alone = !conn.in_transaction()
     if file.together { let _ = conn.query(if alone { "begin" } else { "savepoint bloodtable_save" }, 0)? }
     errdefer {

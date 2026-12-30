@@ -423,6 +423,13 @@ except in MySQL and MariaDB, which stop at the first statement that fails. Trigg
 tables and the order of columns are not compared or not changed. This works for PostgreSQL, MySQL, MariaDB, SQLite and
 libSQL.
 
+**Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
+of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
+keys between the tables that go along, and the window names what cannot be the same. For a table that is there, choose where each
+column goes, and whether a row with the same key stops the copy, stays or is replaced. You read the SQL before anything runs.
+Rows go over in parts, so tables can be larger than the memory. It is all or nothing, except that new tables stay in MySQL,
+and also the rows so far in ClickHouse, and the window says so. It works between all databases with SQL.
+
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
 one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
 belong and missing keys are named before anything is written. What separates the
