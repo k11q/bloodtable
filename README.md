@@ -220,6 +220,11 @@ every five seconds while you see it, over a connection of its own, and leaves no
 statement or end a session, except those of this app. SQL Server can only end sessions, and ClickHouse and MongoDB can
 only stop statements.
 
+**Live Messages…**, in the same menu, listens to channels of PostgreSQL, Redis and Valkey, and shows each message as it comes, over a
+connection of its own. The list can be paused, filtered, cleared, copied and exported, and a JSON payload is laid out to read. It keeps
+the last 10,000 messages or 16 MB, and says how many older ones it dropped. A lost connection comes back by itself, and a row
+shows where messages can be missing. You can also send a message, which follows the safety of the connection.
+
 **Users and Roles** is for PostgreSQL, MySQL and MariaDB. It creates and drops users, changes passwords, and gives and
 takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
