@@ -18,7 +18,7 @@ pub fn tableplus(file: str, groups: str) -> Vec<Found> {
             raw.ssh = .Some(RawSsh { host: text(e, "ServerAddress"), port: text(e, "ServerPort"), user: text(e, "ServerUser"), by_password: !by_key })
         }
         for (id, name) in names { if id == text(e, "GroupID") && id != "" { raw.group = name.clone() } }
-        out.push(raw.found())
+        out.push(raw.found().kept_in("com.tableplus.TablePlus", "${text(e, "ID")}_database", "com.tableplus.TablePlus", "${text(e, "ID")}_server", text(e, "ID") != ""))
     }
     out
 }
@@ -44,7 +44,8 @@ priv fn favourites(folder: Element, group: str, mut out: Vec<Found>) {
             socket: if kind == "1" { text(e, "socket") } else { "" }, needs_tls: is_on(text(e, "useSSL"))
         }
         if kind == "2" { raw.ssh = .Some(RawSsh { host: text(e, "sshHost"), port: text(e, "sshPort"), user: text(e, "sshUser"), key: if is_on(text(e, "sshKeyLocationEnabled")) { text(e, "sshKeyLocation") } else { "" }, by_password: true }) }
-        out.push(raw.found())
+        let id = "${text(e, "name")} (${text(e, "id")})"
+        out.push(raw.found().kept_in("Sequel Ace : ${id}", "${raw.user}@${raw.host}/${raw.database}", "Sequel Ace SSHTunnel : ${id}", "${text(e, "sshUser")}@${text(e, "sshHost")}", text(e, "id") != ""))
     }
 }
 
@@ -166,19 +167,66 @@ pub fn datagrip(file: str, local: str, ssh_configs: str, home: str) -> Vec<Found
                 }
             }
         }
-        out.push(raw.found())
+        out.push(raw.found().kept_in("IntelliJ Platform DB — ${e.attribute("uuid")}", "", "", "", e.attribute("uuid") != ""))
     }
     out
 }
 
-/// What to ask Beekeeper Studio's `app.db`. Its passwords stay behind.
-pub const BEEKEEPER: str = "select name, connectionType, host, port, username, defaultDatabase, sshEnabled, sshHost, sshPort, sshUsername, sshMode, sshKeyfile, ssl from saved_connection where workspaceId = -1 order by id"
+/// Says where the passwords are, if this connection has any use for them.
+priv fn Found.kept_in(f: Found, service: str, account: str, way_service: str, way_account: str, known: bool) -> Found {
+    let out = f.clone()
+    if !known || f.problem != "" { return out }
+    if f.connection.password == .Ask { out.login = .Keychain { service: service.clone(), account: account.clone() } }
+    if f.connection.route is .Ssh(s) && s.by_password && way_service != "" { out.way = .Keychain { service: way_service.clone(), account: way_account.clone() } }
+    out
+}
+
+/// What `security find-generic-password -g` says about the password. If it has more than plain characters, they are there as numbers.
+pub fn keychain_password(said: str) -> str {
+    for line in said.split("\n") {
+        if !line.starts_with("password: ") { continue }
+        let rest = line["password: ".len()..line.len()].clone()
+        if rest.starts_with("0x") { 
+            let parts = rest["0x".len()..rest.len()].clone().split(" ")
+            return if hex(parts[0]) is .Some(bytes) { std.text.from_utf8_lossy(bytes).clone() } else { "" }
+        }
+        return if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") { rest[1..rest.len() - 1].clone() } else { "" }
+    }
+    ""
+}
+
+/// Beekeeper Studio's own key, from the text of its file `.key`. What that is closed with is part of its source.
+pub fn beekeeper_key(file: str) -> str { at(json(unsealed(std.text.trim(file), "38782F413F442A472D4B6150645367566B59703373367639792442264529482B")) ?? std.json.Value.Null, ["encryptionKey"]) }
+
+pub fn beekeeper_secret(text: str, key: str) -> str {
+    let value = json(unsealed(text, key)) ?? std.json.Value.Null
+    if value.as_str() is .Some(s) { s } else { "" }
+}
+
+/// A checksum, where the blocks begin, and the blocks. Nothing if the checksum is of something else.
+priv fn unsealed(text: str, key: str) -> str {
+    if text.len() <= 96 || key == "" { return "" }
+    for b in std.bytes.of_str(text) { if b > 126 { return "" } }
+    let own = std.crypto.sha256(std.bytes.of_str(key))
+    if hex(text[0..64]) != .Some(std.crypto.hmac_sha256(own, std.bytes.of_str(text[64..text.len()])).to_vec()) { return "" }
+    let (.Some(start), .Ok(data)) = (hex(text[64..96]), try std.enc.base64_decode_vec(std.bytes.of_str(text[96..text.len()]), .Standard)) else { return "" }
+    if decrypt(own.to_vec(), start, data) is .Some(clear) { std.text.from_utf8_lossy(clear) } else { "" }
+}
+
+/// What to ask Beekeeper Studio's `app.db`.
+pub const BEEKEEPER: str = "select name, connectionType, host, port, username, defaultDatabase, sshEnabled, sshHost, sshPort, sshUsername, sshMode, sshKeyfile, ssl, password, sshPassword, uniqueHash from saved_connection where workspaceId = -1 order by id"
+
+/// Its saved queries, with the `uniqueHash` of the connection that each one is for.
+pub const BEEKEEPER_QUERIES: str = "select title, text, connectionHash from favorite_query order by id"
 
 /// Reads a row of `BEEKEEPER`.
 pub fn beekeeper(row: [str]) -> Found {
     let raw = Raw { name: row[0].clone(), engine: row[1].clone(), host: row[2].clone(), port: row[3].clone(), user: row[4].clone(), database: row[5].clone(), needs_tls: is_on(row[12]) }
     if is_on(row[6]) { raw.ssh = .Some(RawSsh { host: row[7].clone(), port: row[8].clone(), user: row[9].clone(), key: if row[10] == "keyfile" { row[11].clone() } else { "" }, by_password: row[10] == "userpass" }) }
-    raw.found()
+    let out = raw.found()
+    if out.connection.password == .Ask && row[13] != "" { out.login = .Sealed(row[13].clone()) }
+    if out.connection.route is .Ssh(way) && way.by_password && row[14] != "" { out.way = .Sealed(row[14].clone()) }
+    out
 }
 
 priv fn either(first: str, second: str) -> str { if first != "" { first.clone() } else { second.clone() } }
