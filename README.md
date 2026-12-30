@@ -314,7 +314,8 @@ at once. It can also show the row as JSON, only what is changed, or facts about 
 
 ## Change values
 
-Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON. In a text of
+Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON; in
+other columns, text that was JSON and is not any more is kept only with **Keep as text**. In a text of
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
 time now or a new UUID.
 
@@ -325,16 +326,19 @@ all of it first, and changes nothing if one of the rows was changed since. The a
 
 **⌥↩** shows the selected value above the rows. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
 longer, the bar says so. PNG, JPEG, GIF, WebP and BMP are shown as pictures, up to 32 megapixels; an animation shows only its first
-picture. TIFF, HEIC and AVIF are recognised, but only shown as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
+picture. An SVG is drawn by macOS, which loads nothing that it links to; one that takes longer than two seconds stays text. TIFF, HEIC
+and AVIF are recognised, but only shown as hex. A picture can be copied. **Edit** changes bytes as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
 is saved like every other change. ClickHouse, MongoDB, Elasticsearch and Redis cannot take files.
 
 JSON is shown as a tree. Return or a click on an arrow opens and closes a part, the search leaves only what fits and where it is, and
-a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
+a right click copies a value, all of the JSON, a name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
 A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays of plain values.
 Return changes an element, Delete removes it, and the buttons add one, move it or set it to NULL. A vector shows its dimensions and
 takes no other number of them.
+
+A web address in a value is opened or copied from the menu of its cell.
 
 **Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
