@@ -16,7 +16,10 @@ pub struct Lists {
     pub menu: Option<(What, str)> = .None
     pub folder: Option<FolderMenu> = .None
     pub question: Option<FindQuestion> = .None
-    /// Of the history: only runs that failed, those of all connections, how many at most, and whether the menu for that is open.
+    /// An earlier query that is shown as a whole.
+    pub look: Option<queries.Past> = .None
+    /// Of the history: only those of the last days if there is a number, only runs that failed, those of all connections, how many at most, and whether the menu for that is open.
+    pub days: u64 = 0
     pub failed: bool = false
     pub everywhere: bool = false
     pub most: u64 = HISTORY_PART
@@ -41,6 +44,11 @@ pub enum ListMsg {
     /// Opens the menu of the history.
     Options
     OnlyFailed
+    /// Only runs of so many days, or all without a number.
+    Days(u64)
+    CloseLook
+    CopyLook
+    OpenLook
     Everywhere
     /// Stops keeping what runs, or goes on with it.
     Pause
@@ -53,7 +61,7 @@ pub enum ListMsg {
     Refuse
 }
 
-@derive(Eq, Show) pub enum SideLine { Group { title: str, count: u64, folded: bool }, One(What), More }
+@derive(Eq, Show) pub enum SideLine { Group { title: str, count: u64, folded: bool }, One(What), More, Linked { path: str, folded: bool } }
 
 pub fn SideFace.label(f: SideFace) -> str { match f { .Tables => "Tables", .Queries => "Queries", .History => "History" } }
 
@@ -69,6 +77,7 @@ fn App.on_lists(mut app: App, move msg: ListMsg) {
         .Show(face) => {
             if face != app.lists.face { app.lists = Lists { face, folded: app.lists.folded.clone() } }
             app.no_side = false
+            if face == .Queries { app.read_folders() }
             app.focus = .Some(.SideFilter)
         }
         .Type(text) => { app.lists.filter = text; app.lists.scroll = 0.0; app.choose_first() }
@@ -88,8 +97,12 @@ fn App.on_lists(mut app: App, move msg: ListMsg) {
         .Options => app.lists.options = true
         .OnlyFailed => app.list_anew({ lists => Lists { failed: !lists.failed, ..lists.clone() } })
         .Everywhere => app.list_anew({ lists => Lists { everywhere: !lists.everywhere, ..lists.clone() } })
+        .Days(n) => app.list_anew({ lists => Lists { days: n, ..lists.clone() } })
+        .CloseLook => { app.lists.look = .None; app.focus = .Some(.SideFilter) }
+        .CopyLook => if app.lists.look is .Some(p) { app.copied = .Some(p.sql.clone()) }
+        .OpenLook => if std.mem.replace(mut app.lists.look, .None) is .Some(p) { app.works[app.current].open_query(Kept { sql: p.sql.clone() }); app.collect(app.current) }
         .Pause => { app.lists.options = false; app.keep_settings(Settings { no_history: !app.settings.no_history, ..app.settings.clone() }) }
-        .Clear => { app.lists.options = false; app.lists.question = app.clear_question() }
+        .Clear => { app.lists.options = false; app.lists.question = if app.is_narrow() { .Some(.Listed([p.clone() for p in app.papers.history if app.is_listed(p)])) } else { app.clear_question() } }
         .More => app.lists.most += HISTORY_PART
         .Do(action) => if std.mem.replace(mut app.lists.menu, .None) is .Some((what, name)) && app.is_still(what, name) {
             if action.leaves() { app.leave_with(what, action); return }
@@ -114,7 +127,7 @@ priv fn App.list_anew(mut app: App, change: |Lists| -> Lists) {
 
 /// Whether there still is such a thing at this place.
 priv fn App.is_still(app: App, what: What, name: str) -> bool {
-    match what { .Saved(i) => i < app.papers.queries.len(), .Past(i) => i < app.papers.history.len(), _ => false } && app.item(what).name == name
+    match what { .Saved(i) => i < app.papers.queries.len(), .Past(i) => i < app.papers.history.len(), .File { folder, file } => folder < app.linked.folders.len() && file < app.linked.folders[folder].files.len(), _ => false } && app.item(what).name == name
 }
 
 pub fn App.side_chosen(app: App) -> Option<What> { if app.lists.at is .Some((what, name)) && app.is_still(what, name) { .Some(what) } else { .None } }
@@ -142,20 +155,30 @@ pub fn App.side_lines(app: App) -> Vec<SideLine> {
         out.push(.Group { title, count: inside.len(), folded })
         if !folded { for i in inside { out.push(.One(.Saved(i))) } }
     }
+    for l in app.linked_lines(wanted) { out.push(l.clone()) }
     out
+}
+
+/// Whether the history shows something else than all runs of this connection.
+fn App.is_narrow(app: App) -> bool { app.lists.everywhere || app.lists.failed || app.lists.days > 0 || std.text.trim(app.lists.filter) != "" }
+
+/// Whether the history shows this run.
+fn App.is_listed(app: App, p: queries.Past) -> bool {
+    let wanted = std.text.lower(std.text.trim(app.lists.filter))
+    (app.lists.everywhere || p.connection == app.works[app.current].connection.id) && (!app.lists.failed || p.failed)
+        && (app.lists.days == 0 || app.day_of(p.at) > app.day_of(app.now) - app.lists.days.to_i64()) && (wanted == "" || std.text.lower(p.sql).contains(wanted))
 }
 
 /// The history by day, the newest first.
 priv fn App.history_lines(app: App) -> Vec<SideLine> {
-    let wanted = std.text.lower(std.text.trim(app.lists.filter))
-    let own = app.works[app.current].connection.id.clone()
+    let wanted = std.text.trim(app.lists.filter)
     let today = app.day_of(app.now)
     let out: Vec<SideLine> = []
     let (day, title, found): (Option<i64>, str, u64) = (.None, "", 0)
     for k in 0..app.papers.history.len() {
         let i = app.papers.history.len() - 1 - k
         let p = app.papers.history[i]
-        if p.connection != own && !app.lists.everywhere || app.lists.failed && !p.failed || wanted != "" && !std.text.lower(p.sql).contains(wanted) { continue }
+        if !app.is_listed(p) { continue }
         if found == app.lists.most { out.push(.More); break }
         found += 1
         let now = app.day_of(p.at)
@@ -172,7 +195,7 @@ priv fn App.history_lines(app: App) -> Vec<SideLine> {
 /// Seconds since 1970 where the user is.
 priv fn App.local(app: App, at: u64) -> i64 { at.to_i64() + app.zone.offset(at.to_i64()) }
 
-priv fn App.day_of(app: App, at: u64) -> i64 { app.local(at) / 86_400 }
+fn App.day_of(app: App, at: u64) -> i64 { app.local(at) / 86_400 }
 
 pub fn day_title(day: i64, today: i64) -> str { if day == today { "Today" } else if day == today - 1 { "Yesterday" } else { date_text(day) } }
 
