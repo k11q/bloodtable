@@ -358,6 +358,11 @@ pub struct Workspace {
     pub tiles: Vec<Tile> = []
     pub tiles_run: bool = false
     pub board: TileBoard = TileBoard {}
+    pub backup: Option<Backup> = .None
+    /// Where the time of the running statement went, and whether that is shown for the last one.
+    pub timing: Option<bloodtable.session.Timing> = .None
+    pub shows_timing: bool = false
+    pub backups: u64 = 0
     /// How long that took, or the last one.
     pub batch_ms: u64 = 0
     pub intake: Option<Intake> = .None
@@ -454,7 +459,7 @@ pub struct Workspace {
 
 /// `sort` of `look` is not used.
 /// `naming` is the name that it gets when it is saved.
-pub struct Filter { pub look: bloodtable.look.Look, pub choosing: Option<Choosing> = .None, pub naming: Option<str> = .None, pub hints: Option<Hints> = .None }
+pub struct Filter { pub look: bloodtable.look.Look, pub held: Option<u64> = .None, pub choosing: Option<Choosing> = .None, pub naming: Option<str> = .None, pub hints: Option<Hints> = .None }
 
 @derive(Copy) pub enum HintStep { Down, Up, Take, Pick(u64) }
 
@@ -462,6 +467,9 @@ pub struct Filter { pub look: bloodtable.look.Look, pub choosing: Option<Choosin
 @derive(Copy, Eq, Show) pub enum Choosing { Column(u64), Field(u64), Compare(u64), Line(u64), More, Forget }
 
 pub enum FilterMsg {
+    /// Moves a condition while its handle is dragged.
+    Drag { from: u64, to: u64 }
+    Drop
     /// Uses all conditions, or none if all are used.
     ToggleAll
     /// Shows or hides the bar. What it shows goes on.
@@ -510,6 +518,9 @@ pub enum WorkMsg {
     Rules(RuleMsg)
     /// Copies one of the figures about the selected cells.
     CopySum(u64)
+    /// Opens or closes where the time of the result went. A pick copies it.
+    ShowTiming(bool)
+    CopyTiming
     Date(DateMsg)
     Edit(codeedit.Event)
     Hints(HintMsg)
@@ -535,6 +546,7 @@ pub enum WorkMsg {
     Dictionary { html: bool }
     Batch(BatchMsg)
     Hunt(HuntMsg)
+    Backup(BackupMsg)
     Intake(IntakeMsg)
     Pile(PileMsg)
     /// Files of this kind, whatever they are called. `None` is SQL.
@@ -679,6 +691,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
             if action is .Icon(cell) { w.follow(cell) }
             if action is .Type(text) { w.type_cell(text) }
             if action is .Delete { w.delete_rows() }
+            if action is .Below && w.can_change(w.tab.rows.rows.len()) { w.add_row(view) }
             if action is .Head { col, add } { w.sort(col, add) }
             if action is .Copy { w.copy_cells() }
             if action is .Menu { on, .. } { w.row_menu = .Some(RowMenu { on, view }); if w.row_items().is_empty() { w.row_menu = .None } }
@@ -691,6 +704,8 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Columns(m) => w.on_columns(move m)
         .Rules(m) => w.on_rules(move m)
         .CopySum(i) => w.copy_sum(i)
+        .ShowTiming(on) => w.shows_timing = on && !w.tab.spans().is_empty()
+        .CopyTiming => { w.shows_timing = false; w.copied = .Some(std.text.join(["${name}: ${shown_time(ms)}" for (name, ms) in w.tab.spans()], "\n")); w.tab.note = "" }
         .PickRow(m) => w.on_row_pick(move m)
         .Date(m) => w.on_date(move m)
         .Filter(m) => w.on_filter(move m)
@@ -712,6 +727,7 @@ pub fn Workspace.on(mut w: Workspace, move msg: WorkMsg) {
         .Dictionary { html } => w.export_dictionary(html)
         .Batch(m) => w.on_batch(move m)
         .Hunt(m) => w.on_hunt(move m)
+        .Backup(m) => w.on_backup(move m)
         .Intake(m) => w.on_intake(move m)
         .Pile(m) => w.on_pile(m)
         .CodeFind(m) => w.on_code_find(move m)
@@ -912,6 +928,7 @@ priv fn Workspace.set_safety(mut w: Workspace, safety: connections.Safety) {
 fn Workspace.reopen(mut w: Workspace) {
     w.leave_aside()
     w.leave_hunt()
+    w.leave_backup()
     w.calls.push(.End(w.link))
     w.dial()
 }
@@ -963,6 +980,7 @@ pub fn Workspace.leave(mut w: Workspace) {
     w.leave_live("")
     w.end_terminals()
     w.leave_hunt()
+    w.leave_backup()
     if std.mem.replace(mut w.greeting, false) { w.calls.push(.Cut(w.greet_link())) }
     if w.state is .Lost(_) || w.state == .Closed { return }
     let _ = w.visit_asker()
@@ -1204,6 +1222,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
         if w.batch.clone() is .Some(b) && b.step == .Run { b.at = at; w.batch = .Some(b) } else { w.tab.reached = at }
         return
     }
+    if reply is .Timed(t) { w.timing = .Some(t); return }
     if reply is .Said(lines) { for text in lines { w.tab.said.push(text.clone()) }; return }
     if reply is .Part { at, rows } { w.tab.add_result(at, w.reads(at), rows.clone(), ""); return }
     if w.is_batching() && (reply is .Exported(_) || reply is .Failed(_)) { w.take_job(move reply); return }
@@ -1233,6 +1252,8 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     }
     if reply is .Rows(rows) && !w.tab.running.is_empty() {
         w.tab.add_result(w.tab.running.len() - 1, w.reads(w.tab.running.len() - 1), rows.clone(), time_text(w.took, w.tab.running.len()))
+        let timing = std.mem.replace(mut w.timing, .None)
+        if w.tab.running.len() == 1 && timing is .Some(t) { w.tab.results[w.tab.result].spans = spans_of(t, w.took) }
         if w.tab.explains { let sql = w.tab.running[0].clone(); w.note_plan(sql) }
         w.settle_place()
         w.tab.add_said()
@@ -1255,6 +1276,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
                 w.tab.rows = rows
                 w.fit_rows()
             } else if same { w.show_again(rows) } else { w.tab.show(rows) }
+            if w.settings.filter_shown && !same && w.tab.filter is .None { w.show_filter() }
             if w.tab.page is .Some(p) { w.tab.grid.numbers = .Some(p.offset + 1); w.learn_fields(w.tables[p.table].clone()); w.fit_links() }
             w.settle_place()
             w.tab.learn_total()
@@ -1318,7 +1340,7 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
             // Those before the one that failed are done.
             if w.may_have_changed() || w.altering is .Marked(_) { w.altering = .Design; w.load_tables() }
         }
-        .Batch { .. } | .Fed(_) | .Step { .. } | .Cause(_) | .Loaded(_) | .Things(_) | .NoThings(_) | .Shapes(_) | .Tested { .. } | .Alive | .Stale | .Heard { .. } | .Door { .. } | .Sessions(_) | .Vitals(_) | .Stopped(_) | .Roles(_) | .Grants(_) | .Changed | .Installed | .NoLibrary | .Said(_) | .Lost(_) | .Part { .. } | .Reached(_) | .Moved(_) | .Noted(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
+        .Batch { .. } | .Fed(_) | .Step { .. } | .Cause(_) | .Loaded(_) | .Things(_) | .NoThings(_) | .Shapes(_) | .Tested { .. } | .Alive | .Stale | .Heard { .. } | .Door { .. } | .Sessions(_) | .Vitals(_) | .Stopped(_) | .Roles(_) | .Grants(_) | .Changed | .Installed | .NoLibrary | .Timed(_) | .Said(_) | .Lost(_) | .Part { .. } | .Reached(_) | .Moved(_) | .Noted(_) | .Catalog(_) | .Apart | .New(_) | .AsksCode { .. } => {}
     }
 }
 
