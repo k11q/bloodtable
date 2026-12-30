@@ -98,26 +98,83 @@ test "new connections are selected in the list, whatever was searched there" {
 
 test "connections go to a file without passwords, and come back" {
     let app = bloodtable.App.new()
-    let owner = connections.Connection { id: "1", user: "me", used_at: 9, favourite: true, group: "G", tags: ["eu"], ..at("Owner", "h").connection }
-    app.connections = [owner, connections.Connection { id: "2", login_from: "1", files: true, safety: .Off, ..at("Shop", "h2").connection }]
+    let owner = connections.Connection { id: "a", user: "me", used_at: 9, favourite: true, group: "G", tags: ["eu"], ..at("Owner", "h").connection }
+    app.connections = [owner, connections.Connection { id: "b", login_from: "a", files: true, safety: .Off, ..at("Shop", "h2").connection }]
+    app.papers.queries = [queries.Saved { id: "q", name: "Mine", sql: "select 1", connection: "b" }, queries.Saved { id: "r", name: "Ours", sql: "select 2" }]
     app.on(.Import(.Export { all: true }))
-    let all: Vec<connections.Connection> = if app.wishes[0] is .ExportConnections(out) { out.clone() } else { [] }
-    assert all.len() == 2 && all[1].user == "me" && all[1].login_from == "" && all[0].used_at == 0 && all[0].tags == ["eu"]
+    app.on(.Import(.Write))
+    // The file is encrypted unless the user says otherwise.
+    assert app.wishes.is_empty() && app.importing is .Some(.Packing(e)) && e.problem == "Enter a password."
+    app.on(.Import(.Locks(false)))
+    app.on(.Import(.Write))
+    let out = if app.wishes[0] is .ExportConnections(e) { e.clone() } else { bloodtable.Package { parcel: bloodtable.transfer.Parcel { connections: [] }, keys: [] } }
+    let all = out.parcel.connections.clone()
+    assert out.password == "" && all.len() == 2 && all[1].user == "me" && all[1].login_from == "" && all[0].used_at == 0 && all[0].tags == ["eu"]
+    // It logs in with the password of the other one.
+    assert out.keys == [("a", ""), ("a", "")] && [q.name.clone() for q in out.parcel.queries] == ["Mine"]
     provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("Connections.json")?
-        bloodtable.foreign.write(path, all)?
-        let back = bloodtable.foreign.read(.File, "/none", path)?
-        assert hosts(back) == ["Owner", "Shop"] && back[0].connection.group == "G"
+        bloodtable.foreign.write(path, out.parcel, "")?
+        let back = bloodtable.foreign.read(.File, "/none", path)?.found
+        assert hosts(back) == ["Owner", "Shop"] && back[0].connection.group == "G" && back[0].queries.is_empty() && back[1].queries == [imports.Query { name: "Mine", sql: "select 1" }]
         // A file of somebody else decides less.
-        assert back[1].connection.safety == .AskChanges && !back[1].connection.files
-        for (text, why) in [("{}", "no file with connections"), ("{\"version\":99,\"connections\":[]}", "newer version")] {
+        assert back[1].connection.safety == .AskChanges && !back[1].connection.files && back[1].connection.password == .Ask && back[1].connection.id == ""
+        for (text, why) in [("{}", "no file with connections"), ("{\"library\":{\"version\":99,\"connections\":[]}}", "newer version")] {
             std.sys.Fs.write_atomic(path, text)?
             assert (try bloodtable.foreign.read(.File, "/none", path)) is .Err(e) && e.message.contains(why)
         }
-        std.sys.Fs.write_atomic(path, "{\"version\":1,\"connections\":[{\"id\":\"x\",\"engine\":\"Oracle\"}]}")?
-        assert bloodtable.foreign.read(.File, "/none", path)?[0].problem != ""
+        std.sys.Fs.write_atomic(path, "{\"library\":{\"version\":1,\"connections\":[{\"id\":\"x\",\"engine\":\"Oracle\"}]}}")?
+        assert bloodtable.foreign.read(.File, "/none", path)?.found[0].problem != ""
+    }
+}
+
+priv fn type_in(mut app: bloodtable.App, again: bool, text: str) {
+    let change = ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: text.clone() }
+    app.on(.Import(if again { .Again(change) } else { .Password(change) }))
+}
+
+test "an encrypted file takes the passwords and saved queries along" {
+    let app = bloodtable.App.new()
+    app.connections = [connections.Connection { id: "a", project: "P", ..at("Shop", "h").connection }, connections.Connection { id: "b", ..at("Else", "h2").connection }]
+    app.papers.queries = [queries.Saved { id: "r", name: "Ours", sql: "select 2" }]
+    // All of the project that the list shows.
+    app.settings.project = "P"
+    app.on(.Import(.Export { all: true }))
+    app.on(.Import(.Shared(true)))
+    type_in(mut app, false, "one")
+    type_in(mut app, true, "two")
+    app.on(.Import(.Write))
+    assert app.wishes.is_empty() && app.importing is .Some(.Packing(e)) && e.problem == "The passwords are not the same."
+    app.on(.Import(.Export { all: true }))
+    app.on(.Import(.Shared(true)))
+    type_in(mut app, false, "one")
+    type_in(mut app, true, "one")
+    app.on(.Import(.Write))
+    assert app.importing is .None && app.wishes.len() == 1
+    let out = if app.wishes[0] is .ExportConnections(e) { e.clone() } else { bloodtable.Package { parcel: bloodtable.transfer.Parcel { connections: [] }, keys: [] } }
+    assert out.password == "one" && out.parcel.connections.len() == 1
+    let parcel = bloodtable.transfer.Parcel { secrets: [bloodtable.transfer.Secret { id: "1", password: "s3cret" }], ..out.parcel.clone() }
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("Connections.json")?
+        bloodtable.foreign.write(path, parcel, "one")?
+        assert bloodtable.foreign.is_locked(path) && (try bloodtable.foreign.read(.File, "", path, "two")) is .Err(e) && e.message == bloodtable.transfer.REFUSED
+        let back = bloodtable.foreign.read(.File, "", path, "one")?
+        assert back.found[0].password == "s3cret" && back.found[0].connection.password == .Keychain && back.queries == [imports.Query { name: "Ours", sql: "select 2" }]
+        app.wishes = []
+        app.connections = []
+        app.offer(back.found, back.queries)
+        assert written(app).contains("1 saved queries too") && !written(app).contains("s3cret")
+        app.on(.Import(.Keep))
+        assert app.wishes.len() == 2 && app.wishes[1] == .KeepQueries(back.queries.clone())
+        app.wishes = []
+        app.offer(back.found, back.queries)
+        app.on(.Import(.WithQueries(false)))
+        app.on(.Import(.Keep))
+        assert app.wishes.len() == 1
     }
 }
 
@@ -140,8 +197,8 @@ test "files are found where the apps keep them" {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
             std.sys.Fs.write_atomic(path, text)?
         }
-        assert hosts(bloodtable.foreign.read(.TablePlus, home, "")?) == ["plus"] && hosts(bloodtable.foreign.read(.DBeaver, home, "")?) == ["beaver"] && hosts(bloodtable.foreign.read(.DataGrip, home, "")?) == ["grip"]
-        assert hosts(bloodtable.foreign.read(.Project, home, "${home}/p")?) == ["api/.env"]
+        assert hosts(bloodtable.foreign.read(.TablePlus, home, "")?.found) == ["plus"] && hosts(bloodtable.foreign.read(.DBeaver, home, "")?.found) == ["beaver"] && hosts(bloodtable.foreign.read(.DataGrip, home, "")?.found) == ["grip"]
+        assert hosts(bloodtable.foreign.read(.Project, home, "${home}/p")?.found) == ["api/.env"]
         for none in [bloodtable.foreign.Source.SequelAce, .Workbench, .Beekeeper, .Navicat] { assert (try bloodtable.foreign.read(none, home, "/none")) is .Err(_) }
         let path = "${support}/beekeeper-studio/app.db"
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
@@ -149,7 +206,7 @@ test "files are found where the apps keep them" {
         defer db.close()
         db.run("create table saved_connection (id integer primary key, name, connectionType, host, port integer, username, defaultDatabase, sshEnabled, sshHost, sshPort, sshUsername, sshMode, sshKeyfile, ssl, workspaceId)")?
         db.run("insert into saved_connection (name, connectionType, host, port, sshEnabled, ssl, workspaceId) values ('bee', 'postgresql', 'h', 5433, 0, 0, -1), ('cloud', 'mysql', 'h', 1, 0, 0, 7)")?
-        let bee = bloodtable.foreign.read(.Beekeeper, home, "")?
+        let bee = bloodtable.foreign.read(.Beekeeper, home, "")?.found
         let seen = bloodtable.foreign.look(home)
         assert seen.contains((.Beekeeper, .Count(1))) && seen.contains((.TablePlus, .Count(1))) && seen.contains((.Workbench, .None)) && seen.contains((.SequelAce, .None)) && seen.contains((.Project, .Choose))
         assert hosts(bee) == ["bee"] && bee[0].connection.place == .Host { host: "h", port: 5433 } && bee[0].connection.user == ""
