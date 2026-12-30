@@ -175,14 +175,16 @@ test "an import looks at the file first, adds rows, and shows them" {
     assert w.intake is .Some(i) && i.problem == "Rows 1 to 2: no" && !w.busy
     w.on(.Intake(.Start))
     w.calls = []
-    w.receive(.Imported(2))
-    assert w.intake is .None && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. } && w.busy
+    w.receive(.Imported(bloodtable.session.Tally { added: 2 }))
+    assert w.intake is .Some(i) && i.done is .Some(_) && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. } && w.busy
     w.receive(.Rows(bloodtable.session.Rows { columns: ["id"], kinds: [.Number], rows: [[.Text("1")]] }))
-    assert w.tab.status == "2 rows added. 1 row"
+    assert w.tab.status == "2 added. 1 row"
+    w.on(.Intake(.Close))
+    assert w.intake is .None
     w.import("/x/new.csv")
     w.receive(file_of(["id"]))
     w.on(.Intake(.Start))
-    w.receive(.Imported(2))
+    w.receive(.Imported(bloodtable.session.Tally { added: 2 }))
     w.receive(.Failed("no"))
     w.on(.PickTable(0))
     w.receive(.Rows(bloodtable.session.Rows { columns: ["id"], kinds: [.Number], rows: [[.Text("1")]] }))
@@ -224,9 +226,9 @@ test "a file of SQL is shown, and can change the tables, so they are loaded agai
 }
 
 test "an import that makes no sense is refused" {
-    for (page, file, reason) in [(0u64, "/x/a.xls", "Only CSV"), (1, "/x/a.csv", "Views"), (2, "/x/a.csv", "Open the table")] {
+    for (page, file, reason) in [(0u64, "/x/a.xls", "Only CSV")] {
         let w = people()
-        w.tab.page = if page < 2 { .Some(bloodtable.Page { table: page, offset: 0 }) } else { .None }
+        w.tab.page = .Some(bloodtable.Page { table: page, offset: 0 })
         w.import(file)
         assert w.calls.is_empty() && w.intake is .None && w.tab.failed && w.tab.status.starts_with(reason)
     }
@@ -291,4 +293,119 @@ test "keys can be copied, but not as SQL" {
 test "without rows there is nothing to copy" {
     let w = bloodtable.workspace_tests.opened()
     assert w.actions() == [.Import]
+}
+
+/// A file with an `id` and a postal code, for which the types were found.
+priv fn typed() -> bloodtable.session.Reply {
+    .Peeked(bloodtable.session.Peek { mark: [7], count: 2, columns: [bloodtable.session.FileColumn { name: "id", kind: "bigint", key: true }, bloodtable.session.FileColumn { name: "zip", kind: "text", empty: .Some(2) }, bloodtable.session.FileColumn { name: "x", kind: "date" }] })
+}
+
+priv fn into(w: bloodtable.Workspace) -> bloodtable.session.Into {
+    if !w.calls.is_empty() && bloodtable.workspace_tests.asked(w)[0] is .Import(i) && i.into is .Some(into) { into.clone() } else { bloodtable.session.Into { table: "", columns: [], format: .Csv } }
+}
+
+test "without a table, the rows go to a new one with types that can be changed" {
+    let w = people()
+    w.tab.page = .None
+    w.import("/x/my file.csv")
+    w.receive(typed())
+    assert w.intake is .Some(i) && i.table is .None && i.fresh is .Some(f) && f.name == "my file" && f.columns[0].key && !f.columns[0].nullable && w.stops(i) is .None
+    w.on(.Intake(.Name("people")))
+    // Nothing is made or changed before the name is free.
+    assert w.intake is .Some(i) && (w.stops(i) ?? "").contains("already a table people")
+    w.on(.Intake(.Name("places")))
+    w.on(.Intake(.ColumnName { at: 1, text: "code" }))
+    w.on(.Intake(.Open(.Kind(1))))
+    assert w.intake is .Some(i) && w.kinds(i, 1)[0] == "text"
+    w.on(.Intake(.CloseMenu))
+    w.on(.Intake(.ColumnKind { at: 1, text: "varchar(9)" }))
+    w.on(.Intake(.Flip { at: 1, what: .Empty }))
+    assert w.intake is .Some(i) && w.doubts(i) == ["Row 2 has nothing for code, which cannot be empty."]
+    w.on(.Intake(.Flip { at: 2, what: .Take }))
+    w.on(.Intake(.GoOn))
+    w.calls = []
+    w.on(.Intake(.Start))
+    let go = into(w)
+    assert go.table == "\"places\"" && go.takes == [.Some(0), .Some(1), .None] && go.goes_on && go.mode == .Add && go.makes == ["create table places (\n  id bigint not null,\n  code varchar(9) not null,\n  primary key (id)\n)"]
+    // It can be hidden, and comes back with the report.
+    w.on(.Intake(.Close))
+    assert w.intake is .Some(i) && i.hidden && w.is_importing()
+    w.calls = []
+    w.receive(.Imported(bloodtable.session.Tally { added: 1, refused: 1, refusals: [bloodtable.session.Refusal { row: 2, why: "too\nlong", values: [.Text("2"), .Text("x,y"), .Null] }] }))
+    assert w.intake is .Some(i) && !i.hidden && bloodtable.workspace_tests.asked(w) == [.Tables]
+    w.on(.Intake(.Copy))
+    assert w.copied == .Some("my file.csv: 1 added, 1 refused\nRow 2: too long")
+    w.on(.Intake(.Save))
+    assert w.file_wish is .Some(.Text { name, text }) && name == "my file refused.csv" && text.starts_with("Row,Reason,id,zip,x") && text.contains("2,\"too\nlong\",2,\"x,y\",")
+    w.receive(.Tables([bloodtable.session.Table { schema: "public", name: "places" }]))
+    w.calls = []
+    w.on(.Intake(.Show))
+    assert w.intake is .None && bloodtable.workspace_tests.asked(w)[0] is .Browse { table, .. } && table.name == "places"
+}
+
+test "rows that are there are found by what is unique" {
+    let w = people()
+    w.import("/x/a.csv")
+    w.receive(typed())
+    w.calls = []
+    w.on(.Intake(.Open(.Mode)))
+    w.on(.Intake(.PickMenu(1)))
+    assert bloodtable.workspace_tests.asked(w) == [.Structure(w.tables[0].clone())] && w.intake is .Some(i) && w.stops(i) is .Some(_)
+    let found = structure.Structure { name: "people", key: ["id"], columns: [structure.Column { name: "id" }, structure.Column { name: "name" }, structure.Column { name: "ok" }]
+        indexes: [structure.Index { name: "a", unique: true, columns: "name, \"ok\"" }, structure.Index { name: "b", unique: true, columns: "lower(name)" }, structure.Index { name: "c", unique: true, columns: "ok", condition: "ok" }, structure.Index { name: "d", columns: "ok" }] }
+    w.receive(.Structure { found, sql: "" })
+    assert w.tab.design is .None && w.intake is .Some(i) && i.keys == .Some([["id"], ["name", "ok"]]) && i.by == ["id"]
+    assert w.intake is .Some(i) && w.stops(i) is .None
+    // Only the key is taken, so there is nothing to change.
+    w.on(.Intake(.Open(.Mode)))
+    w.on(.Intake(.PickMenu(2)))
+    assert w.intake is .Some(i) && w.stops(i) == .Some("There is no other column to update.")
+    w.on(.Intake(.Open(.Mode)))
+    w.on(.Intake(.PickMenu(1)))
+    take(mut w, 1, 2)
+    w.calls = []
+    w.on(.Intake(.Start))
+    let go = into(w)
+    assert go.mode == .Both && go.by == ["id"] && go.takes == [.Some(0), .Some(1), .None] && go.makes.is_empty()
+    w.receive(.Failed("no"))
+    w.on(.Intake(.Open(.By)))
+    w.on(.Intake(.PickMenu(1)))
+    assert w.intake is .Some(i) && w.stops(i) == .Some("No column of the file goes to ok, which tells which rows are there already.")
+    // Another table has other columns, and what is there is only added to again.
+    w.on(.Intake(.Open(.Table)))
+    w.on(.Intake(.PickMenu(0)))
+    assert w.intake is .Some(i) && i.mode == .Add && i.fresh is .Some(f) && f.schema == "public" && w.modes(i) == [.Add]
+    w.on(.Intake(.Open(.Table)))
+    w.calls = []
+    w.on(.Intake(.PickMenu(1)))
+    assert bloodtable.workspace_tests.asked(w) == [.Structure(w.tables[0].clone())]
+    w.receive(.Failed("no rights"))
+    assert w.intake is .Some(i) && i.problem == "no rights" && !i.asks
+}
+
+test "the window of an import works with the mouse" {
+    let app = bloodtable.app_tests.opened()
+    app.works[0] = people()
+    app.works[0].import("/x/a.csv")
+    app.works[0].receive(typed())
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 800.0)
+    let panel = bloodtable.dialog_id("intake")
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("into").child("table"))
+    assert app.works[0].intake is .Some(i) && i.menu == .Some(.Table) && app.pop.spot is .Some(_)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.draw_tests.menu_id("intake menu").child("0"))
+    assert app.works[0].intake is .Some(i) && i.fresh is .Some(_)
+    let list = panel.child("frame").child("columns")
+    bloodtable.draw_tests.click(mut scene, mut app, list.child("2").child("take"))
+    bloodtable.draw_tests.click(mut scene, mut app, list.child("0").child("key"))
+    assert app.works[0].intake is .Some(i) && i.fresh is .Some(f) && f.columns[2].gone && !f.columns[0].key
+    bloodtable.draw_tests.click(mut scene, mut app, panel.child("refused").child("on").child("on"))
+    assert app.works[0].intake is .Some(i) && i.goes_on
+}
+
+test "each database offers what it can do" {
+    let w = people()
+    w.connection.engine = .Clickhouse
+    w.import("/x/a.csv")
+    w.receive(typed())
+    assert w.intake is .Some(i) && w.modes(i) == [.Add] && !w.can_go_on() && w.undoes(i)
 }

@@ -124,8 +124,20 @@ pub struct In {
     talk: Option<bloodtable.session.Talk> = .None
     priv statements: Vec<str> = []
     priv has_rows: bool = false
-    /// The places of the columns of the file that are taken.
+    /// The places of the columns of the file that are taken, and which of `columns` tell what row it is.
     priv picks: Vec<u64> = []
+    priv by: Vec<u64> = []
+    priv mode: bloodtable.session.Mode = .Add
+    priv table: str = ""
+    priv dialect: sqltext.Dialect = .Sqlite
+    priv goes_on: bool = false
+    /// Makes the table first.
+    pub makes: Vec<str> = []
+    /// Several rows can go together. Not where MySQL could take another unique index than the one that is meant.
+    pub at_once: bool = true
+    /// The row that did not fit any more belongs to the next statement.
+    priv held: Option<FileRow> = .None
+    pub tally: bloodtable.session.Tally = bloodtable.session.Tally {}
     /// Those of the table that the rows have.
     pub columns: Vec<str> = []
     priv as_text: bool = false
@@ -156,6 +168,9 @@ pub const SAMPLE_BYTES: u64 = 40
 const PEEK_STATEMENTS: u64 = 100
 const PEEK_BYTES: u64 = 400
 
+/// With more columns, MySQL has no space for the longest texts in a row.
+const WIDE: u64 = 60
+
 /// Reads all of a file without doing anything with it.
 pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect: sqltext.Dialect) -> bloodtable.session.Reply needs { std.sys.Fs } {
     let data = try { read(path)? } catch { e => return .Failed(e.message) }
@@ -172,17 +187,27 @@ pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect
     p.how = reader.how
     p.sheets = reader.sheets.clone()
     p.columns = [bloodtable.session.FileColumn { name: name.clone() } for name in reader.columns]
+    let guesses = [rowtext.Guess.new() for _ in p.columns]
+    let id: Option<u64> = .None
+    for i in 0..p.columns.len() { if id is .None && std.text.lower(p.columns[i].name) is "id" | "_id" { id = .Some(i) } }
+    let ids = std.Set.new<str>()
     loop {
         let row = try { reader.next()? } catch { e => { p.problem = e.message; return .Peeked(p) } }
-        let .Some(values) = row else { return .Peeked(p) }
+        let .Some(values) = row else { break }
         p.count += 1
+        if id is .Some(i) && !ids.insert(std.text.lower(rowtext.plain(values[i]))) { id = .None }
         for i in 0..values.len() {
+            guesses[i].add(values[i], !(format is .Csv | .Tsv))
             let text = if values[i] == .Null { "NULL" } else { rowtext.plain(values[i]) }
             if p.count <= SAMPLES { p.columns[i].samples.push(bloodtable.shortened(text, SAMPLE_BYTES)) }
             if values[i] == .Null { if p.columns[i].empty is .None { p.columns[i].empty = .Some(p.count) } }
             else if p.columns[i].odd is .None && !(values[i] is .Bool(_)) && !is_number(text) { p.columns[i].odd = .Some((p.count, bloodtable.shortened(text, SAMPLE_BYTES))) }
         }
     }
+    for i in 0..p.columns.len() { p.columns[i].kind = guesses[i].kind(dialect, p.columns.len() > WIDE) }
+    // MySQL and SQL Server have no keys that are long texts.
+    if id is .Some(i) && p.count > 0 && p.columns[i].empty is .None && !(dialect is .Mysql | .Mssql && (p.columns[i].kind.ends_with("text") || p.columns[i].kind.ends_with("(max)"))) { p.columns[i].key = true }
+    .Peeked(p)
 }
 
 /// Whether it looks like a number to most databases.
@@ -212,7 +237,17 @@ pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect
         picks.push(at)
     }
     if columns.is_empty() { fail bloodtable.store.Error { message: "No column of the file goes to the table." } }
-    In { has_rows: true, picks, columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
+    let by: Vec<u64> = []
+    if into.mode != .Add {
+        for k in into.by {
+            let found: Option<u64> = try columns.index_of(k)
+            let .Some(c) = found else { fail bloodtable.store.Error { message: "No column of the file goes to ${k}, which tells what row it is." } }
+            by.push(c)
+        }
+        if by.is_empty() { fail bloodtable.store.Error { message: "Nothing tells which rows are there already." } }
+        if into.mode == .Update && by.len() == columns.len() { fail bloodtable.store.Error { message: "There is no column to update." } }
+    }
+    In { has_rows: true, picks, by, mode: into.mode, table: into.table.clone(), dialect, goes_on: into.goes_on, makes: into.makes.clone(), columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect }) }
 }
 
 /// Writes each value as text after `head`, for a server that reads them itself.
