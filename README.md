@@ -354,7 +354,8 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, a tree to search and to copy parts from, only what is changed, or facts about the table, such as its size.
+at once. It can also show the row as JSON, a tree to search and to copy parts from, where the arrow of a foreign key opens the row that it means
+right there, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
@@ -427,7 +428,8 @@ partitions. A detached one stays on the server until a query attaches it again.
 about it, such as its size.
 
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
-the list, and that of the table is above it. **Edit comment…** in the menu of a table changes that too.
+the list, and that of the table is above it. **Edit comment…** in the menu of a table or view changes that too, and so does the
+panel (⌥⌘I), also for a function, sequence, type or trigger of PostgreSQL.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several

@@ -1,0 +1,147 @@
+/// The row that a foreign key leads to, inside the JSON in the panel.
+namespace bloodtable
+
+/// A row leads to another one so many times.
+const LEAD_DEPTH: u64 = 5
+
+/// Such a row, and its `place` in the JSON. Until the answer is there, it has neither `rows` nor a `problem`.
+@derive(Eq, Show) pub struct Lead { pub place: str, pub table: bloodtable.session.Table, pub rows: Option<bloodtable.session.Rows> = .None, pub problem: str = "" }
+
+/// A row in the JSON, where that is, and the names of those it is in.
+struct LeadRow { table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, place: str = "", above: Vec<str> }
+
+fn Lead.waits(l: Lead) -> bool { l.rows is .None && l.problem == "" }
+
+priv fn lead_name(link: sqltext.Link) -> str { "→ ${link.table} (${std.text.join(link.columns, ", ")})" }
+
+/// The row of the table as the user sees it.
+priv fn Workspace.first_lead(w: Workspace, row: u64) -> Option<LeadRow> {
+    let p = w.tab.page?
+    let r = LeadRow { table: w.tables[p.table].clone(), rows: bloodtable.session.Rows { columns: w.tab.rows.columns.clone(), kinds: w.tab.rows.kinds.clone(), rows: [[w.cell_at(datagrid.Cell { row, col }) for col in 0..w.tab.rows.columns.len()]] }, row: 0, above: [] }
+    r.above = [r.name()]
+    r.place = if r.name() == "" { "${row}" } else { r.name() }
+    .Some(r)
+}
+
+/// Which row it is. Empty if that is not known.
+priv fn LeadRow.name(r: LeadRow) -> str {
+    let keys = ["${r.rows.rows[r.row][col]}" for col in 0..r.rows.columns.len() if r.table.key.contains(r.rows.columns[col])]
+    if keys.is_empty() { "" } else { "${table_label(r.table)} ${std.text.join(keys, " ")}" }
+}
+
+/// The key that `column` is a part of, if it is known where that leads to.
+priv fn Workspace.lead_of(w: Workspace, r: LeadRow, column: str) -> Option<(sqltext.Link, bloodtable.session.Table, bloodtable.look.Look)> {
+    let shape = w.catalog.find(r.table.schema, r.table.name)?
+    for link in shape.links {
+        if !link.columns.contains(column) { continue }
+        let at = spot_of(w.tables, link.schema, link.table)?
+        let look = bloodtable.look.Look {}
+        for i in 0..link.columns.len() {
+            if w.hiding(table_label(r.table), link.columns[i]) is .Some(_) { return .None }
+            let texts = [text.clone() for col in 0..r.rows.columns.len() if r.rows.columns[col] == link.columns[i] && r.rows.rows[r.row][col] is .Text(text)]
+            if texts.is_empty() { return .None }
+            look.conditions.push(bloodtable.look.Condition { column: link.to[i].clone(), value: texts[0].clone() })
+        }
+        return .Some((link.clone(), w.tables[at].clone(), look))
+    }
+    .None
+}
+
+/// The row that was opened behind this key.
+priv fn Workspace.lead_place(w: Workspace, r: LeadRow, link: sqltext.Link) -> Option<u64> {
+    let place = r.within(link)
+    for i in 0..w.tab.leads.len() { if w.tab.leads[i].place == place { return .Some(i) } }
+    .None
+}
+
+priv fn LeadRow.within(r: LeadRow, link: sqltext.Link) -> str { "${r.place}\n${lead_name(link)}" }
+
+priv fn LeadRow.next(r: LeadRow, l: Lead) -> Option<LeadRow> {
+    let .Some(rows) = l.rows else { return .None }
+    if rows.rows.is_empty() { return .None }
+    let to = LeadRow { table: l.table.clone(), rows: rows.clone(), row: 0, place: l.place.clone(), above: r.above.clone() }
+    to.above.push(to.name())
+    .Some(to)
+}
+
+/// The selected rows as JSON, with the rows that were opened in them.
+fn Workspace.json_with_leads(w: Workspace) -> str {
+    if w.tab.leads.is_empty() || w.dialect().has_documents() { return w.row_json().0 }
+    let rows: Vec<str> = []
+    for row in each_row(picked_rows(w.tab.grid), JSON_ROWS) { if w.first_lead(row) is .Some(r) { rows.push(w.lead_json(r)) } }
+    laid_out("[${std.text.join(rows, ",")}]")
+}
+
+priv fn Workspace.lead_json(w: Workspace, r: LeadRow) -> str {
+    let fields: Vec<str> = []
+    let told: Vec<str> = []
+    for col in 0..r.rows.columns.len() {
+        let cell = r.rows.rows[r.row][col]
+        if cell is .Missing { continue }
+        fields.push("${std.json.encode(r.rows.columns[col])}: ${json_value(cell, if col < r.rows.kinds.len() { r.rows.kinds[col] } else { .Text })}")
+        let .Some((link, _, _)) = w.lead_of(r, r.rows.columns[col]) else { continue }
+        let .Some(at) = w.lead_place(r, link) else { continue }
+        let name = lead_name(link)
+        if told.contains(name) || r.above.len() > LEAD_DEPTH { continue }
+        told.push(name.clone())
+        let l = w.tab.leads[at]
+        let inner = if r.next(l) is .Some(to) {
+            if to.name() != "" && r.above.contains(to.name()) { std.json.encode("This row is shown above already.") } else { w.lead_json(to) }
+        } else { std.json.encode(if l.problem != "" { l.problem } else if l.rows is .None { "Looking for the row…" } else { "The row that this leads to is not there." }) }
+        fields.push("${std.json.encode(name)}: ${inner}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// The row and the key of it that this part of the tree is.
+priv fn Workspace.lead_at(w: Workspace, t: jsontree.Tree, node: u64) -> Option<(LeadRow, sqltext.Link, bloodtable.session.Table, bloodtable.look.Look)> {
+    if w.dialect().has_documents() || t.nodes[node].has_parts() || t.nodes[node].depth < 2 { return .None }
+    let way: Vec<u64> = [node]
+    while t.nodes[way[way.len() - 1]].parent is .Some(p) { way.push(p) }
+    let rows = each_row(picked_rows(w.tab.grid), JSON_ROWS)
+    let first = t.nodes[way[way.len() - 2]].at
+    if first >= rows.len() { return .None }
+    let r = w.first_lead(rows[first])?
+    let i = way.len() - 2
+    while i > 1 {
+        i -= 1
+        let to: Option<LeadRow> = .None
+        for column in r.rows.columns {
+            if to is .None && w.lead_of(r, column) is .Some((link, _, _)) && lead_name(link) == t.name(way[i]) && w.lead_place(r, link) is .Some(at) { to = r.next(w.tab.leads[at]) }
+        }
+        r = to?
+    }
+    let (link, table, look) = w.lead_of(r, t.name(node))?
+    .Some((r, link, table, look))
+}
+
+/// The symbol beside a key that can be opened. Empty if it is none.
+fn Workspace.lead_icon(w: Workspace, t: jsontree.Tree, node: u64) -> str { if w.lead_at(t, node) is .Some((r, link, _, _)) { if w.lead_place(r, link) is .Some(_) { "chevron.down" } else { "chevron.right" } } else { "" } }
+
+/// Opens the row that the key at the cursor of the panel leads to, or closes it. Returns false if there is no such key.
+fn Workspace.turn_lead(mut w: Workspace) -> bool {
+    let found: Option<(LeadRow, sqltext.Link, bloodtable.session.Table, bloodtable.look.Look)> = if w.row_tree is .Some(x) && x.tree is .Some(t) && x.grid.cursor.row < t.rows.len() { w.lead_at(t, t.rows[x.grid.cursor.row]) } else { .None }
+    let .Some((r, link, table, look)) = found else { return false }
+    if w.lead_place(r, link) is .Some(at) {
+        if !w.tab.leads[at].waits() { let _ = try w.tab.leads.remove(at) }
+        return true
+    }
+    if r.above.len() > LEAD_DEPTH { w.warn("Foreign keys are followed ${LEAD_DEPTH} levels deep."); return true }
+    if !w.can_ask() { return true }
+    w.send(.Values { column: "", sql: bloodtable.look.page_sql(table, look, w.dialect(), 1, 0) }, "Looking for the row…")
+    w.tab.leads.push(Lead { place: r.within(link), table })
+    true
+}
+
+/// Whether the answer was for one of these.
+fn Workspace.take_lead(mut w: Workspace, rows: Option<bloodtable.session.Rows>, problem: str = "") -> bool {
+    for i in 0..w.tab.leads.len() {
+        if !w.tab.leads[i].waits() { continue }
+        let hidden: Option<bloodtable.session.Rows> = if rows is .Some(found) { .Some(w.hidden_rows(table_label(w.tab.leads[i].table), found)) } else { .None }
+        w.tab.leads[i].rows = hidden
+        w.tab.leads[i].problem = problem.clone()
+        w.tab.status = ""
+        return true
+    }
+    false
+}

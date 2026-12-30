@@ -24,6 +24,8 @@ pub enum Duty {
 pub struct Chore {
     pub duty: Duty
     pub table: bloodtable.session.Table = bloodtable.session.Table { name: "" }
+    /// What the comment is about, if it is no table.
+    pub thing: Option<bloodtable.session.Thing> = .None
     /// The database or schema as it is now.
     pub was: Holder = Holder {}
     pub name: str = ""
@@ -131,7 +133,7 @@ pub fn Workspace.chore_sql(w: Workspace, c: Chore) -> Vec<str> {
         .Create(kind) | .Change(kind) | .Drop(kind) => holder_sql(c, kind, w.connection.engine, w.dialect())
         .Care(care) => [care_sql(care, c.table, c.options, w.dialect())]
         .Refresh => ["refresh materialized view ${if c.options.is_empty() { "" } else { "concurrently " }}${short_name(c.table, c.table.name, w.dialect())}"]
-        .Comment => if c.comment == c.was.comment { [] } else { [structure.comment_sql(structure.Structure { schema: c.table.schema.clone(), name: c.table.name.clone() }, "", c.was.comment, c.comment, w.dialect())] }
+        .Comment => if c.comment == c.was.comment { [] } else if c.thing is .Some(t) { [thing_comment(t, c.comment)] } else { [structure.comment_sql(structure.Structure { schema: c.table.schema.clone(), name: c.table.name.clone() }, "", c.was.comment, c.comment, w.dialect(), if c.table.is_stored { "materialized view" } else if c.table.is_view { "view" } else { "table" })] }
         .Restore(_) => []
         .Duplicate => w.duplicate_sql(std.text.trim(c.name))
         .Generate => w.generate_sql(c, 5)
@@ -160,7 +162,7 @@ pub fn Workspace.chore_title(w: Workspace, c: Chore) -> str {
         .Drop(kind) => "Drop the ${kind.noun()} ${c.was.name}?"
         .Care(_) => "Maintenance of ${table_label(c.table)}"
         .Refresh => "Refresh ${table_label(c.table)}"
-        .Comment => "Comment of ${table_label(c.table)}"
+        .Comment => "Comment of ${if c.thing is .Some(t) { thing_label(t) } else { table_label(c.table) }}"
         .Duplicate => "Duplicate the database"
         .Generate => "Generate rows for ${table_label(c.table)}"
         .Restore(path) => "Restore ${std.path.file_name(path) ?? path}"
@@ -169,7 +171,7 @@ pub fn Workspace.chore_title(w: Workspace, c: Chore) -> str {
 
 /// What is said while it runs, and once it is done.
 fn Chore.words(c: Chore) -> (str, str) {
-    let table = table_label(c.table)
+    let table = if c.thing is .Some(t) { thing_label(t) } else { table_label(c.table) }
     match c.duty {
         .Create(_) => ("Creating ${std.text.trim(c.name)}…", "Created ${std.text.trim(c.name)}.")
         .Change(_) => ("Changing ${c.was.name}…", if std.text.trim(c.name) == c.was.name { "Changed ${c.was.name}." } else { "${c.was.name} is ${std.text.trim(c.name)} now." })
@@ -195,7 +197,7 @@ pub fn Workspace.table_duties(w: Workspace, tables: [bloodtable.session.Table]) 
     if t.is_stored && postgres { out.push(.Refresh) }
     if (!t.is_view || t.is_stored && postgres) && !cares(w.connection.engine).is_empty() { out.push(.Maintain) }
     if w.can_generate(t) { out.push(.Generate) }
-    if !t.is_view && structure.has_comments(w.dialect()) { out.push(.Comment) }
+    if if t.is_view { w.connection.engine == .Postgres || w.dialect() == .Mssql } else { structure.has_comments(w.dialect()) } { out.push(.Comment) }
     out
 }
 
@@ -216,6 +218,18 @@ fn Workspace.begin_duty(mut w: Workspace, table: bloodtable.session.Table, actio
     }
     w.keep_chore(c)
 }
+
+/// Opens the form for the comment of the function, sequence, type or trigger in the tab.
+fn Workspace.begin_thing_comment(mut w: Workspace) {
+    let .Some(x) = w.tab.thing.clone() else { return }
+    let .Some(d) = x.found else { return }
+    if !w.can_note(x) || !w.can_ask() { return }
+    w.keep_chore(Chore { duty: .Comment, thing: .Some(x.thing.clone()), comment: d.comment.clone(), was: Holder { comment: d.comment.clone() }, sql: codeedit.Editor.new("") })
+    w.focus = .Some(.Chore)
+}
+
+/// Whether its comment can be changed.
+fn Workspace.can_note(w: Workspace, x: ThingTab) -> bool { w.safety != .ReadOnly && w.connection.engine == .Postgres && x.found is .Some(_) }
 
 fn Workspace.keep_chore(mut w: Workspace, chore: Chore) {
     let c = chore.clone()
@@ -375,7 +389,7 @@ priv fn Workspace.run_chore(mut w: Workspace) {
         w.leave_hunt()
     }
     // What is not saved would have no table to go to.
-    let touched: Vec<bloodtable.session.Table> = match c.duty { .Comment => [c.table.clone()], .Change(.Schema) | .Drop(.Schema) => [t.clone() for t in w.own_tables() if t.schema == c.was.name], _ => [] }
+    let touched: Vec<bloodtable.session.Table> = match c.duty { .Comment if c.thing is .None => [c.table.clone()], .Change(.Schema) | .Drop(.Schema) => [t.clone() for t in w.own_tables() if t.schema == c.was.name], _ => [] }
     if !touched.is_empty() && !w.can_alter(touched) {
         c.problem = if w.transaction != .None { "Commit or roll back first." } else { w.tab.status.clone() }
         w.chore = .Some(c)
@@ -422,6 +436,15 @@ fn Workspace.take_chore(mut w: Workspace, move reply: bloodtable.session.Reply) 
         }
         .Comment => {
             w.chore = .None
+            if c.thing is .Some(t) {
+                let shown = w.place()
+                for i in 0..w.count() {
+                    w.go(i)
+                    if w.tab.thing.clone() is .Some(x) && x.thing == t && x.found is .Some(d) { x.found = .Some(bloodtable.session.Definition { comment: c.comment.clone(), ..d }); w.tab.thing = .Some(x) }
+                }
+                w.go(shown)
+                return
+            }
             // It shows the old comment.
             w.on_page_of(c.table) { mut tab => tab.design = .None }
             w.load_tables()
