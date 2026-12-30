@@ -19,7 +19,8 @@ fn duck_errand(file: DuckFile, errand: Errand) -> Option<Reply> needs { sqlite.S
     try {
         let db = duck_open(file, writable)?
         defer db.close()
-        duck_serve(db, file.path, writable, errand)?
+        duck_attach(file, writable, db)?
+        duck_serve(db, file, writable, errand)?
     } catch { e => .Some(duck_failure(e)) }
 }
 
@@ -37,7 +38,8 @@ priv fn duck_load() -> Option<Reply> needs { duckdb.Sys, std.sys.Fs, std.sys.Env
 
 priv fn duck_open(file: DuckFile, writable: bool) -> duckdb.Db needs { duckdb.Sys, std.sys.Clock } fails { duckdb.Error } {
     // Even with access to the internet, extensions only come when the SQL says so.
-    let settings: Vec<(str, str)> = if file.files { [("enable_external_access", "true"), ("autoinstall_known_extensions", "false")] } else { [] }
+    let settings: Vec<(str, str)> = if file.files || !file.attached.is_empty() { [("enable_external_access", "true"), ("autoinstall_known_extensions", "false")] } else { [] }
+    if !file.attached.is_empty() { settings.push(("lock_configuration", "false")) }
     for _ in 0..LOCK_WAITS {
         match try duckdb.Db.open(file.path, if writable { .ReadWrite } else { .ReadOnly }, settings) {
             .Ok(db) => return db
@@ -46,6 +48,14 @@ priv fn duck_open(file: DuckFile, writable: bool) -> duckdb.Db needs { duckdb.Sy
         std.sys.Clock.sleep(std.time.millis(LOCK_WAIT_MS))
     }
     duckdb.Db.open(file.path, if writable { .ReadWrite } else { .ReadOnly }, settings)?
+}
+
+/// Attaching needs access to files, which ends right after it. DuckDB still reads and writes what is attached by then.
+priv fn duck_attach(file: DuckFile, writable: bool, db: duckdb.Db) needs { duckdb.Sys } fails { duckdb.Error } {
+    if file.attached.is_empty() { return }
+    for a in file.attached { db.run("attach ${sqltext.literal(a.path, .DuckDb)} as ${sqltext.quote(a.name, .DuckDb)} (type duckdb${if writable { "" } else { ", read_only" }})")? }
+    if !file.files { db.run("set enable_external_access = false")? }
+    db.run("set lock_configuration = true")?
 }
 
 /// Whether this app itself has the file open.
@@ -77,7 +87,7 @@ pub fn duck_create(path: str) needs { duckdb.Sys, std.sys.Fs, std.sys.Env } fail
     db.close()
 }
 
-priv fn duck_serve(db: duckdb.Db, path: str, writable: bool, errand: Errand) -> Option<Reply> needs { sqlite.Sys, duckdb.Sys, std.sys.Fs, std.sys.Clock } fails { duckdb.Error } {
+priv fn duck_serve(db: duckdb.Db, file: DuckFile, writable: bool, errand: Errand) -> Option<Reply> needs { sqlite.Sys, duckdb.Sys, std.sys.Fs, std.sys.Clock } fails { duckdb.Error } {
     let odd = duck_texts(db, "select distinct function_name from system.main.duckdb_functions() where not internal and function_name in (${OWN}) order by 1")?
     if !odd.is_empty() { return .Some(.Failed("This file has its own version of ${std.text.join([row[0].clone() for row in odd], ", ")}, so this app could show or change the wrong rows. It was not opened.")) }
     match errand {
@@ -90,7 +100,7 @@ priv fn duck_serve(db: duckdb.Db, path: str, writable: bool, errand: Errand) -> 
             reply(talk, .Tables(duck_tables(db)?))
             reply(talk, .Catalog(duck_catalog(db)))
             serve(talk) { request =>
-                let r = if !writable && may_change(request, .DuckDb) { Reply.Failed(READ_ONLY) } else if touches(request, path) { Reply.Failed("This is the open database itself. Choose another file.") } else { duck_answer(db, talk, manual, request) }
+                let r = if !writable && may_change(request, .DuckDb) { Reply.Failed(READ_ONLY) } else if touches(request, file) { Reply.Failed("This is the open database itself. Choose another file.") } else { duck_answer(db, talk, manual, request) }
                 // Not before the request, because it can be stopped before it begins.
                 talk.stop.duck.reset()
                 (r, duck_transaction(db))
@@ -210,9 +220,11 @@ priv fn duck_cell(stmt: duckdb.Stmt, col: i32, kind: duckdb.Kind, cut: u64) -> C
 
 /// Whether it reads or writes the open file, or the one with its last changes, in another way than DuckDB. macOS would then
 /// let go of DuckDB's lock on it.
-priv fn touches(request: Request, own: str) -> bool needs { std.sys.Fs } {
+priv fn touches(request: Request, file: DuckFile) -> bool needs { std.sys.Fs } {
     let path = match request { .Export(e) => e.path.clone(), .Dump(d) => d.path.clone(), .Put(p) => p.path.clone(), .Write { path, .. } | .Peek { path, .. } => path.clone(), .Import(i) => i.path.clone(), _ => return false }
-    is_same_file(path, own) || is_same_file(path, "${own}.wal")
+    let all = [a.path.clone() for a in file.attached]
+    all.push(file.path.clone())
+    [is_same_file(path, own) || is_same_file(path, "${own}.wal") for own in all].contains(true)
 }
 
 /// Also if a link leads there, or the name is written in another way. Nothing is opened, as that
