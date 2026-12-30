@@ -68,6 +68,11 @@ with it under **Attached databases**, so that SQL uses the tables of all of them
 PostgreSQL and MongoDB can have **Other hosts** under **Network**. If a PostgreSQL server does not answer, the next one is tried, and a connection that may
 change data prefers the server that takes changes. They only work without a tunnel or a proxy.
 
+With SSH, **Socket there** leads to a socket on the server, such as `/run/postgresql/.s.PGSQL.5432`, instead of a host and port.
+
+A SQLite file on this Mac can load **Extensions**, `.dylib` files with more functions for SQL. They can do everything that you can do on your Mac. A file that you
+choose in the form counts as approved. The app asks about any other one, such as one of an import, and asks again when a file changes.
+
 While it connects, the app shows each step and how long it takes, and you can cancel. If it fails, it says why in plain
 words, with the exact message of the server to copy. You can type a wrong password again right there, or go to the
 field that is wrong. The app can remember a password that it asks for in your Keychain, but only once it worked. Codes
