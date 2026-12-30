@@ -526,6 +526,9 @@ the column has there, so `select email as x` shows it. The server's own messages
 
 ## Copy, export and import
 
+Drag the number of a selected row to take all selected rows to another app, as the same text as **Copy**. Hidden values stay hidden. In
+Structure this also works, where a column that can move in its list only leaves it to the side.
+
 **Copy, export** copies the selected cells as CSV, tab-separated text, JSON, Markdown, SQL inserts, SQL
 updates or a list for `in`. A single selected cell stands for its whole row.
 
@@ -832,6 +835,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
 | `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
+| `app/pull.blood` | Selected rows that are dragged to another app |
 | `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/masks/` | Rules that hide values, and what is shown instead |

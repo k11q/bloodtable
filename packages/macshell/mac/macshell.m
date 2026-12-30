@@ -253,6 +253,44 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
     }
 }
 
+static NSEvent *mouse_event(NSEventType type, NSWindow *window, NSPoint at) {
+    return [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0];
+}
+
+@interface BloodDragSource : NSObject <NSDraggingSource>
+@property(weak) NSWindow *window;
+@end
+@implementation BloodDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy : NSDragOperationNone;
+}
+// macOS keeps the release for itself, and without it the toolkit would think that the button is still down.
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
+    (void)session, (void)operation;
+    NSWindow *window = self.window;
+    if (window) [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, window, [window convertPointFromScreen:point]) atStart:NO];
+}
+@end
+
+int32_t blood_macshell_drag(const uint8_t *text, uint64_t len) {
+    @autoreleasepool {
+        static BloodDragSource *source;
+        NSWindow *window = NSApp.currentEvent.window ?: NSApp.keyWindow;
+        NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!window || !string || !(NSEvent.pressedMouseButtons & 1)) return 0;
+        if (!source) source = [BloodDragSource new];
+        source.window = window;
+        NSPoint at = window.mouseLocationOutsideOfEventStream;
+        NSView *view = window.contentView;
+        NSPoint in_view = [view convertPoint:at fromView:nil];
+        NSImage *image = [NSImage imageWithSystemSymbolName:@"tablecells" accessibilityDescription:nil];
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:string];
+        [item setDraggingFrame:NSMakeRect(in_view.x, in_view.y, 32, 26) contents:image];
+        return [view beginDraggingSessionWithItems:@[item] event:mouse_event(NSEventTypeLeftMouseDragged, window, at) source:source] != nil;
+    }
+}
+
 int32_t blood_macshell_foreground(int32_t fd) { return tcgetpgrp(fd); }
 
 void blood_macshell_beep(void) {
