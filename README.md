@@ -238,6 +238,12 @@ every five seconds while you see it, over a connection of its own, and leaves no
 statement or end a session, except those of this app. SQL Server can only end sessions, and ClickHouse and MongoDB can
 only stop statements.
 
+Above the list are the numbers that each server knows about itself, such as connections, statements in a second, cache hits and the size
+of the database. **Slow queries** has what runs for more than a second, and for Redis its log of slow commands. A right click copies rows
+as CSV, JSON or Markdown. **Tiles** shows saved queries as a number or a chart. Each tile has its size, its name and how often it runs,
+and moves when you drag its title. Tiles run one after the other over a connection that may only read, only while you see them, and stop
+after 30 seconds. Only a single statement that reads can be a tile, and a connection that asks before everything asks you once first.
+
 **Live Messages…**, in the same menu, listens to channels of PostgreSQL, Redis and Valkey, and shows each message as it comes, over a
 connection of its own. The list can be paused, filtered, cleared, copied and exported, and a JSON payload is laid out to read. It keeps
 the last 10,000 messages or 16 MB, and says how many older ones it dropped. A lost connection comes back by itself, and a row

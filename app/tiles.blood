@@ -1,0 +1,313 @@
+/// Saved queries as tiles in the tab about the server. They only read, over a connection of their own, one after the other, and only
+/// while they are on screen.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the connection of its tiles.
+const TILES: u64 = 1 << 38
+/// How long a query may take, in seconds. Not every server keeps to it, so after a bit more the app stops it itself.
+const TILE_SECONDS: u64 = 30
+const TILE_GRACE: u64 = 2
+/// How long a query may take to stop, or the server to let us in.
+const TILE_PATIENCE: u64 = 20
+/// How many rows are drawn at most.
+const TILE_ROWS: u64 = 1000
+/// Reading or not, these change what comes after them.
+const TILE_REFUSED: [str; 11] = ["begin", "start", "commit", "end", "rollback", "savepoint", "release", "set", "use", "lock", "declare"]
+
+@derive(Copy, Eq, Show, std.Json) pub enum TileSize { Small, Medium, Large, Widest }
+/// `Fitting` is a number for one row, and a chart for several.
+@derive(Copy, Eq, Show, std.Json) pub enum TileLook { Fitting, Number, Bars, Line, Area }
+
+/// `query` is the `id` of a saved query. Without a `name`, it has the name of that. `every` is in seconds, or 0 for as often as the sessions.
+@derive(Eq, Show, std.Json) pub struct Tile { pub id: u64, pub query: str, pub name: str = "", pub size: TileSize = .Medium, pub look: TileLook = .Fitting, pub every: u64 = 0 }
+
+/// The last answer for a tile.
+pub struct TileView {
+    pub id: u64
+    /// What was asked, and whether hidden columns were hidden then.
+    pub sql: str = ""
+    pub hides: bool = false
+    pub rows: Option<bloodtable.session.Rows> = .None
+    /// When that was, in seconds since 1970 and as the clock shows it.
+    pub at: u64 = 0
+    pub at_text: str = ""
+    /// Runs again as soon as it can.
+    pub due: bool = true
+    /// Why the last try failed. It does not run again by itself.
+    pub problem: str = ""
+}
+
+@derive(Copy, Eq, Show) pub enum TileMenu { Add, Options(u64) }
+
+/// What is on screen, and the connection behind it.
+pub struct TileBoard {
+    pub attempt: u64 = 0
+    pub open: bool = false
+    pub greeted: bool = false
+    /// The tile that waits for an answer, and how many seconds that, or the server, takes.
+    pub running: Option<u64> = .None
+    pub asked: str = ""
+    pub waited: u64 = 0
+    pub stopping: bool = false
+    pub views: Vec<TileView> = []
+    pub menu: Option<TileMenu> = .None
+    pub naming: Option<(u64, str)> = .None
+    /// The tile that is dragged, and the one below it.
+    pub drag: Option<(u64, Option<u64>)> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum TileAction { Size(TileSize), Look(TileLook), Every(u64), Refresh, Rename, Earlier, Later, Remove }
+
+pub enum TileMsg {
+    Menu(Option<TileMenu>)
+    /// Adds the saved query at this place of the menu.
+    Add(u64)
+    Do(TileAction)
+    /// Lets tiles run on a connection that asks before everything.
+    Allow
+    Name(str)
+    KeepName
+    DropName
+    Over { id: u64, to: Option<u64> }
+    /// Moves the dragged tile to where it is.
+    Drop
+    CancelDrag
+}
+
+pub const TILE_ACTIONS: [(TileAction, str); 19] = [
+    (.Size(.Small), "Small"), (.Size(.Medium), "Medium"), (.Size(.Large), "Large"), (.Size(.Widest), "Full width")
+    (.Look(.Fitting), "Show what fits"), (.Look(.Number), "Show a number"), (.Look(.Bars), "Show bars"), (.Look(.Line), "Show a line"), (.Look(.Area), "Show an area")
+    (.Every(0), "Refresh with the dashboard"), (.Every(60), "Refresh every minute"), (.Every(300), "Refresh every 5 minutes"), (.Every(900), "Refresh every 15 minutes"), (.Every(3600), "Refresh every hour")
+    (.Refresh, "Refresh now"), (.Rename, "Rename…"), (.Earlier, "Move forward"), (.Later, "Move back"), (.Remove, "Remove from the dashboard")
+]
+
+pub fn Workspace.tile_link(w: Workspace) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + TILES, attempt: w.board.attempt } }
+
+/// Whether an answer is still to come.
+pub fn Workspace.is_tiling(w: Workspace) -> bool { w.board.running is .Some(_) || w.board.open && !w.board.greeted }
+
+fn Workspace.tile_place(w: Workspace, id: u64) -> Option<u64> { for i in 0..w.tiles.len() { if w.tiles[i].id == id { return .Some(i) } }; .None }
+
+fn TileBoard.view(b: TileBoard, id: u64) -> Option<TileView> { for v in b.views { if v.id == id { return .Some(v.clone()) } }; .None }
+
+priv fn TileBoard.put(mut b: TileBoard, move view: TileView) {
+    for i in 0..b.views.len() { if b.views[i].id == view.id { b.views[i] = move view; return } }
+    b.views.push(move view)
+}
+
+pub fn Workspace.tile_name(w: Workspace, t: Tile) -> str {
+    if t.name != "" { return t.name.clone() }
+    for q in w.saved { if q.id == t.query { return q.name.clone() } }
+    "Saved query"
+}
+
+/// The statement of a tile, or with `false` why it cannot run.
+pub fn Workspace.tile_sql(w: Workspace, t: Tile) -> (bool, str) {
+    let found: Option<str> = .None
+    for q in w.saved { if q.id == t.query { found = .Some(q.sql.clone()) } }
+    let .Some(sql) = found else { return (false, "This saved query is gone.") }
+    let d = w.dialect()
+    let all = sqltext.statements(sql, d)
+    if all.is_empty() { return (false, "This saved query is empty.") }
+    if all.len() > 1 { return (false, "This saved query has several statements. A tile runs only one.") }
+    let one = sql[all[0].start..all[0].end].clone()
+    if !sqltext.params(one, d).is_empty() { return (false, "This saved query asks for values. A tile cannot ask.") }
+    let first = ""
+    for token in sqltext.tokens(one, d) { if token.kind == .Keyword || token.kind == .Name { first = std.text.lower(one[token.start..token.end]); break } }
+    if sqltext.effect(one, d) != .Reads || TILE_REFUSED.to_vec().contains(first) { return (false, "This saved query does not only read. Tiles only run what reads.") }
+    (true, one)
+}
+
+/// Whether the user still has to let them run.
+pub fn Workspace.tiles_wait(w: Workspace) -> bool { w.safety == .AskAll && !w.tiles_run && !w.tiles.is_empty() }
+
+fn Workspace.shows_tiles(w: Workspace) -> bool { w.tab.watch is .Some(x) && x.face == .Tiles }
+
+fn Workspace.on_tiles(mut w: Workspace, move msg: TileMsg) {
+    match move msg {
+        .Menu(menu) => { w.board.menu = menu; return }
+        .Add(i) => {
+            w.board.menu = .None
+            if i >= w.saved.len() { return }
+            let id = 1u64
+            for t in w.tiles { id = std.num.max(id, t.id + 1) }
+            w.tiles.push(Tile { id, query: w.saved[i].id.clone() })
+            w.keeps = true
+        }
+        .Do(action) => {
+            let .Some(.Options(id)) = std.mem.replace(mut w.board.menu, .None) else { return }
+            let .Some(i) = w.tile_place(id) else { return }
+            match action {
+                .Size(size) => w.tiles[i].size = size
+                .Look(look) => w.tiles[i].look = look
+                .Every(seconds) => w.tiles[i].every = seconds
+                .Refresh => { w.tile_due(id); w.run_tiles(); return }
+                .Rename => { w.board.naming = .Some((id, w.tile_name(w.tiles[i]))); w.focus = .Some(.TileName); return }
+                .Earlier => if i > 0 { w.move_tile(i, i - 1) }
+                .Later => w.move_tile(i, i + 1)
+                .Remove => { w.tiles = [w.tiles[k].clone() for k in 0..w.tiles.len() if k != i]; w.board.views = [v.clone() for v in w.board.views if v.id != id] }
+            }
+            w.keeps = true
+        }
+        .Allow => { w.tiles_run = true; w.keeps = true }
+        .Name(text) => { if w.board.naming.clone() is .Some((id, _)) { w.board.naming = .Some((id, text)) }; return }
+        .KeepName => {
+            let .Some((id, text)) = std.mem.replace(mut w.board.naming, .None) else { return }
+            // Without one, it has the name of its query again.
+            if w.tile_place(id) is .Some(i) { w.tiles[i].name = std.text.trim(text).clone(); w.keeps = true }
+            return
+        }
+        .DropName => { w.board.naming = .None; return }
+        .Over { id, to } => { w.board.drag = .Some((id, to)); return }
+        .CancelDrag => { w.board.drag = .None; return }
+        .Drop => {
+            if std.mem.replace(mut w.board.drag, .None) is .Some((id, .Some(to))) && w.tile_place(id) is .Some(from) && w.tile_place(to) is .Some(at) && from != at { w.move_tile(from, at); w.keeps = true }
+            return
+        }
+    }
+    w.run_tiles()
+}
+
+priv fn Workspace.move_tile(mut w: Workspace, from: u64, to: u64) {
+    if from >= w.tiles.len() || to >= w.tiles.len() { return }
+    let moved = w.tiles[from].clone()
+    let rest = [w.tiles[i].clone() for i in 0..w.tiles.len() if i != from]
+    let out: Vec<Tile> = []
+    for i in 0..rest.len() + 1 { if i == to { out.push(moved.clone()) }; if i < rest.len() { out.push(rest[i].clone()) } }
+    w.tiles = out
+}
+
+priv fn Workspace.tile_due(mut w: Workspace, id: u64) { w.board.put(TileView { due: true, problem: "", ..w.board.view(id) ?? TileView { id } }) }
+
+/// Runs all again, also those that failed.
+fn Workspace.refresh_tiles(mut w: Workspace) {
+    for t in w.tiles.clone() { w.tile_due(t.id) }
+    w.run_tiles()
+}
+
+/// The tile whose turn it is, which is the one that waits the longest, with its statement.
+priv fn Workspace.next_tile(w: Workspace) -> Option<(u64, str)> {
+    let .Some(x) = w.tab.watch else { return .None }
+    let best: Option<(u64, u64, str)> = .None
+    for t in w.tiles {
+        let (can, sql) = w.tile_sql(t)
+        if !can { continue }
+        let at = 0u64
+        if w.board.view(t.id) is .Some(v) {
+            let pause = if t.every == 0 { x.every } else { t.every }
+            let is_other = v.sql != "" && v.sql != sql || v.hides != w.connection.hides
+            if !v.due && !is_other && (v.problem != "" || pause == 0 || w.now < v.at + pause) { continue }
+            at = v.at
+        }
+        if best is .Some((_, first, _)) && first <= at { continue }
+        best = .Some((t.id, at, sql))
+    }
+    let (id, _, sql) = best?
+    .Some((id, sql))
+}
+
+/// Asks for the next tile, unless one still waits for its answer.
+fn Workspace.run_tiles(mut w: Workspace) {
+    if !w.shows_tiles() || w.state != .Ready || w.is_tiling() || w.tiles_wait() { return }
+    let .Some((id, sql)) = w.next_tile() else { return }
+    if !w.board.open {
+        if w.coded { w.lose_tiles("The SSH server would want another code for a second connection, so tiles cannot run."); return }
+        w.board.attempt += 1
+        w.board.open = true
+        w.board.greeted = false
+        w.board.waited = 0
+        let limit = w.start().limit
+        w.calls.push(.Start { link: w.tile_link(), job: .Open { target: w.target(), writable: false, start: bloodtable.session.Start { quiet: true, limit: if limit == 0 { TILE_SECONDS } else { std.num.min(limit, TILE_SECONDS) }, ..w.start() } } })
+        return
+    }
+    w.board.running = .Some(id)
+    w.board.asked = sql.clone()
+    w.board.waited = 0
+    w.board.stopping = false
+    w.calls.push(.Ask { link: w.tile_link(), request: .RunSome { statements: [sql], rows: TILE_ROWS } })
+}
+
+/// An answer over the connection of the tiles.
+pub fn Workspace.receive_tiles(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    if !w.board.open { return }
+    if !w.board.greeted {
+        match reply {
+            .Alive | .Tables(_) => { w.board.greeted = true; w.run_tiles() }
+            .Failed(message) | .Lost(message) => w.lose_tiles(message)
+            .New(_) => w.lose_tiles("The way to the server is not trusted any more. Open this connection again from the list.")
+            .AsksCode { host, .. } => w.lose_tiles("The SSH server ${host} wants a code for each connection, so tiles cannot run.")
+            _ => {}
+        }
+        return
+    }
+    let .Some(id) = w.board.running else { if reply is .Lost(_) { w.leave_tiles() }; return }
+    let (rows, problem): (Option<bloodtable.session.Rows>, str) = match move reply {
+        .Rows(rows) => (.Some(rows), "")
+        .Done(_) => (.None, "This query has no rows.")
+        .Failed(message) => (.None, if message == bloodtable.session.STOPPED { "It took longer than ${TILE_SECONDS} seconds." } else { message })
+        .Lost(message) => { w.halt_tile(id, message); w.leave_tiles(); return }
+        _ => return
+    }
+    w.board.running = .None
+    if rows is .Some(found) {
+        if w.tile_place(id) is .Some(_) { w.board.put(TileView { id, sql: w.board.asked.clone(), hides: w.connection.hides, rows: .Some(w.hidden_rows("", found)), at: w.now, at_text: if w.clock.len() == 19 { "${w.clock[11..16]}" } else { "" }, due: false }) }
+    } else { w.halt_tile(id, problem) }
+    w.run_tiles()
+}
+
+/// Keeps what the tile showed, and says why there is nothing newer.
+priv fn Workspace.halt_tile(mut w: Workspace, id: u64, problem: str) {
+    if w.tile_place(id) is .None { return }
+    let old = w.board.view(id) ?? TileView { id }
+    let same = old.hides == w.connection.hides && old.sql == w.board.asked
+    w.board.put(TileView { sql: w.board.asked.clone(), hides: w.connection.hides, rows: if same { old.rows.clone() } else { .None }, due: false, problem: problem.clone(), ..old })
+}
+
+/// There is no way to the server, so none is tried again until the user refreshes.
+priv fn Workspace.lose_tiles(mut w: Workspace, message: str) {
+    for t in w.tiles.clone() { let (can, sql) = w.tile_sql(t); if can { w.board.asked = sql; w.halt_tile(t.id, message) } }
+    w.leave_tiles()
+}
+
+/// Lets go of the connection. What the tiles show stays.
+fn Workspace.leave_tiles(mut w: Workspace) {
+    if w.board.open { w.calls.push(.Cut(w.tile_link())) }
+    w.board.open = false
+    w.board.greeted = false
+    w.board.running = .None
+    w.board.stopping = false
+}
+
+/// A second went by.
+fn Workspace.beat_tiles(mut w: Workspace, seen: bool) {
+    if !w.is_tiling() { if seen { w.run_tiles() }; return }
+    w.board.waited += 1
+    let .Some(id) = w.board.running else { if w.board.waited >= TILE_PATIENCE { w.lose_tiles("The server did not answer in time.") }; return }
+    if !w.board.stopping {
+        if w.board.waited < TILE_SECONDS + TILE_GRACE { return }
+        if w.connection.engine.can_stop() {
+            w.board.stopping = true
+            w.board.waited = 0
+            w.calls.push(.Stop { link: w.tile_link(), target: w.target() })
+            return
+        }
+    } else if w.board.waited < TILE_PATIENCE { return }
+    w.halt_tile(id, "It took longer than ${TILE_SECONDS} seconds.")
+    w.leave_tiles()
+}
+
+/// What a tile shows.
+@derive(Eq, Show) pub enum TileFace { Number { text: str, label: str }, Chart(charts.Chart), Note(str) }
+
+pub fn tile_face(rows: bloodtable.session.Rows, look: TileLook) -> TileFace {
+    if rows.rows.is_empty() || rows.columns.is_empty() { return .Note("No rows.") }
+    if look == .Number || look == .Fitting && rows.rows.len() == 1 {
+        let col = 0u64
+        for i in 0..rows.columns.len() { if has_numbers(rows, rows.columns.len() - 1 - i) { col = rows.columns.len() - 1 - i } }
+        return .Number { text: text_in(rows.rows[0][col]) ?? "NULL", label: rows.columns[col].clone() }
+    }
+    let (x, y, kind) = axes_of(rows)
+    let across = if x == y { [Option.Some("${i + 1}") for i in 0..rows.rows.len()] } else { [text_in(row[x]) for row in rows.rows] }
+    let kind = match look { .Bars => charts.Kind.Bar, .Line => charts.Kind.Line, .Area => charts.Kind.Area, _ => if x == y { charts.Kind.Line } else { kind } }
+    match charts.read(kind, across, [text_in(row[y]) for row in rows.rows], []) { .Some(c) => .Chart(c), .None => .Note("There are no numbers to draw.") }
+}
