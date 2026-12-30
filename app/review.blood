@@ -7,8 +7,8 @@ namespace bloodtable
 @derive(Eq, Show) pub struct ReviewLine { pub did: Did, pub row: u64 = 0, pub part: str = "", pub column: str = "", pub old: str = "", pub new: str = "" }
 
 /// What is shown with the question before a save. Nothing can be written in `sql`.
-/// `script` is for a query if the table has to be made again.
-pub struct Review { pub lines: Vec<ReviewLine>, pub names: [str; 5] = REVIEW_NAMES, pub grid: datagrid.Grid, pub sql: codeedit.Editor, pub script: str = "" }
+/// `script` is for a query if the table has to be made again. `counts` says how much changes, if that is not what the tab has.
+pub struct Review { pub lines: Vec<ReviewLine>, pub names: [str; 5] = REVIEW_NAMES, pub grid: datagrid.Grid, pub sql: codeedit.Editor, pub script: str = "", pub counts: str = "", pub verb: str = "Save" }
 
 fn Review.new(move lines: Vec<ReviewLine>, move sql: codeedit.Editor, names: [str; 5] = REVIEW_NAMES) -> Review {
     let widths = [std.f64.min(std.f64.max((datagrid.fit_width([names[col].clone()]) + datagrid.CHAR_W), datagrid.fit_width([lines[i].text(col) for i in 0..std.num.min(lines.len(), FIRST_ROWS)])), 280.0) for col in 0..names.len()]
@@ -60,23 +60,25 @@ pub fn ReviewLine.text(l: ReviewLine, col: u64) -> str {
 }
 
 /// Every change, in the order in which they are saved.
-pub fn Workspace.review_lines(w: Workspace) -> Vec<ReviewLine> {
-    let first = w.tab.grid.numbers ?? 1
+pub fn Workspace.review_lines(w: Workspace) -> Vec<ReviewLine> { lines_of(w.tab.edits, w.tab.rows, w.tab.grid.numbers ?? 1, [], w.dialect()) }
+
+/// `first` is the number of the first row. `names` are used instead, if there are some.
+fn lines_of(edits: bloodtable.edits.Edits, rows: bloodtable.session.Rows, first: u64, names: [str], dialect: sqltext.Dialect) -> Vec<ReviewLine> {
     let out: Vec<ReviewLine> = []
-    for row in w.tab.edits.deleted {
-        if row < w.tab.rows.rows.len() { out.push(ReviewLine { did: .Deleted, row: first + row, old: shortened(std.text.join([plain_cell(c) for c in w.tab.rows.rows[row]], ", "), 200) }) }
+    for row in edits.deleted {
+        if row < rows.rows.len() { out.push(ReviewLine { did: .Deleted, row: first + row, part: if row < names.len { names[row].clone() } else { "" }, old: shortened(std.text.join([plain_cell(c) for c in rows.rows[row]], ", "), 200) }) }
     }
-    let empty: Vec<u64> = [row for row in w.tab.rows.rows.len()..w.tab.rows.rows.len() + w.tab.edits.added if !w.tab.edits.is_deleted(row)]
-    for edit in w.tab.edits.cells {
-        if w.tab.edits.is_deleted(edit.row) { continue }
-        let column = w.tab.rows.columns[edit.col].clone()
-        let new = if edit.is_default { if w.dialect().has_documents() { "No field" } else { "DEFAULT" } } else if edit.is_bytes { count((edit.value ?? "").len() / 2, "byte") } else { edit.value.clone() ?? "NULL" }
+    let empty: Vec<u64> = [row for row in rows.rows.len()..rows.rows.len() + edits.added if !edits.is_deleted(row)]
+    for edit in edits.cells {
+        if edits.is_deleted(edit.row) { continue }
+        let column = rows.columns[edit.col].clone()
+        let new = if edit.is_default { if dialect.has_documents() { "No field" } else { "DEFAULT" } } else if edit.is_bytes { count((edit.value ?? "").len() / 2, "byte") } else { edit.value.clone() ?? "NULL" }
         // The user did not choose the type, so it is shown.
-        if edit.exact != "" && bloodtable.docvalues.edited(edit, w.dialect()) is .Some(v) { new = "${new} (${v.kind()})" }
-        if edit.row < w.tab.rows.rows.len() { out.push(ReviewLine { did: .Changed, row: first + edit.row, column, old: plain_cell(w.tab.rows.rows[edit.row][edit.col]), new }) }
+        if edit.exact != "" && bloodtable.docvalues.edited(edit, dialect) is .Some(v) { new = "${new} (${v.kind()})" }
+        if edit.row < rows.rows.len() { out.push(ReviewLine { did: .Changed, row: first + edit.row, part: if edit.row < names.len { names[edit.row].clone() } else { "" }, column, old: plain_cell(rows.rows[edit.row][edit.col]), new }) }
         else { out.push(ReviewLine { did: .Added, row: 0, column, new }) }
     }
-    for row in empty { if !w.tab.edits.touches(row) { out.push(ReviewLine { did: .Added, row: 0, new: if w.dialect().has_documents() { "an empty document" } else { "defaults only" } }) } }
+    for row in empty { if !edits.touches(row) { out.push(ReviewLine { did: .Added, row: 0, new: if dialect.has_documents() { "an empty document" } else { "defaults only" } }) } }
     out
 }
 
@@ -105,7 +107,11 @@ pub fn whole_sql(c: bloodtable.session.Change, dialect: sqltext.Dialect) -> str 
 /// Such as "2 rows changed, 1 added".
 pub fn Workspace.changes_text(w: Workspace) -> str {
     if w.tab.design is .Some(d) { return d.changes_text() }
-    let (changed, added, deleted) = w.tab.edits.counts(w.tab.rows.rows.len())
+    counts_text(w.tab.edits.counts(w.tab.rows.rows.len()))
+}
+
+fn counts_text(counts: (u64, u64, u64)) -> str {
+    let (changed, added, deleted) = counts
     let parts: Vec<str> = []
     if changed > 0 { parts.push("${count(changed, "row")} changed") }
     if added > 0 { parts.push("${if parts.is_empty() { count(added, "row") } else { "${added}" }} added") }
@@ -133,6 +139,7 @@ priv fn Workspace.save_rows(mut w: Workspace, ask: bool) {
     let table = w.tables[page.table].clone()
     let (edits, rows) = w.tab.as_stored()
     let changes = edits.changes(table, rows, w.dialect())
+    w.saving = rewind_of(table, edits, rows, w.dialect())
     let (request, status) = (bloodtable.session.Request.Save(changes.clone()), "Saving…")
     // Its requests replace whole documents, so they are always shown first.
     if ask || w.dialect() == .Elastic { w.confirm = .Some(Confirm { request, status, statements: [c.sql.clone() for c in changes], destroys: false, sql: codeedit.Editor.new("") }) }

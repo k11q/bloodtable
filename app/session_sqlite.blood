@@ -211,22 +211,33 @@ priv fn sqlite_import(mut db: Lite, talk: Talk, i: Import) -> Reply
     let data = try { bloodtable.files.read(i.path)? } catch { e => return .Failed(e.message) }
     let file = try { bloodtable.files.In.new(i, data, .Sqlite)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
-    let reply = try { sqlite_run_file(mut db, mut file)?; imported(i, file) } catch { e => sqlite_failure(e) }
-    file.explain(reply)
+    try { sqlite_run_file(mut db, move file)? } catch { e => sqlite_failure(e) }
 }
 
-priv fn sqlite_run_file(mut db: Lite, mut file: bloodtable.files.In)
+priv fn sqlite_run_file(mut db: Lite, move file: bloodtable.files.In) -> Reply
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
     let alone = db.is_alone()
-    if file.together { db.run("savepoint bloodtable_save")? }
-    // A file that began a transaction itself leaves it open when it fails.
-    errdefer { let _ = (try { if file.together { undo_save(mut db)? } else if alone { db.run("rollback")? } }) is .Ok(_) }
-    loop {
-        let sql = try { file.next()? } catch { e => fail sqlite.Error { code: 0, message: e.message } }
-        let .Some(sql) = sql else { break }
-        db.run(sql)?
-    }
-    if file.together { db.run("release bloodtable_save")? }
+    let together = file.together
+    // It looks before it writes, and could not write any more if someone else did in between.
+    if together { db.run(if alone { "begin immediate" } else { "savepoint bloodtable_save" })? }
+    let r = (move file).work({ sql =>
+        let first = ""
+        let ran = try db.each(Query { sql: sql.clone() }, { _, move row => if row is .Some(fields) && first == "" && !fields.is_empty() { first = fields[0].text.clone() }; true })
+        if ran is .Err(e) { if sqlite_refuses(e) { bloodtable.files.Ran.Refused(e.message.clone()) } else { bloodtable.files.Ran.Ended(sqlite_failure(e)) } } else { bloodtable.files.found(first) }
+    })
+    if r is .Failed(_) || r is .Lost(_) { sqlite_leave(mut db, together, alone); return r }
+    errdefer sqlite_leave(mut db, together, alone)
+    if together { db.run(if alone { "commit" } else { "release bloodtable_save" })? }
+    r
+}
+
+/// Whether the values of a row are the problem. A server gives no codes, but the same words.
+priv fn sqlite_refuses(e: sqlite.Error) -> bool { e.code >= 18 && e.code <= 20 || e.code == 0 && (e.message.contains("constraint failed") || e.message.contains("datatype mismatch") || e.message.contains("cannot store ")) }
+
+/// Undoes what a file did. One that began a transaction itself leaves it open when it fails.
+priv fn sqlite_leave(mut db: Lite, together: bool, alone: bool)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let _ = (try { if alone { db.run("rollback")? } else if together { undo_save(mut db)? } }) is .Ok(_)
 }
 
 priv fn sqlite_cell(field: Field) -> Cell {

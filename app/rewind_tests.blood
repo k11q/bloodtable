@@ -1,0 +1,101 @@
+/// What a save replaced can be put back.
+namespace bloodtable.rewind_tests
+
+priv fn at(row: u64, col: u64) -> datagrid.Cell { bloodtable.cells_tests.at(row, col) }
+
+/// One row changed, one deleted, one added with its key and one without, and all of it saved.
+priv fn saved() -> bloodtable.Workspace {
+    let w = bloodtable.cells_tests.people()
+    w.safety = .Off
+    let view = datagrid.Size { w: 600.0, h: 300.0 }
+    bloodtable.cells_tests.set(mut w, at(0, 1), "5")
+    w.tab.grid.apply(.Select(at(2, 0)), view)
+    w.on(.DeleteRow)
+    w.on(.AddRow(view))
+    bloodtable.cells_tests.set(mut w, at(3, 0), "9")
+    w.on(.AddRow(view))
+    w.on(.Save)
+    w.receive(.Saved)
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["id", "name", "note"], kinds: [.Number, .Text, .Text], rows: [
+        [.Text("1"), .Text("5.00"), .Text("a\nb")], [.Text("2"), .Null, .Partial("long…")], [.Text("9"), .Null, .Null]
+    ] }))
+    w.calls = []
+    w
+}
+
+test "the last save is undone after a question, with the values as the server has them now" {
+    let w = saved()
+    w.on(.Rewind)
+    assert w.calls.is_empty()
+    let .Some(c) = w.confirm.clone() else { assert false; return }
+    let .Some(r) = c.review else { assert false; return }
+    assert [l.did for l in r.lines] == [.Deleted, .Changed, .Added, .Added, .Added] && r.verb == "Restore" && r.counts == "1 row changed, 1 added, 1 deleted"
+    assert r.lines[1] == bloodtable.ReviewLine { did: .Changed, row: 1, part: "1", column: "name", old: "5.00", new: "Ann" }
+    let sql = r.sql.text().to_owned()
+    assert sql.contains("delete from \"users\" where \"id\" = '9'") && sql.contains("cast(\"name\" as text) = '5.00'") && sql.contains("values ('3', 'Cat', 'x')")
+    assert c.losses.len() == 1 && c.losses[0].starts_with("1 row that the save added stays")
+    w.on(.Confirm)
+    assert w.calls.len() == 1 && w.calls[0] is .Ask { request: .Save(changes), .. } && changes.len() == 3
+    // Restoring can be taken back too.
+    w.receive(.Saved)
+    assert w.rewinds.len() == 1 && w.rewind() is .Some(again) && again.edits.cells[0].value == .Some("5.00")
+}
+
+test "nothing is offered without a save, and nothing runs over unsaved changes" {
+    let w = bloodtable.cells_tests.people()
+    w.on(.Rewind)
+    assert w.confirm is .None && w.rewind() is .None
+    let other = saved()
+    bloodtable.cells_tests.set(mut other, at(0, 1), "x")
+    other.on(.Rewind)
+    assert other.confirm is .None && other.calls.is_empty()
+    let fixed = saved()
+    fixed.safety = .ReadOnly
+    fixed.on(.Rewind)
+    assert fixed.confirm is .None && fixed.calls.is_empty()
+}
+
+test "a save that failed or was not confirmed leaves what is kept" {
+    let w = saved()
+    let kept = w.rewind() is .Some(r) && r.edits.added == 1
+    assert kept
+    bloodtable.cells_tests.set(mut w, at(0, 1), "x")
+    w.on(.Save)
+    w.receive(.Failed("no"))
+    assert w.rewind() is .Some(r) && r.edits.added == 1
+}
+
+@timeout(ms: 120000)
+test "real databases have the same rows again" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for p in bloodtable.files_tests.places(dir.join("a.db")?, "bt_rewind")? {
+            let rows = "(1, 'it''s', 5.00, ${rowtext.value_sql(.Bytes([0, 255]), p.dialect)}), (2, null, 7.50, null), (3, 'c', null, null)"
+            let made = bloodtable.files_tests.ask(p, [.Run(["drop table if exists bt_rewind", "create table bt_rewind(id bigint primary key, note ${if p.dialect == .Mssql { "nvarchar(max)" } else { "varchar(90)" }}, price decimal(30, 2), raw ${p.bytes})", "insert into bt_rewind values ${rows}"]), .Tables])?
+            if made[0] is .Failed(why) { std.r#test.fail_msg(why) }
+            let .Tables(tables) = made[1].clone() else { assert false; return }
+            let table = [t.clone() for t in tables if t.name == "bt_rewind"][0].clone()
+            let start = page(p, table)?
+            let edits = bloodtable.edits.Edits { cells: [bloodtable.edits.Edit { row: 0, col: 1, value: .None }, bloodtable.edits.Edit { row: 0, col: 2, value: .Some("6") }, bloodtable.edits.Edit { row: 3, col: 0, value: .Some("9") }], deleted: [1, 2], added: 1 }
+            save(p, edits.changes(table, start, p.dialect))?
+            let .Some(back) = bloodtable.rewind_of(table, edits, start, p.dialect) else { assert false; return }
+            back.learn(page(p, table)?)
+            assert back.lost.is_empty()
+            save(p, back.edits.changes(table, back.rows, p.dialect))?
+            assert page(p, table)?.rows == start.rows
+        }
+    }
+}
+
+priv fn page(p: bloodtable.files_tests.Place, table: bloodtable.session.Table) -> bloodtable.session.Rows
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "id", descending: false }] }
+    match bloodtable.files_tests.ask(p, [.Browse { table: table.clone(), look, offset: 0 }])?[0].clone() { .Rows(rows) => rows, other => { std.r#test.fail_msg("${other}"); bloodtable.session.Rows {} } }
+}
+
+priv fn save(p: bloodtable.files_tests.Place, changes: Vec<bloodtable.session.Change>)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let reply = bloodtable.files_tests.ask(p, [.Save(changes.clone())])?[0].clone()
+    if reply != .Saved { std.r#test.fail_msg("${p.dialect} ${reply}") }
+}

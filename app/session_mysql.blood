@@ -243,25 +243,50 @@ priv fn mysql_import(mut conn: mysql.Conn, talk: Talk, i: Import) -> Reply needs
     file.talk = .Some(talk)
     // A file of SQL turns settings around, and sets them back only if it gets to its end.
     if i.into is .None && (try conn.query("set @bloodtable_mode = @@sql_mode, @bloodtable_time_zone = @@time_zone, @bloodtable_links = @@foreign_key_checks, @bloodtable_unique = @@unique_checks", 0)) is .Err(e) { return mysql_failure(e, true) }
-    let reply = try { mysql_run_file(mut conn, mut file)?; imported(i, file) } catch { e => mysql_failure(e, true) }
+    if i.into is .Some(into) {
+        let ready = try { mysql_prepare(mut conn, into, mut file)? } catch { e => .Some(mysql_failure(e, true)) }
+        if ready is .Some(why) { return why }
+    }
+    let reply = try { mysql_run_file(mut conn, move file)? } catch { e => mysql_failure(e, true) }
     if i.into is .None && !(reply is .Lost(_)) && (try conn.query("set sql_mode = @bloodtable_mode, time_zone = @bloodtable_time_zone, foreign_key_checks = @bloodtable_links, unique_checks = @bloodtable_unique", 0)) is .Err(e) { return mysql_failure(e, true) }
-    file.explain(reply)
+    if i.into is .Some(into) && !into.makes.is_empty() && reply is .Failed(why) { return without_table(why, (try conn.query("drop table ${into.table}", 0)) is .Ok(_)) }
+    reply
 }
 
-priv fn mysql_run_file(mut conn: mysql.Conn, mut file: bloodtable.files.In) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+/// Makes a new table, which would end a transaction, and finds out what `on duplicate key` would mean. Says why not, if so.
+priv fn mysql_prepare(mut conn: mysql.Conn, into: Into, mut file: bloodtable.files.In) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    if !file.makes.is_empty() && conn.in_transaction() { return .Some(.Failed("MySQL ends a transaction when it makes a table. Commit or roll back first.")) }
+    for sql in std.mem.take(mut file.makes) { let _ = conn.query(sql, 0)? }
+    if into.mode == .Both || into.mode == .New {
+        let unique = std.Set.new<str>()
+        for row in conn.query("show index from ${into.table} where non_unique = 0", 1000)?.rows { let _ = unique.insert(cell_text(row[2]) ?? "") }
+        file.at_once = unique.len() == 1
+    }
+    .None
+}
+
+/// The values of a row do not fit, or break a rule, or a trigger refuses them.
+priv fn mysql_refuses(code: u16) -> bool { code is 1048 | 1062 | 1264 | 1265 | 1292 | 1364 | 1366 | 1367 | 1406 | 1411 | 1416 | 1451 | 1452 | 1526 | 1644 | 1690 | 3140 | 3819 | 4025 }
+
+priv fn mysql_run_file(mut conn: mysql.Conn, move file: bloodtable.files.In) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
     let alone = !conn.in_transaction()
-    if file.together { let _ = conn.query(if alone { "begin" } else { "savepoint bloodtable_save" }, 0)? }
-    errdefer {
-        if alone { let _ = (try conn.query("rollback", 0)) is .Ok(_) }
-        else if file.together { let _ = (try conn.query("rollback to bloodtable_save", 0)) is .Ok(_) }
-    }
-    loop {
-        let sql = try { file.next()? } catch { e => fail mysql.Error.Config(e.message) }
-        let .Some(sql) = sql else { break }
-        let _ = conn.query(sql, 0)?
-    }
+    let together = file.together
+    if together { let _ = conn.query(if alone { "begin" } else { "savepoint bloodtable_save" }, 0)? }
+    let r = (move file).work({ sql => match try conn.query(sql, 1) {
+        .Ok(found) => bloodtable.files.found(if !found.rows.is_empty() && !found.rows[0].is_empty() { cell_text(found.rows[0][0]) ?? "" } else { "" })
+        .Err(.Server { code, message, .. }) if mysql_refuses(code) => .Refused(message.clone())
+        .Err(e) => .Ended(mysql_failure(e, true))
+    } })
+    if r is .Failed(_) || r is .Lost(_) { mysql_leave(mut conn, together, alone); return r }
+    errdefer mysql_leave(mut conn, together, alone)
     // Statements that change tables end the transaction, and its savepoints with it.
-    if file.together && conn.in_transaction() { let _ = conn.query(if alone { "commit" } else { "release savepoint bloodtable_save" }, 0)? }
+    if together && conn.in_transaction() { let _ = conn.query(if alone { "commit" } else { "release savepoint bloodtable_save" }, 0)? }
+    r
+}
+
+/// Undoes what a file did.
+priv fn mysql_leave(mut conn: mysql.Conn, together: bool, alone: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if alone || together { let _ = (try conn.query(if alone { "rollback" } else { "rollback to bloodtable_save" }, 0)) is .Ok(_) }
 }
 
 priv fn mysql_run(mut conn: mysql.Conn, sql: str, limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {

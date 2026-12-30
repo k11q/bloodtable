@@ -182,7 +182,8 @@ The same • is there for a saved query that you changed. Command-S writes to it
 makes another one.
 
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
-click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved.
+click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
+to have its queries in all connections, or to remove it with or without them.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
 connections, and pauses the history or clears it.
 
@@ -294,6 +295,9 @@ at once. It can also show the row as JSON, only what is changed, or facts about 
 Dates open a calendar, and values of an enum or a set a list. A column for JSON only takes valid JSON. In a text of
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
 time now or a new UUID.
+
+**Restore Previous Values…** in the Data menu puts back what the last save of a table replaced, also deleted rows. It shows
+all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
 
 ## Look at whole values
 
@@ -424,12 +428,16 @@ tables and the order of columns are not compared or not changed. This works for 
 libSQL.
 
 **Import** first reads the whole CSV, TSV, Excel or JSON file and shows its columns with their first values. Choose where each
-one goes in the open table, or skip it. Lines that cannot be read, columns that go to the same place, words where numbers
+one goes in the open table or in another one, or skip it. Without an open table, the rows go to a new one: its types are guessed from
+all values, where any doubt gives text, and you can change names, types and the key before it is made. Rows that are there already are
+found by the primary key or another unique index, and can be updated or left alone. Documents are found by their `_id`. If you want that,
+rows that the server refuses are left out. The report at the end counts the rows and names the refused ones, and can be saved. Lines that cannot be read, columns that go to the same place, words where numbers
 belong and missing keys are named before anything is written. What separates the
 values and the encoding are guessed, and you can change them, choose the sheet of an Excel file, or say that the first row
 has no names. Of formulas only the results are imported. It also runs files of SQL, and shows how they begin and whether they drop something. If anything goes wrong, nothing is kept,
 except where the file has its own `begin` and `commit`, where MySQL and MariaDB change a table, or in ClickHouse, which
-cannot undo anything.
+cannot undo anything. Documents stay in Elasticsearch, and in MongoDB with more than 10,000 of them, without a replica set, or when
+refused ones are left out. ClickHouse can only add rows, and there and in DuckDB no refused row can be left out.
 
 ## Limits
 
@@ -480,8 +488,8 @@ cannot undo anything.
   what was counted become rows, and everything else is shown as JSON. **Stop** only ends requests of this app. A connection that may not
   change anything only sends requests that are known to read, so an unknown one is refused. A save sends whole documents, always shows the
   requests first, and writes nothing if someone else changed one of the documents since it was loaded. It has no transactions: if a later
-  request of a save or a file fails, the earlier ones stay, and the app says how many. An import never replaces a document that has the same
-  `_id`, and goes into an index, not an alias or a stream. Documents of an index that does not keep all of its `_source` can only be changed with a request.
+  request of a save or a file fails, the earlier ones stay, and the app says how many. An import changes a document that has the same
+  `_id` only if you choose that, and goes into an index, not an alias or a stream. Documents of an index that does not keep all of its `_source` can only be changed with a request.
   Answers over 32 MB are refused. Indexes are made, changed and deleted with a request. There is no list of activity or users.
 - DuckDB: see below.
 - CockroachDB: tables are changed with a query, and not under **Structure**. TiDB: plans are shown as TiDB writes them.
@@ -577,6 +585,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
+| `app/rewind.blood` | Puts back what the last save of a table replaced |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
@@ -587,7 +596,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/batch.blood` | Exports several tables |
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
-| `app/intake.blood` | The window for imports |
+| `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
