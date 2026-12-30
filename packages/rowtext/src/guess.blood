@@ -1,0 +1,151 @@
+/// Finds a type for a column from its values. A type that would change a value is never chosen: that column stays text.
+namespace rowtext
+
+/// What all values so far look like. `Word` is true or false in a file without types.
+@derive(Copy, Eq, Show) enum Shape { None, Whole, Decimal, Real, Bool, Word, Date, Time, Utc, Zoned, Text }
+
+/// The most digits that decimals have everywhere, and those that a floating number keeps.
+const MOST_DIGITS: u64 = 38
+const REAL_DIGITS: u64 = 15
+
+pub struct Guess {
+    priv shape: Shape = .None
+    /// Every whole number fits into 64 bits.
+    priv fits: bool = true
+    /// The most digits before and after the point.
+    priv before: u64 = 0
+    priv after: u64 = 0
+    /// A time has a `T` or no seconds, which ClickHouse would write in another way.
+    priv odd: bool = false
+    priv chars: u64 = 0
+    priv bytes: u64 = 0
+}
+
+pub fn Guess.new() -> Guess { Guess {} }
+
+/// Learns from a value. If the file is `typed`, as JSON and Excel are, a text with digits is no number.
+pub fn Guess.add(mut g: Guess, v: Value, typed: bool) {
+    if v == .Null { return }
+    let text = plain(v)
+    g.bytes = std.num.max(g.bytes, text.len())
+    g.chars = std.num.max(g.chars, count_units(text))
+    if g.shape == .Text { return }
+    let shape = match v {
+        .Bool(_) => Shape.Bool
+        .Number(_) => g.number(text, true)
+        .Text(_) => {
+            let moment = g.moment(text)
+            if moment != .Text { moment } else if typed { Shape.Text } else if text == "true" || text == "false" { Shape.Word } else { g.number(text, false) }
+        }
+        _ => Shape.Text
+    }
+    g.shape = merged(g.shape, shape)
+}
+
+priv fn merged(a: Shape, b: Shape) -> Shape {
+    if a == .None || a == b { return b }
+    match (a, b) {
+        (.Whole, .Decimal) | (.Decimal, .Whole) => .Decimal
+        (.Whole, .Real) | (.Real, .Whole) | (.Decimal, .Real) | (.Real, .Decimal) => .Real
+        (.Utc, .Zoned) | (.Zoned, .Utc) => .Zoned
+        _ => .Text
+    }
+}
+
+/// Numbers with zeros in front, such as postal codes, are texts. So are those with an `e`, unless the file says that they are numbers.
+priv fn Guess.number(mut g: Guess, text: str, typed: bool) -> Shape {
+    if !is_json_number(text) { return .Text }
+    let at: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let whole = digits(text, at)
+    let end = if whole < text.len() && text.byte(whole) == '.' { digits(text, whole + 1) } else { whole }
+    let zero = true
+    for b in std.bytes.of_str(text[at..end]) { if b >= '1' && b <= '9' { zero = false } }
+    if at == 1 && zero { return .Text }
+    g.before = std.num.max(g.before, whole - at)
+    g.after = std.num.max(g.after, if end > whole { end - whole - 1 } else { 0 })
+    if end < text.len() {
+        let power = std.num.parse_i64(text[end + 1..text.len()].clone().replace("+", "")) ?? 999
+        return if typed && power > -290 && power < 290 { .Real } else { .Text }
+    }
+    if end > whole { return .Decimal }
+    let small: Option<i64> = try std.num.parse_i64(text)
+    if small is .None { g.fits = false }
+    .Whole
+}
+
+/// The number that stands in `text` from `at` on, in this many digits.
+priv fn part(text: str, at: u64, len: u64) -> Option<u64> {
+    if at + len > text.len() || digits(text, at) < at + len { return .None }
+    .Some(std.num.parse_u64(text[at..at + len]) ?? 0)
+}
+
+/// A date, and maybe a time, as `2026-12-30 18:30:00.5+01:00`.
+priv fn Guess.moment(mut g: Guess, text: str) -> Shape {
+    let (.Some(year), .Some(month), .Some(day)) = (part(text, 0, 4), part(text, 5, 2), part(text, 8, 2)) else { return .Text }
+    if text.byte(4) != '-' || text.byte(7) != '-' || month < 1 || month > 12 || day < 1 || day > days(year, month) { return .Text }
+    // Not every database has older and later ones.
+    if year < 1900 || year > 2261 { return .Text }
+    if text.len() == 10 { return .Date }
+    let (.Some(hour), .Some(minute)) = (part(text, 11, 2), part(text, 14, 2)) else { return .Text }
+    if text.byte(10) != ' ' && text.byte(10) != 'T' || text.byte(13) != ':' || hour > 23 || minute > 59 { return .Text }
+    let (at, odd): (u64, bool) = (16, text.byte(10) == 'T')
+    if at < text.len() && text.byte(at) == ':' {
+        let .Some(second) = part(text, 17, 2) else { return .Text }
+        if second > 59 { return .Text }
+        at = 19
+        if at < text.len() && text.byte(at) == '.' {
+            let end = digits(text, 20)
+            if end == 20 || end > 26 { return .Text }
+            at = end
+        }
+    } else { odd = true }
+    let zone = text[at..text.len()].clone()
+    let shape = if zone == "" { Shape.Time } else if zone == "Z" || zone == "+00:00" || zone == "+00" { .Utc } else {
+        let (.Some(h), .Some(m)) = (part(zone, 1, 2), part(zone, 4, 2)) else { return .Text }
+        if zone.len() != 6 || zone.byte(0) != '+' && zone.byte(0) != '-' || zone.byte(3) != ':' || h > 13 || m > 59 { return .Text }
+        Shape.Zoned
+    }
+    g.odd = g.odd || odd
+    shape
+}
+
+priv fn days(year: u64, month: u64) -> u64 {
+    match month { 2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+/// How long SQL Server says that a text is.
+priv fn count_units(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) { if b < 0x80 || b >= 0xc0 { n += if b >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+
+/// The type in SQL. In a `wide` table of MySQL, not every text can be in the row itself.
+pub fn Guess.kind(g: Guess, dialect: sqltext.Dialect, wide: bool = false) -> str {
+    let kind = match g.shape {
+        .Whole if g.fits => match dialect { .Sqlite => "integer", .Clickhouse => "Int64", _ => "bigint" }
+        .Whole | .Decimal => if g.before + g.after > if dialect == .Sqlite { REAL_DIGITS } else { MOST_DIGITS } { "" } else { match dialect {
+            .Sqlite => if g.shape == .Decimal { "numeric" } else { "" }
+            .Postgres => "numeric"
+            .Clickhouse => "Decimal(${MOST_DIGITS}, ${g.after})"
+            _ => "decimal(${MOST_DIGITS},${g.after})"
+        } }
+        .Real => if g.before + g.after > REAL_DIGITS { "" } else { match dialect { .Sqlite => "real", .Postgres => "double precision", .Mssql => "float", .Clickhouse => "Float64", _ => "double" } }
+        .Bool => match dialect { .Sqlite => "integer", .Mysql => "tinyint(1)", .Mssql => "bit", .Clickhouse => "Bool", _ => "boolean" }
+        .Word => match dialect { .Sqlite | .Mysql => "", .Mssql => "bit", .Clickhouse => "Bool", _ => "boolean" }
+        .Date => match dialect { .Sqlite => "", .Clickhouse => "Date32", _ => "date" }
+        .Time => match dialect { .Sqlite => "", .Mysql => "datetime(6)", .Mssql => "datetime2", .Clickhouse => if g.odd { "" } else { "DateTime64(6)" }, _ => "timestamp" }
+        // The others keep the moment, but not in which zone it was written.
+        .Utc => match dialect { .Postgres | .DuckDb => "timestamptz", .Mssql => "datetimeoffset", _ => "" }
+        .Zoned => if dialect == .Mssql { "datetimeoffset" } else { "" }
+        .None | .Text => ""
+    }
+    if kind != "" { return kind }
+    match dialect {
+        .Mysql => if g.chars <= 255 && !wide { "varchar(255)" } else if g.bytes <= 65535 { "text" } else if g.bytes <= 16777215 { "mediumtext" } else { "longtext" }
+        .Mssql => if g.chars <= 255 { "nvarchar(255)" } else { "nvarchar(max)" }
+        .DuckDb => "varchar"
+        .Clickhouse => "String"
+        _ => "text"
+    }
+}
