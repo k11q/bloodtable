@@ -1,0 +1,82 @@
+/// Counting what goes through a tunnel or a proxy.
+namespace bloodtable.traffic_tests
+
+const HERE: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+
+test "only the last socket after the last tunnel counts, in both directions" {
+    provide { bloodtable.session.Machine } {
+        let meter = std.sync.Shared.new(bloodtable.traffic.Meter.new())
+        defer meter.release()
+        provide { std.sys.Net.Metered(meter.share()) } {
+            let server = std.sys.Net.listen(HERE, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move server)
+            let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, std.sys.Net.local_port(server)?)
+            let ssh = std.sys.Net.connect(to, .None)?
+            defer std.sys.Net.close_quiet(move ssh)
+            std.sys.Net.send(ssh, std.bytes.of_str("hello"))?
+            assert meter.with { m => m.passed() } == bloodtable.traffic.Passed { sent: 5 }
+            let tunnel = std.sys.Net.listen(HERE, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move tunnel)
+            assert meter.with { m => m.passed() } == bloodtable.traffic.Passed {}
+            let first = std.sys.Net.accept(server)?
+            defer std.sys.Net.close_quiet(move first)
+            let database = std.sys.Net.connect(to, .None)?
+            defer std.sys.Net.close_quiet(move database)
+            let other = std.sys.Net.accept(server)?
+            defer std.sys.Net.close_quiet(move other)
+            std.sys.Net.send(ssh, std.bytes.of_str("not this"))?
+            std.sys.Net.send(database, std.bytes.of_str("select"))?
+            std.sys.Net.send(other, std.bytes.of_str("one row"))?
+            let got = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(database, mut got, 100)? == 7
+            assert meter.with { m => m.passed() } == bloodtable.traffic.Passed { sent: 6, received: 7 }
+        }
+    }
+}
+
+priv fn says(app: bloodtable.App) -> Vec<str> { [i.0.label.clone() for i in app.bar_items() if i.0.label.starts_with("Received") || i.0.label.starts_with("Sent")] }
+
+test "the menu of the connection has the traffic, but only of a tunnel or a proxy" {
+    let app = bloodtable.app_tests.opened()
+    app.works[0].passed = bloodtable.traffic.Passed { sent: 48_000, received: 1_200_000 }
+    app.on(.Bar(.Open(.Connection)))
+    assert says(app) == []
+    app.works[0].connection.route = .Command("nc")
+    assert says(app) == []
+    for route in [connections.Route.Socks(connections.Socks { host: "p", port: 1080 }), .Ssh(connections.Ssh { host: "s", user: "me" })] {
+        app.works[0].connection.route = route.clone()
+        assert says(app) == ["Received 1.2 MB", "Sent 48 KB"]
+    }
+    app.works[0].state = .Closed
+    assert says(app) == []
+}
+
+/// Opens `target`, asks for many rows, and gives what passed.
+priv fn asked(target: bloodtable.session.Target) -> bloodtable.traffic.Passed
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let meter = std.sync.Shared.new(bloodtable.traffic.Meter.new())
+    defer meter.release()
+    let answers = provide { std.sys.Net.Metered(meter.share()) } { bloodtable.session_tests.ask(.Open { target: target.clone(), writable: true }, [.Run(["select repeat('x', 100) from generate_series(1, 5000)"])])? }
+    assert answers.len() > 1 && answers[answers.len() - 1] is .Rows(_)
+    meter.with { m => m.passed() }
+}
+
+test "rows from a real server are counted once through SSH and a proxy" {
+    provide { bloodtable.session.Machine } {
+        for s in bloodtable.route_tests.servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            bloodtable.route_tests.accept(s, home)?
+            let proxy = connections.Socks { host: "127.0.0.1", port: (std.text.parse_u64(std.sys.Env.var("BLOODTABLE_TEST_PROXY") ?? "0") ?? 0).to_u16(), user: "me" }
+            for route in [bloodtable.session.Route.Ssh { server: bloodtable.route_tests.with_key(s), password: "", to_host: s.postgres.clone(), to_port: 5432 }, .Socks { proxy, password: "secret", to_host: s.postgres.clone(), to_port: 5432 }] {
+                let target = bloodtable.session.Target.Postgres(bloodtable.session.Address { url: "postgres://postgres:test@${s.postgres}/postgres?sslmode=disable", route: route.clone() })
+                assert bloodtable.traffic.is_counted(target)
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+                    let passed = asked(target)?
+                    assert passed.received > 500_000 && passed.received < 900_000 && passed.sent > 100 && passed.sent < 100_000
+                }
+            }
+        }
+    }
+}

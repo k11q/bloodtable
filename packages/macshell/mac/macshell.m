@@ -16,6 +16,27 @@ static int g_pipe[2] = {-1, -1};
 }
 @end
 
+static NSMutableArray<NSString *> *g_dropped;
+
+static NSDragOperation files_over(id self, SEL name, id<NSDraggingInfo> info) {
+    (void)self, (void)name;
+    return info.draggingSourceOperationMask & NSDragOperationCopy;
+}
+
+// The paths wait until the app asks for them.
+static BOOL files_dropped(id self, SEL name, id<NSDraggingInfo> info) {
+    (void)self, (void)name;
+    NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.count == 0) return NO;
+    if (!g_dropped) g_dropped = [NSMutableArray new];
+    // The title of the window comes first.
+    if (g_dropped.count == 0) [g_dropped addObject:info.draggingDestinationWindow.title ?: @""];
+    for (NSURL *url in urls) [g_dropped addObject:url.path];
+    uint32_t none = 0;
+    (void)!write(g_pipe[1], &none, sizeof none);
+    return YES;
+}
+
 @interface BloodMenuTarget : NSObject <NSMenuItemValidation>
 @end
 @implementation BloodMenuTarget
@@ -29,6 +50,15 @@ static int g_pipe[2] = {-1, -1};
     (void)note;
     uint32_t none = 0;
     (void)!write(g_pipe[1], &none, sizeof none);
+}
+// Its delegate gets what none of the window's views takes, and learns that here.
+- (void)windowShown:(NSNotification *)note {
+    NSWindow *window = note.object;
+    // Not the panels of macOS.
+    if (![window isMemberOfClass:NSWindow.class] || !window.delegate) return;
+    class_addMethod([window.delegate class], @selector(draggingEntered:), (IMP)files_over, "Q@:@");
+    class_addMethod([window.delegate class], @selector(performDragOperation:), (IMP)files_dropped, "B@:@");
+    [window registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     return [item.representedObject boolValue];
@@ -46,6 +76,7 @@ int32_t blood_macshell_fd(void) {
         }
         g_target = [BloodMenuTarget new];
         [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(colorsChanged:) name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        [NSNotificationCenter.defaultCenter addObserver:g_target selector:@selector(windowShown:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
     }
     return g_pipe[0];
 }
@@ -72,6 +103,20 @@ uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
             len += text.length;
         }
         return len;
+    }
+}
+
+// One path at a time, and zero after the last.
+uint64_t blood_macshell_dropped(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        while (g_dropped.count > 0) {
+            NSData *path = [g_dropped.firstObject dataUsingEncoding:NSUTF8StringEncoding];
+            [g_dropped removeObjectAtIndex:0];
+            if (path.length == 0 || path.length > cap) continue;
+            memcpy(out, path.bytes, path.length);
+            return path.length;
+        }
+        return 0;
     }
 }
 
@@ -207,6 +252,72 @@ void blood_macshell_set(const uint8_t *wire, uint64_t len) {
                 menu = nil;
             }
         }
+    }
+}
+
+// Rows of a table in a drop, on a square with round corners as macOS has them.
+static void draw_icon(NSColor *back) {
+    [back setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(100, 100, 824, 824) xRadius:185 yRadius:185] fill];
+    NSBezierPath *drop = [NSBezierPath bezierPath];
+    [drop moveToPoint:NSMakePoint(512, 812)];
+    [drop curveToPoint:NSMakePoint(732, 432) controlPoint1:NSMakePoint(572, 692) controlPoint2:NSMakePoint(732, 572)];
+    [drop appendBezierPathWithArcWithCenter:NSMakePoint(512, 432) radius:220 startAngle:0 endAngle:180 clockwise:YES];
+    [drop curveToPoint:NSMakePoint(512, 812) controlPoint1:NSMakePoint(292, 572) controlPoint2:NSMakePoint(452, 692)];
+    [[NSColor colorWithSRGBRed:0.84 green:0.12 blue:0.18 alpha:1] setFill];
+    [drop fill];
+    [drop addClip];
+    [back setFill];
+    for (int i = 0; i < 3; i++) NSRectFill(NSMakeRect(100, 312 + i * 110, 824, 26));
+    NSRectFill(NSMakeRect(424, 100, 26, 824));
+}
+
+void blood_macshell_icon(uint32_t which) {
+    @autoreleasepool {
+        NSColor *back = which == 1 ? NSColor.whiteColor : [NSColor colorWithSRGBRed:0.09 green:0.09 blue:0.10 alpha:1];
+        NSApp.applicationIconImage = which == 0 ? nil : [NSImage imageWithSize:NSMakeSize(1024, 1024) flipped:NO drawingHandler:^BOOL(NSRect all) {
+            (void)all;
+            draw_icon(back);
+            return YES;
+        }];
+    }
+}
+
+static NSEvent *mouse_event(NSEventType type, NSWindow *window, NSPoint at) {
+    return [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0];
+}
+
+@interface BloodDragSource : NSObject <NSDraggingSource>
+@property(weak) NSWindow *window;
+@end
+@implementation BloodDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy : NSDragOperationNone;
+}
+// macOS keeps the release for itself, and without it the toolkit would think that the button is still down.
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
+    (void)session, (void)operation;
+    NSWindow *window = self.window;
+    if (window) [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, window, [window convertPointFromScreen:point]) atStart:NO];
+}
+@end
+
+int32_t blood_macshell_drag(const uint8_t *text, uint64_t len) {
+    @autoreleasepool {
+        static BloodDragSource *source;
+        NSWindow *window = NSApp.currentEvent.window ?: NSApp.keyWindow;
+        NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!window || !string || !(NSEvent.pressedMouseButtons & 1)) return 0;
+        if (!source) source = [BloodDragSource new];
+        source.window = window;
+        NSPoint at = window.mouseLocationOutsideOfEventStream;
+        NSView *view = window.contentView;
+        NSPoint in_view = [view convertPoint:at fromView:nil];
+        NSImage *image = [NSImage imageWithSystemSymbolName:@"tablecells" accessibilityDescription:nil];
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:string];
+        [item setDraggingFrame:NSMakeRect(in_view.x, in_view.y, 32, 26) contents:image];
+        return [view beginDraggingSessionWithItems:@[item] event:mouse_event(NSEventTypeLeftMouseDragged, window, at) source:source] != nil;
     }
 }
 
