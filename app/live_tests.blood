@@ -1,0 +1,219 @@
+namespace bloodtable.live_tests
+
+const VIEW: datagrid.Size = datagrid.Size { w: 900.0, h: 300.0 }
+
+priv fn on_server(engine: connections.Engine = .Redis, safety: connections.Safety = .Off) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine, place: .Host { host: "db", port: 1 }, user: "me", safety, ..connections.at_file("") })
+    w.now = 1_767_000_000
+    w.calls = []
+    w
+}
+
+/// A tab that listens to `orders` and `user.*`.
+fn listening(engine: connections.Engine = .Redis, safety: connections.Safety = .Off) -> bloodtable.Workspace {
+    let w = on_server(engine, safety)
+    w.on(.Live(.Open))
+    w.on(.Live(.Channels(" orders,, orders ")))
+    w.on(.Live(.Patterns("user.*")))
+    w.on(.Live(.Start))
+    w.receive_live(1, .Alive)
+    w
+}
+
+fn heard(texts: [str], dropped: u64 = 0) -> bloodtable.session.Reply {
+    .Heard { messages: [bloodtable.session.Message { at: 1_767_000_000, channel: "orders", payload: t.clone() } for t in texts], dropped }
+}
+
+/// The payloads in the list, from the top.
+priv fn list(w: bloodtable.Workspace) -> Vec<str> { if w.tab.live is .Some(x) { [(if x.message(i) is .Some(m) { m.payload.clone() } else { "" }) for i in 0..x.count()] } else { ["no tab"] } }
+priv fn summary(w: bloodtable.Workspace) -> str { if w.tab.live is .Some(x) { x.summary() } else { "no tab" } }
+priv fn state(w: bloodtable.Workspace) -> bloodtable.Listening { if w.tab.live is .Some(x) { x.state.clone() } else { .Stopped("no tab") } }
+priv fn body(w: bloodtable.Workspace) -> str { if w.tab.live is .Some(x) && x.current() is .Some(_) { x.body.text().to_owned() } else { "" } }
+priv fn press(mut w: bloodtable.Workspace, row: u64) { w.on(.Live(.Grid { action: .Select(datagrid.Cell { row, col: 0 }), view: VIEW })) }
+priv fn cut(w: bloodtable.Workspace) -> Vec<u64> { let out: Vec<u64> = []; for c in w.calls { if c is .Cut(l) && l == w.live_link(l.attempt) { out.push(l.attempt) } }; out }
+priv fn started(w: bloodtable.Workspace) -> Vec<u64> { let out: Vec<u64> = []; for c in w.calls { if c is .Start { link, .. } && link == w.live_link(link.attempt) { out.push(link.attempt) } }; out }
+
+test "each tab listens over a connection of its own, and the first one stays free" {
+    let w = listening()
+    assert w.count() == 1 && w.tab.is_server() && !w.busy && w.names() == ["Live: orders, user.*"] && w.aside.asked.is_empty()
+    assert w.calls[0] is .Start { link, job: .Open { start, .. } } && link != w.link && link != w.aside_link() && start.listen == .Some(bloodtable.session.Subscription { channels: ["orders"], patterns: ["user.*"] })
+    // The next ones come only after these were taken.
+    assert w.calls.len() == 2 && w.calls[1] is .Ask { request: .Ping, .. }
+    w.receive_live(1, heard(["a", "b"]))
+    assert w.calls.len() == 3 && list(w) == ["b", "a"] && summary(w) == "2 messages"
+    w.on(.Live(.Open)); w.on(.Live(.Channels("payments"))); w.on(.Live(.Start))
+    assert w.count() == 2 && w.listening == [1, 2]
+    // What comes for a hidden tab goes there.
+    w.receive_live(1, heard(["c"]))
+    assert list(w).is_empty()
+    w.on(.Tabs(.Go(0)))
+    assert list(w).len() == 3
+    w.calls = []
+    w.on(.Tabs(.Close(0)))
+    assert cut(w) == [1] && w.listening == [2] && w.closed.is_empty()
+}
+
+test "a name is needed, and PostgreSQL has no patterns and no long names" {
+    let w = on_server(.Postgres)
+    w.on(.Live(.Open))
+    w.on(.Live(.Patterns("x")))
+    w.on(.Live(.Start))
+    assert w.subscribing is .Some(f) && f.problem != "" && w.calls.is_empty()
+    w.on(.Live(.Channels(std.text.repeat("é", 32))))
+    w.on(.Live(.Start))
+    assert w.subscribing is .Some(g) && g.problem.contains("63") && w.calls.is_empty()
+    w.on(.Live(.Close))
+    assert w.subscribing is .None && w.tab.live is .None
+    let other = on_server(.Mysql)
+    other.on(.Live(.Open))
+    assert other.subscribing is .None
+}
+
+test "a chosen message stays chosen while others come, and can be read" {
+    let w = listening()
+    w.receive_live(1, heard(["{\"id\":1}", "plain"]))
+    assert body(w) == ""
+    press(mut w, 1)
+    assert body(w).contains("\n") && body(w).contains("\"id\": 1")
+    w.receive_live(1, heard(["later", "last"]))
+    assert body(w).contains("\"id\": 1") && w.tab.live is .Some(x) && x.grid.cursor.row == 3
+    w.on(.Live(.CopyPayload))
+    assert w.copied == .Some("{\"id\":1}")
+    // The user reads something that the filter hides.
+    w.on(.Live(.Text("LAST")))
+    assert list(w) == ["last"] && body(w) == "" && summary(w) == "1 of 4 messages"
+    w.receive_live(1, heard(["at last", "no"]))
+    assert list(w) == ["at last", "last"]
+    w.on(.Live(.Text("nowhere")))
+    assert list(w).is_empty()
+}
+
+test "a pause keeps the list still and counts what is new" {
+    let w = listening()
+    w.receive_live(1, heard(["a"]))
+    w.on(.Live(.Pause))
+    w.receive_live(1, heard(["b", "c"], 7))
+    assert list(w) == ["a"] && summary(w) == "1 message, 7 older dropped, 2 new"
+    w.on(.Live(.Pause))
+    assert list(w) == ["c", "b", "a"] && summary(w) == "3 messages, 7 older dropped"
+    w.on(.Live(.Clear))
+    assert list(w).is_empty() && summary(w) == "0 messages"
+}
+
+test "too many messages push the oldest out, and the list says so" {
+    let w = listening()
+    let many = ["${i}" for i in 0..bloodtable.session.LIVE_ROWS]
+    w.receive_live(1, heard(many))
+    press(mut w, bloodtable.session.LIVE_ROWS - 1)
+    assert body(w) == "0"
+    w.receive_live(1, heard(["x", "y"]))
+    assert list(w).len() == bloodtable.session.LIVE_ROWS && summary(w).ends_with("2 older dropped") && body(w) == ""
+}
+
+test "a lost connection is tried again later and later, and a refused one is not" {
+    let w = listening()
+    w.receive_live(1, heard(["a"]))
+    w.calls = []
+    w.receive_live(1, .Lost("Connection reset by peer"))
+    assert state(w) == .Lost(1) && list(w) == ["Connection reset by peer", "a"] && summary(w) == "1 message" && w.retries_live()
+    w.beat(false)
+    assert started(w) == [2] && state(w) == .Connecting
+    // An answer of the old one changes nothing.
+    w.receive_live(1, .Failed("old"))
+    w.receive_live(2, .Lost("refused"))
+    assert state(w) == .Lost(2) && list(w).len() == 2
+    w.beat(false)
+    w.beat(false)
+    w.receive_live(3, .Alive)
+    assert state(w) == .On && !w.retries_live()
+    // The connection of the user is gone, so this one is too.
+    w.receive(.Lost("asleep"))
+    assert state(w) == .Lost(1)
+    w.beat(false)
+    w.receive_live(4, .Failed("NOPERM"))
+    assert state(w) == .Stopped("NOPERM") && !w.retries_live()
+    w.calls = []
+    w.on(.Live(.Again))
+    assert started(w) == [5] && list(w).is_empty()
+}
+
+test "leaving the server ends all of them, and the messages stay" {
+    let w = listening()
+    w.receive_live(1, heard(["a"]))
+    w.on(.Disconnect)
+    assert cut(w) == [1] && state(w) == .Stopped("Disconnected.") && list(w) == ["a"] && !w.is_listening()
+}
+
+test "a message is sent over the second connection, and never twice" {
+    let w = listening()
+    w.on(.Live(.Payload("it's \"new\"")))
+    w.calls = []
+    w.on(.Live(.Send))
+    assert w.calls.len() == 2 && w.calls[1] is .Ask { link, request: .Run(all) } && link == w.aside_link() && all == ["PUBLISH orders \"it's \\\"new\\\"\""]
+    w.receive_aside(.Alive)
+    w.receive_aside(.Rows(bloodtable.session.Rows { columns: ["a"], rows: [[.Text("3")]] }))
+    assert w.tab.status == "Sent to “orders”, and 3 got it." && w.tab.live is .Some(x) && x.payload == ""
+    w.on(.Live(.Payload("again")))
+    w.on(.Live(.Send))
+    w.calls = []
+    w.receive_aside(.Lost("reset"))
+    assert w.tab.failed && w.tab.status.contains("not known") && [true for c in w.calls if c is .Ask { .. }].is_empty()
+    assert bloodtable.publish_sql("a'b", "c'd", .Postgres) == "select pg_notify('a''b', 'c''d')"
+}
+
+test "sending follows the safety of the connection" {
+    let w = listening(.Postgres, .ReadOnly)
+    w.calls = []
+    w.on(.Live(.Send))
+    assert w.calls.is_empty() && w.confirm is .None && w.publish_problem().contains("read-only")
+    let asks = listening(.Postgres, .AskChanges)
+    asks.calls = []
+    asks.on(.Live(.Payload("x")))
+    asks.on(.Live(.Send))
+    assert asks.calls.is_empty() && asks.confirm is .Some(c) && c.sql.text().contains("pg_notify('orders', 'x')")
+    asks.on(.CancelConfirm)
+    assert asks.calls.is_empty()
+    asks.on(.Live(.Send))
+    asks.on(.Confirm)
+    assert asks.calls.len() == 2 && !asks.busy && asks.is_asking(.Publish("orders"))
+}
+
+test "several chosen messages stay chosen while others come" {
+    let w = listening()
+    w.receive_live(1, heard(["a", "b", "c", "d"]))
+    press(mut w, 0)
+    w.on(.Live(.Grid { action: .ToggleRow(2), view: VIEW }))
+    w.receive_live(1, heard(["e"]))
+    w.on(.Live(.Copy))
+    assert w.copied is .Some(all) && all.contains("\td") && all.contains("\tb") && !all.contains("\tc") && !all.contains("\te")
+}
+
+test "copying takes what is selected, and a file gets all in the list" {
+    let w = listening()
+    w.receive_live(1, heard(["a", "b,c", "d"]))
+    w.receive_live(1, .Lost("reset"))
+    w.on(.Live(.Copy))
+    assert w.copied is .Some(all) && all.split("\n").len() >= 4 && !all.contains("reset")
+    press(mut w, 2)
+    w.on(.Live(.Grid { action: .Copy, view: VIEW }))
+    assert w.copied is .Some(one) && one.contains("b,c") && !one.contains("\td")
+    w.on(.Live(.Export))
+    assert w.file_wish is .Some(.Text { name, text }) && name == "live-messages.csv" && text.starts_with("Time,Channel,Pattern,Payload") && text.contains(",\"b,c\"") && text.contains(",d") && !text.contains("reset")
+}
+
+test "the dialog and the list can be used by hand" {
+    let app = bloodtable.draw_tests.with_rows()
+    app.works[0] = on_server()
+    app.on(.Work(.Live(.Open)))
+    assert app.has_dialog()
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    assert scene.rect_of(bloodtable.dialog_id("subscribing").child("patterns")) is .Some(_)
+    app.on(.Work(.Live(.Channels("orders"))))
+    bloodtable.draw_tests.render(mut scene, app)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.dialog_id("subscribing").child("buttons").child("start"))
+    assert app.works[0].tab.live is .Some(_) && !app.has_dialog()
+    app.works[0].receive_live(1, .Alive)
+    app.receive(bloodtable.session.Answer { link: app.works[0].live_link(1), reply: heard(["hello there"]) })
+    assert app.is_listening() && list(app.works[0]) == ["hello there"]
+    assert bloodtable.draw_tests.painted(bloodtable.draw_tests.open(app, 1100.0, 700.0)).contains("hello there")
+}

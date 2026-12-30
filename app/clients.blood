@@ -1,0 +1,184 @@
+/// The command-line clients of databases, and how each one signs in without a password that others could see.
+namespace bloodtable.clients
+
+/// Stand for the paths of the files that a program needs, in what it is started with.
+pub const SECRET: str = "\x01secret\x01"
+pub const INPUT: str = "\x01input\x01"
+/// The home folder of the user.
+pub const HOME: str = "\x01home\x01"
+
+/// Without certificates of its own, a client trusts those that the Mac has here.
+const ROOTS: str = "/etc/ssl/cert.pem"
+/// Where installers put programs. An app that was not started in Terminal does not have these in its PATH.
+const FOLDERS: [str; 9] = [
+    "/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/opt/libpq/bin", "/usr/local/opt/libpq/bin", "/opt/homebrew/opt/mysql-client/bin",
+    "/usr/local/opt/mysql-client/bin", "/usr/local/mysql/bin", "/Applications/Postgres.app/Contents/Versions/latest/bin", "/usr/bin"
+]
+/// They would lead a client somewhere else than the connection does.
+const MISLEADING: [str; 7] = ["PGHOSTADDR", "PGSERVICE", "PGOPTIONS", "PGPASSWORD", "PGPASSFILE", "MYSQL_PWD", "MYSQL_HOST"]
+
+/// How to start a program. The first one of `names` that is there is used, or the shell of the user if there are none.
+@derive(Eq, Show)
+pub struct Launch {
+    pub names: Vec<str>
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    pub unset: Vec<str> = []
+    /// What goes into a file that only this user can read, for as long as the program runs.
+    pub secret: str = ""
+    /// The SQL to run, from a file like that.
+    pub input: str = ""
+}
+
+/// The client for this connection, by the name to show.
+pub fn name(c: connections.Connection) -> Option<str> {
+    if c.route is .Socks(_) || c.engine.is_file() && c.is_away() { return .None }
+    match c.engine {
+        .Mariadb => .Some("mariadb")
+        .Redis => .Some("redis-cli")
+        .Mongo => .Some("mongosh")
+        .Sqlite if !bloodtable.datafile.is_data(c) => .Some("sqlite3")
+        e if e.speaks() == .Postgres => .Some("psql")
+        e if e.speaks() == .Mysql => .Some("mysql")
+        _ => .None
+    }
+}
+
+/// Whether it can run a file of SQL.
+pub fn runs_files(c: connections.Connection) -> bool { name(c) is .Some(n) && n != "redis-cli" }
+
+/// How to start the client of `c`. `port` is the one on this Mac that leads to the server, if there is one.
+pub fn launch(c: connections.Connection, password: str, port: Option<u16>, input: str = "") -> Option<Launch> {
+    let .Some(client) = name(c) else { return .None }
+    let out = Launch { names: [client], input: input.clone(), unset: [m.clone() for m in MISLEADING] }
+    match c.engine.speaks() {
+        .Sqlite => {
+            let .File(path) = c.place.clone() else { return .None }
+            out.args = [path]
+            if input != "" { out.args.push(".read \"${INPUT}\"") }
+        }
+        .Postgres => postgres(c, password, port, mut out)
+        .Mysql => mysql(c, password, port, mut out)
+        .Redis => redis(c, password, port, mut out)
+        .Mongo => {
+            let at = if port is .Some(p) { connections.Place.Host { host: "127.0.0.1", port: p } } else { c.place.clone() }
+            let options = if port is .None { c.options.clone() } else if c.options == "" { "directConnection=true" } else { "${c.options}&directConnection=true" }
+            // Without a password it asks, and shows nothing of it.
+            out.args = [connections.driver_url(connections.Connection { place: at, options, ..c.clone() }, "")]
+            if input != "" { out.args.push("--file"); out.args.push(INPUT.clone()) }
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// The host to name, and whether nobody on the network sees what goes there.
+priv fn server(c: connections.Connection, port: Option<u16>) -> (str, u16, bool) {
+    let .Host { host, port: own } = c.place.clone() else { return ("", 0, true) }
+    if port is .Some(p) { return ("127.0.0.1", p, true) }
+    let private = host == "localhost" || host == "127.0.0.1" || host == "::1"
+    (host, own, private)
+}
+
+priv fn postgres(c: connections.Connection, password: str, port: Option<u16>, mut out: Launch) {
+    let (host, at, private) = server(c, port)
+    if c.route is .Socket(path) {
+        host = std.path.parent(path) ?? "/tmp"
+        let parts = path.split(".")
+        at = std.num.parse_u16(parts[parts.len() - 1]) ?? at
+        private = true
+    } else if port is .Some(_) && c.place is .Host { host: name, .. } {
+        // The certificate has the name of the server.
+        out.env.push(("PGHOSTADDR", host.clone()))
+        host = name.clone()
+        out.unset = [name.clone() for name in out.unset if name != "PGHOSTADDR"]
+    }
+    out.env.push(("PGHOST", host.clone()))
+    out.env.push(("PGPORT", "${at}"))
+    if c.user != "" { out.env.push(("PGUSER", c.user.clone())) }
+    if c.database != "" { out.env.push(("PGDATABASE", c.database.clone())) }
+    let checks = c.tls != .Off && (c.tls == .Required || c.ca_file != "" || !private)
+    out.env.push(("PGSSLMODE", if checks { "verify-full" } else if c.tls == .Off { "disable" } else { "prefer" }))
+    if checks { out.env.push(("PGSSLROOTCERT", if c.ca_file == "" { ROOTS } else { c.ca_file.clone() })) }
+    if password != "" {
+        // Only for this server, so that `\connect` to another one does not send it there.
+        let line = "${escaped(host)}:${at}:*:${if c.user == "" { "*" } else { escaped(c.user) }}:${escaped(password)}\n"
+        out.secret = if c.route is .Socket(_) { "${line}localhost${line[escaped(host).len()..line.len()]}" } else { line }
+        out.env.push(("PGPASSFILE", SECRET))
+    }
+    if out.input != "" { out.args.push("--file=${INPUT}") }
+}
+
+/// As the password file of PostgreSQL wants it.
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace(":", "\\:") }
+
+priv fn mysql(c: connections.Connection, password: str, port: Option<u16>, mut out: Launch) {
+    let (host, at, private) = server(c, port)
+    out.names = if c.engine == .Mariadb { ["mariadb", "mysql"] } else { ["mysql", "mariadb"] }
+    // `loose` is for options that only one of the two clients has.
+    let lines: Vec<str> = ["[client]", "password=${quoted(password)}"]
+    if c.tls == .Off { lines.push("loose-ssl-mode=DISABLED"); lines.push("loose-skip-ssl") }
+    else if c.tls == .Required || c.ca_file != "" || !private {
+        lines.push("ssl-ca=${quoted(if c.ca_file == "" { ROOTS } else { c.ca_file })}")
+        // On the way through this Mac, the server has another name than its certificate.
+        lines.push("loose-ssl-mode=${if port is .Some(_) { "VERIFY_CA" } else { "VERIFY_IDENTITY" }}")
+        if port is .None { lines.push("loose-ssl-verify-server-cert") }
+    } else { lines.push("loose-get-server-public-key"); lines.push("loose-skip-ssl-verify-server-cert") }
+    out.secret = "${std.text.join(lines, "\n")}\n"
+    // It has to be the first. With it, the user's own file cannot name another server.
+    out.args = ["--defaults-file=${SECRET}"]
+    if c.route is .Socket(path) { out.args.push("--socket=${path}") }
+    else { out.args.push("--protocol=TCP"); out.args.push("--host=${host}"); out.args.push("--port=${at}") }
+    if c.user != "" { out.args.push("--user=${c.user}") }
+    if c.database != "" { out.args.push("--database=${c.database}") }
+    if out.input != "" { out.args.push("--execute=source ${INPUT}") }
+}
+
+/// As an option file of MySQL wants it.
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+priv fn redis(c: connections.Connection, password: str, port: Option<u16>, mut out: Launch) {
+    let (host, at, private) = server(c, port)
+    out.names = ["redis-cli", "valkey-cli"]
+    if c.route is .Socket(path) { out.args = ["-s", path.clone()] } else { out.args = ["-h", host.clone(), "-p", "${at}"] }
+    if c.database != "" { out.args.push("-n"); out.args.push(c.database.clone()) }
+    if c.user != "" && password != "" { out.args.push("--user"); out.args.push(c.user.clone()) }
+    if c.tls == .Required || c.ca_file != "" || c.tls == .Automatic && !private {
+        out.args.push("--tls")
+        out.args.push("--cacert")
+        out.args.push(if c.ca_file == "" { ROOTS.clone() } else { c.ca_file.clone() })
+        if port is .None { out.args.push("--sni"); out.args.push(host) }
+    }
+    // It has no file for that. On a Mac, only the same user and root can see it.
+    if password != "" { out.env.push(("REDISCLI_AUTH", password.clone())) }
+}
+
+/// A shell on the SSH server of `s`. `ssh` has the same keys and settings as the tunnel, and asks for passwords by itself.
+/// It also knows the servers that were accepted in this app.
+pub fn server_shell(s: connections.Ssh) -> Launch {
+    let args: Vec<str> = ["-t", "-o", "UserKnownHostsFile=\"${HOME}/.ssh/known_hosts\" \"${bloodtable.store.known_hosts_in(HOME)}\""]
+    if s.port != 22 { args.push("-p"); args.push("${s.port}") }
+    if s.user != "" { args.push("-l"); args.push(s.user.clone()) }
+    if s.by_password { args.push("-o"); args.push("PreferredAuthentications=keyboard-interactive,password") }
+    if s.key_file != "" { args.push("-i"); args.push(bloodtable.route.in_home(s.key_file, HOME)) }
+    if s.agent != "" { args.push("-o"); args.push("IdentityAgent=\"${bloodtable.route.in_home(s.agent, HOME)}\"") }
+    if s.jumps != "" { args.push("-J"); args.push(s.jumps.replace(" ", "")) }
+    // What follows cannot be an option.
+    args.push("--")
+    args.push(s.host.clone())
+    Launch { names: ["ssh"], args }
+}
+
+/// The login shell of the user, which has no name here.
+pub fn shell() -> Launch { Launch { names: [], args: ["-l"] } }
+
+/// The path of the first of `names` that is there.
+pub fn find(names: [str], path: str) -> Option<str> needs { std.sys.Fs } {
+    let folders = [f.clone() for f in path.split(":") if f.starts_with("/")]
+    for f in FOLDERS { folders.push(f.clone()) }
+    for name in names {
+        if name.starts_with("/") { return if std.sys.Fs.exists(name) ?? false { .Some(name.clone()) } else { .None } }
+        for f in folders { if std.sys.Fs.exists("${f}/${name}") ?? false { return .Some("${f}/${name}") } }
+    }
+    .None
+}

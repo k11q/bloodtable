@@ -1,0 +1,370 @@
+/// Tabs with the messages that others send through PostgreSQL or Redis, as they come.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the connections of these tabs. Each has one of its own, since Redis can do nothing else on it.
+const LIVE: u64 = 1 << 34
+/// How many seconds to wait before each new try. The last one stays.
+const LIVE_WAITS: [u64; 5] = [1, 2, 5, 10, 30]
+/// PostgreSQL would cut a longer name, and listen to another channel.
+const CHANNEL_BYTES: u64 = 63
+
+@derive(Eq, Show)
+pub enum Listening {
+    Connecting
+    On
+    /// The connection was lost, and is tried again in so many seconds.
+    Lost(u64)
+    /// It is not tried again by itself.
+    Stopped(str)
+}
+
+/// The names as they are typed, split by commas or new lines.
+pub struct LiveForm { pub channels: str = "", pub patterns: str = "", pub problem: str = "" }
+
+/// The newest message is in the first row.
+pub struct Live {
+    pub to: bloodtable.session.Subscription
+    /// Tells its connection from all others of this workspace.
+    pub attempt: u64 = 0
+    pub state: Listening = .Connecting
+    /// How often it was lost without working in between.
+    pub tries: u64 = 0
+    pub inbox: bloodtable.session.Inbox
+    /// What came since the pause.
+    pub later: bloodtable.session.Inbox
+    pub paused: bool = false
+    pub text: str = ""
+    /// Those with `text` in them, while there is one: their places, the newest first.
+    pub found: Vec<u64> = []
+    pub grid: datagrid.Grid
+    /// The user chose a message.
+    pub chosen: bool = false
+    /// The chosen one, to be read.
+    pub body: codeedit.Editor
+    /// What to send, and where.
+    pub channel: str = ""
+    pub payload: str = ""
+    pub menu: bool = false
+}
+
+pub enum LiveMsg {
+    Open
+    Channels(str)
+    Patterns(str)
+    Start
+    Close
+    Again
+    Text(str)
+    Pause
+    Clear
+    Copy
+    Export
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    Read(codeedit.Event)
+    CloseMenu
+    CopyPayload
+    Channel(str)
+    Payload(str)
+    Send
+}
+
+pub fn has_live(e: connections.Engine) -> bool { e == .Postgres || e == .Redis }
+
+/// The names in `text`, each once.
+pub fn channel_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("\n", ",").split(",") { let name = std.text.trim(part).clone(); if name != "" && !out.contains(name) { out.push(name) } }
+    out
+}
+
+/// What sends a message.
+pub fn publish_sql(channel: str, payload: str, dialect: sqltext.Dialect) -> str {
+    if dialect == .Redis { sqltext.redis_line([std.bytes.of_str("PUBLISH"), std.bytes.of_str(channel), std.bytes.of_str(payload)]) }
+    else { "select pg_notify(${sqltext.literal(channel, dialect)}, ${sqltext.literal(payload, dialect)})" }
+}
+
+pub fn Live.title(x: Live) -> str {
+    let names = x.to.channels.clone()
+    for p in x.to.patterns { names.push(p.clone()) }
+    std.text.join(names, ", ")
+}
+
+pub fn Live.count(x: Live) -> u64 { if x.text == "" { x.inbox.messages.len() } else { x.found.len() } }
+
+/// The message in this row.
+pub fn Live.message(x: Live, row: u64) -> Option<bloodtable.session.Message> {
+    if row >= x.count() { return .None }
+    let at = if x.text == "" { x.inbox.messages.len() - 1 - row } else { x.found[row] }
+    if x.inbox.messages.get(at) is .Some(m) { .Some(m.to_owned()) } else { .None }
+}
+
+pub fn Live.current(x: Live) -> Option<bloodtable.session.Message> { if x.chosen { x.message(x.grid.cursor.row) } else { .None } }
+
+/// Such as "128 messages, 3 dropped, 4 new".
+pub fn Live.summary(x: Live) -> str {
+    let all = [true for i in 0..x.inbox.messages.len() if x.inbox.messages.get(i) is .Some(m) && !m.lost].len()
+    let out = if x.text == "" { count(all, "message") } else { "${x.found.len()} of ${count(all, "message")}" }
+    let dropped = x.inbox.dropped + x.later.dropped
+    if dropped > 0 { out.push(", ${dropped} older dropped") }
+    if x.paused && !x.later.messages.is_empty() { out.push(", ${x.later.messages.len()} new") }
+    out
+}
+
+const LIVE_COLUMNS: [str; 4] = ["Time", "Channel", "Pattern", "Payload"]
+
+pub fn live_columns(e: connections.Engine) -> Vec<str> { [c.clone() for c in LIVE_COLUMNS if c != "Pattern" || e == .Redis] }
+
+pub fn live_cell(m: bloodtable.session.Message, column: str, zone: Zone) -> str {
+    match column {
+        // The day and the zone are the same for nearly all.
+        "Time" => if moment(m.at, 0, zone) is .Some(t) { t[11..19].clone() } else { "" }
+        "Channel" => if m.lost { "Connection lost" } else { m.channel.clone() }
+        "Pattern" => m.pattern.clone(), _ => shortened(m.payload, CELL_SQL).replace("\n", " ")
+    }
+}
+
+priv fn Live.fits(x: Live, m: bloodtable.session.Message) -> bool {
+    let part = std.text.lower(x.text)
+    std.text.lower(m.payload).contains(part) || std.text.lower(m.channel).contains(part) || std.text.lower(m.pattern).contains(part)
+}
+
+/// Makes the list new. `added` messages came to its top since, and with `from_top` nothing stays chosen.
+priv fn Live.settle(mut x: Live, added: u64, from_top: bool, view: datagrid.Size, e: connections.Engine) {
+    let n = x.inbox.messages.len()
+    x.found = if x.text == "" { [] } else { [n - 1 - i for i in 0..n if x.inbox.messages.get(n - 1 - i) is .Some(m) && x.fits(m)] }
+    let came = if x.text == "" { added } else { [true for at in x.found if at + added >= n].len() }
+    let old = x.grid.clone()
+    let columns = live_columns(e)
+    x.grid = datagrid.Grid.new(datagrid.Layout.new([if old.layout.cols() == columns.len() { old.layout.col_w(i) } else { match columns[i] { "Time" => 90.0, "Payload" => 480.0, _ => 160.0 } } for i in 0..columns.len()], x.count(), ROW_H))
+    x.grid.whole_rows = true
+    x.chosen = x.chosen && !from_top && old.cursor.row + came < x.count()
+    if !from_top {
+        // Whoever reads further down, or has chosen something, stays there.
+        x.grid.scroll = datagrid.Point { x: old.scroll.x, y: if old.scroll.y > 0.0 { old.scroll.y + came.to_f64() * ROW_H } else { 0.0 } }
+        x.grid.drag = old.drag
+        x.grid.hover = old.hover
+    }
+    if x.chosen {
+        x.grid.cursor = datagrid.Cell { row: old.cursor.row + came, col: old.cursor.col }
+        x.grid.anchor = datagrid.Cell { row: std.num.min(old.anchor.row + came, x.count() - 1), col: old.anchor.col }
+        x.grid.others = [datagrid.Block { rows: datagrid.Span { first: b.rows.first + came, end: b.rows.end + came }, ..b } for b in old.others if b.rows.end + came <= x.count()]
+    } else { x.no_choice() }
+    x.grid.apply(.Scroll { dx: 0.0, dy: 0.0 }, view)
+    x.show_body()
+}
+
+/// A row after the last one is no row.
+priv fn Live.no_choice(mut x: Live) {
+    x.chosen = false
+    x.grid.cursor = datagrid.Cell { row: x.count(), col: 0 }
+    x.grid.anchor = x.grid.cursor
+}
+
+/// JSON is laid out. The editor stays while the text does, so that a selection in it stays too.
+priv fn Live.show_body(mut x: Live) {
+    let text = if x.current() is .Some(m) { std.json.format_pretty(m.payload) ?? m.payload.clone() } else { "" }
+    if x.body.text() != text { x.body = codeedit.Editor.new(text) }
+}
+
+/// The chosen messages, or all in the list, as rows for a file or the clipboard.
+priv fn Workspace.live_rows(w: Workspace, x: Live, all: bool) -> Vec<Vec<rowtext.Value>> {
+    let rows = if all || !x.chosen { [i for i in 0..x.count()] } else { each_row(picked_rows(x.grid)) }
+    let out: Vec<Vec<rowtext.Value>> = []
+    for row in rows { if x.message(row) is .Some(m) && !m.lost { out.push([.Text(moment(m.at, 0, w.zone) ?? ""), .Text(m.channel.clone()), .Text(m.pattern.clone()), .Text(m.payload.clone())]) } }
+    out
+}
+
+fn Workspace.on_live(mut w: Workspace, move msg: LiveMsg) {
+    if msg is .Open { if has_live(w.connection.engine) && w.state == .Ready { w.subscribing = .Some(LiveForm {}); w.focus = .Some(.Channels) }; return }
+    if w.subscribing.clone() is .Some(f) {
+        match move msg {
+            .Channels(text) => { f.channels = text; f.problem = "" }
+            .Patterns(text) => { f.patterns = text; f.problem = "" }
+            .Close => { w.subscribing = .None; return }
+            .Start => { w.start_live(f); return }
+            _ => return
+        }
+        w.subscribing = .Some(f)
+        return
+    }
+    let .Some(x) = std.mem.take(mut w.tab.live) else { return }
+    match move msg {
+        .Again => { x = Live.new(x.to); w.tab.status = ""; w.tab.failed = false; w.call_live(mut x) }
+        .Text(text) => { x.text = text; x.settle(0, true, w.tab.view, w.connection.engine) }
+        .Pause => {
+            x.paused = !x.paused
+            if !x.paused {
+                let (messages, dropped) = x.later.take()
+                x.inbox.dropped += dropped
+                let n = messages.len()
+                for m in move messages { x.inbox.put(m) }
+                x.settle(n, false, w.tab.view, w.connection.engine)
+            }
+        }
+        .Clear => { x.inbox = bloodtable.session.Inbox.new(); x.later = bloodtable.session.Inbox.new(); x.settle(0, true, w.tab.view, w.connection.engine) }
+        .Copy => w.copied = .Some(rowtext.write(.Tsv, LIVE_COLUMNS.to_vec(), w.live_rows(x, false), rowtext.Options {}))
+        .Export => w.file_wish = .Some(.Text { name: "live-messages.csv", text: rowtext.write(.Csv, LIVE_COLUMNS.to_vec(), w.live_rows(x, true), rowtext.Options { csv: w.settings.csv }) })
+        .CopyPayload => { x.menu = false; if x.current() is .Some(m) { w.copied = .Some(m.payload.clone()) } }
+        .CloseMenu => x.menu = false
+        .Grid { action, view } => {
+            w.tab.view = view
+            if !x.chosen { x.grid.cursor = datagrid.Cell { row: 0, col: 0 }; x.grid.anchor = x.grid.cursor }
+            x.grid.apply(action, view)
+            x.grid.whole_rows = true
+            if action is .Press { .. } | .PressRow { .. } | .Toggle(_) | .ToggleRow(_) | .Select(_) | .Open(_) | .Move(_) | .Extend(_) | .ExtendBy(_) | .SelectAll | .Menu { on: .Cell(_) | .Row(_), .. } { x.chosen = x.count() > 0 }
+            if !x.chosen { x.no_choice() }
+            x.menu = action is .Menu { on: .Cell(_) | .Row(_), .. } && x.chosen
+            x.show_body()
+            if action is .Copy { w.tab.live = .Some(move x); w.on_live(.Copy); return }
+        }
+        .Read(event) => if w.may_read(event, x.body.selected()) { x.body.apply(event.action, event.frame) }
+        .Channel(text) => x.channel = text
+        .Payload(text) => x.payload = text
+        .Send => { w.publish(x.channel, x.payload) }
+        .Open | .Channels(_) | .Patterns(_) | .Start | .Close => {}
+    }
+    w.tab.live = .Some(move x)
+}
+
+priv fn Live.new(to: bloodtable.session.Subscription) -> Live {
+    Live { to: to.clone(), channel: if to.channels.is_empty() { "" } else { to.channels[0].clone() }, inbox: bloodtable.session.Inbox.new(), later: bloodtable.session.Inbox.new(), grid: datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H)), body: codeedit.Editor.new("") }
+}
+
+/// Opens a tab that listens, if the names can be used.
+priv fn Workspace.start_live(mut w: Workspace, move f: LiveForm) {
+    let to = bloodtable.session.Subscription { channels: channel_names(f.channels), patterns: if w.connection.engine == .Redis { channel_names(f.patterns) } else { [] } }
+    f.problem = if to.channels.is_empty() && to.patterns.is_empty() { "Type the name of a channel." }
+        else if w.connection.engine == .Postgres && [c.len() > CHANNEL_BYTES for c in to.channels].contains(true) { "The name of a channel can have ${CHANNEL_BYTES} bytes." }
+        else { "" }
+    if f.problem != "" { w.subscribing = .Some(f); return }
+    w.subscribing = .None
+    if !w.tab.is_blank() { w.add_tab() }
+    let x = Live.new(to)
+    w.call_live(mut x)
+    w.tab.live = .Some(move x)
+    w.focus = .Some(.Grid)
+}
+
+fn Workspace.live_link(w: Workspace, attempt: u64) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + LIVE, attempt } }
+
+/// Opens the connection of such a tab.
+priv fn Workspace.call_live(mut w: Workspace, mut x: Live) {
+    if w.coded { x.state = .Stopped("The SSH server would want another code for a second connection, so this cannot listen."); return }
+    w.lives += 1
+    x.attempt = w.lives
+    x.state = .Connecting
+    w.listening.push(x.attempt)
+    w.calls.push(.Start { link: w.live_link(x.attempt), job: .Open { target: w.target(), writable: w.safety != .ReadOnly, start: bloodtable.session.Start { quiet: true, listen: .Some(x.to.clone()), ..w.start() } } })
+}
+
+/// Lets go of the connections of tabs that are closed, or that have another one now.
+fn Workspace.settle_live(mut w: Workspace) {
+    if w.listening.is_empty() { return }
+    let used = w.each({ tab => if tab.live is .Some(x) && (x.state == .Connecting || x.state == .On) { x.attempt } else { 0 } })
+    for attempt in w.listening { if !used.contains(attempt) { w.calls.push(.Cut(w.live_link(attempt))) } }
+    w.listening = [a for a in w.listening if used.contains(a)]
+}
+
+/// Lets go of all of them. The tabs stay, and say `why`.
+fn Workspace.leave_live(mut w: Workspace, why: str) {
+    w.each_live { mut _, mut x => if !(x.state is .Stopped(_)) { x.state = .Stopped(why.clone()) } }
+    w.settle_live()
+}
+
+/// Runs `f` with each such tab.
+@inline
+priv fn Workspace.each_live(mut w: Workspace, f: |mut Workspace, mut Live| -> ()) {
+    let shown = w.place()
+    for i in 0..w.count() {
+        w.go(i)
+        let .Some(x) = std.mem.take(mut w.tab.live) else { continue }
+        f(mut w, mut x)
+        w.tab.live = .Some(move x)
+    }
+    w.go(shown)
+}
+
+/// Shows what came over one of these connections.
+pub fn Workspace.receive_live(mut w: Workspace, attempt: u64, reply: bloodtable.session.Reply) {
+    w.each_live { mut w, mut x =>
+        if x.attempt != attempt || x.state is .Lost(_) || x.state is .Stopped(_) { return }
+        match reply {
+            .Alive => { x.state = .On; x.tries = 0; w.calls.push(.Ask { link: w.live_link(attempt), request: .Ping }) }
+            .Heard { messages, dropped } => {
+                w.calls.push(.Ask { link: w.live_link(attempt), request: .Ping })
+                x.take(messages, dropped, w.tab.view, w.connection.engine)
+            }
+            .Lost(why) => if x.state == .On || x.tries > 0 { w.lose_live(mut x, why) } else { x.state = .Stopped(why.clone()) }
+            .Failed(why) => x.state = .Stopped(why.clone())
+            .New(_) => x.state = .Stopped("The way to the server is not trusted any more. Open this connection again from the list.")
+            .AsksCode { host, .. } => x.state = .Stopped("The SSH server ${host} wants a code for each connection, so this cannot listen.")
+            _ => {}
+        }
+    }
+    w.settle_live()
+}
+
+priv fn Live.take(mut x: Live, messages: Vec<bloodtable.session.Message>, dropped: u64, view: datagrid.Size, e: connections.Engine) {
+    if x.paused {
+        x.later.dropped += dropped
+        for m in messages { x.later.put(m.clone()) }
+        return
+    }
+    x.inbox.dropped += dropped
+    for m in messages { x.inbox.put(m.clone()) }
+    x.settle(messages.len(), false, view, e)
+}
+
+/// Only listening begins again, so nothing is done twice. What was sent meanwhile never comes, and a row says so.
+priv fn Workspace.lose_live(mut w: Workspace, mut x: Live, why: str) {
+    if x.state == .On { x.take([bloodtable.session.Message { at: w.now.to_i64(), channel: "", payload: why.clone(), lost: true }], 0, w.tab.view, w.connection.engine) }
+    x.state = .Lost(LIVE_WAITS[std.num.min(x.tries, LIVE_WAITS.len - 1)])
+    x.tries += 1
+}
+
+/// The connection of the user is lost, so these are too. They may not know it yet.
+fn Workspace.lose_lives(mut w: Workspace, why: str) {
+    w.each_live { mut w, mut x => if x.state == .On { w.lose_live(mut x, why) } }
+    w.settle_live()
+}
+
+/// A second went by.
+fn Workspace.beat_live(mut w: Workspace) {
+    w.each_live { mut w, mut x => if x.state is .Lost(seconds) { if seconds <= 1 { w.call_live(mut x) } else { x.state = .Lost(seconds - 1) } } }
+}
+
+pub fn Workspace.is_listening(w: Workspace) -> bool { !w.listening.is_empty() }
+
+/// Whether a lost one waits for its next try.
+fn Workspace.retries_live(w: Workspace) -> bool { w.each({ tab => tab.live is .Some(x) && x.state is .Lost(_) }).contains(true) }
+
+/// Why nothing can be sent.
+pub fn Workspace.publish_problem(w: Workspace) -> str { if w.safety == .ReadOnly { "Nothing can be sent on a read-only connection." } else if w.state != .Ready { "There is no connection." } else { "" } }
+
+/// Sends a message over the second connection, so that it is no part of a transaction of the user. Asks first if changes do.
+priv fn Workspace.publish(mut w: Workspace, channel: str, payload: str) {
+    // PostgreSQL would send it even if it is read-only.
+    if w.publish_problem() != "" { w.warn(w.publish_problem()); return }
+    if channel == "" { w.warn("Type the channel to send to."); return }
+    let sql = publish_sql(channel, payload, w.dialect())
+    if w.safety == .Off { w.publish_now(channel, sql); return }
+    w.confirm = .Some(Confirm { request: .Run([sql.clone()]), status: "", statements: [sql.clone()], destroys: false, title: "Send this to everyone who listens to “${shortened(channel, 40)}”?", sql: codeedit.Editor.new(sql), publishes: .Some(channel.clone()) })
+}
+
+fn Workspace.publish_now(mut w: Workspace, channel: str, sql: str) {
+    if w.publish_problem() != "" { w.warn(w.publish_problem()); return }
+    w.tab.failed = false
+    w.tab.status = "Sending…"
+    w.ask_aside(.Publish(channel.clone()), .Run([sql.clone()]))
+}
+
+/// Redis says how many got it. What was typed stays after a failure.
+fn Workspace.take_publish(mut w: Workspace, channel: str, reply: bloodtable.session.Reply) {
+    let name = shortened(channel, 40)
+    if reply is .Failed(why) { w.warn("Could not send to “${name}”. ${why}"); return }
+    let .Some(x) = std.mem.take(mut w.tab.live) else { return }
+    x.payload = ""
+    w.tab.live = .Some(move x)
+    w.tab.failed = false
+    w.tab.status = "Sent to “${name}”${if w.dialect() == .Redis && reply is .Rows(r) && !r.rows.is_empty() && r.rows[0][0] is .Text(n) { ", and ${n} got it" } else { "" }}."
+}
