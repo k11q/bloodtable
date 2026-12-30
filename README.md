@@ -37,7 +37,8 @@ You can also paste an address into **Host**, and **Undo** takes that back. Press
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
-`{host}`, `{port}`, `{user}` and `{database}` become those of the connection. The other details are in
+`{host}`, `{port}`, `{user}` and `{database}` become those of the connection. **Test source** below it only looks whether a
+password is there, and never shows it. The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. **Same as another connection** in
 the form uses what the other one has, so that you change a password or an
 SSH server only once. If you change where a connection goes,
@@ -46,17 +47,26 @@ its saved password is deleted, so that it cannot reach another server.
 **Import…** takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
 Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
 folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
-keep before anything is saved. Passwords come along from DBeaver, Navicat and projects. The app asks for the others,
-because it does not read the Keychain items of other apps. SSH keys that TablePlus copied have to be chosen again.
+keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
+each one. Saved queries come along from Beekeeper Studio and DBeaver. SSH keys that TablePlus copied have to be chosen again.
 What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
 
-**Export…** in the menu of a connection, or **Export Connections…** for all, writes a file for another Mac or a colleague, which **Import…**
-reads. Saved passwords are not in it, but commands, first SQL and options are written as you typed them. When such a file would run something, the app shows it and asks.
+**Export…** in the menu of a connection, or **Export Connections…** for all in the list, writes a file for another Mac or a colleague, which **Import…**
+reads. Saved queries can go along. With a password for the file, all of it is encrypted, and only then are saved passwords in it. Without that password
+nobody can open it, also not you. When such a file would run something, the app shows it and asks.
+
+A **folder of such files** can stay linked, from the menu of **Import…**. Its connections are in the list and follow the files, but only those that are not
+encrypted. You can open them or add them to your own, but not change them, and nothing in the files can run something on your Mac.
 
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
 connection comes back. If it fails, the connection does not open. In a read-only connection, it may only read and change
 settings. There are also time limits for connecting, and for each statement where the server can do it: not for
 SQL Server, Redis and PGlite. MySQL and TiDB only stop queries. The settings have limits for all connections without their own.
+**Large values** says how many bytes of a value come with its row, up to 100,000. The rest is read when you open it. A SQLite or DuckDB file can open others
+with it under **Attached databases**, so that SQL uses the tables of all of them, such as `old.orders`.
+
+PostgreSQL and MongoDB can have **Other hosts** under **Network**. If a PostgreSQL server does not answer, the next one is tried, and a connection that may
+change data prefers the server that takes changes. They only work without a tunnel or a proxy.
 
 While it connects, the app shows each step and how long it takes, and you can cancel. If it fails, it says why in plain
 words, with the exact message of the server to copy. You can type a wrong password again right there, or go to the
@@ -71,7 +81,9 @@ the Database menu and in the list, lets go of the server and leaves everything o
 Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
 search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
-Shift to select several connections, and with Command to choose several tags at the left. After moving or tagging there is an **Undo**.
+Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
+connections to the favourites. A **project** is for all that belongs together: choose one above the list to see only that. The menu of a connection moves
+it to a project, and the same menu above the list orders, renames and deletes them. After moving or tagging there is an **Undo**.
 Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
 the app says why and leaves it alone.
 
