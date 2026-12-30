@@ -531,6 +531,13 @@ Nothing reaches the file before you save. **Save** keeps its separator, encoding
 changed it. Texts stay as they are, so `007` keeps its zeros. Excel and packed files can only be saved as another file. Until then the app works
 with a copy in `~/Library/Application Support/bloodtable/files`, which it deletes a week after the last change to it.
 
+## Themes
+
+**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
+like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
+A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
+name stays as it is in the app.
+
 ## Limits
 
 - Tables show up to 10,000 rows at a time, and queries their first 10,000, or up to 100,000 as you choose in the settings. Without

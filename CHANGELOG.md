@@ -2,6 +2,7 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- Themes, also those of VS Code
 - Folders of SQL files in the list of queries, with Git
 - Join tables without writing SQL
 - Table health with fixes to read, and insights from the history of queries
