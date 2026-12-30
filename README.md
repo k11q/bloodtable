@@ -232,6 +232,7 @@ go on while its window is hidden, and be stopped. **Refresh…** fills a materia
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
 conditions from the foreign keys, and after `=` the values of an enum.
 
+**Format** gives each clause a line. The settings say whether keywords are in upper or lower case, how far lines go in, and whether commas are in front.
 Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
 editor for a menu with what you need most.
 
