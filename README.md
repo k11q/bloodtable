@@ -225,6 +225,15 @@ connection of its own. The list can be paused, filtered, cleared, copied and exp
 the last 10,000 messages or 16 MB, and says how many older ones it dropped. A lost connection comes back by itself, and a row
 shows where messages can be missing. You can also send a message, which follows the safety of the connection.
 
+A tab can also be a terminal. That is off until you turn on **Terminal tabs** in the settings. Then **New Terminal Tab** (⌃⌘T) opens your
+login shell, **Open in psql** in the Database menu opens the database's own client, signed in to the connection, and **Open SSH Shell** a
+shell on the SSH server that leads to the database, also while the database is down. **Run File in psql** in the Query menu runs all the text
+of a tab. The clients are `psql`, `mysql`, `mariadb`, `redis-cli`, `mongosh` and `sqlite3`. Only the last comes with macOS, and you install the
+others yourself. A password is never on a command line: psql and mysql read it from a file that only you can read and that goes when the client ends, and `redis-cli` gets it in
+its environment, which macOS shows only to you and to root. `mongosh` and `ssh` ask you. Safe Mode cannot see what you type there, so it asks
+once before, and a read-only connection has no client and no SSH shell. What a program writes cannot touch the clipboard, open a link or
+press a key, and pasting several lines asks first.
+
 **Users and Roles** is for PostgreSQL, MySQL and MariaDB. It creates and drops users, changes passwords, and gives and
 takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
