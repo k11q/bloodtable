@@ -14,6 +14,8 @@ pub enum Duty {
     Comment
     /// Runs this file of SQL.
     Restore(str)
+    /// Makes another one like the database that is open. In SQLite, `name` is the path of the new file.
+    Duplicate
 }
 
 /// One of these is open at a time. The text fields are for some of them only.
@@ -120,6 +122,7 @@ pub fn Workspace.chore_sql(w: Workspace, c: Chore) -> Vec<str> {
         .Refresh => ["refresh materialized view ${if c.options.is_empty() { "" } else { "concurrently " }}${short_name(c.table, c.table.name, w.dialect())}"]
         .Comment => if c.comment == c.was.comment { [] } else { [structure.comment_sql(structure.Structure { schema: c.table.schema.clone(), name: c.table.name.clone() }, "", c.was.comment, c.comment, w.dialect())] }
         .Restore(_) => []
+        .Duplicate => w.duplicate_sql(std.text.trim(c.name))
     }
 }
 
@@ -129,6 +132,7 @@ pub fn Workspace.chore_stops(w: Workspace, c: Chore) -> str {
     match c.duty {
         .Create(_) if std.text.trim(c.name) == "" => "Give it a name."
         .Change(_) if std.text.trim(c.name) == "" => "Give it a name."
+        .Duplicate if std.text.trim(c.name) == "" || std.text.trim(c.name) == w.connection.database => "Give it another name."
         .Drop(_) if c.typed != c.was.name => "Type ${c.was.name} to drop it."
         .Restore(_) => ""
         _ => if w.chore_sql(c).is_empty() { "Nothing is changed yet." } else { "" }
@@ -144,6 +148,7 @@ pub fn Workspace.chore_title(w: Workspace, c: Chore) -> str {
         .Care(_) => "Maintenance of ${table_label(c.table)}"
         .Refresh => "Refresh ${table_label(c.table)}"
         .Comment => "Comment of ${table_label(c.table)}"
+        .Duplicate => "Duplicate the database"
         .Restore(path) => "Restore ${std.path.file_name(path) ?? path}"
     }
 }
@@ -159,6 +164,7 @@ fn Chore.words(c: Chore) -> (str, str) {
         .Refresh => ("Refreshing ${table}…", "Refreshed ${table}.")
         .Comment => ("Changing the comment of ${table}…", "Changed the comment of ${table}.")
         .Restore(_) => ("", "")
+        .Duplicate => ("Copying to ${std.text.trim(c.name)}…", "Copied to ${std.text.trim(c.name)}.")
     }
 }
 
@@ -236,6 +242,12 @@ priv fn Workspace.begin_chore(mut w: Workspace, duty: Duty) {
     let c = Chore { duty: duty.clone(), sql: codeedit.Editor.new("") }
     match duty {
         .Create(kind) => if !has_holders(w.connection.engine, kind) { return }
+        .Duplicate => {
+            if !w.can_duplicate() { return }
+            // The user chooses the place first.
+            if w.target() is .Sqlite(path) && !path.contains("\n") { w.file_wish = .Some(.Duplicate(copy_name(path))); return }
+            c.name = "${w.connection.database}_copy"
+        }
         .Change(_) | .Drop(_) => {
             let .Some(h) = w.holders else { return }
             let .Some(was) = h.chosen() else { return }
@@ -262,6 +274,51 @@ pub fn Workspace.can_touch(w: Workspace, h: Holder, duty: Duty) -> bool {
     }
 }
 
+/// Whether the server can copy the whole database, or SQLite its file.
+pub fn Workspace.can_duplicate(w: Workspace) -> bool {
+    w.safety != .ReadOnly && match w.connection.engine { .Sqlite => w.target() is .Sqlite(_), .Postgres | .Mysql | .Mariadb | .Clickhouse => w.connection.database != "", _ => false }
+}
+
+/// Such as `shop copy.db`.
+priv fn copy_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? "data.db"
+    let dot: Option<u64> = try name.rfind(".")
+    if dot is .Some(at) && at > 0 { "${name[0..at]} copy${name[at..name.len()]}" } else { "${name} copy" }
+}
+
+/// Goes on with the place of the new file.
+fn Workspace.duplicate_to(mut w: Workspace, path: str) { if w.can_duplicate() && w.can_ask() { w.keep_chore(Chore { duty: .Duplicate, name: path.clone(), sql: codeedit.Editor.new("") }) } }
+
+priv fn Workspace.duplicate_sql(w: Workspace, name: str) -> Vec<str> {
+    if name == "" { return [] }
+    let (new, old) = (sqltext.quote(name, w.dialect()), sqltext.quote(w.connection.database, w.dialect()))
+    match w.dialect() {
+        .Sqlite => ["vacuum into ${sqltext.literal(name, .Sqlite)}"]
+        .Postgres => ["create database ${new} template ${old}"]
+        .Clickhouse => {
+            let out = ["create database ${new}"]
+            for t in w.own_tables() {
+                if t.is_view || t.schema != "" { continue }
+                let table = sqltext.quote(t.name, .Clickhouse)
+                out.push("create table ${new}.${table} as ${old}.${table}")
+                out.push("insert into ${new}.${table} select * from ${old}.${table}")
+            }
+            out
+        }
+        _ => ["create database ${new}"]
+    }
+}
+
+/// What the user should know before a database is copied.
+pub fn Workspace.duplicate_note(w: Workspace) -> str {
+    match w.dialect() {
+        .Sqlite => "The new file has everything, as it is at one moment."
+        .Postgres => "The new database has everything. This works only while nobody else uses this one, and others cannot connect to it meanwhile."
+        .Clickhouse => "Tables with their rows are copied, but no views. Rows that others change meanwhile can be missing."
+        _ => "Then all tables, rows, keys and views are copied, but not ${bloodtable.dump.left_out(.Mysql)}. Rows that others change meanwhile can be missing."
+    }
+}
+
 pub fn Workspace.can_restore(w: Workspace) -> bool { w.safety != .ReadOnly && w.dialect().has_sql() }
 
 /// Says where the file goes and what is there, before anyone looks at it.
@@ -283,6 +340,12 @@ priv fn Workspace.run_chore(mut w: Workspace) {
     let .Some(c) = w.chore.clone() else { return }
     if c.busy || w.chore_stops(c) != "" || !w.can_ask() { return }
     if c.duty is .Restore(path) { w.chore = .None; w.import(path); return }
+    if c.duty == .Duplicate {
+        if w.transaction != .None { c.problem = "Commit or roll back first."; w.chore = .Some(c); return }
+        // PostgreSQL copies only what nobody else uses, and these are others too.
+        w.leave_aside()
+        w.leave_hunt()
+    }
     // What is not saved would have no table to go to.
     let touched: Vec<bloodtable.session.Table> = match c.duty { .Comment => [c.table.clone()], .Change(.Schema) | .Drop(.Schema) => [t.clone() for t in w.own_tables() if t.schema == c.was.name], _ => [] }
     if !touched.is_empty() && !w.can_alter(touched) {
@@ -296,7 +359,7 @@ priv fn Workspace.run_chore(mut w: Workspace) {
     c.said = .None
     let alone = !(c.duty is .Create(.Schema) || c.duty is .Change(.Schema) || c.duty is .Drop(.Schema) || c.duty is .Comment)
     w.chore = .Some(c.clone())
-    w.send(.Alter { statements, kind: if alone { .Alone } else { .Design } }, c.words().0)
+    w.send(.Alter { statements, kind: if c.duty == .Duplicate && w.dialect() == .Mysql { .Duplicate(std.text.trim(c.name).clone()) } else if alone { .Alone } else { .Design } }, c.words().0)
 }
 
 fn Workspace.take_chore(mut w: Workspace, move reply: bloodtable.session.Reply) {
@@ -328,6 +391,7 @@ fn Workspace.take_chore(mut w: Workspace, move reply: bloodtable.session.Reply) 
         }
         .Create(kind) | .Change(kind) | .Drop(kind) => w.settle_holders(c, kind, done)
         .Restore(_) => {}
+        .Duplicate => { w.databases = []; w.chore = if c.hidden { .None } else { .Some(c.clone()) } }
     }
 }
 

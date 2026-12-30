@@ -414,6 +414,10 @@ drops tables that are there. All of it is from one moment. Triggers, functions, 
 a table needs of them is named before, and at the top of the file. To bring it back, open an empty database and choose
 **Restore Database…** in the File menu. It says where the file goes and which tables are there already, and only runs files of SQL. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
+**Duplicate Database…** in the File menu makes a second database with everything in it: PostgreSQL copies it whole while
+nobody else uses it, MySQL and MariaDB get new tables, rows, keys and views, ClickHouse tables and rows, and a SQLite file
+is written to a new place. The window names what does not come along.
+
 **Compare Structure with…** in the Database menu shows what is different between this database and another one of the same
 kind: tables and views that only one has, and for the others each column, key, index, foreign key, check and comment. It
 always says which of the two stays as it is and which one can change, and **Swap** turns that around. Choose what to

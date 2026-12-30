@@ -136,7 +136,7 @@ priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply ne
             .Things => .Things(mysql_things(mut conn)?)
             .Thing(thing) => mysql_thing(mut conn, thing)?
             .Shapes => .Shapes(mysql_all_shapes(mut conn)?)
-            .Alter { statements, kind } => if kind is .Alone { mysql_run_all(mut conn, talk, statements, QUERY_ROWS)? } else if kind is .Match(_) { mysql_match(mut conn, statements, kind)? } else if kind is .Thing { thing, was, .. } { mysql_alter_thing(mut conn, statements, thing, was)? } else { mysql_alter(mut conn, statements)? }
+            .Alter { statements, kind } => if kind is .Duplicate(name) { mysql_duplicate(mut conn, statements, name)? } else if kind is .Alone { mysql_run_all(mut conn, talk, statements, QUERY_ROWS)? } else if kind is .Match(_) { mysql_match(mut conn, statements, kind)? } else if kind is .Thing { thing, was, .. } { mysql_alter_thing(mut conn, statements, thing, was)? } else { mysql_alter(mut conn, statements)? }
             .Whole(sql) => {
                 let found = conn.query(sql, 1)?
                 if found.rows.is_empty() { .Failed(NO_ROW) }
@@ -157,6 +157,43 @@ priv fn mysql_run_all(mut conn: mysql.Conn, talk: Talk, statements: [str], limit
         if conn.warnings() > 0 { say(talk, ["${cell_text(row[0]) ?? ""}: ${cell_text(row[2]) ?? ""}" for row in conn.query("show warnings", MOST_SAID)?.rows]) }
     }
     last
+}
+
+/// Copies the open database to the new one that `statements` make.
+priv fn mysql_duplicate(mut conn: mysql.Conn, statements: [str], name: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    if conn.in_transaction() { return .Failed(NOT_ALONE) }
+    let old = cell_text(conn.query("select database()", 1)?.rows[0][0]) ?? ""
+    let (from, to) = (sqltext.quote(old, .Mysql), sqltext.quote(name, .Mysql))
+    for sql in statements { let _ = conn.query(sql, 0)? }
+    let _ = conn.query("set @bloodtable_links = @@foreign_key_checks, @bloodtable_mode = @@sql_mode", 0)?
+    let done = try mysql_fill(mut conn, old, from, to)
+    if done is .Err(e) && mysql_failure(e, true) is .Lost(why) { return .Lost(why) }
+    // Everything else on this connection is about the old one.
+    let _ = conn.query("use ${from}", 0)?
+    let _ = conn.query("set foreign_key_checks = @bloodtable_links, sql_mode = @bloodtable_mode", 0)?
+    if done is .Err(e) { .Failed("${mysql_error(e)}\nWhat was copied before that is in ${name}, and stays.") } else { .Altered }
+}
+
+priv fn mysql_fill(mut conn: mysql.Conn, old: str, from: str, to: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let set = conn.query("select default_character_set_name, default_collation_name from information_schema.schemata where schema_name = ${sqltext.literal(old, .Mysql)}", 1)?.rows[0]
+    let _ = conn.query("alter database ${to} character set ${cell_text(set[0]) ?? ""} collate ${cell_text(set[1]) ?? ""}", 0)?
+    let made: Vec<bloodtable.dump.Made> = []
+    for t in mysql_tables(mut conn)? { made.push(mysql_made(mut conn, t, true)?) }
+    // Tables can lead to later ones, and a 0 in a key that counts must stay a 0.
+    let _ = conn.query("set foreign_key_checks = 0, sql_mode = concat(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')", 0)?
+    let names: Vec<str> = []
+    for m in made {
+        let sql = "select group_concat(concat('`', replace(column_name, '`', '``'), '`') order by ordinal_position separator ', ') from information_schema.columns where table_schema = ${sqltext.literal(old, .Mysql)} and table_name = ${sqltext.literal(m.table.name, .Mysql)} and coalesce(generation_expression, '') = ''"
+        names.push(cell_text(conn.query(sql, 1)?.rows[0][0]) ?? "")
+    }
+    let _ = conn.query("use ${to}", 0)?
+    for i in 0..made.len() {
+        if made[i].table.is_view { continue }
+        for sql in made[i].make { let _ = conn.query(sql, 0)? }
+        let table = sqltext.quote(made[i].table.name, .Mysql)
+        let _ = conn.query("insert into ${to}.${table} (${names[i]}) select ${names[i]} from ${from}.${table}", 0)?
+    }
+    for m in bloodtable.dump.in_order([m.clone() for m in made if m.table.is_view], .Mysql) { for sql in m.make { let _ = conn.query(sql, 0)? } }
 }
 
 /// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
