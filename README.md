@@ -29,7 +29,7 @@ build/bloodtable mysql://user@localhost/shop
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
-own. **New connection** asks for the kind of database first, or takes a whole address there and fills in the form from it.
+own, and **Help** can reset it. **New connection** asks for the kind of database first, or takes a whole address there and fills in the form from it.
 You can also paste an address into **Host**, and **Undo** takes that back. Press **Test** to try it before you save. Passwords go
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
@@ -45,6 +45,10 @@ Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It
 folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
 keep before anything is saved. Passwords come along from DBeaver, Navicat and projects. The app asks for the others,
 because it does not read the Keychain items of other apps. SSH keys that TablePlus copied have to be chosen again.
+What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
+
+**Export…** in the menu of a connection, or **Export Connections…** for all, writes a file for another Mac or a colleague, which **Import…**
+reads. Saved passwords are not in it, but commands, first SQL and options are written as you typed them. When such a file would run something, the app shows it and asks.
 
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
 connection comes back. If it fails, the connection does not open. In a read-only connection, it may only read and change
@@ -62,7 +66,11 @@ a statement that was running. If a statement does not react to **Stop**, press i
 the Database menu and in the list, lets go of the server and leaves everything on screen, and **Connect** brings it back.
 
 Under **General**, a connection can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
-search finds all of these.
+search finds all of these. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
+a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
+Shift to select several connections, and with Command to choose several tags at the left. After moving or tagging there is an **Undo**.
+Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
+the app says why and leaves it alone.
 
 An address given this way is visible to other programs on your Mac, so type one that has a password
 into the app instead.
@@ -71,6 +79,7 @@ into the app instead.
 |---|---|
 | Command-N | New connection |
 | Command-L | Show the saved connections |
+| Command-Delete, in the list of connections | Ask to remove the selected ones |
 | Control-Command-Up and Down | Go to the open connection before or after |
 | Command-O | Open a SQLite or DuckDB file, or a `.sql` file in a tab |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
@@ -572,6 +581,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
+| `app/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |
