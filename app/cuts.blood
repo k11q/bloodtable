@@ -1,0 +1,180 @@
+/// What to take of one table when several are exported, and choices of tables that are kept under a name.
+namespace bloodtable
+
+/// `condition` is what comes after `where`. No columns are all of them.
+@derive(Eq, Show, std.Json) pub struct Cut { pub table: Opened, pub condition: str = "", pub most: str = "", pub columns: Vec<str> = [] }
+
+/// Tables that are exported together again and again.
+@derive(Eq, Show, std.Json) pub struct Selection { pub name: str, pub format: rowtext.Format, pub tables: Vec<Opened>, pub cuts: Vec<Cut> = [] }
+
+/// What is open in the window for several tables.
+@derive(Eq, Show) pub enum BatchPart { Table(u64), Saved, Forget, Name(str) }
+
+pub enum CutMsg {
+    /// Opens the choice for a table.
+    Open(u64)
+    Condition(str)
+    Most(str)
+    Column(str)
+    AllColumns
+    Clear
+    /// Back to the tables.
+    Done
+}
+
+pub enum SelectionMsg {
+    /// Opens the menu, or the one that deletes.
+    Open
+    Forget
+    CloseMenu
+    Take(u64)
+    Drop(u64)
+    Begin
+    Name(str)
+    Keep
+}
+
+fn Cut.is_empty(c: Cut) -> bool { std.text.trim(c.condition) == "" && std.text.trim(c.most) == "" && c.columns.is_empty() }
+
+/// Why it cannot be used, or nothing.
+pub fn Cut.problem(c: Cut, dialect: sqltext.Dialect) -> str {
+    let most = std.text.trim(c.most)
+    let number: Option<u64> = try std.num.parse_u64(most)
+    if most != "" && !(number is .Some(n) && n > 0) { return "The number of rows must be a whole number above 0." }
+    if [c.condition[t.start..t.end] == ";" for t in sqltext.tokens(c.condition, dialect)].contains(true) { return "The condition is only what comes after where. Take the semicolon out." }
+    ""
+}
+
+/// `select` reads all rows of `table`, and is made like this one. `cuts` are of any tables.
+pub fn cut_sql(select: str, table: bloodtable.session.Table, cuts: [Cut], dialect: sqltext.Dialect) -> str {
+    let own = [c.clone() for c in cuts if c.table == opened_as(table) && !c.is_empty()]
+    if own.is_empty() || !dialect.has_sql() { return select.clone() }
+    let c = own[0]
+    let name = bloodtable.look.table_name(table, dialect)
+    let only = " from only ${name}"
+    let from = if select.contains(only) { only } else { " from ${name}" }
+    let at = select.find(from) ?? return select.clone()
+    let (all, rest) = (select["select ".len()..at].clone(), select[at + from.len()..select.len()].clone())
+    // What the server makes by itself is not in `all`, and must not come into the file.
+    let columns = [sqltext.quote(n, dialect) for n in c.columns if all == "*" || all.contains(sqltext.quote(n, dialect))]
+    let most = std.text.trim(c.most)
+    let where_part = if std.text.trim(c.condition) == "" { "" } else { " where (${c.condition}\n)" }
+    "select ${if most != "" && dialect == .Mssql { "top ${most} " } else { "" }}${if columns.is_empty() { all } else { std.text.join(columns, ", ") }}${from}${where_part}${rest}${if most != "" && dialect != .Mssql { " limit ${most}" } else { "" }}"
+}
+
+pub fn Batch.cut_of(b: Batch, i: u64) -> Cut {
+    for c in b.cuts { if c.table == opened_as(b.tables[i]) { return c.clone() } }
+    Cut { table: opened_as(b.tables[i]) }
+}
+
+priv fn Batch.set_cut(mut b: Batch, move cut: Cut) {
+    b.cuts = [c.clone() for c in b.cuts if c.table != cut.table]
+    if !cut.is_empty() { b.cuts.push(cut) }
+}
+
+fn Workspace.on_cut(mut w: Workspace, move msg: CutMsg) {
+    let .Some(b) = w.batch.clone() else { return }
+    if b.step != .Choose { return }
+    if msg is .Open(i) { if i < b.tables.len() { b.part = .Some(.Table(i)); b.picked[i] = true; b.problem = ""; w.batch = .Some(b) }; return }
+    let .Some(.Table(i)) = b.part else { return }
+    let c = b.cut_of(i)
+    b.problem = ""
+    match move msg {
+        .Open(_) => {}
+        .Condition(text) => c.condition = text
+        .Most(text) => c.most = text
+        .Column(name) => {
+            // In the order of the table, so that the file has it too.
+            let now = c.columns.clone()
+            c.columns = [n.clone() for n in w.column_names(b.tables[i]) if now.contains(n) != (n == name)]
+        }
+        .AllColumns => c.columns = if c.columns.is_empty() { w.column_names(b.tables[i]) } else { [] }
+        .Clear => c = Cut { table: c.table.clone() }
+        .Done => { b.problem = c.problem(w.dialect()); if b.problem == "" { b.part = .None } }
+    }
+    b.set_cut(c)
+    w.batch = .Some(b)
+}
+
+fn Workspace.column_names(w: Workspace, table: bloodtable.session.Table) -> Vec<str> { if w.catalog.find(table.schema, table.name) is .Some(shape) { [c.name.clone() for c in shape.columns] } else { [] } }
+
+/// How many tables of a kept choice are still there.
+pub fn Workspace.present_in(w: Workspace, s: Selection) -> u64 { w.spots(s.tables).len() }
+
+fn Workspace.on_selection(mut w: Workspace, move msg: SelectionMsg) {
+    let .Some(b) = w.batch.clone() else { return }
+    if b.step != .Choose { return }
+    b.problem = ""
+    match move msg {
+        .Open => b.part = .Some(.Saved)
+        .Forget => b.part = .Some(.Forget)
+        .CloseMenu => b.part = .None
+        .Take(i) => if i < w.selections.len() {
+            let s = w.selections[i].clone()
+            b.picked = [s.tables.contains(opened_as(t)) for t in b.tables]
+            b.format = s.format
+            b.cuts = s.cuts.clone()
+            b.find = ""
+            b.part = .None
+        }
+        .Drop(i) => { w.selections = [w.selections[k].clone() for k in 0..w.selections.len() if k != i]; b.part = .None }
+        .Begin => { b.part = .Some(.Name("")); w.focus = .Some(.BatchName) }
+        .Name(text) => b.part = .Some(.Name(text))
+        .Keep => if b.part.clone() is .Some(.Name(text)) {
+            let name = std.text.trim(text).clone()
+            if name == "" { return }
+            let tables = [opened_as(t) for t in b.wanted()]
+            // The same name again takes the place of the old one.
+            w.selections = [s.clone() for s in w.selections if s.name != name]
+            w.selections.push(Selection { name, format: b.format, cuts: [c.clone() for c in b.cuts if tables.contains(c.table)], tables })
+            w.selections.sort_by({ x, y => std.text.lower(x.name).cmp(std.text.lower(y.name)) })
+            b.part = .None
+        }
+    }
+    w.batch = .Some(b)
+}
+
+/// The schemas of the list, if there are several, each with whether all of its tables are picked.
+pub fn Batch.schemas(b: Batch) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for i in b.listed() {
+        let at: Option<u64> = .None
+        for k in 0..out.len() { if out[k].0 == b.tables[i].schema { at = .Some(k) } }
+        if at is .Some(k) { out[k] = (out[k].0.clone(), out[k].1 && b.picked[i]) } else { out.push((b.tables[i].schema.clone(), b.picked[i])) }
+    }
+    if out.len() > 1 { out } else { [] }
+}
+
+priv fn draw_cut(w: Workspace, b: Batch, i: u64, mut v: ui.View<Msg>, theme: Theme) {
+    let c = b.cut_of(i)
+    v.text_box("table", table_label(b.tables[i]), .Fill, .Hug, v.style(ui.Style { color: .Some(theme.text), font: medium() }))
+    transfer_line(mut v, "condition", "Where", theme) { mut v => v.field("text", "All rows, or such as status = 'active'", c.condition, field_spec(mut v, theme, c.condition == "", false), { move text => Msg.Work(.Batch(.Cut(.Condition(text)))) }) }
+    transfer_line(mut v, "most", "At most", theme) { mut v => v.field("text", "All rows", c.most, field_spec(mut v, theme, c.most == "", false), { move text => Msg.Work(.Batch(.Cut(.Most(text)))) }) }
+    let names = w.column_names(b.tables[i])
+    if !names.is_empty() {
+        let h = std.f32.max(std.f32.min(v.height() - BATCH_REST, BATCH_LIST_H), ITEM_H)
+        v.col("frame", ui.Box { h: .Fixed(h + 2.0), style: v.style(ui.Style { radius: RADIUS, border_w: 1.0, border: .Some(line(theme)), clip_children: true, pad: ui.Insets.all(1.0) }) }) { mut v =>
+            v.scroll("columns", ui.Box { h: .Fixed(h) }) { mut v => for k in 0..names.len() { draw_pick(mut v, "${k}", names[k], c.columns.contains(names[k]), theme, Msg.Work(.Batch(.Cut(.Column(names[k].clone()))))) } }
+        }
+        note(mut v, "all", if c.columns.is_empty() { "No column is chosen, so all are written." } else { "${count(c.columns.len(), "column")} chosen." }, theme)
+    }
+    if b.problem != "" { v.text_box("problem", b.problem, .Fill, .Hug, v.style(ui.Style { color: .Some(palette(theme).danger) })) }
+    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        button(mut v, "clear", "Clear", .Quiet, !c.is_empty(), theme, Msg.Work(.Batch(.Cut(.Clear))))
+        v.spacer("space", .Fill, .Hug)
+        button(mut v, "done", "Done ↩", .Normal, true, theme, Msg.Work(.Batch(.Cut(.Done))))
+    }
+    v.key(.Enter, ui.Mods {}, Msg.Work(.Batch(.Cut(.Done))))
+}
+
+/// The menu of kept choices, or the one that deletes them.
+priv fn draw_selections(w: Workspace, mut v: ui.View<Msg>, pop: Pop, theme: Theme) {
+    let .Some(b) = w.batch else { return }
+    let (all, close) = (w.selections.clone(), Msg.Work(.Batch(.Selection(.CloseMenu))))
+    if b.part == .Some(.Forget) { draw_items(mut v, "selections", "Delete", [MenuItem { label: s.name.clone(), danger: true } for s in all], pop, theme, close, { i => Msg.Work(.Batch(.Selection(.Drop(i)))) }); return }
+    if b.part != .Some(.Saved) { return }
+    let items = [MenuItem { label: if w.present_in(s) == s.tables.len() { s.name.clone() } else { "${s.name} (${w.present_in(s)} of ${s.tables.len()} still there)" }, dim: w.present_in(s) == 0 } for s in all]
+    items.push(MenuItem { label: "Keep this choice…", line: !all.is_empty(), dim: b.wanted().is_empty() })
+    if !all.is_empty() { items.push(MenuItem { label: "Delete…" }) }
+    draw_items(mut v, "selections", "Kept choices", items, pop, theme, close, { i => if i == all.len() + 1 { stay(pop, Msg.Work(.Batch(.Selection(.Forget)))) } else { Msg.Work(.Batch(.Selection(if i < all.len() { .Take(i) } else { .Begin }))) } })
+}
