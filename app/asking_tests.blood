@@ -1,0 +1,216 @@
+/// Values to fill in, query plans, and how long things took.
+namespace bloodtable.asking_tests
+
+priv fn opened(engine: connections.Engine, sql: str) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { engine, place: .Host { host: "db", port: 5432 }, user: "me", safety: .Off, ..connections.at_file("") })
+    w.tab.editor = codeedit.Editor.new(sql)
+    w
+}
+
+priv fn asked(w: bloodtable.Workspace) -> Vec<bloodtable.session.Request> { bloodtable.workspace_tests.asked(w) }
+
+const ROWS: bloodtable.session.Rows = bloodtable.session.Rows {}
+
+test "values are asked for once, and kept" {
+    let w = opened(.Postgres, "select * from a where b = :b or c = :b limit :n")
+    w.on(.Run)
+    assert w.calls.is_empty() && w.focus == .Some(.Values) && w.tab.shown_values() == [bloodtable.Value { name: "b" }, bloodtable.Value { name: "n", kind: .Number }]
+    w.on(.Run)
+    assert w.calls.is_empty() && w.tab.status.contains(":b")
+    w.on(.Value(.Type { name: "b", text: "it's" }))
+    w.on(.Value(.Type { name: "n", text: "5; drop table a" }))
+    w.on(.Run)
+    assert w.calls.is_empty() && w.tab.failed && w.tab.status.contains(":n")
+    w.on(.Value(.Type { name: "n", text: "5" }))
+    w.on(.Run)
+    assert asked(w) == [.Run(["select * from a where b = 'it''s' or c = 'it''s' limit 5"])]
+    w.receive(.Rows(ROWS))
+    // The history has the names, and not the values.
+    assert w.ran[0].sql == "select * from a where b = :b or c = :b limit :n"
+    w.tab.editor = codeedit.Editor.new("select :c")
+    assert w.tab.shown_values().is_empty()
+}
+
+test "a value can be NULL, or change its kind" {
+    let w = opened(.Mysql, "select :a")
+    w.on(.Run)
+    for (kind, sql) in [(bloodtable.ValueKind.Number, "select 1"), (.Null, "select null"), (.Text, "select '1'")] {
+        w.on(.Value(.Type { name: "a", text: "1" }))
+        w.on(.Value(.Choose("a")))
+        w.on(.Value(.SetKind { name: "a", kind }))
+        assert w.tab.choosing_kind is .None
+        assert w.tab.shown_values()[0].kind == kind
+        w.calls = []
+        w.on(.Run)
+        assert asked(w) == [.Run([sql.clone()])]
+        w.receive(.Rows(ROWS))
+    }
+}
+
+test "Safe Mode shows what really runs" {
+    let w = opened(.Postgres, "delete from a where b = :b")
+    w.safety = .AskChanges
+    w.on(.Run)
+    w.on(.Value(.Type { name: "b", text: "x" }))
+    w.on(.Run)
+    assert w.confirm is .Some(c) && c.statements == ["delete from a where b = 'x'"]
+}
+
+test "a plan is a result, and changes nothing" {
+    let w = opened(.Postgres, "select 1; delete from a where b = :b")
+    w.tab.editor.select(12, 12)
+    w.on(.Explain { measure: false })
+    w.on(.Value(.Type { name: "b", text: "x" }))
+    w.on(.Explain { measure: false })
+    assert asked(w) == [.Explain { sql: "delete from a where b = 'x'", measure: false }] && w.confirm is .None
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["Step"], rows: [[.Text("Seq Scan")]] }))
+    assert !w.busy && w.tab.results[0].label == "Plan of a" && w.ran.is_empty() && w.tab.query() is .None
+    w.calls = []
+    w.on(.Explain { measure: true })
+    assert w.calls.is_empty() && w.tab.failed
+}
+
+test "measuring runs a statement that only reads" {
+    let w = opened(.Postgres, "select 1")
+    w.on(.Explain { measure: true })
+    assert asked(w) == [.Explain { sql: "select 1", measure: true }]
+    let my = opened(.Sqlite, "select 1")
+    my.on(.Explain { measure: true })
+    assert my.calls.is_empty() && my.tab.failed
+}
+
+test "how long it took is shown and recorded" {
+    let w = opened(.Postgres, "select 1")
+    w.on(.Run)
+    w.took = 12
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Null]] }))
+    assert w.tab.status == "1 row · 12 ms" && w.ran[0].ms == 12
+    w.tab.editor = codeedit.Editor.new("select 1; select 2")
+    w.on(.RunAll)
+    w.receive(.Part { at: 0, rows: ROWS })
+    w.took = 1250
+    w.receive(.Rows(ROWS))
+    assert w.tab.status == "No rows · 2 statements in 1.2 s"
+    w.on(.Results(.Show(0)))
+    assert w.tab.status == "No rows"
+}
+
+test "all rows come only if someone asks for them" {
+    let w = opened(.Postgres, "select 1")
+    w.on(.RunFully)
+    assert asked(w) == [.RunFully(["select 1"])]
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["n"], rows: [[.Null]], more: true }))
+    assert w.tab.results.len() == 1 && w.tab.status.contains("first 1 row") && w.ran.len() == 1
+}
+
+test "the bar for values and the keys" {
+    let app = bloodtable.app_tests.showing(opened(.Postgres, "select :a"))
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let opt = ui.Mods { cmd: true, opt: true }
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter, mods: ui.Mods { cmd: true } })
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "7" })
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.panel().child("body").child("main").child("values").child("0").child("kinds").child("kind"))
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.draw_tests.menu_id("kinds").child("1"))
+    assert app.works[0].tab.values == [bloodtable.Value { name: "a", text: "7", kind: .Number }]
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Char { ch: 'e' }, mods: opt })
+    assert app.works[0].busy
+    app.works[0].receive(.Rows(ROWS))
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter, mods: opt })
+    assert app.works[0].busy
+}
+
+test "each value has a row, and many of them scroll" {
+    let sql = "select :a, :b, :c, :d, :e, :f"
+    let app = bloodtable.app_tests.showing(opened(.Postgres, sql))
+    app.on(.Work(.Run))
+    let bar = bloodtable.panel().child("body").child("main").child("values")
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let (.Some(all), .Some(first), .Some(second)) = (scene.rect_of(bar), scene.rect_of(bar.child("0")), scene.rect_of(bar.child("1"))) else { assert false; return }
+    assert second.y == first.y + first.h && all.h < first.h * 5.0 && all.h > first.h * 4.0
+}
+
+test "the time comes with the answer" {
+    let app = bloodtable.app_tests.showing(opened(.Postgres, "select 1"))
+    app.on(.Work(.Run))
+    app.receive(bloodtable.session.Answer { link: app.works[0].link, reply: .Done(1), ms: 34 })
+    assert app.works[0].tab.status == "Done, 1 row changed · 34 ms"
+}
+
+priv fn caret(w: bloodtable.Workspace) -> u64 { w.tab.editor.selection().1 }
+
+test "the caret goes from statement to statement" {
+    let w = opened(.Postgres, "-- é\nselect 1;\nselect ';' ;\n\nselect 3")
+    let starts = [s.start for s in sqltext.statements(w.tab.editor.text(), .Postgres)]
+    for i in 0..3 { w.on(.Step { forward: true }); assert caret(w) == starts[i] && w.focus == .Some(.Editor) }
+    w.on(.Step { forward: true })
+    assert caret(w) == starts[2]
+    // From inside one, or the space behind it.
+    w.tab.editor.select(starts[2] - 1, starts[2] - 1)
+    w.on(.Step { forward: false })
+    assert caret(w) == starts[0]
+    w.on(.Step { forward: false })
+    assert caret(w) == starts[0]
+}
+
+test "it goes on after the statement that runs" {
+    let w = opened(.Postgres, "select 1; select 2; select 3")
+    w.on(.RunOn)
+    assert asked(w) == [.Run(["select 1"])] && caret(w) == 10
+    // Nothing runs while something does.
+    w.on(.RunOn)
+    assert caret(w) == 10
+    w.receive(.Rows(ROWS))
+    w.tab.editor.select(0, 18)
+    w.calls = []
+    w.on(.RunOn)
+    assert asked(w) == [.Run(["select 1", "select 2"])] && caret(w) == 20
+    w.receive(.Rows(ROWS))
+    w.on(.RunOn)
+    assert caret(w) == 20
+    let w = opened(.Postgres, "select :a; select 2")
+    w.on(.RunOn)
+    assert caret(w) == 0 && w.focus == .Some(.Values)
+}
+
+test "after a question it goes on only if the statement runs" {
+    for yes in [true, false] {
+        let w = opened(.Postgres, "delete from a; update a set b = 1 where c = 2")
+        w.on(.RunOn)
+        assert w.confirm is .Some(_) && caret(w) == 0
+        w.on(if yes { .Confirm } else { .CancelConfirm })
+        assert w.busy == yes && caret(w) == if yes { 15 } else { 0 }
+    }
+}
+
+test "a date is checked, and yes or no is chosen" {
+    let w = opened(.Postgres, "select :day, :on")
+    w.on(.Run)
+    w.on(.Value(.SetKind { name: "day", kind: .Date }))
+    w.on(.Value(.SetKind { name: "on", kind: .Bool }))
+    w.on(.Value(.Type { name: "day", text: "2026-02-30" }))
+    w.on(.Run)
+    assert w.calls.is_empty() && w.tab.status.contains(":day is not a date")
+    w.on(.Value(.Type { name: "day", text: "2026-02-28" }))
+    w.on(.Run)
+    assert w.calls.is_empty() && w.tab.status.contains("Yes or No for :on")
+    let app = bloodtable.app_tests.showing(w)
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    let values = bloodtable.panel().child("body").child("main").child("values")
+    bloodtable.draw_tests.click(mut scene, mut app, values.child("1").child("value").child("1"))
+    app.on(.Work(.Run))
+    assert asked(bloodtable.Workspace { calls: app.calls.clone(), ..app.works[0].clone() }) == [.Run(["select '2026-02-28', false"])]
+}
+
+test "all values are emptied at once, but not those of other queries" {
+    let w = opened(.Postgres, "select :a, :b, :c")
+    w.on(.Run)
+    w.on(.Value(.Type { name: "a", text: "1" }))
+    w.on(.Value(.SetKind { name: "b", kind: .Null }))
+    w.on(.Value(.Type { name: "c", text: "3" }))
+    w.tab.editor = codeedit.Editor.new("select :a, :b")
+    let app = bloodtable.app_tests.showing(w)
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 600.0)
+    bloodtable.draw_tests.click(mut scene, mut app, bloodtable.panel().child("body").child("main").child("values").child("0").child("clear"))
+    assert app.works[0].tab.values == [bloodtable.Value { name: "a" }, bloodtable.Value { name: "b" }, bloodtable.Value { name: "c", text: "3" }]
+}
