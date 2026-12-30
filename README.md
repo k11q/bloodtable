@@ -197,7 +197,8 @@ makes another one.
 
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
-to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
+to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: drag them there, or choose **Move to folder…** in the menu of a table.
+The partitions of a PostgreSQL table are folded below it. **View > List of Tables** can leave them out.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs, those of
@@ -247,7 +248,8 @@ gets a scrambled form of the password, so that must be made of English letters, 
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
 CockroachDB, SQL Server and DuckDB. PostgreSQL also changes their owner and comment. You see the SQL before it runs. To drop
-one, type its name. What is in a schema only goes with it if you switch that on. The open database cannot be renamed or
+one, type its name. What is in a schema only goes with it if you switch that on. The form of a PostgreSQL schema also says which roles
+may use it and create in it. The open database cannot be renamed or
 dropped, so open another one first.
 
 **Maintenance…** in the menu of a table cleans up: Vacuum, Analyze and Reindex in PostgreSQL, Optimize, Check and Analyze in
@@ -770,6 +772,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
+| `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
