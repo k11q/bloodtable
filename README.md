@@ -438,6 +438,10 @@ see what it is linked with, double-click it for its rows, and right-click it for
 and join them in a query with the menu of a right click. **⋯** starts a new table, exports a PNG, PDF, SVG, Mermaid or Graphviz file, and says what is
 shown: views, only the names, lines from table to table instead of column to column, and tables that only link two others as lines.
 
+The diagram changes tables too. The panel at the right shows the columns and foreign keys of the picked table, and a click opens one of them. The menu
+of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
+tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
+
 Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
@@ -729,6 +733,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
 | `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
 | `app/design.blood`, `app/designmenu.blood`, `app/about.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
+| `app/drafts.blood` | Changes columns and foreign keys in the diagram |
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |

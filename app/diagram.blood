@@ -46,7 +46,7 @@ fn Drawn.with(s: Drawn, o: DrawnOption) -> Drawn { match o { .Views => Drawn { v
 @derive(Eq, Show) pub struct BoxLine { pub name: str, pub kind: str, pub primary: bool = false, pub foreign: bool = false }
 
 /// `marks` is how many symbols stand before the columns.
-@derive(Eq, Show) pub struct TableBox { pub schema: str, pub name: str, pub lines: Vec<BoxLine>, pub marks: u64, pub size: tablemap.Size }
+@derive(Eq, Show) pub struct TableBox { pub schema: str, pub name: str, pub lines: Vec<BoxLine>, pub marks: u64, pub size: tablemap.Size, pub changed: bool = false }
 
 /// A foreign key between two boxes. `one` means that no two rows can lead to the same one. With `via`, it is a table that links
 /// many rows of both.
@@ -56,8 +56,8 @@ fn Drawn.with(s: Drawn, o: DrawnOption) -> Drawn { match o { .Views => Drawn { v
 @derive(Copy, Eq, Show) pub struct Camera { pub x: f64, pub y: f64, pub zoom: f64 = 1.0, pub fits: bool = true }
 
 /// What the pointer holds: the empty space, or a box. `x` and `y` are where in the view it was last, and `moved` whether
-/// it went far enough to mean it.
-@derive(Copy, Eq, Show) pub struct Hold { pub box: Option<u64>, pub x: f64, pub y: f64, pub moved: bool = false }
+/// it went far enough to mean it. With `pull`, it is a new foreign key from this line of the box to `to` in the picture.
+@derive(Copy, Eq, Show) pub struct Hold { pub box: Option<u64>, pub x: f64, pub y: f64, pub moved: bool = false, pub pull: Option<u64> = .None, pub to: tablemap.Point = tablemap.Point { x: 0.0, y: 0.0 } }
 
 pub struct Diagram {
     pub scope: Drawn
@@ -73,6 +73,17 @@ pub struct Diagram {
     /// The line below the pointer.
     pub near: Option<u64> = .None
     pub hold: Option<Hold> = .None
+    /// The line that was clicked.
+    pub line: Option<u64> = .None
+    /// Tables that were read to change them.
+    pub drafts: Vec<Design> = []
+    /// Whether the panel shows a part of the picked table, which is the one that its draft has selected.
+    pub part: bool = false
+    /// What goes on once a structure is here.
+    pub waits: Option<DraftMsg> = .None
+    /// The drafts that each change was in, to take it back or do it again.
+    pub done: Vec<Vec<u64>> = []
+    pub undone: Vec<Vec<u64>> = []
     /// Part of the name to look for.
     pub find: str = ""
     /// The menu that is open.
@@ -122,6 +133,8 @@ pub enum DiagramMsg {
     Join
     /// Opens the menu that this table has in the sidebar.
     TableMenu(u64)
+    /// Changes a table here.
+    Draft(DraftMsg)
     Reload
     /// Starts a table in the shown schema.
     NewTable
@@ -143,9 +156,11 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
         if w.tab.diagram is .Some(d) && i < d.boxes.len() && spot_of(w.tables, d.boxes[i].schema, d.boxes[i].name) is .Some(table) { w.pick(table); w.focus = .Some(.Grid) }
         return
     }
+    if msg is .Draft(m) { w.on_draft(m); return }
     let .Some(d) = std.mem.replace(mut w.tab.diagram, .None) else { return }
+    let (picked, pulls) = (d.picked, d.hold)
     match move msg {
-        .Open { .. } | .Data(_) | .TableMenu(_) | .Reload => {}
+        .Open { .. } | .Data(_) | .TableMenu(_) | .Reload | .Draft(_) => {}
         .Scroll { dx, dy, view } => { let c = d.seen(view); d.look_at(Camera { x: c.x + dx / c.zoom, y: c.y + dy / c.zoom, ..c }, view) }
         .Zoom(by) => d.camera.zoom = if d.camera.fits { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, 1.0 / LEAST_ZOOM) } else { std.f64.clamp(d.camera.zoom * by, LEAST_ZOOM, MOST_ZOOM) }
         .ZoomAt { by, x, y, view } => {
@@ -160,7 +175,14 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
             // What was done last is no news any more.
             w.tab.status = ""
             w.tab.failed = false
-            let box = d.box_at(d.point(x, y, view))
+            let (at, zoom) = (d.point(x, y, view), d.seen(view).zoom)
+            let box = d.box_at(at)
+            d.line = if zoom > 0.0 { d.line_at(at, LINE_REACH / zoom) } else { .None }
+            if !more && zoom >= NEAR_ZOOM && d.column_at(at) is .Some((i, n)) && d.chosen() == [i] && at.x >= d.now.places[i].x + d.boxes[i].size.w - HANDLE_W && w.can_draft(d, i) {
+                d.hold = .Some(Hold { box, x, y, pull: .Some(n), to: at })
+                w.tab.diagram = .Some(d)
+                return
+            }
             if box is .Some(i) { if more { d.pick_more(i); w.tab.diagram = .Some(d); return }; if !d.chosen().contains(i) { d.also = [] }; if d.also.is_empty() { d.picked = box } }
             d.hold = .Some(Hold { box, x, y })
         }
@@ -170,13 +192,14 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
                 let c = d.seen(view)
                 // The view must not change its zoom while a box goes further out.
                 d.camera = c
+                if h.pull is .Some(_) { d.hold = .Some(Hold { x, y, moved: true, to: d.point(x, y, view), ..h }); w.tab.diagram = .Some(d); return }
                 if h.box is .Some(i) { d.move_box(i, dx / c.zoom, dy / c.zoom) } else { d.look_at(Camera { x: c.x - dx / c.zoom, y: c.y - dy / c.zoom, ..c }, view) }
                 d.hold = .Some(Hold { box: h.box, x, y, moved: true })
             }
         }
         .Drop => {
             if d.hold is .Some(h) {
-                if h.box is .Some(_) && h.moved { w.arrange(d) }
+                if h.box is .Some(_) && h.moved && h.pull is .None { w.arrange(d) }
                 if h.box is .None && !h.moved { d.picked = .None; d.also = [] }
                 if h.box is .Some(_) && !h.moved { d.picked = h.box; d.also = [] }
             }
@@ -202,10 +225,13 @@ fn Workspace.on_diagram(mut w: Workspace, move msg: DiagramMsg) {
         .NewTable => { let schema = d.scope.schema.clone(); w.tab.diagram = .Some(d); w.start_table(schema); return }
         .Show(i) => {
             let all = w.diagram_schemas()
-            if i < all.len() && all[i] != d.scope.schema { d = w.diagram_of(Drawn { schema: all[i].clone(), ..d.scope.clone() }) }
+            if i < all.len() && all[i] != d.scope.schema { d = w.renewed(d, Drawn { schema: all[i].clone(), ..d.scope.clone() }) }
         }
     }
-    w.tab.diagram = .Some(d)
+    // The panel is about what is picked now.
+    if d.picked != picked { d.part = false }
+    w.tab.diagram = .Some(d.clone())
+    if pulls is .Some(h) && d.hold is .None && h.moved && h.pull is .Some(n) && h.box is .Some(i) && d.column_at(h.to) is .Some((k, m)) && (k != i || m != n) { w.on_draft(.AddLink { at: i, column: d.boxes[i].lines[n].name.clone(), to: .Some((k, d.boxes[k].lines[m].name.clone())) }) }
 }
 
 /// Shows a diagram in the tab that has it, or in a new one.
@@ -241,6 +267,8 @@ fn Workspace.renew_diagrams(mut w: Workspace) {
     let old = w.each({ tab => tab.diagram.clone() })
     for i in 0..old.len() {
         let .Some(d) = old[i].clone() else { continue }
+        // Those without changes are read again when they are needed.
+        if d.is_saved() { d.drafts = []; d.done = []; d.undone = []; d.part = false }
         let new = w.renewed(d, d.scope)
         if d.camera != d.whole() { new.camera = d.camera }
         w.on_tab(i) { mut tab => tab.diagram = .Some(new.clone()) }
@@ -248,18 +276,31 @@ fn Workspace.renew_diagrams(mut w: Workspace) {
 }
 
 /// The same tables again, with what was picked and looked for in `d`.
-priv fn Workspace.renewed(w: Workspace, d: Diagram, scope: Drawn) -> Diagram {
-    let new = w.diagram_of(scope)
+fn Workspace.renewed(w: Workspace, d: Diagram, scope: Drawn) -> Diagram {
+    let new = w.diagram_of(scope, d.drafts)
+    new.drafts = d.drafts.clone()
+    new.done = d.done.clone()
+    new.undone = d.undone.clone()
+    // Nothing jumps around while tables are changed.
+    if scope == d.scope && !d.drafts.is_empty() {
+        new.put([Placed { schema: d.boxes[i].schema.clone(), name: d.boxes[i].name.clone(), x: d.now.places[i].x, y: d.now.places[i].y } for i in 0..d.boxes.len()])
+        new.camera = d.camera
+    }
     if d.picked is .Some(p) { new.picked = new.box_of(d.boxes[p].schema, d.boxes[p].name) }
+    new.part = d.part && new.picked is .Some(_)
     if new.picked is .Some(_) { for i in d.also { if new.box_of(d.boxes[i].schema, d.boxes[i].name) is .Some(k) { new.also.push(k) } } }
     new.find = d.find.clone()
     new
 }
 
 /// What `scope` shows, where the user left it.
-fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
+fn Workspace.diagram_of(w: Workspace, scope: Drawn, drafts: Vec<Design> = []) -> Diagram {
+    let changed = [d.clone() for d in drafts if !d.is_saved()]
     let shapes: Vec<(sqltext.Shape, Vec<str>)> = []
-    for t in w.own_tables() { if (!t.is_view || scope.views) && (scope.table != "" || t.schema == scope.schema) && w.catalog.find(t.schema, t.name) is .Some(shape) { shapes.push((shape, t.key.clone())) } }
+    for t in w.own_tables() { if (!t.is_view || scope.views) && (scope.table != "" || t.schema == scope.schema) && w.catalog.find(t.schema, t.name) is .Some(shape) {
+        let mine = [w.drafted(d) for d in changed if same_table(d.old.schema, d.old.name, t.schema, t.name)]
+        shapes.push(if mine.is_empty() { (shape, t.key.clone()) } else { mine[0].clone() })
+    } }
     if scope.table != "" {
         // Those that it leads to, and those that lead to it.
         let near: Vec<(str, str)> = [(scope.schema.clone(), scope.table.clone())]
@@ -297,6 +338,7 @@ fn Workspace.diagram_of(w: Workspace, scope: Drawn) -> Diagram {
         let (a, z) = (b.links[0].to.clone(), b.links[1].to.clone())
         ties.push(Tie { link: tablemap.Link { from: ends[0], from_y: boxes[ends[0]].height_of(if scope.plain { [] } else { a.clone() }), to: ends[1], to_y: boxes[ends[1]].height_of(if scope.plain { [] } else { z.clone() }) }, one: false, columns: a, to: z, via: .Some((b.schema.clone(), b.name.clone())) })
     }
+    for d in changed { for i in 0..boxes.len() { if same_table(d.old.schema, d.old.name, boxes[i].schema, boxes[i].name) { boxes[i].changed = true } } }
     let auto = tablemap.plan([b.size for b in boxes], [t.link for t in ties])
     let d = Diagram { scope: scope.clone(), boxes, ties, now: auto.clone(), auto, camera: Camera { x: 0.0, y: 0.0 } }
     for a in w.arranged { if a.scope == scope { d.put(a.places) } }
@@ -403,7 +445,7 @@ priv fn Diagram.pick_more(mut d: Diagram, i: u64) {
 }
 
 /// Whether a line stands out, because the pointer is on it or it belongs to a picked table.
-pub fn Diagram.is_lit(d: Diagram, k: u64) -> bool { d.near == .Some(k) || [d.ties[k].link.from == i || d.ties[k].link.to == i for i in d.chosen()].contains(true) }
+pub fn Diagram.is_lit(d: Diagram, k: u64) -> bool { d.near == .Some(k) || d.line == .Some(k) || [d.ties[k].link.from == i || d.ties[k].link.to == i for i in d.chosen()].contains(true) }
 
 /// For each box, whether it is linked with a picked one. Without that, all are.
 pub fn Diagram.linked(d: Diagram) -> Vec<bool> {
