@@ -425,7 +425,7 @@ cannot undo anything.
   changed the same cells since they were loaded.
 - Upper and lower case: **contains** and the ones like it ignore it, and **equals** does not, except where
   MySQL, MariaDB or SQLite decide otherwise.
-- SSH: key files must be Ed25519 without a passphrase; add other keys to the agent.
+- SSH: key files can be Ed25519, ECDSA with P-256 or RSA, and have a passphrase; add other kinds of keys to the agent.
   Of `~/.ssh/config`, `Match` and `ProxyCommand` are not followed.
 - PostgreSQL: IPv4 only, and no MD5 passwords.
 - MySQL and MariaDB: a query with its own large `limit` is still sent in full by the server.
