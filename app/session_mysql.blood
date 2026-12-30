@@ -125,6 +125,7 @@ priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply ne
             .Dump(d) | .Lacks(d) => mysql_dump(mut conn, talk, d, request is .Dump(_))?
             .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Mysql)
             .Import(i) => mysql_import(mut conn, talk, i)
+            .Flow(_) => .Failed(NO_COPY)
             .Databases => .Databases([cell_text(row[0]) ?? "" for row in conn.query("show databases", std.u64.MAX)?.rows])
             .Ping => { let _ = conn.query("select 1", 1)?; .Alive }
             .Sessions => mysql_sessions(mut conn, talk)?
@@ -137,7 +138,7 @@ priv fn mysql_do(mut conn: mysql.Conn, talk: Talk, request: Request) -> Reply ne
             .Things => .Things(mysql_things(mut conn)?)
             .Thing(thing) => mysql_thing(mut conn, thing)?
             .Shapes { things } => .Shapes(mysql_all_shapes(mut conn, things)?)
-            .Alter { statements, kind } => if kind is .Alone { mysql_run_all(mut conn, talk, statements, QUERY_ROWS)? } else if kind is .Match { .. } { mysql_match(mut conn, statements, kind)? } else if kind is .Thing { thing, was, .. } { mysql_alter_thing(mut conn, statements, thing, was)? } else { mysql_alter(mut conn, statements)? }
+            .Alter { statements, kind } => if kind is .Duplicate(name) { mysql_duplicate(mut conn, statements, name)? } else if kind is .Alone { mysql_run_all(mut conn, talk, statements, QUERY_ROWS)? } else if kind is .Match { .. } { mysql_match(mut conn, statements, kind)? } else if kind is .Thing { thing, was, .. } { mysql_alter_thing(mut conn, statements, thing, was)? } else { mysql_alter(mut conn, statements)? }
             .Whole(sql) => {
                 let found = conn.query(sql, 1)?
                 if found.rows.is_empty() { .Failed(NO_ROW) }
@@ -158,6 +159,43 @@ priv fn mysql_run_all(mut conn: mysql.Conn, talk: Talk, statements: [str], limit
         if conn.warnings() > 0 { say(talk, ["${cell_text(row[0]) ?? ""}: ${cell_text(row[2]) ?? ""}" for row in conn.query("show warnings", MOST_SAID)?.rows]) }
     }
     last
+}
+
+/// Copies the open database to the new one that `statements` make.
+priv fn mysql_duplicate(mut conn: mysql.Conn, statements: [str], name: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    if conn.in_transaction() { return .Failed(NOT_ALONE) }
+    let old = cell_text(conn.query("select database()", 1)?.rows[0][0]) ?? ""
+    let (from, to) = (sqltext.quote(old, .Mysql), sqltext.quote(name, .Mysql))
+    for sql in statements { let _ = conn.query(sql, 0)? }
+    let _ = conn.query("set @bloodtable_links = @@foreign_key_checks, @bloodtable_mode = @@sql_mode", 0)?
+    let done = try mysql_fill(mut conn, old, from, to)
+    if done is .Err(e) && mysql_failure(e, true) is .Lost(why) { return .Lost(why) }
+    // Everything else on this connection is about the old one.
+    let _ = conn.query("use ${from}", 0)?
+    let _ = conn.query("set foreign_key_checks = @bloodtable_links, sql_mode = @bloodtable_mode", 0)?
+    if done is .Err(e) { .Failed("${mysql_error(e)}\nWhat was copied before that is in ${name}, and stays.") } else { .Altered }
+}
+
+priv fn mysql_fill(mut conn: mysql.Conn, old: str, from: str, to: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let set = conn.query("select default_character_set_name, default_collation_name from information_schema.schemata where schema_name = ${sqltext.literal(old, .Mysql)}", 1)?.rows[0]
+    let _ = conn.query("alter database ${to} character set ${cell_text(set[0]) ?? ""} collate ${cell_text(set[1]) ?? ""}", 0)?
+    let made: Vec<bloodtable.dump.Made> = []
+    for t in mysql_tables(mut conn)? { made.push(mysql_made(mut conn, t, true)?) }
+    // Tables can lead to later ones, and a 0 in a key that counts must stay a 0.
+    let _ = conn.query("set foreign_key_checks = 0, sql_mode = concat(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')", 0)?
+    let names: Vec<str> = []
+    for m in made {
+        let sql = "select group_concat(concat('`', replace(column_name, '`', '``'), '`') order by ordinal_position separator ', ') from information_schema.columns where table_schema = ${sqltext.literal(old, .Mysql)} and table_name = ${sqltext.literal(m.table.name, .Mysql)} and coalesce(generation_expression, '') = ''"
+        names.push(cell_text(conn.query(sql, 1)?.rows[0][0]) ?? "")
+    }
+    let _ = conn.query("use ${to}", 0)?
+    for i in 0..made.len() {
+        if made[i].table.is_view { continue }
+        for sql in made[i].make { let _ = conn.query(sql, 0)? }
+        let table = sqltext.quote(made[i].table.name, .Mysql)
+        let _ = conn.query("insert into ${to}.${table} (${names[i]}) select ${names[i]} from ${from}.${table}", 0)?
+    }
+    for m in bloodtable.dump.in_order([m.clone() for m in made if m.table.is_view], .Mysql) { for sql in m.make { let _ = conn.query(sql, 0)? } }
 }
 
 /// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
@@ -209,16 +247,22 @@ priv fn mysql_save(mut conn: mysql.Conn, changes: [Change]) -> Reply needs { std
 
 priv fn mysql_kind(c: mysql.Column) -> Kind { if c.is_number() { .Number } else if c.kind is 7u8 | 10u8 | 12u8 { .Date } else { .Text } }
 
+/// Another server can have another zone, and `timestamp` is written without one.
+const UTC_SQL: str = "set @bloodtable_time_zone = @@time_zone, time_zone = '+00:00'"
+const OWN_ZONE_SQL: str = "set time_zone = @bloodtable_time_zone"
+
 priv fn mysql_export(mut conn: mysql.Conn, talk: Talk, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
     let _ = conn.query(NO_LIMIT_SQL, 0)?
+    if e.pipe { let _ = conn.query(UTC_SQL, 0)? }
     let reply = try { mysql_write(mut conn, talk, e)? } catch { problem => mysql_failure(problem, true) }
     if reply is .Lost(_) { return reply }
+    if e.pipe { let _ = conn.query(OWN_ZONE_SQL, 0)? }
     let _ = conn.query(SELECT_LIMIT_SQL, 0)?
     reply
 }
 
 priv fn mysql_write(mut conn: mysql.Conn, talk: Talk, e: Export) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
-    let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
+    let out = try { bloodtable.files.Out.create(e.path, e.fresh, if e.format == .Sql { e.ways.split } else { 0 }, e.pipe)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
     let parts = e.parts(.Mysql)
@@ -244,28 +288,41 @@ priv fn mysql_import(mut conn: mysql.Conn, talk: Talk, i: Import) -> Reply needs
     let file = try { bloodtable.files.In.new(i, data, .Mysql)? } catch { e => return .Failed(e.message) }
     file.talk = .Some(talk)
     // A file of SQL turns settings around, and sets them back only if it gets to its end.
-    if i.into is .None && (try conn.query("set @bloodtable_mode = @@sql_mode, @bloodtable_time_zone = @@time_zone, @bloodtable_links = @@foreign_key_checks, @bloodtable_unique = @@unique_checks", 0)) is .Err(e) { return mysql_failure(e, true) }
-    if i.into is .None && i.unlinked && (try conn.query("set foreign_key_checks = 0", 0)) is .Err(e) { return mysql_failure(e, true) }
-    if i.into is .Some(into) {
-        let ready = try { mysql_prepare(mut conn, into, mut file)? } catch { e => .Some(mysql_failure(e, true)) }
-        if ready is .Some(why) { return why }
+    if i.is_sql() && (try conn.query("set @bloodtable_mode = @@sql_mode, @bloodtable_time_zone = @@time_zone, @bloodtable_links = @@foreign_key_checks, @bloodtable_unique = @@unique_checks", 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.is_sql() && i.unlinked && (try conn.query("set foreign_key_checks = 0", 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.feed is .Some(_) && (try conn.query(UTC_SQL, 0)) is .Err(e) { return mysql_failure(e, true) }
+    let reply = mysql_all_of(mut conn, i, move file)
+    if i.feed is .Some(_) && !(reply is .Lost(_)) && (try conn.query(OWN_ZONE_SQL, 0)) is .Err(e) { return mysql_failure(e, true) }
+    if i.is_sql() && !(reply is .Lost(_)) && (try conn.query("set sql_mode = @bloodtable_mode, time_zone = @bloodtable_time_zone, foreign_key_checks = @bloodtable_links, unique_checks = @bloodtable_unique", 0)) is .Err(e) { return mysql_failure(e, true) }
+    reply
+}
+
+/// Makes new tables first, because that ends a transaction.
+priv fn mysql_all_of(mut conn: mysql.Conn, i: Import, move file: bloodtable.files.In) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !i.is_sql() {
+        let ready = try { mysql_prepare(mut conn, i, mut file)? } catch { e => .Some(mysql_failure(e, true)) }
+        // It may have been there before, so it is not dropped.
+        if ready is .Some(why) { return file.explain(why) }
     }
-    let reply = try { mysql_run_file(mut conn, move file)? } catch { e => mysql_failure(e, true) }
-    if i.into is .None && !(reply is .Lost(_)) && (try conn.query("set sql_mode = @bloodtable_mode, time_zone = @bloodtable_time_zone, foreign_key_checks = @bloodtable_links, unique_checks = @bloodtable_unique", 0)) is .Err(e) { return mysql_failure(e, true) }
+    let reply = try { mysql_run_file(mut conn, move file)? } catch { e => i.undone(mysql_failure(e, true)) }
     if i.into is .Some(into) && !into.makes.is_empty() && reply is .Failed(why) { return without_table(why, (try conn.query("drop table ${into.table}", 0)) is .Ok(_)) }
     reply
 }
 
-/// Makes a new table, which would end a transaction, and finds out what `on duplicate key` would mean. Says why not, if so.
-priv fn mysql_prepare(mut conn: mysql.Conn, into: Into, mut file: bloodtable.files.In) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+/// Makes the new tables, and finds out what `on duplicate key` would mean. Says why not, if so.
+priv fn mysql_prepare(mut conn: mysql.Conn, i: Import, mut file: bloodtable.files.In) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
     if !file.makes.is_empty() && conn.in_transaction() { return .Some(.Failed("MySQL ends a transaction when it makes a table. Commit or roll back first.")) }
     for sql in std.mem.take(mut file.makes) { let _ = conn.query(sql, 0)? }
-    if into.mode == .Both || into.mode == .New {
-        let unique = std.Set.new<str>()
-        for row in conn.query("show index from ${into.table} where non_unique = 0", 1000)?.rows { let _ = unique.insert(cell_text(row[2]) ?? "") }
-        file.at_once = unique.len() == 1
-    }
+    if i.into is .Some(into) && into.mode is .Both | .New { file.at_once = mysql_has_one_key(mut conn, into.table)? }
+    if i.feed is .Some(feed) && feed.mode != .Add { for p in feed.parts { if !mysql_has_one_key(mut conn, p.table)? { file.singles.push(p.table.clone()) } } }
     .None
+}
+
+/// Otherwise `on duplicate key` could change the row that another one means.
+priv fn mysql_has_one_key(mut conn: mysql.Conn, table: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mysql.Error } {
+    let unique = std.Set.new<str>()
+    for row in conn.query("show index from ${table} where non_unique = 0", 1000)?.rows { let _ = unique.insert(cell_text(row[2]) ?? "") }
+    unique.len() == 1
 }
 
 /// The values of a row do not fit, or break a rule, or a trigger refuses them.

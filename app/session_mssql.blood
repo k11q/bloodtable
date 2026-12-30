@@ -85,6 +85,7 @@ priv fn mssql_do(mut conn: tds.Conn, talk: Talk, request: Request) -> Reply need
             .Lacks(_) => .Lacks([])
             .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Mssql)
             .Import(i) => mssql_import(mut conn, stop, talk, i)
+            .Flow(_) => .Failed(NO_COPY)
             .Databases => .Databases([row[0].clone() for row in mssql_texts(mut conn, "select name from sys.databases where has_dbaccess(name) = 1 order by name")?])
             .Ping => { mssql_step(mut conn, "select 1")?; .Alive }
             .Sessions => mssql_sessions(mut conn, talk)?
@@ -242,7 +243,7 @@ priv fn mssql_check_letters(mut conn: tds.Conn, check: RowCheck) needs { std.sys
 }
 
 priv fn mssql_export(mut conn: tds.Conn, stop: sqlite.Stopper, talk: Talk, e: Export) -> Reply needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
-    let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
+    let out = try { bloodtable.files.Out.create(e.path, e.fresh, if e.format == .Sql { e.ways.split } else { 0 }, e.pipe)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
     let parts = e.parts(.Mssql)
@@ -291,12 +292,11 @@ priv fn mssql_run_file(mut conn: tds.Conn, stop: sqlite.Stopper, i: Import, move
         if alone && (r is .Failed(_) || r is .Lost(_)) { mssql_undo(mut conn, true) }
         return r
     }
-    let numbered = if i.into is .Some(into) { mssql_numbers(mut conn, into, file)? } else { "" }
-    if numbered != "" { mssql_step(mut conn, "set identity_insert ${numbered} on")? }
-    let done = try mssql_in_one(mut conn, stop, move file, i.into is .Some(_))
-    // Only one table can have this at a time.
-    if numbered != "" { let _ = (try mssql_step(mut conn, "set identity_insert ${numbered} off")) is .Ok(_) }
-    (move done)?
+    if i.into is .Some(into) { file.numbered = mssql_numbers(mut conn, into, file)? }
+    let counted = file.counted()
+    let done = try mssql_in_one(mut conn, stop, move file, true)
+    if !(done is .Ok(.Imported(_))) { for table in counted { let _ = (try mssql_step(mut conn, "set identity_insert ${table} off")) is .Ok(_) } }
+    match move done { .Ok(r) => r, .Err(e) => i.undone(mssql_failure(e, true)) }
 }
 
 priv fn mssql_in_one(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodtable.files.In, scoped: bool) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
@@ -314,8 +314,8 @@ priv fn mssql_refuses(number: i32) -> bool { number is 220 | 241 | 242 | 245 | 2
 priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodtable.files.In, scoped: bool) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     (move file).work({ sql =>
         let first = ""
-        // A savepoint must not be in a statement of its own scope.
-        let text = if scoped && !sql.contains(" transaction bloodtable_row") { mssql_scoped(sql, []) } else { sql.clone() }
+        // A savepoint and this setting must not be in a statement of its own scope.
+        let text = if scoped && !(sql.starts_with("save transaction ") || sql.starts_with("rollback transaction ") || sql.starts_with("set identity_insert ")) { mssql_scoped(sql, []) } else { sql.clone() }
         let ran = try mssql_read(mut conn, stop, text) { event => if event is .Row(row) && first == "" && !row.is_empty() && row[0] is .Text(n) { first = n.clone() }; true }
         if ran is .Err(e) {
             if e is .Server { number, message, .. } && mssql_refuses(number) { bloodtable.files.Ran.Refused(message.clone()) } else { bloodtable.files.Ran.Ended(mssql_failure(e, true)) }
@@ -323,10 +323,10 @@ priv fn mssql_all_of(mut conn: tds.Conn, stop: sqlite.Stopper, move file: bloodt
     })
 }
 
-/// The table, if the file brings the numbers that the server would count itself.
-priv fn mssql_numbers(mut conn: tds.Conn, into: Into, file: bloodtable.files.In) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+/// Whether the file brings the numbers that the server would count itself.
+priv fn mssql_numbers(mut conn: tds.Conn, into: Into, file: bloodtable.files.In) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     let found = mssql_look(mut conn, "select name from sys.identity_columns where object_id = object_id(${tds.quoted(into.table)})")?
-    if !found.is_empty() && file.columns.contains(found[0][0]) { into.table.clone() } else { "" }
+    !found.is_empty() && file.columns.contains(found[0][0])
 }
 
 /// `connected` tells whether it worked before. Then a broken encryption means a broken connection.
@@ -359,12 +359,12 @@ priv fn mssql_tables(mut conn: tds.Conn) -> Vec<Table> needs { std.sys.Net, std.
 
 /// The type of `c`, which has the type `t`, as someone would write it.
 const MSSQL_KIND_SQL: str = "iif(t.is_user_defined = 1, quotename(schema_name(t.schema_id)) + '.' + quotename(t.name), t.name) + case when t.is_user_defined = 1 then '' when t.name in ('varchar', 'char', 'varbinary', 'binary') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length as varchar(9))) + ')' when t.name in ('nvarchar', 'nchar') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length / 2 as varchar(9))) + ')' when t.name in ('decimal', 'numeric') then '(' + cast(c.precision as varchar(9)) + ',' + cast(c.scale as varchar(9)) + ')' when t.name in ('datetime2', 'time', 'datetimeoffset') and c.scale <> 7 then '(' + cast(c.scale as varchar(9)) + ')' when t.name = 'vector' then '(' + cast((c.max_length - 8) / 4 as varchar(9)) + ')' else '' end"
-const MSSQL_COLUMNS_SQL: str = "select top ${CATALOG_ROWS} s.name, o.name, c.name, ${MSSQL_KIND_SQL} from sys.columns c join sys.objects o on o.object_id = c.object_id join sys.schemas s on s.schema_id = o.schema_id join sys.types t on t.user_type_id = c.user_type_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by iif(s.name = 'dbo', 0, 1), s.name, o.name, c.column_id"
+const MSSQL_COLUMNS_SQL: str = "select top ${CATALOG_ROWS} s.name, o.name, c.name, ${MSSQL_KIND_SQL}, iif(c.is_nullable = 0 and c.default_object_id = 0 and c.is_identity = 0 and c.is_computed = 0 and t.name <> 'timestamp' and o.type = 'U', '1', '0') from sys.columns c join sys.objects o on o.object_id = c.object_id join sys.schemas s on s.schema_id = o.schema_id join sys.types t on t.user_type_id = c.user_type_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by iif(s.name = 'dbo', 0, 1), s.name, o.name, c.column_id"
 const MSSQL_LINKS_SQL: str = "select top ${CATALOG_ROWS} schema_name(o.schema_id), o.name, f.name, a.name, schema_name(r.schema_id), r.name, b.name from sys.foreign_key_columns k join sys.foreign_keys f on f.object_id = k.constraint_object_id join sys.objects o on o.object_id = k.parent_object_id join sys.objects r on r.object_id = k.referenced_object_id join sys.columns a on a.object_id = k.parent_object_id and a.column_id = k.parent_column_id join sys.columns b on b.object_id = k.referenced_object_id and b.column_id = k.referenced_column_id order by 1, 2, 3, k.constraint_column_id"
 
 priv fn mssql_catalog(mut conn: tds.Conn) -> sqltext.Catalog needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = sqltext.Catalog {}
-    for row in mssql_look(mut conn, MSSQL_COLUMNS_SQL) ?? [] { add_column(mut out, .Some(row[0].clone()), .Some(row[1].clone()), sqltext.Column { name: row[2].clone(), kind: row[3].clone() }) }
+    for row in mssql_look(mut conn, MSSQL_COLUMNS_SQL) ?? [] { add_column(mut out, .Some(row[0].clone()), .Some(row[1].clone()), sqltext.Column { name: row[2].clone(), kind: row[3].clone(), required: row[4] == "1" }) }
     add_links(mut out, mssql_look(mut conn, MSSQL_LINKS_SQL) ?? [])
     add_facts(mut out, mssql_look(mut conn, mssql_facts_sql(true)) ?? mssql_look(mut conn, mssql_facts_sql(false)) ?? [])
     out
