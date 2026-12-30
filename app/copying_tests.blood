@@ -389,3 +389,107 @@ test "replacing rows is a loss, and Return does not run it" {
     app.on(.Copying(.Review))
     assert app.works[1].confirm is .Some(c) && c.destroys && c.losses.len() == 1 && c.sql.text().contains("do update set")
 }
+
+test "the structure goes without rows, and a table that is there stays" {
+    let app = planned(["t", "u"])
+    app.on(.Copying(.Bare(true)))
+    assert app.copy_stops(it(app)) == ""
+    app.on(.Copying(.Review))
+    assert app.works[1].confirm is .Some(c) && c.sql.text().contains("create table u") && !c.sql.text().contains("create table t") && !c.sql.text().contains("insert into") && !c.destroys
+    app.on(.Work(.Confirm))
+    let to = asked(mut app, 1)
+    assert asked(mut app, 0).is_empty() && to.len() == 2 && to[0] is .Import(_) && to[1] == .Flow(.End) && !app.works[0].busy
+    answer(mut app, 1, .Imported(bloodtable.session.Tally {}))
+    assert it(app).step == .Done("1 table was made, without rows.")
+    let app = planned(["t"])
+    app.on(.Copying(.Bare(true)))
+    assert app.copy_stops(it(app)) == "This table is there already."
+}
+
+test "a table can go in part, and a condition is only that" {
+    let app = planned(["u"])
+    app.on(.Copying(.Only("id > 1 -- some")))
+    app.on(.Copying(.First("x")))
+    assert app.copy_stops(it(app)).contains("must be a number")
+    app.on(.Copying(.First("5")))
+    app.on(.Copying(.Review))
+    app.on(.Work(.Confirm))
+    assert asked(mut app, 0)[0] is .Export(e) && e.sql == "select \"id\", \"a\" from \"u\" where (id > 1 -- some\n) order by \"id\" limit 5"
+    let app = planned(["u"])
+    app.on(.Copying(.Only("1); drop table u; --")))
+    assert app.copy_stops(it(app)).contains("more than a condition")
+}
+
+fn plan_text(a: bloodtable.Load, b: bloodtable.Load, bare: bool) -> str { std.text.join(bloodtable.copy_plan([a.clone(), b.clone()], .Sqlite, .Sqlite, "", .Add, bare).shown(.Sqlite), "\n") }
+
+test "a foreign key stays only if all rows that it can lead to come along" {
+    let goods = bloodtable.Load { from: t("goods", ""), name: "goods", found: structure.parse("create table goods(id integer primary key)", .Sqlite) }
+    let parts = bloodtable.Load { from: t("parts", ""), name: "parts", found: structure.parse("create table parts(id integer primary key, good integer references goods(id))", .Sqlite) }
+    assert plan_text(goods.clone(), bloodtable.Load { first: "2", ..parts.clone() }, false).contains("references")
+    assert !plan_text(bloodtable.Load { only: "id > 1", ..goods.clone() }, parts.clone(), false).contains("references")
+    assert plan_text(bloodtable.Load { only: "id > 1", ..goods.clone() }, parts, true).contains("references")
+}
+
+test "emptying first is a loss, and columns go by name, by place or as the last time" {
+    let app = planned(["t"])
+    app.works[0].connection.id = "from"
+    app.works[1].connection.id = "to"
+    app.on(.Copying(.Fit(.Place)))
+    assert it(app).loads[0].takes == [.Some(0), .Some(1)]
+    app.on(.Copying(.Open(.Column(1))))
+    app.on(.Copying(.Take(3)))
+    app.on(.Copying(.Empties))
+    app.on(.Copying(.Review))
+    assert app.works[1].confirm is .Some(c) && c.destroys && c.losses == ["All rows that are in t now are deleted first."] && c.sql.text().starts_with("pragma defer_foreign_keys = on;\ndelete from \"t\";")
+    app.on(.Work(.CancelConfirm))
+    app.on(.Copying(.Fit(.Name)))
+    assert it(app).loads[0].takes == [.Some(0), .Some(1)]
+    app.on(.Copying(.Fit(.Last)))
+    assert it(app).loads[0].takes == [.Some(0), .Some(2)]
+    // It is kept with the tabs, and comes back by itself.
+    let desk = std.json.decode<bloodtable.papers.Desk>(std.json.encode(app.works[0].desk("k")))?
+    assert !desk.is_empty()
+    app.on(.Copying(.Close))
+    app.works[0].fits = []
+    app.works[0].set_out(desk)
+    app.switch(0)
+    app.on(.Copying(.Start(.Tables([bloodtable.session.Table { key: ["id"], ..t("t", "") }]))))
+    app.on(.Copying(.Choose(0)))
+    answer(mut app, 0, shape("t", "id integer primary key, a text"))
+    answer(mut app, 1, shape("t", "id integer primary key, a text, more int"))
+    assert it(app).loads[0].takes == [.Some(0), .Some(2)]
+}
+
+@timeout(ms: 200000)
+test "a table is emptied before the copy, and has its rows again if that fails" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("from.db")?
+        sqlite.Db.open(file, .Create)?.close()
+        let _ = bloodtable.dump_tests.ask(.Sqlite(file.clone()), [.Run(["create table stock(code integer primary key, label text, n int)", "insert into stock values (1, 'one', 1), (2, 'two', 2), (3, 'three', 3)"])])?
+        let has = found(.Sqlite(file.clone()), [t("stock", "")])?
+        for s in shops(dir, "copying_empty")? {
+            let make = if s.engine == .Clickhouse { "create table stock(code Int32, label String, n Int32) engine = MergeTree order by code" } else { "create table stock(code int not null primary key, label varchar(90), n int)" }
+            let _ = bloodtable.dump_tests.ask(s.target, [.Run([make]), .Run(["insert into stock values (1, 'old', 1), (9, 'old', 9)"])])?
+            let l = bloodtable.Load { from: t("stock", ""), found: .Some(has[0].clone()), name: "stock", there: .Some(found(s.target, [t("stock", s.schema)])?[0].clone()), only: "code > 1 -- not the first", first: "1" }
+            l.fit(bloodtable.dialect_of(s.engine))
+            let p = bloodtable.copy_plan([l.clone()], .Sqlite, s.engine, s.schema, .Add, false, true)
+            let stopped = run(p, .Sqlite(file.clone()), s.target, true)?
+            let now = stock(s)?
+            if !(stopped is .Failed(_)) || now != (if s.engine == .Clickhouse { "" } else { "1,old,1 9,old,9" }) { std.r#test.fail_msg("${s.name}: ${stopped} ${now}") }
+            let done = run(p, .Sqlite(file.clone()), s.target)?
+            let now = stock(s)?
+            if now != "2,two,2" { std.r#test.fail_msg("${s.name}: ${done} ${now}") }
+            // The same key as before, in the same transaction.
+            let same = bloodtable.copy_plan([bloodtable.Load { only: "", first: "", ..l.clone() }], .Sqlite, s.engine, s.schema, .Add, false, true)
+            let done = run(same, .Sqlite(file.clone()), s.target)?
+            let now = stock(s)?
+            if now != "1,one,1 2,two,2 3,three,3" { std.r#test.fail_msg("${s.name} again: ${done} ${now}") }
+            // Only the structure, into a new table.
+            let bare = bloodtable.copy_plan([bloodtable.Load { name: "bare", there: .None, ..l }], .Sqlite, s.engine, s.schema, .Add, true)
+            let made = bloodtable.session_tests.ask(.Open { target: s.target.clone(), writable: true }, [.Import(bloodtable.session.Import { path: "", feed: .Some(bare.feed.clone()) }), .Flow(.End), .Run(["select count(*) from bare"])])?
+            if !(made[made.len() - 1] is .Rows(r) && r.rows == [[.Text("0")]]) { std.r#test.fail_msg("${s.name}: ${made}") }
+        }
+    }
+}

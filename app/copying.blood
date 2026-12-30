@@ -15,7 +15,7 @@ pub struct Load {
     pub takes: Vec<Option<u64>> = []
     /// Only the rows with this, or all.
     pub only: str = ""
-    /// Compares only so many rows of each side, or all.
+    /// Only so many rows, or all. In a comparison, so many of each side.
     pub first: str = ""
     pub rows: u64 = 0
     /// The columns of `found` that name a row when rows are compared, and whether this table is not.
@@ -50,6 +50,49 @@ fn Load.fit(mut l: Load, dialect: sqltext.Dialect) {
     }
 }
 
+/// Finds a column for each one by its place.
+fn Load.fit_places(mut l: Load, dialect: sqltext.Dialect) {
+    let open = l.open_columns(dialect)
+    l.takes = [if i < open.len() { .Some(open[i]) } else { .None } for i in 0..l.takes.len()]
+}
+
+/// The last way that the rows of one table went into another one. `to` names the database too, and `goes` has an empty name for what was skipped.
+@derive(Eq, Show, std.Json) pub struct Fit { pub from: str, pub to: str, pub columns: Vec<str>, pub goes: Vec<str> }
+
+/// Tables of the source are named like that in `Fit.from`, and those of the target in `Fit.to`.
+priv fn App.fit_names(app: App, c: Copying, l: Load) -> (str, str) {
+    let key = if app.place_of(c.target) is .Some(t) { let to = app.works[t].connection.clone(); if desk_key(to) != "" { desk_key(to) } else { full_name(to) } } else { "" }
+    (table_label(l.from), "${key}/${table_label(bloodtable.session.Table { schema: c.schema.clone(), name: l.name.clone() })}")
+}
+
+/// How the columns of this table went the last time, as far as they are still there.
+pub fn App.last_fit(app: App, c: Copying, l: Load) -> Option<Vec<Option<u64>>> {
+    let (.Some(found), .Some(there), .Some(s)) = (l.found.clone(), l.there.clone(), app.place_of(c.source)) else { return .None }
+    let (from, to) = app.fit_names(c, l)
+    let open = l.open_columns(app.copy_dialect(c))
+    for f in app.works[s].fits {
+        if f.from != from || f.to != to { continue }
+        let out: Vec<Option<u64>> = [.None for _ in found.columns]
+        for i in 0..found.columns.len() {
+            for k in 0..std.num.min(f.columns.len(), f.goes.len()) { if f.columns[k] == found.columns[i].name { for at in open { if there.columns[at].name == f.goes[k] { out[i] = .Some(at) } } } }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn App.keep_fits(mut app: App, c: Copying) {
+    let .Some(s) = app.place_of(c.source) else { return }
+    for l in c.loads {
+        let (.Some(found), .Some(there)) = (l.found.clone(), l.there.clone()) else { continue }
+        let (from, to) = app.fit_names(c, l)
+        let goes = [if t is .Some(at) { there.columns[at].name.clone() } else { "" } for t in l.takes]
+        let fits = [f.clone() for f in app.works[s].fits if f.from != from || f.to != to]
+        fits.push(Fit { from, to, columns: [x.name.clone() for x in found.columns], goes })
+        app.works[s].fits = fits
+    }
+}
+
 /// Why this table cannot be copied like that.
 fn Load.stops(l: Load, dialect: sqltext.Dialect) -> str {
     let .Some(there) = l.there else { return "" }
@@ -79,10 +122,14 @@ fn in_turn(loads: [Load], ties: [Vec<structure.Tie>]) -> Vec<u64> {
 
 priv fn copies_to(from: bloodtable.session.Table, t: structure.Tie, table: bloodtable.session.Table) -> bool { std.text.eq_ignore_ascii_case(t.table, table.name) && (t.schema == table.schema || t.schema == "" && (from.schema == table.schema || is_usual(table.schema))) }
 
-/// What copies `loads` from one kind of database into `schema` of another.
-pub fn copy_plan(loads: [Load], from: connections.Engine, to: connections.Engine, schema: str, mode: bloodtable.session.Mode) -> CopyPlan {
+/// Whether all rows of the table go along.
+priv fn Load.is_whole(l: Load) -> bool { std.text.trim(l.only) == "" && std.text.trim(l.first) == "" }
+
+/// What copies `loads` from one kind of database into `schema` of another. If it is `bare`, only new tables are made. If it `empties`,
+/// the rows that are there go first.
+pub fn copy_plan(loads: [Load], from: connections.Engine, to: connections.Engine, schema: str, mode: bloodtable.session.Mode, bare: bool = false, empties: bool = false) -> CopyPlan {
     let (a, b) = (dialect_of(from), dialect_of(to))
-    let feed = bloodtable.session.Feed { parts: [], mode, foreign: a != b }
+    let feed = bloodtable.session.Feed { parts: [], mode: if empties { .Add } else { mode }, foreign: a != b }
     let notes: Vec<str> = []
     let made: Vec<structure.Translated> = []
     for l in loads { made.push(if l.found is .Some(f) { structure.translate(f, a, b, schema, l.name, from == to) } else { structure.Translated { table: structure.Structure { name: l.name.clone() } } }) }
@@ -92,6 +139,7 @@ pub fn copy_plan(loads: [Load], from: connections.Engine, to: connections.Engine
     for i in in_turn(loads, [m.links.clone() for m in made]) {
         let (l, m) = (loads[i].clone(), made[i].clone())
         let .Some(found) = l.found.clone() else { continue }
+        if bare && l.there is .Some(_) { notes.push("${l.name} is there already, and stays as it is"); continue }
         let place = bloodtable.session.Table { schema: schema.clone(), name: l.name.clone() }
         let part = bloodtable.session.Inlet { table: bloodtable.look.table_name(place, b), columns: [] }
         let reads: Vec<str> = []
@@ -116,8 +164,8 @@ pub fn copy_plan(loads: [Load], from: connections.Engine, to: connections.Engine
             let table = m.table.clone()
             for t in m.links {
                 let to_place: Option<str> = .None
-                // Only some of the rows can lead to others that are not here.
-                if l.only == "" { for o in loads { if copies_to(l.from, t, o.from) { to_place = .Some(structure.Structure { schema: schema.clone(), name: o.name.clone() }.named(b)) } } }
+                // Rows can lead to others that do not come along.
+                for o in loads { if (bare || o.is_whole()) && copies_to(l.from, t, o.from) { to_place = .Some(structure.Structure { schema: schema.clone(), name: o.name.clone() }.named(b)) } }
                 if b == .Clickhouse || b == .DuckDb { to_place = .None }
                 let .Some(other) = to_place else { notes.push("${if loads.len == 1 { "" } else { "${l.name}: " }}The foreign key to ${t.table} is left out"); continue }
                 let link = t.link(l.name, other, b)
@@ -125,6 +173,9 @@ pub fn copy_plan(loads: [Load], from: connections.Engine, to: connections.Engine
             }
             for sql in structure.create(table, b) { feed.before.push(sql.clone()) }
         }
+        if bare { continue }
+        // Those that lead to others come last, so they are emptied first.
+        if empties && l.there is .Some(_) { let rest = std.mem.take(mut feed.clears); feed.clears.push("${if b == .Clickhouse { "truncate table" } else { "delete from" }} ${part.table}"); for sql in rest { feed.clears.push(sql.clone()) } }
         // It does not count the numbers that come along.
         if to == .Postgres {
             for c in target.columns {
@@ -132,7 +183,11 @@ pub fn copy_plan(loads: [Load], from: connections.Engine, to: connections.Engine
                 feed.after.push(counted_on(part.table, c.name))
             }
         }
-        queries.push("select ${std.text.join(reads, ", ")} from ${bloodtable.look.table_name(l.from, a)}${if l.only == "" { "" } else { " where ${l.only}" }}")
+        // The new line ends a comment.
+        let rest = "${std.text.join(reads, ", ")} from ${bloodtable.look.table_name(l.from, a)}${if std.text.trim(l.only) == "" { "" } else { " where (${l.only}\n)" }}"
+        let key = [sqltext.quote(c.name, a) for c in found.columns if c.key]
+        if l.wanted_rows() is .Some(_) && !key.is_empty() { rest = "${rest} order by ${std.text.join(key, ", ")}" }
+        queries.push(first_of(rest, l.wanted_rows(), a))
         feed.parts.push(part)
     }
     for sql in links { feed.after.push(sql.clone()) }
@@ -149,6 +204,7 @@ priv fn bloodtable.session.Inlet.meeting(p: bloodtable.session.Inlet, mode: bloo
 /// The SQL of a copy to read before it runs, with an example instead of the rows.
 pub fn CopyPlan.shown(p: CopyPlan, dialect: sqltext.Dialect) -> Vec<str> {
     let out = p.feed.before.clone()
+    for sql in p.feed.clears { out.push(sql.clone()) }
     for part in p.feed.parts {
         let values = std.text.join(["…" for _ in part.columns], ", ")
         out.push("${part.head(dialect)}  (${values})${part.meeting(p.feed.mode, dialect)}")
@@ -206,6 +262,9 @@ pub enum CopyStep {
 
 @derive(Copy, Eq, Show) pub enum CopyChoice { Schema, Column(u64) }
 
+/// What the columns of a table that is there are matched by.
+@derive(Copy, Eq, Show) pub enum FitBy { Name, Place, Last }
+
 pub struct Copying {
     pub step: CopyStep
     pub source: u64
@@ -215,6 +274,10 @@ pub struct Copying {
     /// The table that is shown.
     pub at: u64 = 0
     pub mode: bloodtable.session.Mode = .Add
+    /// Only makes the tables that are not there, without rows.
+    pub bare: bool = false
+    /// Deletes the rows of the tables that are there first.
+    pub empties: bool = false
     pub choosing: Option<CopyChoice> = .None
     /// The answers that are still to come, in the order of each connection.
     pub asked: Vec<ShapeWish> = []
@@ -250,6 +313,12 @@ pub enum CopyMsg {
     /// Takes an entry of what is open.
     Take(u64)
     Clash(bloodtable.session.Mode)
+    Bare(bool)
+    Empties
+    Fit(FitBy)
+    /// The condition and the number of rows for the shown table.
+    Only(str)
+    First(str)
     /// Shows the SQL, and asks.
     Review
     Stop
@@ -314,6 +383,15 @@ fn App.on_copying(mut app: App, move msg: CopyMsg) {
             }
         }
         .Clash(mode) => c.mode = mode
+        .Bare(on) => if c.loads[c.at].rows == 0 { c.bare = on }
+        .Empties => c.empties = !c.empties
+        .Fit(by) => if c.step == .Show && c.asked.is_empty() {
+            let l = c.loads[c.at].clone()
+            match by { .Name => l.fit(app.copy_dialect(c)), .Place => l.fit_places(app.copy_dialect(c)), .Last => l.takes = app.last_fit(c, l) ?? l.takes }
+            c.loads[c.at] = l
+        }
+        .Only(text) => if c.step == .Show && c.loads[c.at].rows == 0 { c.loads[c.at].only = text }
+        .First(text) => if c.step == .Show { c.loads[c.at].first = text }
         .Review => { if !c.compares { app.review_copy(c) } else if c.step == .Matched { app.review_match_rows(c) } else { app.run_match(c) }; return }
     }
     app.copying = .Some(c)
@@ -421,14 +499,17 @@ pub fn App.copy_stops(app: App, c: Copying) -> str {
         return ""
     }
     if w.safety == .ReadOnly { return "${full_name(w.connection)} is read-only." }
+    if c.bare && ![l.there is .None for l in c.loads].contains(true) { return "${if c.loads.len() == 1 { "This table is" } else { "All of these tables are" }} there already." }
     for i in 0..c.loads.len() {
         let l = c.loads[i].clone()
         if std.text.trim(l.name) == "" { return "${l.from.name} needs a name." }
         for j in 0..i { if std.text.eq_ignore_ascii_case(c.loads[j].name, l.name) { return "Two tables cannot both be ${l.name}." } }
         if copy_spot(w, c.schema, l.name) is .Some(table) && table.is_view { return "${l.name} is a view there. Choose another name." }
+        if c.bare { continue }
         let why = l.stops(w.dialect())
+        if why == "" && l.rows == 0 { why = l.wrong_part([app.dialect_at(c.source)]) }
         if why != "" { return why }
-        if c.mode != .Add && l.there is .Some(there) {
+        if c.mode != .Add && !c.empties && l.there is .Some(there) {
             let key = [k for k in 0..there.columns.len() if there.columns[k].key]
             if key.is_empty() || [l.takes.contains(.Some(k)) for k in key].contains(false) { return "Rows with the same key can only be told in ${l.name} if its primary key gets values." }
         }
@@ -436,22 +517,26 @@ pub fn App.copy_stops(app: App, c: Copying) -> str {
     ""
 }
 
+fn Copying.planned(c: Copying, from: connections.Engine, to: connections.Engine) -> CopyPlan { copy_plan(c.loads, from, to, c.schema, c.mode, c.bare, c.empties) }
+
 /// Asks in the workspace that would change.
 priv fn App.review_copy(mut app: App, move c: Copying) {
     let (.Some(s), .Some(t)) = (app.place_of(c.source), app.place_of(c.target)) else { return }
     if c.step != .Show || !c.asked.is_empty() || app.copy_stops(c) != "" { return }
     if !app.works[t].can_ask() || !app.works[s].can_ask() { c.problem = "One of the connections is busy."; app.copying = .Some(c); return }
-    let p = copy_plan(c.loads, app.works[s].connection.engine, app.works[t].connection.engine, c.schema, c.mode)
+    let p = c.planned(app.works[s].connection.engine, app.works[t].connection.engine)
     let what = if c.loads.len() == 1 && c.loads[0].rows > 0 { "${count(c.loads[0].rows, "row")} of ${table_label(c.loads[0].from)}" } else { things([l.from.clone() for l in c.loads]) }
     let losses: Vec<str> = []
-    if c.mode == .Both { for l in c.loads { if l.there is .Some(_) { losses.push("Rows of ${l.name} with the same key get the new values, and lose their old ones.") } } }
+    if c.empties && !c.bare { for l in c.loads { if l.there is .Some(_) { losses.push("All rows that are in ${l.name} now are deleted first.${if app.works[t].dialect() == .Clickhouse { " ClickHouse cannot bring them back." } else { "" }}") } } }
+    if c.mode == .Both && !c.empties && !c.bare { for l in c.loads { if l.there is .Some(_) { losses.push("Rows of ${l.name} with the same key get the new values, and lose their old ones.") } } }
     let shown = p.shown(app.works[t].dialect())
     app.switch(t)
     app.works[t].confirm = .Some(Confirm {
-        request: .Import(bloodtable.session.Import { path: "", feed: .Some(p.feed.clone()) }), status: "Copying rows…", destroys: !losses.is_empty(), losses
-        title: "Copy ${what} from ${full_name(app.works[s].connection)} to ${full_name(app.works[t].connection)}?", sql: codeedit.Editor.new("${std.text.join(shown, ";\n")};"), statements: shown
+        request: .Import(bloodtable.session.Import { path: "", feed: .Some(p.feed.clone()) }), status: if c.bare { "Making tables…" } else { "Copying rows…" }, destroys: !losses.is_empty(), losses
+        title: "Copy ${if c.bare { "the structure of " } else { "" }}${what} from ${full_name(app.works[s].connection)} to ${full_name(app.works[t].connection)}?", sql: codeedit.Editor.new("${std.text.join(shown, ";\n")};"), statements: shown
     })
     c.plan = .Some(p)
+    if !c.bare { app.keep_fits(c) }
     c.step = .Ask
     app.copying = .Some(c)
 }
@@ -493,7 +578,7 @@ fn App.take_copied(mut app: App, i: u64, reply: bloodtable.session.Reply) -> boo
     c.asked = [c.asked[n] for n in 0..c.asked.len() if n != mine[0] && !(is_lost && c.asked[n].work == work)]
     if ![a.work == work for a in c.asked].contains(true) { app.works[i].let_go_of_copy() }
     if c.asked.is_empty() {
-        for l in 0..c.loads.len() { let one = c.loads[l].clone(); if one.takes.is_empty() { one.fit(app.copy_dialect(c)); one.keys = one.usual_keys(); if c.compares && c.loads.len() > 1 && one.keys.is_empty() { one.left_out = true }; c.loads[l] = one } }
+        for l in 0..c.loads.len() { let one = c.loads[l].clone(); if one.takes.is_empty() { one.fit(app.copy_dialect(c)); if !c.compares && app.last_fit(c, one) is .Some(takes) { one.takes = takes }; one.keys = one.usual_keys(); if c.compares && c.loads.len() > 1 && one.keys.is_empty() { one.left_out = true }; c.loads[l] = one } }
         c.step = if c.failed { .Done(c.problem.clone()) } else { .Show }
         // The user went on typing.
         if !c.failed && !(reply is .Lost(_)) { for l in 0..c.loads.len() { if c.loads[l].seen != c.loads[l].name { app.look_there(mut c, l) } } }
@@ -552,9 +637,10 @@ priv fn split_last(text: str) -> (str, str) {
 priv fn App.end_copying(mut app: App) {
     let .Some(c) = app.copying.clone() else { return }
     if c.step != .Run || c.reads || c.writes { return }
-    c.step = .Done(if c.failed { c.problem.clone() } else { "${count(c.rows, "row")} ${if c.rows == 1 { "was" } else { "were" }} copied.${if c.stayed > 0 { " ${count(c.stayed, "row")} with a key that was there stayed as before." } else { "" }}" })
+    let made = [true for l in c.loads if l.there is .None].len()
+    c.step = .Done(if c.failed { c.problem.clone() } else if c.bare { "${count(made, "table")} ${if made == 1 { "was" } else { "were" }} made, without rows." } else { "${count(c.rows, "row")} ${if c.rows == 1 { "was" } else { "were" }} copied.${if c.stayed > 0 { " ${count(c.stayed, "row")} with a key that was there stayed as before." } else { "" }}" })
     let target = app.place_of(c.target)
-    if target is .Some(t) && app.works[t].state == .Ready { app.works[t].tab.status = if c.failed { "Not everything was copied" } else { "${count(c.rows, "row")} copied" } }
+    if target is .Some(t) && app.works[t].state == .Ready { app.works[t].tab.status = if c.failed { "Not everything was copied" } else if c.bare { "${count(made, "table")} made" } else { "${count(c.rows, "row")} copied" } }
     app.copying = .Some(c)
     // New tables can be there, also after a failure.
     if target is .Some(t) && app.works[t].state == .Ready && !app.works[t].busy { app.works[t].load_tables(); app.collect(t) }
@@ -585,6 +671,12 @@ fn App.settle_copying(mut app: App) {
             let .Some(p) = c.plan.clone() else { return }
             if !app.works[t].busy { app.copying = .Some(Copying { step: .Show, plan: .None, ..c }); return }
             app.works[t].hold_for_copy()
+            if c.bare {
+                app.collect(t)
+                app.tell(c.target, .End)
+                app.copying = .Some(Copying { step: .Run, reads: false, writes: true, rows: 0, problem: "", failed: false, stopping: false, ..c })
+                return
+            }
             app.works[s].calls.push(.Ask { link: app.works[s].link, request: .Export(p.export) })
             app.works[s].hold_for_copy()
             app.collect(s)

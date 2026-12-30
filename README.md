@@ -214,7 +214,8 @@ makes another one.
 
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
-to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
+to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: drag them there, or choose **Move to folder…** in the menu of a table.
+The partitions of a PostgreSQL table are folded below it. **View > List of Tables** can leave them out.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs, those of
@@ -270,7 +271,8 @@ gets a scrambled form of the password, so that must be made of English letters, 
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
 CockroachDB, SQL Server and DuckDB. PostgreSQL also changes their owner and comment. You see the SQL before it runs. To drop
-one, type its name. What is in a schema only goes with it if you switch that on. The open database cannot be renamed or
+one, type its name. What is in a schema only goes with it if you switch that on. The form of a PostgreSQL schema also says which roles
+may use it and create in it. The open database cannot be renamed or
 dropped, so open another one first.
 
 **Maintenance…** in the menu of a table cleans up: Vacuum, Analyze and Reindex in PostgreSQL, Optimize, Check and Analyze in
@@ -377,7 +379,8 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, a tree to search and to copy parts from, only what is changed, or facts about the table, such as its size.
+at once. It can also show the row as JSON, a tree to search and to copy parts from, where the arrow of a foreign key opens the row that it means
+right there, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
@@ -401,14 +404,17 @@ JSON is shown as a tree. Return or a click on an arrow opens and closes a part, 
 a right click copies a value, all of the JSON, a name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
-A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays of plain values.
+A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays. Lists and
+objects in a JSON array are changed as text, and **Tree** shows what is in them.
 Return changes an element, Delete removes it, and the buttons add one, move it or set it to NULL. A vector shows its dimensions and
 takes no other number of them.
 
 A web address in a value is opened or copied from the menu of its cell.
 
 Serialized PHP, MessagePack and Avro files are recognised and shown as a tree too. Protobuf is not, because nothing marks it: choose it with
-**Show as…**, and its fields have their numbers. Snappy and other packings of Avro are not read, nor is a schema for Protobuf.
+**Show as…**, and its fields have their numbers. **Protobuf with a schema…** takes the text of a `.proto` file, and then they have their names.
+**Avro with a schema…** takes an `.avsc` file, for values that have no schema in them. A number of a schema registry before the value is skipped,
+but no registry is asked. Files that a `.proto` file imports are not read. Snappy and other packings of Avro are not read.
 
 **Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, PHP, MessagePack, Protobuf, Avro, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
@@ -450,7 +456,8 @@ partitions. A detached one stays on the server until a query attaches it again.
 about it, such as its size.
 
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
-the list, and that of the table is above it. **Edit comment…** in the menu of a table changes that too.
+the list, and that of the table is above it. **Edit comment…** in the menu of a table or view changes that too, and so does the
+panel (⌥⌘I), also for a function, sequence, type or trigger of PostgreSQL.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
@@ -549,7 +556,7 @@ the rest goes on in another sheet, and texts are cut after 32,767 characters. Th
 
 **Generate rows…** in the menu of a table adds up to 10,000 made-up rows, all or none. Names, addresses, dates and numbers fit
 their columns, foreign keys take rows that are there, and you see the first rows before anything is added. Choose for each column what it gets:
-something made up of another kind, such as a city, one value for all, NULL, or what the server fills in.
+something made up of another kind, such as a city, one value for all, NULL, or what the server fills in. **Open in a tab** writes all of the rows as SQL there instead of adding them.
 
 Before a save deletes rows, the window says how many rows of other tables go along, lose their value or stand in the way, as the
 foreign keys say, and **Show** opens them. This looks only at tables that refer to the rows directly. Return never confirms a save that deletes rows: click
@@ -590,7 +597,8 @@ libSQL.
 **Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
 of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
 keys between the tables that go along, and the window names what cannot be the same. For a table that is there, choose where each
-column goes, and whether a row with the same key stops the copy, stays or is replaced. You read the SQL before anything runs.
+column goes, by name, by position or as the last time, whether a row with the same key stops the copy, stays or is replaced, and
+whether the rows that are there are deleted first. Give each table a condition or a number of rows, or copy only the structure. You read the SQL before anything runs.
 Rows go over in parts, so tables can be larger than the memory. It is all or nothing, except that new tables stay in MySQL,
 and also the rows so far in ClickHouse, and the window says so. It works between all databases with SQL. To copy to another
 database of the same server, open that database first.
@@ -790,6 +798,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
+| `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
+| `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/server.blood` | When to use TLS, and which certificates to trust |

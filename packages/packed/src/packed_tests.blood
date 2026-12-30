@@ -76,3 +76,53 @@ test "random bytes never stop the app, and what is read is JSON" {
     }
     assert wrong == 0
 }
+
+const ORDER: str = "// An order\nsyntax = \"proto3\";\npackage shop.v1;\nimport \"google/type/money.proto\";\noption go_package = \"a;b\";\nmessage Order {\n  reserved 9, 11 to 12;\n  int64 id = 1;\n  string name = 2 [deprecated = true, (x) = { a: 1 }];\n  /* many\n lines */ repeated sint32 steps = 3;\n  enum State { option allow_alias = true; NEW = 0; PAID = 1; LOST = -1; }\n  State state = 4;\n  message Item { string sku = 1; State was = 2; }\n  repeated Item items = 5;\n  map<string, Item> by = 6;\n  oneof how { bool cash = 7; Customer who = 8; }\n  google.type.Money price = 10;\n  double rate = 13; float small = 14; fixed32 f = 15; bytes raw = 16; map<int32, string> names = 17;\n}\nmessage Customer { optional int32 id = 1; .shop.v1.Order.State state = 2; }\nservice S { rpc Get(Order) returns (Customer) { option x = 1; } }\n"
+
+priv fn proto(text: str, hex: str, name: str = "shop.v1.Order") -> str {
+    try { packed.Schema.read(text, .Protobuf)?.value(std.enc.hex_decode_vec(hex.replace(" ", "")) ?? [], name) ?? "refused" } catch { e => e.message }
+}
+
+test "a .proto file gives the fields of a message their names" {
+    assert proto(ORDER, "08 ffffffffffffffffff01 12 02 4162 1a 02 01 04 20 01") == "{\"id\": -1, \"name\": \"Ab\", \"steps\": [-1, 2], \"state\": \"PAID\"}"
+    // Lists can also come one by one, and what the schema does not know has its number.
+    assert proto(ORDER, "18 01 18 02 2a 05 0a 01 78 10 01 98 06 07") == "{\"steps\": [-1, 1], \"items\": [{\"sku\": \"x\", \"was\": \"PAID\"}], \"99\": 7}"
+    assert proto(ORDER, "32 08 0a 01 6b 12 03 0a 01 79 32 03 0a 01 6c 8a 01 03 12 01 7a") == "{\"by\": {\"k\": {\"sku\": \"y\"}, \"l\": {}}, \"names\": {\"0\": \"z\"}}"
+    assert proto(ORDER, "38 01 42 04 08 05 10 09 52 04 0a 02 ff00") == "{\"cash\": true, \"who\": {\"id\": 5, \"state\": 9}, \"price\": {\"1\": \"0xff00\"}}"
+    assert proto(ORDER, "69 000000000000f83f 75 0000c03f 7d 01000000 82 01 01 ff") == "{\"rate\": 1.5, \"small\": 1.5, \"f\": 1, \"raw\": \"0xff\"}"
+    assert proto(ORDER, "") == "{}" && proto(ORDER, "08 07", "shop.v1.Customer") == "{\"id\": 7}"
+    // As a registry of schemas writes it.
+    assert proto(ORDER, "00 00000001 00 08 07") == "{\"id\": 7}" && proto(ORDER, "00 00000001 02 02 08 07", "shop.v1.Customer") == "{\"id\": 7}"
+    assert packed.Schema.read(ORDER, .Protobuf)?.names() == ["shop.v1.Order", "shop.v1.Order.Item", "shop.v1.Customer"]
+}
+
+test "what was not written with this schema is refused, and so is a wrong file" {
+    // Text instead of a number, a cut value, no such message.
+    for hex in ["0a 01 78", "12 05 41", "08", "1a 01 ff", "10 01", "2a 02 0a 05", "32 01 08"] { assert proto(ORDER, hex) == "refused" }
+    assert proto(ORDER, "08 01", "Nobody") == "refused"
+    assert proto("message A { A a = 1; }", "0a".repeat(1000), "A") == "refused"
+    // 50 messages in each other are read, and 90 are not.
+    for (levels, reads) in [(50u64, true), (90, false)] {
+        let deep = ""
+        for _ in 0..levels { let n = deep.len() / 2; deep = "0a${if n < 128 { std.enc.hex_str([n.to_u8()]) } else { std.enc.hex_str([(n & 127 | 128).to_u8(), (n >> 7).to_u8()]) }}${deep}" }
+        assert (proto("message A { A a = 1; }", deep, "A") != "refused") == reads
+    }
+    for (text, why) in [("", "There is no message in it."), ("message A {", "The file ends too early."), ("message A { int32 = 1; }", "Line 1: A name is needed instead of =."), ("message A {\n int32 a = b; }", "Line 2: The number of the field is needed instead of b."), ("select 1", "Line 1: message, enum or another part of a .proto file is needed instead of select."), ("message A { optional group G = 1 {} }", "Line 1: A message, because groups cannot be read, is needed instead of group."), ("option a = \"x", "Line 1: A text has no end.")] {
+        if proto(text, "") != why { std.r#test.fail_msg("${text}: ${proto(text, "")}") }
+    }
+    for i in 0..ORDER.len() { let _ = proto(ORDER[0..i].clone(), "08 01") }
+    assert proto("${"message A { ".repeat(10000)}", "") == "There are too many messages in each other."
+}
+
+priv fn avsc(text: str, hex: str) -> str { try { packed.Schema.read(text, .Avro)?.value(std.enc.hex_decode_vec(hex.replace(" ", "")) ?? [], "") ?? "refused" } catch { e => e.message } }
+
+test "an .avsc file reads values without a schema in them" {
+    let schema = "{\"type\":\"record\",\"name\":\"shop.User\",\"fields\":[{\"name\":\"n\",\"type\":\"string\"},{\"name\":\"s\",\"type\":{\"type\":\"enum\",\"name\":\"State\",\"symbols\":[\"NEW\",\"OLD\"]}},{\"name\":\"was\",\"type\":[\"null\",\"shop.State\"]}]}"
+    assert avsc(schema, "04 4162 02 02 00") == "{\"n\": \"Ab\", \"s\": \"OLD\", \"was\": \"NEW\"}"
+    assert avsc(schema, "00 00000007 04 4162 02 00") == "{\"n\": \"Ab\", \"s\": \"OLD\", \"was\": null}"
+    assert avsc(schema, "c301 0011223344556677 04 4162 02 00") == "{\"n\": \"Ab\", \"s\": \"OLD\", \"was\": null}"
+    for hex in ["04 4162 02", "04 4162 09 00", "04 4162 02 00 00", "ff"] { assert avsc(schema, hex) == "refused" }
+    for (text, why) in [("{", "This is no JSON, and an Avro schema is."), ("5", "This is no Avro schema."), ("\"Nobody\"", "The type Nobody is not in the schema."), ("{\"type\":\"record\",\"name\":\"A\"}", "A record has no fields."), ("{}", "This is no Avro schema.")] {
+        if avsc(text, "") != why { std.r#test.fail_msg("${text}: ${avsc(text, "")}") }
+    }
+}
