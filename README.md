@@ -183,7 +183,8 @@ makes another one.
 
 The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
 click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
-to have its queries in all connections, or to remove it with or without them.
+to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
+A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
 connections, and pauses the history or clears it.
 
@@ -585,6 +586,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
+| `app/tablefolders.blood`, `app/queryfolders.blood` | Folders in the sidebar |
+| `app/moving.blood` | Moves a query to another connection |
 | `app/rewind.blood` | Puts back what the last save of a table replaced |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
