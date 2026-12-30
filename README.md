@@ -147,6 +147,10 @@ into the app instead.
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 
+The search in the settings looks through all of them, and **Reset all** gives everything its usual value again. Dates can be shown in
+another form, without changing what you copy or save. Something that takes longer than 20 seconds sends a notification when it ends, if you
+use another app meanwhile. You can choose another time, or never.
+
 ## Tabs, results and queries
 
 Each connection has its own tabs. A click on a table opens it with a slanted title, and the next table takes its
