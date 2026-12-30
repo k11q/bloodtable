@@ -38,7 +38,13 @@ in your Keychain. The app can also ask every time, or take the password from an 
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
 connects, waits up to 30 seconds for a command, and runs one only after you have agreed to it. In a command,
 `{host}`, `{port}`, `{user}` and `{database}` become those of the connection. **Test source** below it only looks whether a
-password is there, and never shows it. The other details are in
+password is there, and never shows it.
+
+For PostgreSQL, MySQL and SQL Server in Azure, choose **Entra** to log in with Microsoft Entra. The app shows a code, you type it on Microsoft's page in the
+browser, and then it connects, always encrypted. The login is kept in the Keychain, so that the code is only needed again once it has ended. The user is your
+name in the database, such as `me@example.com`. Some organizations do not allow logins with a code. Azure in China and for the US government is left out.
+
+The other details are in
 `~/Library/Application Support/bloodtable/connections.json`. **Same as another connection** in
 the form uses what the other one has, so that you change a password or an
 SSH server only once. If you change where a connection goes,
@@ -50,6 +56,11 @@ folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordP
 keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
 each one. Saved queries come along from Beekeeper Studio and DBeaver. SSH keys that TablePlus copied have to be chosen again.
 What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
+
+**Amazon Web Services** in that menu lists the RDS and Aurora databases of an account. Choose a profile of `~/.aws` and some regions. The app
+reads the keys of the profile for each search and never keeps them. A profile that logs in with SSO or a role needs the AWS CLI, and if its login has ended, the app
+offers to log in with the browser, also when you connect. With **AWS IAM**, the AWS CLI gets a new password each time you connect. The app
+also downloads the certificates that AWS signs its databases with, because macOS does not know them. Regions in China and those for the US government are left out.
 
 **Export…** in the menu of a connection, or **Export Connections…** for all in the list, writes a file for another Mac or a colleague, which **Import…**
 reads. Saved queries can go along. With a password for the file, all of it is encrypted, and only then are saved passwords in it. Without that password
@@ -849,6 +860,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
 | `app/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
+| `app/entra.blood` | Logs in to Microsoft Entra |
+| `app/aws.blood`, `app/cloud.blood`, `app/web.blood` | Finds the databases of an AWS account, asks for that, and speaks with services on the internet |
 | `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/draw*.blood` | Painting |
 | `app/session*.blood` | Database work, on its own thread |

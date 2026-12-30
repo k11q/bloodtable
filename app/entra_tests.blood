@@ -1,0 +1,93 @@
+/// Logging in to Microsoft, which is a server on this Mac here.
+namespace bloodtable.entra_tests
+
+priv fn login(engine: connections.Engine, tenant: str) -> connections.Connection { connections.Connection { id: "1", engine, place: .Host { host: "db.example", port: 5432 }, database: "shop", user: "me@example.com", tls: .Off, password: .Entra(tenant.clone()) } }
+
+priv fn target(engine: connections.Engine, token: str, tenant: str = "") -> bloodtable.session.Target { bloodtable.target_of(login(engine, tenant), connections.Secrets { token: token.clone() }) }
+
+priv const CODE: str = "{\"device_code\":\"dev/1\",\"user_code\":\"HX4K-92PL\",\"verification_uri\":\"https://microsoft.com/devicelogin\",\"interval\":0,\"expires_in\":900}"
+priv const PENDING: str = "{\"error\":\"authorization_pending\"}"
+priv const EXPIRED: str = "{\"error\":\"invalid_grant\",\"error_description\":\"AADSTS700082: The refresh token has expired.\\r\\nTrace ID: 1\"}"
+
+priv fn given(access: str, refresh: str) -> str { "{\"access_token\":\"${access}\",\"refresh_token\":\"${refresh}\",\"expires_in\":3599}" }
+
+/// What comes of `t`, what the worker says meanwhile, and what Microsoft heard. With `stopped`, the user does not want it any more.
+priv fn signed(t: bloodtable.session.Target, answers: Vec<(u16, str)>, asks: bool = true, stopped: bool = false) -> (Result<bloodtable.session.Target, bloodtable.session.Reply>, Vec<bloodtable.session.Reply>, Vec<str>)
+    needs { sqlite.Sys, duckdb.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } {
+    let stop = bloodtable.session_tests.stop()?
+    if stopped { stop.stop() }
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    let out: Result<bloodtable.session.Target, bloodtable.session.Reply> = .Err(.Saved)
+    let heard = try bloodtable.fakeweb_tests.with_site(answers) { site =>
+        out = bloodtable.entra.signed(t, if asks { .Some(bloodtable.session.Talk { link: bloodtable.session_tests.LINK, requests: to, replies: from, stop }) } else { .None }, .Some(site))
+    }
+    from.close()
+    let said = [a.reply.clone() for a in from.into_vec()]
+    (out, said, heard?)
+}
+
+test "a code is shown, and once it was typed the token is the password" {
+    provide { bloodtable.session.Machine } {
+        let (t, said, heard) = signed(target(.Postgres, "", "example.com"), [(200, CODE), (400, PENDING), (200, given("ey.a", "r1"))])?
+        // Always encrypted, whatever the connection says.
+        assert t is .Ok(.Postgres(a)) && a.url == "postgres://me%40example.com:ey.a@db.example/shop?sslmode=require" && a.login is .None && a.by_token && a.token == ""
+        assert said == [.SignIn { code: "HX4K-92PL", url: "https://microsoft.com/devicelogin", host: "db.example" }, .Token("r1")]
+        assert heard.len() == 3 && heard[0].starts_with("POST /example.com/oauth2/v2.0/devicecode ") && heard[0].contains("Content-Type: application/x-www-form-urlencoded")
+        assert heard[0].ends_with("&scope=https%3A%2F%2Fossrdbms-aad.database.windows.net%2F.default%20offline_access")
+        assert heard[2].starts_with("POST /example.com/oauth2/v2.0/token ") && heard[2].ends_with("&device_code=dev%2F1") && !heard[2].contains("HX4K")
+    }
+}
+
+test "a login of before needs no code, and is only for Microsoft" {
+    provide { bloodtable.session.Machine } {
+        let (t, said, heard) = signed(target(.Mssql, "r1"), [(200, given("ey.b", "r2"))])?
+        assert t is .Ok(.Mssql(a)) && a.url.contains(":ey.b@") && !a.url.contains("r1") && a.by_token && said == [.Token("r2")]
+        assert heard.len() == 1 && heard[0].starts_with("POST /organizations/oauth2/v2.0/token ") && heard[0].contains("&refresh_token=r1&scope=https%3A%2F%2Fdatabase.windows.net%2F")
+        // Before it is there, nothing but Microsoft may see it.
+        assert target(.Mssql, "r1") is .Mssql(a) && !a.url.contains("r1")
+        // Who cannot ask does without, and says nothing.
+        let (t, said, heard) = signed(target(.Mysql, "r1"), [(200, given("ey.c", "r3"))], false)?
+        assert t is .Ok(.Mysql(_)) && said.is_empty() && heard.len() == 1
+        assert signed(target(.Mysql, ""), [], false)?.0 is .Err(.Failed(why)) && why.contains("Log in")
+        assert signed(target(.Mysql, "r1"), [(400, EXPIRED)], false)?.0 == .Err(.Failed("AADSTS700082: The refresh token has expired."))
+    }
+}
+
+test "an ended login asks again, and a no or silence is told" {
+    provide { bloodtable.session.Machine } {
+        let (t, said, _) = signed(target(.Postgres, "r1"), [(400, EXPIRED), (200, CODE), (200, given("ey.d", "r4"))])?
+        assert t is .Ok(_) && said.len() == 2 && said[1] == .Token("r4")
+        assert signed(target(.Postgres, ""), [(200, CODE), (400, "{\"error\":\"authorization_declined\"}")])?.0 == .Err(.Failed("The login was declined in the browser."))
+        assert signed(target(.Postgres, ""), [(200, CODE), (400, "{\"error\":\"expired_token\"}")])?.0 is .Err(.Failed(why)) && why.contains("in time")
+        // Something else than a login that ended is no reason to ask.
+        let (t, said, _) = signed(target(.Postgres, "r1"), [(503, "busy")])?
+        assert t == .Err(.Failed("Microsoft answered with the status 503.")) && said.is_empty()
+        // A page without encryption is not shown.
+        let (t, said, _) = signed(target(.Postgres, ""), [(200, CODE.replace("https", "http"))])?
+        assert t is .Err(.Failed(_)) && said.is_empty()
+        let (t, _, heard) = signed(target(.Postgres, ""), [(200, CODE), (200, given("a", "b"))], true, true)?
+        assert t == .Err(.Failed("Cancelled.")) && heard.len() == 1
+    }
+}
+
+test "the worker stops where the token would be needed, and other logins are left alone" {
+    provide { bloodtable.session.Machine } {
+        let plain = bloodtable.target_of(connections.Connection { password: .Keychain, ..login(.Postgres, "") }, connections.Secrets { password: "p" })
+        assert signed(plain, [])?.0 == .Ok(plain.clone()) && !bloodtable.entra.is_for(plain) && bloodtable.entra.is_for(target(.Postgres, ""))
+        // One that works in the background may not ask.
+        let said = bloodtable.session_tests.ask(.Open { target: target(.Postgres, ""), writable: false, start: bloodtable.session.Start { quiet: true } }, [])?
+        assert said == [.Failed("Log in to Microsoft Entra first. Connect again for that.")]
+    }
+}
+
+test "SQL Server gets a token as a token, and not as a password" {
+    provide { bloodtable.session.Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "sqlserver://me:ey.a@127.0.0.1:${std.sys.Net.local_port(listener)?}/shop?sslmode=disable"
+        // Only a token makes the driver refuse before it says anything.
+        assert bloodtable.session.mssql_errand(url, true, .Direct, .Version) is .Some(.Failed(why) | .Lost(why)) && why.contains("An access token is only sent with TLS.")
+    }
+}

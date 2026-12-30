@@ -1,0 +1,124 @@
+/// Logs in to Microsoft Entra. A token to connect lasts about an hour and stays in the worker. The one that gets new ones is
+/// kept in the Keychain, and only ever goes to Microsoft.
+namespace bloodtable.entra
+
+/// Microsoft's own app for its command line, which every organization knows.
+const CLIENT: str = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
+/// For accounts of any organization.
+const ANY_TENANT: str = "organizations"
+const GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+/// `again` means that only the user can go on, by logging in.
+@derive(Eq, Show) pub struct Problem { pub message: str, pub again: bool = false }
+
+/// `access` is what the server takes, and `refresh` is good for the next one.
+@derive(Eq) pub struct Tokens { pub access: str, pub refresh: str }
+
+/// A code to type at `url`. The app may ask every `wait` seconds whether that is done, for `lasts` seconds.
+@derive(Eq, Show) pub struct Code { pub secret: str, pub text: str, pub url: str, pub wait: u64, pub lasts: u64 }
+
+/// Whether `target` needs a token.
+pub fn is_for(target: bloodtable.session.Target) -> bool { target is .Postgres(a) | .Mysql(a) | .Mssql(a) && a.login is .Some(c) && c.password is .Entra(_) }
+
+/// `target` with a token as its password, if it needs one. With `ask`, the user can be asked to log in. Otherwise only a login of before is used.
+pub fn signed(target: bloodtable.session.Target, ask: Option<bloodtable.session.Talk>, only: Option<bloodtable.web.Site> = .None) -> Result<bloodtable.session.Target, bloodtable.session.Reply>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let a = match target { .Postgres(a) | .Mysql(a) | .Mssql(a) => a.clone(), _ => return .Ok(target.clone()) }
+    let .Some(c) = a.login else { return .Ok(target.clone()) }
+    let .Entra(tenant) = c.password.clone() else { return .Ok(target.clone()) }
+    let site = only ?? bloodtable.web.Site { host: "login.microsoftonline.com" }
+    let tokens = match try renewed(site, tenant, c.engine, a.token) {
+        .Ok(tokens) => tokens
+        .Err(e) => {
+            let .Some(talk) = ask else { return .Err(.Failed(e.message)) }
+            if !e.again { return .Err(.Failed(e.message)) }
+            match try log_in(site, tenant, c, talk) { .Ok(tokens) => tokens, .Err(e) => return .Err(.Failed(e.message)) }
+        }
+    }
+    if ask is .Some(talk) && tokens.refresh != "" && tokens.refresh != a.token { bloodtable.session.reply(talk, .Token(tokens.refresh.clone())) }
+    let url = connections.driver_url(connections.Connection { tls: .Required, ..c.clone() }, tokens.access)
+    let filled = bloodtable.session.Address { url, login: .None, token: "", by_token: true, ..a }
+    .Ok(match target { .Mysql(_) => .Mysql(filled), .Mssql(_) => .Mssql(filled), _ => .Postgres(filled) })
+}
+
+priv fn renewed(site: bloodtable.web.Site, tenant: str, engine: connections.Engine, token: str) -> Tokens
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Problem } {
+    if token == "" { fail Problem { message: "Log in to Microsoft Entra first. Connect again for that.", again: true } }
+    tokens(post(site, tenant, "token", [("client_id", CLIENT), ("grant_type", "refresh_token"), ("refresh_token", token.clone()), ("scope", scope_of(engine))])?)?
+}
+
+/// Shows a code, and waits until the user has typed it in the browser.
+priv fn log_in(site: bloodtable.web.Site, tenant: str, c: connections.Connection, talk: bloodtable.session.Talk) -> Tokens
+    needs { sqlite.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Problem } {
+    let code = code_in(post(site, tenant, "devicecode", [("client_id", CLIENT), ("scope", scope_of(c.engine))])?)?
+    let host = if c.place is .Host { host, .. } { host.clone() } else { "" }
+    bloodtable.session.reply(talk, .SignIn { code: code.text.clone(), url: code.url.clone(), host })
+    let until = std.sys.Clock.now() + code.lasts * 1_000_000_000
+    let wait = code.wait
+    loop {
+        let next = std.sys.Clock.now() + wait * 1_000_000_000
+        while std.sys.Clock.now() < next {
+            if talk.stop.sqlite.is_stopped() { fail Problem { message: "Cancelled." } }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        if talk.stop.sqlite.is_stopped() { fail Problem { message: "Cancelled." } }
+        if std.sys.Clock.now() > until { fail Problem { message: TOO_LATE } }
+        let answer = post(site, tenant, "token", [("client_id", CLIENT), ("grant_type", GRANT), ("device_code", code.secret.clone())])?
+        match text_of(answer, "error") {
+            "authorization_pending" => {}
+            "slow_down" => wait += 5
+            _ => return tokens(answer)?
+        }
+    }
+}
+
+const TOO_LATE: str = "Nobody typed the code in time. Connect again for a new one."
+
+/// What Microsoft answers, also if that is no. Nothing of what was sent is in a message.
+priv fn post(site: bloodtable.web.Site, tenant: str, what: str, fields: Vec<(str, str)>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Problem } {
+    let body = ""
+    for (name, value) in fields {
+        body.push("${if body == "" { "" } else { "&" }}${name}=")
+        std.url.encode_component(mut body, value)
+    }
+    let request = httpwire.Request { path: "/${if tenant == "" { ANY_TENANT } else { tenant }}/oauth2/v2.0/${what}", headers: [("Content-Type", "application/x-www-form-urlencoded")], body }
+    let (status, text) = try { bloodtable.web.ask(site, request)? } catch { e => fail Problem { message: e.message } }
+    let answer: Option<std.json.Value> = try std.json.Value.parse(text)
+    answer ?? fail Problem { message: "Microsoft answered with the status ${status}." }
+}
+
+/// What a token is for. Azure has one for SQL Server and one for the others.
+fn scope_of(engine: connections.Engine) -> str { "https://${if engine == .Mssql { "database.windows.net" } else { "ossrdbms-aad.database.windows.net" }}/.default offline_access" }
+
+fn tokens(answer: std.json.Value) -> Tokens fails { Problem } {
+    let access = text_of(answer, "access_token")
+    if access == "" { fail refusal(answer) }
+    Tokens { access, refresh: text_of(answer, "refresh_token") }
+}
+
+fn code_in(answer: std.json.Value) -> Code fails { Problem } {
+    let url = text_of(answer, "verification_uri")
+    let (secret, text) = (text_of(answer, "device_code"), text_of(answer, "user_code"))
+    if secret == "" || text == "" || !url.starts_with("https://") { fail refusal(answer) }
+    Code { secret, text, url, wait: number_of(answer, "interval") ?? 5, lasts: number_of(answer, "expires_in") ?? 900 }
+}
+
+priv fn refusal(answer: std.json.Value) -> Problem {
+    // The other lines are numbers for the support of Microsoft.
+    let why = std.text.trim(text_of(answer, "error_description").split("\n")[0]).clone()
+    match text_of(answer, "error") {
+        "expired_token" => Problem { message: TOO_LATE }
+        "authorization_declined" | "access_denied" => Problem { message: "The login was declined in the browser." }
+        "invalid_grant" | "interaction_required" | "login_required" | "consent_required" => Problem { message: why, again: true }
+        _ => Problem { message: if why == "" { "The answer of Microsoft cannot be read." } else { why } }
+    }
+}
+
+priv fn text_of(all: std.json.Value, name: str) -> str { if (try all.get(name)) is .Ok(.Str(t)) { t.clone() } else { "" } }
+
+/// Some services write their numbers as text.
+priv fn number_of(all: std.json.Value, name: str) -> Option<u64> {
+    let .Ok(found) = try all.get(name) else { return .None }
+    if found is .Str(text) { try std.num.parse_u64(text) } else { found.as_u64() }
+}
