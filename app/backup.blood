@@ -1,0 +1,209 @@
+/// Saving several databases of a server as SQL, each in a file of its own. Every one gets a connection that only reads, one
+/// after the other, so the user can go on.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the connection that saves.
+const BACKUP: u64 = 1 << 37
+
+@derive(Copy, Eq, Show) pub enum BackupStep { Choose, Ask, Run, Done }
+
+/// What became of a database. Without `failure`, its file is there. `notes` say what one should know about that.
+pub struct Backed { pub name: str, pub rows: u64 = 0, pub failure: str = "", pub notes: Vec<str> = [] }
+
+pub struct Backup {
+    pub picked: Vec<str>
+    pub find: str = ""
+    pub content: bloodtable.dump.Content = .Both
+    pub drops: bool = false
+    pub step: BackupStep = .Choose
+    pub problem: str = ""
+    pub folder: str = ""
+    /// The databases to save, their files, and which of those are there already and may go.
+    pub jobs: Vec<str> = []
+    pub files: Vec<str> = []
+    pub present: Vec<str> = []
+    pub at: u64 = 0
+    /// How many rows of this one are written, and what one should know about its file.
+    pub moved: u64 = 0
+    pub notes: Vec<str> = []
+    pub done: Vec<Backed> = []
+    pub stopping: bool = false
+    /// The window is closed, and the rest goes on.
+    pub hidden: bool = false
+}
+
+pub enum BackupMsg {
+    /// With this database chosen, or without a name the open one.
+    Open(str)
+    Find(str)
+    Toggle(str)
+    ToggleAll
+    Content(bloodtable.dump.Content)
+    Drops
+    /// Asks for the folder.
+    Start
+    /// Yes, the files that are there may go.
+    Replace
+    Stop
+    Show
+    Close
+}
+
+/// Whether the server has several databases, and their structure can be written.
+pub fn Workspace.can_back_up(w: Workspace) -> bool { w.is_server() && w.connection.engine.can_dump() && w.connection.database != "" }
+
+/// All databases to choose from. As long as the server has not named them, that is only the open one.
+pub fn Workspace.backup_names(w: Workspace) -> Vec<str> {
+    let out: Vec<str> = if w.databases.contains(w.connection.database) { [] } else { [w.connection.database.clone()] }
+    for i in w.database_order(true) { out.push(w.databases[i].clone()) }
+    out
+}
+
+pub fn Workspace.backup_listed(w: Workspace) -> Vec<str> {
+    let .Some(b) = w.backup else { return [] }
+    let wanted = std.text.lower(std.text.trim(b.find))
+    [name.clone() for name in w.backup_names() if std.text.lower(name).contains(wanted)]
+}
+
+pub fn Workspace.is_backing_up(w: Workspace) -> bool { w.backup is .Some(b) && b.step == .Run }
+
+pub fn Workspace.backup_link(w: Workspace) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + BACKUP, attempt: w.backups } }
+
+fn Workspace.on_backup(mut w: Workspace, move msg: BackupMsg) {
+    if msg is .Open(name) {
+        if !w.can_back_up() { return }
+        // One that runs is shown again.
+        if w.backup.clone() is .Some(b) && b.step == .Run { b.hidden = false; w.backup = .Some(b); return }
+        w.backup = .Some(Backup { picked: [if name == "" { w.connection.database.clone() } else { name.clone() }] })
+        if w.databases.is_empty() && w.can_ask() { w.on(.ShowDatabases) }
+        return
+    }
+    let .Some(b) = w.backup.clone() else { return }
+    let choosing = b.step == .Choose
+    match move msg {
+        .Find(text) => b.find = text
+        .Toggle(name) => if choosing { if b.picked.contains(name) { b.picked = [p.clone() for p in b.picked if p != name] } else { b.picked.push(name.clone()) } }
+        .ToggleAll => if choosing {
+            let listed = w.backup_listed()
+            let on = [b.picked.contains(name) for name in listed].contains(false)
+            b.picked = [p.clone() for p in b.picked if !listed.contains(p)]
+            if on { for name in listed { b.picked.push(name.clone()) } }
+        }
+        .Content(content) => if choosing { b.content = content }
+        .Drops => if choosing { b.drops = !b.drops }
+        .Start => {
+            if !choosing || b.picked.is_empty() { return }
+            b.problem = if w.coded { "The SSH server would want another code for each database, so only the open one can be saved, with Save Database as SQL." }
+                // A copy to restore with dots in it would be worse than none.
+                else if w.connection.hides && b.content.has_rows() { "This connection hides values, and SQL needs all of them. Turn that off in the connection first." }
+                else { "" }
+            b.jobs = [name.clone() for name in w.backup_names() if b.picked.contains(name)]
+            b.files = file_names([bloodtable.session.Table { name: name.clone() } for name in b.jobs], "sql")
+            if b.problem == "" { w.file_wish = .Some(.Folder(b.files.clone())) }
+        }
+        .Replace => { if b.step == .Ask { w.run_backup(b) }; return }
+        .Stop => if b.step == .Run && !b.stopping {
+            b.stopping = true
+            w.calls.push(.Stop { link: w.backup_link(), target: w.target_in(b.jobs[b.at]) })
+        }
+        .Show => w.file_wish = .Some(.Show(b.folder.clone()))
+        .Close => { if b.step == .Ask { b.step = .Choose } else if b.step == .Run { b.hidden = true } else { w.backup = .None; return } }
+        .Open(_) => {}
+    }
+    w.backup = .Some(b)
+}
+
+/// The same server with another of its databases.
+priv fn Workspace.target_in(w: Workspace, database: str) -> bloodtable.session.Target {
+    target_of(w.settings.limited(connections.Connection { database: database.clone(), ..w.connection.clone() }), w.secrets)
+}
+
+/// Goes on once the folder is chosen. The files in `present` are there already.
+fn Workspace.backup_into(mut w: Workspace, folder: str, present: Vec<str>) {
+    let .Some(b) = w.backup.clone() else { return }
+    if b.step != .Choose || b.jobs.is_empty() { return }
+    b.folder = folder.clone()
+    b.present = present.clone()
+    if present.is_empty() { w.run_backup(b) } else { b.step = .Ask; w.backup = .Some(b) }
+}
+
+priv fn Workspace.run_backup(mut w: Workspace, move b: Backup) {
+    b.step = .Run
+    b.at = 0
+    b.done = []
+    w.start_backup(b)
+}
+
+/// Connects to the database at `Backup.at`, and asks what it has.
+priv fn Workspace.start_backup(mut w: Workspace, move b: Backup) {
+    b.moved = 0
+    b.notes = []
+    w.backups += 1
+    let target = w.target_in(b.jobs[b.at])
+    w.calls.push(.Start { link: w.backup_link(), job: .Open { target, writable: false, start: bloodtable.session.Start { quiet: true, ..w.start() } } })
+    w.calls.push(.Ask { link: w.backup_link(), request: .Tables })
+    w.backup = .Some(b)
+}
+
+pub fn Workspace.receive_backup(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    let .Some(b) = w.backup.clone() else { return }
+    if b.step != .Run { return }
+    let name = b.jobs[b.at].clone()
+    let ended: Backed = match move reply {
+        .Tables(all) => {
+            let own = [t.clone() for t in all if !t.is_system]
+            if b.stopping { Backed { name, failure: "Stopped." } }
+            else if own.is_empty() { Backed { name, failure: "It has no tables, so there is no file." } }
+            else {
+                // Views need the tables.
+                let tables = [t.clone() for t in own if !t.is_view]
+                for t in own { if t.is_view { tables.push(t.clone()) } }
+                w.calls.push(.Ask { link: w.backup_link(), request: .Dump(bloodtable.session.Dump { path: "${b.folder}/${b.files[b.at]}", tables, content: b.content, drops: b.drops && b.content.has_structure(), ways: rowtext.More { met: if b.content == .Rows { w.settings.ways.met } else { .Fail }, ..w.settings.ways } }) })
+                return
+            }
+        }
+        .Moved(rows) => { b.moved = rows; w.backup = .Some(b); return }
+        .Noted(notes) => { b.notes = notes; w.backup = .Some(b); return }
+        .Exported(rows) => Backed { name, rows, notes: b.notes.clone() }
+        .Failed(message) => Backed { name, failure: if message == bloodtable.session.STOPPED { "Stopped." } else { message } }
+        .Lost(message) => Backed { name, failure: if b.stopping { "Stopped." } else { message } }
+        .New(_) => Backed { name, failure: "The way to the server is not trusted any more. Open this connection again from the list." }
+        .AsksCode { host, .. } => Backed { name, failure: "The SSH server ${host} wants a code for each connection." }
+        _ => return
+    }
+    w.calls.push(if ended.failure == "" { .End(w.backup_link()) } else { .Cut(w.backup_link()) })
+    b.done.push(ended)
+    b.at += 1
+    if b.at < b.jobs.len() && !b.stopping { w.start_backup(b); return }
+    b.step = .Done
+    // Bad news opens the window again.
+    if b.hidden && b.trouble().is_empty() {
+        w.backup = .None
+        w.tab.failed = false
+        w.tab.status = "${b.summary()}."
+        return
+    }
+    b.hidden = false
+    w.backup = .Some(b)
+}
+
+/// Lets go of a backup that runs. What is not finished leaves no file.
+fn Workspace.leave_backup(mut w: Workspace) {
+    if w.is_backing_up() { w.calls.push(.Cut(w.backup_link())) }
+    w.backup = .None
+}
+
+/// What failed, or should be known.
+pub fn Backup.trouble(b: Backup) -> Vec<str> {
+    let out = ["${d.name}: ${shortened(d.failure.replace("\n", " "), 300)}" for d in b.done if d.failure != ""]
+    for d in b.done { for note in d.notes { out.push("${d.name}: ${note}") } }
+    out
+}
+
+pub fn Backup.summary(b: Backup) -> str {
+    let good = [d.rows for d in b.done if d.failure == ""]
+    let rows: u64 = 0
+    for n in good { rows += n }
+    let what = if b.content.has_rows() { ", with ${count(rows, "row")}" } else { ", with their structure" }
+    "${if b.stopping { "Stopped. " } else { "" }}${good.len()} of ${count(b.jobs.len(), "database")} saved${if good.is_empty() { "" } else { what }}"
+}
