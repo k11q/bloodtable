@@ -15,6 +15,10 @@ Option and a click add a caret, and a drag with Option selects a block of column
 `selection()` is about that one, and `selections()` and `selected()` about all. `apply` also takes `SelectNext`, `SelectEvery`,
 `CaretAbove` and `CaretBelow`, for which the app chooses the keys. `Escape` leaves the main caret.
 
+With `folds` in `Look`, the `blocks` that you pass can be folded: a symbol in the margin hides the lines between the first and the
+last. `toggle_fold`, `fold_all` and `unfold_all` are for keys, and `pointed_fold` says which hidden lines the pointer is on, to show
+them. Folding never changes the text, and a caret in hidden lines opens them.
+
 Not included yet: line wrapping, and showing text while an input method
 is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
 lines.
@@ -44,6 +48,7 @@ The editor does not touch the clipboard. On `Copy` and `Cut`, put `editor.select
 | `src/rows.blood` | The rows on the screen, and moving between them |
 | `src/editor.blood` | Editor state and the actions that change it |
 | `src/carets.blood` | Several carets, and changes at all of them |
+| `src/folds.blood` | Hiding lines |
 | `src/search.blood` | Finding, replacing, and changes of whole lines |
 | `src/view.blood` | Painting and input |
 

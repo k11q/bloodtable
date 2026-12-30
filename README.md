@@ -108,6 +108,7 @@ into the app instead.
 | Option-click, Option-drag | While you write SQL, add a caret, or select a block of columns. Escape goes back to one caret |
 | Control-Shift-Up and Down | Add a caret in the line above or below |
 | Control-G, Control-Command-G | Select the next same text too, or all of them |
+| Option-Command-Left | Fold the part of the SQL with the caret, or open it. With Shift, all parts. Shift-Option-Command-Right opens all |
 | Command-Backspace, Option-Forward Delete | Delete to the start of the line, or the next word |
 | Command-E | Find the selected text |
 | Option-Up and Down | Move the selected lines up or down |
@@ -229,6 +230,9 @@ conditions from the foreign keys, and after `=` the values of an enum.
 
 Brackets and quotes close themselves, and go around what is selected. The settings can turn that off. Right-click in the
 editor for a menu with what you need most.
+
+Brackets, `begin` and `case` with their `end`, and long comments can be folded with the arrow beside the line. Point at the dots to see
+what is hidden. Folded SQL still runs, and is copied and saved, as a whole.
 
 A saved query can have a **keyword**. Type it and press Tab to put the query in. Parts such as `${1:name}`
 are fields, and Tab goes from one to the next.
