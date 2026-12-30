@@ -640,6 +640,9 @@ with a copy in `~/Library/Application Support/bloodtable/files`, which it delete
 **Icon in the Dock** in Settings, Appearance, puts the icon on white or black while the app is open. Only the usual one follows the icon
 style of macOS.
 
+**Keys of…** in Settings, Keys, gives the commands keys like those of TablePlus, as far as they are free here, or the usual ones again. Keys
+that you changed yourself are replaced, which is asked first.
+
 **Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
 like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
 A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
@@ -839,6 +842,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/session*.blood` | Database work, on its own thread |
 | `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
 | `app/pull.blood` | Selected rows that are dragged to another app |
+| `app/keysets.blood` | Keys like those of another app |
 | `app/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/masks/` | Rules that hide values, and what is shown instead |
