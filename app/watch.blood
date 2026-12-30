@@ -1,4 +1,4 @@
-/// A tab with everyone who is connected to the server: what they run, what they wait for, and how to stop that.
+/// A tab about the server: its numbers, everyone who is connected, what they run and wait for, how to stop that, and what is slow.
 namespace bloodtable
 
 /// How many seconds can be between two looks. 0 means that only the user asks.
@@ -7,10 +7,35 @@ pub const PAUSES: [u64; 5] = [0, 2, 5, 10, 30]
 /// So much of a statement is in its row. All of it is below the list.
 const CELL_SQL: u64 = 200
 
+/// A statement that runs for so many milliseconds is slow.
+pub const SLOW_MS: u64 = 1000
+/// The size of a database is slow to find, so it is asked this seldom.
+const SIZE_NS: u64 = 60_000_000_000
+
+/// What is below the numbers.
+@derive(Copy, Eq, Show) pub enum WatchFace { Sessions, Slow }
+pub const WATCH_FACES: [(WatchFace, str); 2] = [(.Sessions, "Sessions"), (.Slow, "Slow queries")]
+
 pub struct Watch {
     pub found: bloodtable.session.Activity = bloodtable.session.Activity {}
     /// There was an answer.
     pub loaded: bool = false
+    pub face: WatchFace = .Sessions
+    /// What the list has: the sessions, or what is slow.
+    pub shown: Vec<bloodtable.session.Session> = []
+    pub vitals: Vec<bloodtable.session.Vital> = []
+    /// How often something happens in a second. It takes two looks to know that.
+    pub rates: Vec<(str, u64)> = []
+    /// Why there are no numbers, or not all.
+    pub no_vitals: str = ""
+    /// The slow commands of Redis, which does not show what runs.
+    pub log: Vec<bloodtable.session.Session> = []
+    /// When the numbers came, and the size, on a clock that only goes forward.
+    pub vitals_ns: u64 = 0
+    pub sized_ns: u64 = 0
+    /// When the last answer came, in seconds since 1970 and as the clock shows it.
+    pub seen: u64 = 0
+    pub seen_text: str = ""
     pub grid: datagrid.Grid
     /// The chosen session, by its `id` and `start`. It is not the row, because another one can be there after the next look.
     pub chosen: Option<(str, str)> = .None
@@ -30,10 +55,13 @@ pub struct Ending { pub session: bloodtable.session.Session, pub whole: bool, pu
 
 @derive(Copy, Eq, Show) pub enum WatchMenu { Pauses, Session }
 @derive(Copy, Eq, Show) pub enum SessionAction { Copy, Blocker, Stop, End }
+@derive(Copy, Eq, Show) pub enum WatchCopy { Value, Row(rowtext.Format), All(rowtext.Format) }
+pub const WATCH_COPIES: [(WatchCopy, str); 7] = [(.Value, "Copy value"), (.Row(.Csv), "Copy row as CSV"), (.Row(.Json), "Copy row as JSON"), (.Row(.Markdown), "Copy row as Markdown"), (.All(.Csv), "Copy all as CSV"), (.All(.Json), "Copy all as JSON"), (.All(.Markdown), "Copy all as Markdown")]
 
 pub enum WatchMsg {
     Open
     Refresh
+    Show(WatchFace)
     ShowPauses
     Pause(u64)
     CloseMenu
@@ -42,6 +70,7 @@ pub enum WatchMsg {
     Read(codeedit.Event)
     ReadEnding(codeedit.Event)
     Pick(SessionAction)
+    Copy(WatchCopy)
     /// Does what is in `ending`.
     Confirm
     Cancel
@@ -59,11 +88,11 @@ pub fn Watch.new() -> Watch { Watch { grid: datagrid.Grid.new(datagrid.Layout.ne
 /// Where the chosen session is.
 pub fn Watch.place(x: Watch) -> Option<u64> {
     let (id, start) = x.chosen.clone()?
-    for i in 0..x.found.sessions.len() { if x.found.sessions[i].id == id && x.found.sessions[i].start == start { return .Some(i) } }
+    for i in 0..x.shown.len() { if x.shown[i].id == id && x.shown[i].start == start { return .Some(i) } }
     .None
 }
 
-pub fn Watch.session(x: Watch) -> Option<bloodtable.session.Session> { .Some(x.found.sessions[x.place()?].clone()) }
+pub fn Watch.session(x: Watch) -> Option<bloodtable.session.Session> { .Some(x.shown[x.place()?].clone()) }
 
 pub fn watch_columns(dialect: sqltext.Dialect) -> Vec<str> {
     let out: Vec<str> = [if dialect == .Clickhouse { "Statement ID" } else { "Session" }, "User", "State", "Time"]
@@ -73,10 +102,45 @@ pub fn watch_columns(dialect: sqltext.Dialect) -> Vec<str> {
     out
 }
 
+/// Whether the list has commands that are done, which nobody can stop.
+fn Watch.is_log(x: Watch, dialect: sqltext.Dialect) -> bool { x.face == .Slow && dialect == .Redis }
+
+pub fn Watch.columns(x: Watch, dialect: sqltext.Dialect) -> Vec<str> { if x.is_log(dialect) { ["Took", "Ago", "Command", "From", "App"] } else { watch_columns(dialect) } }
+
+pub fn Watch.cell(x: Watch, s: bloodtable.session.Session, column: str) -> str { if column == "Ago" { span_text(x.seen.saturating_sub(std.num.parse_u64(s.start) ?? x.seen) * 1000) } else { watch_cell(s, column) } }
+
+/// What the list has on this face.
+priv fn Watch.listed(x: Watch, dialect: sqltext.Dialect) -> Vec<bloodtable.session.Session> {
+    if x.face == .Sessions { return x.found.sessions.clone() }
+    if x.is_log(dialect) { return x.log.clone() }
+    let out = [s.clone() for s in x.found.sessions if (s.doing == .Running || s.doing == .Waiting) && s.ms >= SLOW_MS]
+    out.sort_by({ a, b => b.ms.cmp(a.ms) })
+    out
+}
+
+/// The list as text. Statements are whole there.
+fn Watch.text(x: Watch, rows: [bloodtable.session.Session], format: rowtext.Format, dialect: sqltext.Dialect, csv: rowtext.Csv) -> str {
+    let columns = x.columns(dialect)
+    let values = [[rowtext.Value.Text(if c == "Statement" || c == "Last command" || c == "Command" { s.sql.clone() } else { x.cell(s, c) }) for c in columns] for s in rows]
+    rowtext.write(format, columns, values, rowtext.Options { csv, dialect })
+}
+
+/// Such as "14 of 100", "99.1%" or "120/s".
+pub fn Watch.vital_text(x: Watch, v: bloodtable.session.Vital) -> str {
+    let most = if v.most == 0 { "" } else if v.measure == .Bytes { " of ${size_text(v.most)}" } else { " of ${grouped(v.most)}" }
+    match v.measure {
+        .Count => "${grouped(v.value)}${most}"
+        .Share => "${v.value / 100}.${v.value % 100 / 10}%"
+        .Bytes => "${size_text(v.value)}${most}"
+        .Time => span_text(v.value)
+        .Rate | .ByteRate => { for (name, n) in x.rates { if name == v.name { return "${if v.measure == .Rate { grouped(n) } else { size_text(n) }}/s" } }; "…" }
+    }
+}
+
 pub fn watch_cell(s: bloodtable.session.Session, column: str) -> str {
     match column {
         "User" => s.user.clone(), "From" => s.client.clone(), "App" => s.app.clone(), "Database" => s.database.clone(), "State" => doing_label(s.doing)
-        "Time" => span_text(s.ms), "Waits for" => std.text.join(s.blockers, ", "), "Statement" | "Last command" => bloodtable.shortened(s.sql, CELL_SQL).replace("\n", " "), _ => s.id.clone()
+        "Time" | "Took" => span_text(s.ms), "Waits for" => std.text.join(s.blockers, ", "), "Statement" | "Last command" | "Command" => bloodtable.shortened(s.sql, CELL_SQL).replace("\n", " "), _ => s.id.clone()
     }
 }
 
@@ -114,6 +178,7 @@ fn Workspace.on_watch(mut w: Workspace, move msg: WatchMsg) {
     match move msg {
         .Open => {}
         .Refresh => { x.paused = false; w.tab.watch = .Some(x); w.look_at_sessions(); return }
+        .Show(face) => if x.face != face { x.face = face; x.menu = .None; x.lay(w.dialect(), w.tab.view) }
         .ShowPauses => x.menu = .Some(.Pauses)
         .Pause(seconds) => { x.every = seconds; x.since = 0; x.paused = false; x.menu = .None }
         .CloseMenu => x.menu = .None
@@ -125,7 +190,7 @@ fn Workspace.on_watch(mut w: Workspace, move msg: WatchMsg) {
             x.grid.others = []
             x.grid.anchor = x.grid.cursor
             if action is .Menu { on: .Cell(_) | .Row(_), .. } && x.chosen is .Some(_) { x.menu = .Some(.Session) }
-            if action is .Copy && x.session() is .Some(s) { w.copied = .Some(watch_cell(s, watch_columns(w.dialect())[x.grid.cursor.col])) }
+            if action is .Copy && x.session() is .Some(s) { w.copied = .Some(x.cell(s, x.columns(w.dialect())[x.grid.cursor.col])) }
         }
         .Read(event) => if w.may_read(event, x.sql.selected()) { x.sql.apply(event.action, event.frame) }
         .ReadEnding(event) => if x.ending.clone() is .Some(e) && w.may_read(event, e.sql.selected()) { e.sql.apply(event.action, event.frame); x.ending = .Some(e) }
@@ -134,9 +199,19 @@ fn Workspace.on_watch(mut w: Workspace, move msg: WatchMsg) {
             if x.session() is .Some(s) {
                 match action {
                     .Copy => w.copied = .Some(s.sql.clone())
-                    .Blocker => for i in 0..x.found.sessions.len() { if s.blockers.contains(x.found.sessions[i].id) { x.choose(i); x.grid.apply(.Select(datagrid.Cell { row: i, col: x.grid.cursor.col }), w.tab.view); x.grid.whole_rows = true; break } }
+                    .Blocker => { x.face = .Sessions; x.lay(w.dialect(), w.tab.view); for i in 0..x.shown.len() { if s.blockers.contains(x.shown[i].id) { x.choose(i); x.grid.apply(.Select(datagrid.Cell { row: i, col: x.grid.cursor.col }), w.tab.view); x.grid.whole_rows = true; break } } }
                     .Stop | .End => if w.session_actions(s).contains(action) { x.ending = .Some(Ending { session: s.clone(), whole: action == .End, sql: codeedit.Editor.new(s.sql) }) }
                 }
+            }
+        }
+        .Copy(what) => {
+            x.menu = .None
+            if x.session() is .Some(s) {
+                w.copied = .Some(match what {
+                    .Value => x.cell(s, x.columns(w.dialect())[x.grid.cursor.col])
+                    .Row(format) => x.text([s.clone()], format, w.dialect(), w.settings.csv)
+                    .All(format) => x.text(x.shown, format, w.dialect(), w.settings.csv)
+                })
             }
         }
         .Cancel => x.ending = .None
@@ -175,7 +250,7 @@ pub fn session_title(s: bloodtable.session.Session) -> str { "${if s.user == "" 
 
 /// Marks the session in this row. Without one there, none is.
 priv fn Watch.choose(mut x: Watch, row: u64) {
-    x.chosen = if row < x.found.sessions.len() { .Some((x.found.sessions[row].id.clone(), x.found.sessions[row].start.clone())) } else { .None }
+    x.chosen = if row < x.shown.len() { .Some((x.shown[row].id.clone(), x.shown[row].start.clone())) } else { .None }
     x.show_sql()
 }
 
@@ -223,28 +298,65 @@ fn Workspace.take_sessions(mut w: Workspace, found: bloodtable.session.Activity)
     x.loaded = true
     x.paused = false
     x.found = bloodtable.session.Activity { sessions: busiest_first(found.sessions), missing: found.missing.clone() }
-    let columns = watch_columns(w.dialect())
+    x.seen = w.now
+    if w.clock.len() == 19 { x.seen_text = "${w.clock[11..16]}" }
+    x.lay(w.dialect(), w.tab.view)
+    let sizes = x.sized_ns == 0 || w.clock_ns >= x.sized_ns + SIZE_NS
+    w.tab.watch = .Some(x)
+    // What else was asked meanwhile comes first, and is followed by another look.
+    if w.aside.asked.is_empty() { w.ask_aside(.Vitals { size: sizes }, .Vitals { size: sizes }) }
+}
+
+/// Fills the list again, and keeps what is chosen and where it is scrolled to.
+priv fn Watch.lay(mut x: Watch, dialect: sqltext.Dialect, view: datagrid.Size) {
+    x.shown = x.listed(dialect)
+    let columns = x.columns(dialect)
     let old = x.grid.clone()
     let widths: Vec<f64> = []
     for col in 0..columns.len() {
         let texts = ["${columns[col]}  "].to_vec()
-        for s in x.found.sessions { if texts.len() <= FIRST_ROWS { texts.push(watch_cell(s, columns[col])) } }
+        for s in x.shown { if texts.len() <= FIRST_ROWS { texts.push(x.cell(s, columns[col])) } }
         // A long ID says little. Columns only grow, so that nothing jumps with each look.
         let fit = std.f64.max(std.f64.min(datagrid.fit_width(texts), if col == 0 { 120.0 } else { 360.0 }), COL_W)
         widths.push(if old.layout.cols() == columns.len() { std.f64.max(old.layout.col_w(col), fit) } else { fit })
     }
-    x.grid = datagrid.Grid.new(datagrid.Layout.new(widths, x.found.sessions.len(), ROW_H))
+    x.grid = datagrid.Grid.new(datagrid.Layout.new(widths, x.shown.len(), ROW_H))
     x.grid.whole_rows = true
     // A row after the last one is no row.
-    let at = datagrid.Cell { row: x.place() ?? x.found.sessions.len(), col: std.num.min(old.cursor.col, columns.len() - 1) }
+    let at = datagrid.Cell { row: x.place() ?? x.shown.len(), col: std.num.min(old.cursor.col, columns.len() - 1) }
     if x.place() is .None { x.chosen = .None }
     x.grid.cursor = at
     x.grid.anchor = at
     x.grid.scroll = old.scroll
     x.grid.drag = old.drag
     x.grid.hover = old.hover
-    x.grid.apply(.Scroll { dx: 0.0, dy: 0.0 }, w.tab.view)
+    x.grid.apply(.Scroll { dx: 0.0, dy: 0.0 }, view)
     x.show_sql()
+}
+
+fn Workspace.take_vitals(mut w: Workspace, size: bool, found: bloodtable.session.Vitals) {
+    let .Some(x) = w.tab.watch.clone() else { return }
+    let ms = w.clock_ns.saturating_sub(x.vitals_ns) / 1_000_000
+    x.rates = []
+    for v in found.all {
+        if v.measure != .Rate && v.measure != .ByteRate || ms == 0 { continue }
+        // After a restart of the server they begin again.
+        for old in x.vitals { if old.name == v.name && old.value <= v.value { x.rates.push((v.name.clone(), ((v.value - old.value).to_f64() * 1000.0 / ms.to_f64() + 0.5).to_u64())) } }
+    }
+    let all = found.all.clone()
+    if size { x.sized_ns = std.num.max(w.clock_ns, 1) } else { for v in x.vitals { if v.name == bloodtable.session.SIZE { all.push(v.clone()) } } }
+    x.vitals = all
+    x.vitals_ns = w.clock_ns
+    x.no_vitals = found.missing.clone()
+    x.log = found.slow.clone()
+    if x.is_log(w.dialect()) { x.lay(w.dialect(), w.tab.view) }
+    w.tab.watch = .Some(x)
+}
+
+/// The sessions are there without the numbers too.
+fn Workspace.vitals_failed(mut w: Workspace, message: str) {
+    let .Some(x) = w.tab.watch.clone() else { return }
+    x.no_vitals = "The numbers of the server cannot be read: ${message.replace("\n", " ")}"
     w.tab.watch = .Some(x)
 }
 
