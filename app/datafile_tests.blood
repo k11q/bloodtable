@@ -49,12 +49,12 @@ test "a file without rows, or that is none, says so" {
 
 
 test "a file opens like a database, and its key is nowhere to be seen" {
-    let file = bloodtable.datafile.DataFile { path: "/a/b.csv", format: .Csv, how: rowtext.How {}, mark: [], sheets: [bloodtable.datafile.Sheet { table: "b.csv", rows: 2 }] }
+    let file = bloodtable.datafile.DataFile { path: "/a/b.csv", place: "/p.db", format: .Csv, how: rowtext.How {}, mark: [], sheets: [bloodtable.datafile.Sheet { table: "b.csv", rows: 2 }] }
     let w = bloodtable.Workspace.open(1, connections.at_file("/a/b.csv"), connections.Secrets {})
     assert w.safety == .Off && w.target() == .Data(bloodtable.session.DataTarget { path: "/a/b.csv" })
     w.receive(.Loaded(file))
     // A new worker finds what was changed since, and does not read the file again.
-    assert w.target() is .Data(d) && d.loaded
+    assert w.target() is .Data(d) && d.place == "/p.db"
     w.receive(.Tables([bloodtable.session.Table { name: "b.csv", key: ["#"], numbers: ["n"] }]))
     w.on(.PickTable(0))
     w.receive(.Rows(bloodtable.session.Rows { columns: ["#", "n"], kinds: [.Number, .Text], rows: [[.Text("1.0"), .Text("10")], [.Text("2.0"), .Text("9")]] }))
@@ -71,4 +71,127 @@ test "texts that are numbers are sorted and compared as numbers" {
     let t = bloodtable.session.Table { name: "t", key: ["#"], numbers: ["n"] }
     let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "n", descending: true }], conditions: [bloodtable.look.Condition { column: "n", compare: .Greater, value: "9" }, bloodtable.look.Condition { column: "m", compare: .Greater, value: "9" }, bloodtable.look.Condition { column: "n", value: "x' or 1" }] }
     assert bloodtable.look.all_sql(t, look, .Sqlite) == "select * from \"t\" where cast(\"n\" as real) > 9 and \"m\" > '9' and \"n\" = 'x'' or 1' order by cast(\"n\" as real) desc, \"#\""
+}
+
+test "a file that nobody changed is written as it was" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let files: Vec<(str, str)> = [
+            ("a.csv", "a,b\n007,\"x, y\"\n1.10,\n"), ("b.csv", "\u{feff}a;A\r\n1;2\r\n"), ("c.tsv", "a\tb\n1\t2\n"), ("d.csv", "\"a\",\"b\"\n\"1\",\"2\"\n")
+            ("e.jsonl", "{\"a\": 1, \"b\": \"5\", \"c\": [1, 2], \"d\": true}\n{\"a\": 2.50, \"b\": \"[1]\", \"c\": \"x\", \"d\": false}\n"), ("f.jsonl", "{\"a\": 1}\n{\"b\": \"x\"}\n")
+        ]
+        for (name, text) in files {
+            let path = dir.join(name)?
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            let f = bloodtable.datafile.load(path, dir.join("${name}.db")?, rowtext.How {})?
+            assert f.can_save()
+            let _ = bloodtable.datafile.store(f, 0, path, f.format, f.csv, false)?
+            assert std.text.from_utf8_lossy(std.sys.Fs.read(path)?).replace("\": ", "\":").replace(", \"", ",\"") == text.replace("\": ", "\":").replace(", \"", ",\"")
+        }
+    }
+}
+
+test "changes reach the file, but not over those of another app, nor with lost characters" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("a\n1\n2\n"))?
+        let f = bloodtable.datafile.load(path, dir.join("p.db")?, rowtext.How {})?
+        let _ = ask(f.place, "insert into \"a.csv\" (\"#\", a) values (1.5, '漢') returning a")?
+        let old = rowtext.Csv { encoding: .Windows, ..f.csv }
+        assert (try bloodtable.datafile.store(f, 0, path, .Csv, old, false)) is .Err(e) && e.message.starts_with("Row 2 has a character")
+        std.sys.Fs.write(path, std.bytes.of_str("a\n3\n"))?
+        assert (try bloodtable.datafile.store(f, 0, path, .Csv, f.csv, false)) is .Err(e) && e.message == bloodtable.datafile.CHANGED
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(path)?) == "a\n3\n"
+        let now = bloodtable.datafile.store(f, 0, path, .Csv, f.csv, true)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(path)?) == "a\n1\n漢\n2\n" && now.mark != f.mark
+        // Once saved, it is its own.
+        let _ = bloodtable.datafile.store(now, 0, path, .Csv, f.csv, false)?
+    }
+}
+
+/// The file `/a/b.csv` with one column and two rows, as it is after opening.
+fn opened(path: str = "/a/b.csv") -> bloodtable.Workspace {
+    let w = bloodtable.Workspace.open(1, connections.at_file(path), connections.Secrets {})
+    w.receive(.Loaded(bloodtable.datafile.DataFile { path: path.clone(), place: "/p.db", format: rowtext.readable(path) ?? .Csv, how: rowtext.How {}, mark: [], sheets: [bloodtable.datafile.Sheet { table: "b.csv", rows: 2 }] }))
+    w.receive(.Tables([bloodtable.session.Table { name: "b.csv", key: ["#"] }]))
+    w.on(.PickTable(0))
+    w.receive(shown())
+    w.calls = []
+    w
+}
+
+priv fn shown() -> bloodtable.session.Reply { .Rows(bloodtable.session.Rows { columns: ["#", "n"], kinds: [.Number, .Text], rows: [[.Text("1.0"), .Text("10")], [.Text("2.0"), .Text("9")]] }) }
+
+priv fn file(w: bloodtable.Workspace) -> bloodtable.datafile.DataFile { w.data.clone() ?? bloodtable.datafile.DataFile { path: "", format: .Csv, how: rowtext.How {}, mark: [], sheets: [] } }
+
+/// Changes a cell and presses ⌘S. The private file has it then.
+priv fn change(mut w: bloodtable.Workspace) needs { std.test.Asserts } {
+    w.tab.edits.set(w.tab.rows, 0, 0, .Some("11"))
+    w.on(.Save)
+    assert bloodtable.workspace_tests.asked(w)[0] is .Save(_)
+    w.calls = []
+    w.receive(.Saved)
+}
+
+test "saving goes to the private file, then to the real one, and then shows the rows again" {
+    let w = opened()
+    change(mut w)
+    assert bloodtable.workspace_tests.asked(w)[0] is .Store(s) && s.to == "/a/b.csv" && !s.anyway && w.unstored
+    w.calls = []
+    w.receive(.Stored(file(w)))
+    assert !w.unstored && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. }
+    w.receive(shown())
+    assert w.tab.status.starts_with("Saved to b.csv. 2 rows")
+    // There is nothing more to save.
+    w.calls = []
+    w.on(.Save)
+    assert w.calls.is_empty()
+}
+
+test "a file that another app changed is only replaced if the user wants that" {
+    let w = opened()
+    change(mut w)
+    w.calls = []
+    w.receive(.Failed(bloodtable.datafile.CHANGED))
+    assert w.overtaken && w.unstored && bloodtable.workspace_tests.asked(w)[0] is .Browse { .. }
+    w.receive(shown())
+    w.calls = []
+    w.on(.Data(.Anyway))
+    assert !w.overtaken && bloodtable.workspace_tests.asked(w)[0] is .Store(s) && s.anyway
+    w.receive(.Failed(bloodtable.datafile.CHANGED))
+    w.calls = []
+    w.on(.Data(.Reload))
+    assert bloodtable.workspace_tests.asked(w)[0] is .Load(d) && d.place == "/p.db"
+    w.receive(.Loaded(file(w)))
+    assert !w.unstored && !w.overtaken
+}
+
+test "an Excel file is saved as another file, which it is from then on" {
+    let w = opened("/a/b.xlsx")
+    change(mut w)
+    assert w.save_as is .Some(s) && s.format == .Excel
+    if w.busy { w.receive(shown()) }
+    w.on(.Data(.Format(.Tsv)))
+    w.on(.Data(.Choose))
+    assert w.file_wish == .Some(.Store("b.tsv"))
+    w.calls = []
+    w.store_as("/a/c.tsv")
+    assert bloodtable.workspace_tests.asked(w)[0] is .Store(s) && s.to == "/a/c.tsv" && s.format == .Tsv && s.csv.separator == .Tab
+    w.receive(.Stored(bloodtable.datafile.DataFile { path: "/a/c.tsv", format: .Tsv, ..file(w) }))
+    assert w.save_as is .None && w.connection.place == .File("/a/c.tsv") && !w.unstored
+}
+
+test "closing asks about what the file does not have yet" {
+    let app = bloodtable.app_tests.showing(opened())
+    app.works[0].unstored = true
+    app.on(.Closing(.Cancel))
+    app.works[0].start_closing([], true)
+    assert app.works[0].closing is .Some(c) && c.loss == .Data && c.step == .Ask
+    app.on(.Closing(.Save))
+    assert app.works[0].storing && app.works[0].closing is .Some(_)
+    app.works[0].receive(.Stored(file(app.works[0])))
+    assert app.works[0].closing is .Some(c) && c.step == .Done
 }
