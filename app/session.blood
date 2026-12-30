@@ -20,6 +20,8 @@ const NO_ROW: str = "This row is not there any more."
 pub enum Target {
     /// A file path.
     Sqlite(str)
+    /// The same with other files.
+    SqliteWith(SqliteFile)
     DuckDb(DuckFile)
     RemoteFile(RemoteFile)
     /// A file with rows, such as CSV.
@@ -45,8 +47,10 @@ pub enum Target {
 /// It is read first, unless it has a private file at `place` already. Then what the user changed since is still there.
 @derive(Eq, Show) pub struct DataTarget { pub path: str, pub how: rowtext.How = rowtext.How {}, pub place: str = "" }
 
+@derive(Eq, Show) pub struct SqliteFile { pub path: str, pub attached: Vec<connections.Attached> = [] }
+
 /// With `files`, its SQL can reach other files and the internet.
-@derive(Eq, Show) pub struct DuckFile { pub path: str, pub files: bool = false }
+@derive(Eq, Show) pub struct DuckFile { pub path: str, pub files: bool = false, pub attached: Vec<connections.Attached> = [] }
 
 /// A SQLite file on the last computer on the way. With `copied`, it is read here, and nothing can change it.
 /// `token` is chosen anew for each connection.
@@ -54,7 +58,7 @@ pub enum Target {
 
 /// `url` is how the last computer on the way calls the server. It has no password yet if there is a `login`,
 /// which says where to find that.
-@derive(Eq, Show) pub struct Address { pub url: str, pub route: Route = .Direct, pub login: Option<connections.Connection> = .None }
+@derive(Eq, Show) pub struct Address { pub url: str, pub route: Route = .Direct, pub login: Option<connections.Connection> = .None, pub others: Vec<str> = [] }
 
 /// What this app only trusts once the user says so.
 @derive(Eq, Show)
@@ -93,6 +97,8 @@ pub enum Job {
     Open { target: Target, writable: bool, manual: bool = false, start: Start = Start {} }
     /// Connects, says what answered, and leaves again.
     Test(Target)
+    /// Looks for the password of a connection where it says, and answers only whether it is there.
+    FindPassword(connections.Connection)
     /// Gets DuckDB's library, from an archive at this path or else from the internet.
     Install(Option<str>)
 }
@@ -100,8 +106,8 @@ pub enum Job {
 /// What a connection begins with. `limit` is how many seconds each statement may take, or 0.
 /// With `quiet`, nobody wants the lists of tables, and `Alive` comes instead. With `listen`, that comes once it listens. Then all it
 /// does is to answer each `Ping` with what was `Heard` since the last one, as soon as there is something. With `holds`, it only opens the way
-/// for another program, and says which `Door` that is.
-@derive(Eq, Show) pub struct Start { pub sql: Vec<str> = [], pub limit: u64 = 0, pub quiet: bool = false, pub listen: Option<Subscription> = .None, pub holds: bool = false }
+/// for another program, and says which `Door` that is. Longer values than `cut` are cut to that many bytes.
+@derive(Eq, Show) pub struct Start { pub sql: Vec<str> = [], pub limit: u64 = 0, pub quiet: bool = false, pub listen: Option<Subscription> = .None, pub holds: bool = false, pub cut: u64 = MAX_VALUE_BYTES }
 
 @derive(Eq, Show)
 pub enum Request {
@@ -477,6 +483,8 @@ pub enum Reply {
     Installed
     /// DuckDB's library is missing, or it is another one. Nothing was opened.
     NoLibrary
+    /// It never says which one.
+    PasswordFound
     /// The answer was no.
     Failed(str)
     /// Nothing happened yet, because the user must accept this first.
@@ -518,6 +526,7 @@ pub fn Stop.reset(s: Stop) needs { sqlite.Sys, duckdb.Sys } { s.sqlite.reset(); 
     pub requests: view std.sync.Channel<Request>
     pub replies: view std.sync.Channel<Answer>
     pub stop: Stop
+    pub cut: u64 = MAX_VALUE_BYTES
 }
 
 /// All that workers need. Like `std.sys.Host`, but only a snapshot of the environment can be read by
@@ -552,8 +561,9 @@ pub fn work(talk: Talk, job: Job)
     let last = match job {
         // Even before connecting, because not every server can refuse changes.
         .Open { target, writable: false, start, .. } if start.may_change(dialect_of(target)) => Option.Some(Reply.Failed(START_CHANGES))
-        .Open { target, writable, manual, start } => bloodtable.route.run(target, .Serve { talk, writable, manual, start: start.clone() })
+        .Open { target, writable, manual, start } => bloodtable.route.run(target, .Serve { talk: Talk { cut: start.cut, ..talk }, writable, manual, start: start.clone() })
         .Test(target) => bloodtable.route.run(target, .Version)
+        .FindPassword(c) => Option.Some(match bloodtable.passwords.find(c) { .Ok(_) => Reply.PasswordFound, .Err(r) => r })
         .Install(path) => Option.Some(bloodtable.library.install(talk, path))
     }
     match move last {
@@ -569,7 +579,7 @@ const START_CHANGES: str = "The SQL to run after connecting can change something
 priv fn Start.may_change(s: Start, dialect: sqltext.Dialect) -> bool { [sqltext.effect(sql, dialect) == .Reads && !sqltext.controls_transaction(sql, dialect) for sql in s.sql].contains(false) }
 
 priv fn dialect_of(target: Target) -> sqltext.Dialect {
-    match target { .Sqlite(_) | .RemoteFile(_) | .Data(_) | .Libsql(_) => .Sqlite, .DuckDb(_) => .DuckDb, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql, .Mongo(_) => .Mongo, .Elastic(_) => .Elastic }
+    match target { .Sqlite(_) | .SqliteWith(_) | .RemoteFile(_) | .Data(_) | .Libsql(_) => .Sqlite, .DuckDb(_) => .DuckDb, .Postgres(_) => .Postgres, .Mysql(_) => .Mysql, .Redis(_) => .Redis, .Clickhouse(_) => .Clickhouse, .Mssql(_) => .Mssql, .Mongo(_) => .Mongo, .Elastic(_) => .Elastic }
 }
 
 /// The answer to `Values`, from what its statement gave.
@@ -660,13 +670,13 @@ const TOO_LONG: str = "Stopped, because it took longer than the time limit of th
 const TWINS: str = "There are several rows with exactly these values, so this one cannot be changed by itself."
 const CONFLICT: str = "A row was changed or deleted since it was loaded, so nothing was saved."
 
-/// `text`, cut to `MAX_VALUE_BYTES` with a mark to show it.
-priv fn text_cell(text: str) -> Cell {
-    if text.len() <= MAX_VALUE_BYTES { return .Text(text.clone()) }
-    .Partial(bloodtable.shortened(text, MAX_VALUE_BYTES))
+/// `text`, cut to `most` bytes with a mark to show it.
+fn text_cell(text: str, most: u64 = MAX_VALUE_BYTES) -> Cell {
+    if text.len() <= most { return .Text(text.clone()) }
+    .Partial(bloodtable.shortened(text, most))
 }
 
-fn blob_cell(bytes: [u8], size: u64) -> Cell { .Blob { start: bytes[0..std.num.min(bytes.len, MAX_VALUE_BYTES)].to_vec(), size } }
+fn blob_cell(bytes: [u8], size: u64, most: u64 = MAX_VALUE_BYTES) -> Cell { .Blob { start: bytes[0..std.num.min(bytes.len, most)].to_vec(), size } }
 
 /// Workers do this too, because unpacking a picture can take a moment.
 fn binary(move bytes: Vec<u8>, size: u64) -> Binary { Binary { look: if bytes.len() == size { picture.look(bytes) } else { .None }, size, bytes: move bytes } }

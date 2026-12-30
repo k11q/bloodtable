@@ -1,13 +1,13 @@
 /// Finds the connections of other apps on this Mac, and of projects.
 namespace bloodtable.foreign
 
-@derive(Copy, Eq, Show) pub enum Source { Project, File, TablePlus, SequelAce, DBeaver, DataGrip, Beekeeper, Navicat, Workbench }
+@derive(Copy, Eq, Show) pub enum Source { Project, File, TablePlus, SequelAce, DBeaver, DataGrip, Beekeeper, Navicat, Workbench, Folder }
 
-pub fn sources() -> Vec<Source> { [.Project, .File, .TablePlus, .SequelAce, .DBeaver, .DataGrip, .Beekeeper, .Navicat, .Workbench] }
+pub fn sources() -> Vec<Source> { [.Project, .File, .Folder, .TablePlus, .SequelAce, .DBeaver, .DataGrip, .Beekeeper, .Navicat, .Workbench] }
 
 pub fn Source.label(s: Source) -> str {
     match s {
-        .Project => "Project folder, such as its .env…", .File => "File that bloodtable exported…", .TablePlus => "TablePlus", .SequelAce => "Sequel Ace", .DBeaver => "DBeaver", .DataGrip => "DataGrip and other JetBrains apps"
+        .Project => "Project folder, such as its .env…", .File => "File that bloodtable exported…", .Folder => "Folder of such files, which stays linked…", .TablePlus => "TablePlus", .SequelAce => "Sequel Ace", .DBeaver => "DBeaver", .DataGrip => "DataGrip and other JetBrains apps"
         .Beekeeper => "Beekeeper Studio", .Navicat => "Navicat, from an exported file…", .Workbench => "MySQL Workbench"
     }
 }
@@ -27,10 +27,10 @@ pub fn look(home: str) -> Vec<(Source, Seen)> needs { std.sys.Fs, std.sys.Proces
     let out: Vec<(Source, Seen)> = []
     for s in sources() {
         let seen: Seen = match s {
-            .Project | .File | .Navicat => .Choose
+            .Project | .File | .Navicat | .Folder => .Choose
             // macOS asks the user before another app reads in there.
             .SequelAce => if std.sys.Fs.exists("${home}/Library/Containers/com.sequel-ace.sequel-ace") ?? false { .There } else { .None }
-            _ => match try read(s, home, "") { .Ok(all) => .Count(all.len()), .Err(_) =>
+            _ => match try read(s, home, "") { .Ok(all) => .Count(all.found.len()), .Err(_) =>
                 // Choosing it says why it cannot be read.
                 if s == .Beekeeper && (std.sys.Fs.exists("${home}/Library/Application Support/beekeeper-studio/app.db") ?? false) { .There } else { .None }
             }
@@ -44,12 +44,18 @@ pub fn look(home: str) -> Vec<(Source, Seen)> needs { std.sys.Fs, std.sys.Proces
 const MAX_DEPTH: u64 = 4
 const MAX_BYTES: u64 = 1000000
 
-/// The connections of `source`. `path` is what the user chose, for the ones that need it.
-pub fn read(source: Source, home: str, path: str) -> Vec<imports.Found> needs { std.sys.Fs, std.sys.Process, sqlite.Sys } fails { bloodtable.store.Error } {
+/// `queries` are those that belong to no connection.
+pub struct Haul { pub found: Vec<imports.Found>, pub queries: Vec<imports.Query> = [] }
+
+/// The connections of `source`. `path` is what the user chose, for the ones that need it, and `password` is for an encrypted file.
+pub fn read(source: Source, home: str, path: str, password: str = "") -> Haul needs { std.sys.Fs, std.sys.Process, sqlite.Sys } fails { bloodtable.store.Error } {
     let support = "${home}/Library/Application Support"
+    let queries: Vec<imports.Query> = []
     let found = match source {
         .Project => { let out: Vec<imports.Found> = []; look_into(path, "", 0, mut out); out }
-        .File => shared(path)?
+        .File => return shared(path, password)?
+        // It is linked and not imported.
+        .Folder => []
         .TablePlus => imports.tableplus(plist("${support}/com.tinyapp.TablePlus/Data/Connections.plist"), plist("${support}/com.tinyapp.TablePlus/Data/ConnectionGroups.plist"))
         .SequelAce => imports.sequel_ace(plist("${home}/Library/Containers/com.sequel-ace.sequel-ace/Data/Library/Application Support/Sequel Ace/Data/Favorites.plist"))
         .Navicat => imports.navicat(text(path))
@@ -59,37 +65,79 @@ pub fn read(source: Source, home: str, path: str) -> Vec<imports.Found> needs { 
             for project in names("${home}/Library/DBeaverData/workspace6") {
                 let folder = "${home}/Library/DBeaverData/workspace6/${project}/.dbeaver"
                 let secret: Option<Vec<u8>> = try std.sys.Fs.read("${folder}/credentials-config.json")
+                // Its editor writes each query to a file.
+                for name in names("${home}/Library/DBeaverData/workspace6/${project}/Scripts") {
+                    let sql = if name.ends_with(".sql") { text("${home}/Library/DBeaverData/workspace6/${project}/Scripts/${name}") } else { "" }
+                    if std.text.trim(sql) != "" && sql.len() <= MAX_BYTES { queries.push(imports.Query { name: name[0..name.len() - 4].clone(), sql }) }
+                }
                 for f in imports.dbeaver(text("${folder}/data-sources.json"), secret ?? []) { out.push(f.clone()) }
             }
             out
         }
         .DataGrip => datagrip("${support}/JetBrains", home)
-        .Beekeeper => beekeeper("${support}/beekeeper-studio/app.db")?
+        .Beekeeper => beekeeper("${support}/beekeeper-studio/app.db", mut queries)?
     }
     if found.is_empty() { fail bloodtable.store.Error { message: if source == .Project { "There are no database settings in ${path}." } else { "No connections of ${source.label().replace("…", "")} were found." } } }
-    found
+    Haul { found, queries }
 }
 
-/// Writes connections to a file for somebody else, or for another Mac. Passwords in the Keychain are not part of them.
-pub fn write(path: str, all: Vec<connections.Connection>) needs { std.sys.Fs } fails { bloodtable.store.Error } {
-    try { std.sys.Fs.write_atomic(path, connections.library_of(all).encode())? } catch { _ => fail bloodtable.store.Error { message: "Could not write ${path}" } }
+/// `f` with the passwords that the other app keeps somewhere else. macOS asks the user about each one in the Keychain.
+pub fn unlocked(f: imports.Found, home: str) -> imports.Found needs { std.sys.Fs, std.sys.Process } {
+    let out = f.clone()
+    let password = opened(f.login, home)
+    if password != "" { out.password = password; out.connection.password = .Keychain }
+    let ssh = opened(f.way, home)
+    if ssh != "" { out.ssh_password = ssh }
+    out
+}
+
+priv fn opened(from: imports.Vault, home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    match from {
+        .None => ""
+        .Sealed(text) => imports.beekeeper_secret(text, imports.beekeeper_key(text_at("${home}/Library/Application Support/beekeeper-studio/.key")))
+        .Keychain { service, account } => {
+            let run = std.sys.command("/usr/bin/security")
+            for word in ["find-generic-password", "-s", service.clone()] { run.args.push(word.clone()) }
+            if account != "" { run.args.push("-a"); run.args.push(account.clone()) }
+            run.args.push("-g")
+            let done: Option<std.sys.Output> = try std.sys.Process.run(run)
+            if done is .Some(output) { imports.keychain_password(output.stderr) } else { "" }
+        }
+    }
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { text(path) }
+
+/// Whether the file at `path` has to have a password.
+pub fn is_locked(path: str) -> bool needs { std.sys.Fs } { bloodtable.transfer.is_sealed(text(path)) }
+
+/// Writes connections to a file for somebody else, or for another Mac. Only with a `password`, their own ones are in it.
+pub fn write(path: str, p: bloodtable.transfer.Parcel, password: str) needs { std.sys.Fs, std.sys.Random } fails { bloodtable.store.Error } {
+    let text = bloodtable.transfer.encode(p, password)?
+    try { std.sys.Fs.write_atomic(path, text)? } catch { _ => fail bloodtable.store.Error { message: "Could not write ${path}" } }
 }
 
 /// The connections of such a file. How careful the app is with them is not for the file to say.
-priv fn shared(path: str) -> Vec<imports.Found> needs { std.sys.Fs } fails { bloodtable.store.Error } {
-    let all = try { connections.Library.decode(std.sys.Fs.read_text(path)?)? } catch {
-        connections.BadFile.TooNew => fail bloodtable.store.Error { message: "A newer version of bloodtable wrote ${path}. Update this app to use it." }
-        connections.BadFile.Damaged => fail bloodtable.store.Error { message: "${path} is no file with connections of bloodtable." }
-        _ => fail bloodtable.store.Error { message: "Could not read ${path}" }
-    }
+fn shared(path: str, password: str) -> Haul needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { fail bloodtable.store.Error { message: "Could not read ${path}" } }
+    let p = bloodtable.transfer.decode(text, password)?
     let out: Vec<imports.Found> = []
-    for c in all.connections {
-        let password = if c.password == .Keychain { connections.PasswordFrom.Ask } else { c.password.clone() }
-        out.push(imports.Found { connection: connections.Connection { id: "", login_from: "", route_from: "", used_at: 0, files: false, safety: if c.safety == .Off { .AskChanges } else { c.safety }, password, ..c.clone() } })
+    for c in p.connections {
+        let own = bloodtable.transfer.Secret { id: "" }
+        for s in p.secrets { if s.id == c.id { own = s.clone() } }
+        let source = if c.password == .Keychain && own.password == "" { connections.PasswordFrom.Ask } else { c.password.clone() }
+        out.push(imports.Found {
+            connection: connections.Connection { id: "", login_from: "", route_from: "", used_at: 0, files: false, safety: if c.safety == .Off { .AskChanges } else { c.safety }, password: source, ..c.clone() }
+            password: if c.password == .Keychain { own.password.clone() } else { "" }, ssh_password: own.ssh.clone(), queries: queries_of(p, c.id)
+        })
     }
-    for _ in 0..all.unreadable() { out.push(imports.Found { connection: connections.Connection { id: "", name: "Unknown connection", engine: .Postgres, place: .File("") }, problem: "This version cannot read it." }) }
-    out
+    for _ in 0..p.unreadable { out.push(imports.Found { connection: connections.Connection { id: "", name: "Unknown connection", engine: .Postgres, place: .File("") }, problem: "This version cannot read it." }) }
+    if out.is_empty() { fail bloodtable.store.Error { message: "There are no connections in ${path}." } }
+    Haul { found: out, queries: queries_of(p, "") }
 }
+
+priv fn queries_of(p: bloodtable.transfer.Parcel, id: str) -> Vec<imports.Query> { [imports.Query { name: q.name.clone(), sql: q.sql.clone(), folder: q.folder.clone(), keyword: q.keyword.clone() } for q in p.queries if q.connection == id] }
 
 /// The text of a file, or nothing.
 priv fn text(path: str) -> str needs { std.sys.Fs } {
@@ -133,7 +181,7 @@ priv fn datagrip(folder: str, home: str) -> Vec<imports.Found> needs { std.sys.F
     out
 }
 
-priv fn beekeeper(path: str) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sys } fails { bloodtable.store.Error } {
+priv fn beekeeper(path: str, mut queries: Vec<imports.Query>) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sys } fails { bloodtable.store.Error } {
     let out: Vec<imports.Found> = []
     if !(std.sys.Fs.exists(path) ?? false) { return out }
     try {
@@ -142,7 +190,20 @@ priv fn beekeeper(path: str) -> Vec<imports.Found> needs { std.sys.Fs, sqlite.Sy
         let rows = db.prepare(imports.BEEKEEPER)?
         defer rows.finalize()
         let count = rows.column_names().len()
-        while rows.step()? { out.push(imports.beekeeper([rows.preview(i.to_i32(), MAX_BYTES) for i in 0..count])) }
+        let hashes: Vec<str> = []
+        while rows.step()? {
+            let row = [rows.preview(i.to_i32(), MAX_BYTES) for i in 0..count]
+            hashes.push(row[count - 1].clone())
+            out.push(imports.beekeeper(row))
+        }
+        let saved = db.prepare(imports.BEEKEEPER_QUERIES)?
+        defer saved.finalize()
+        while saved.step()? {
+            let q = imports.Query { name: saved.preview(0, MAX_BYTES), sql: saved.preview(1, MAX_BYTES) }
+            let owner = saved.preview(2, MAX_BYTES)
+            let at = [i for i in 0..hashes.len() if owner != "" && hashes[i] == owner]
+            if at.is_empty() { queries.push(q) } else { out[at[0]].queries.push(q) }
+        }
     } catch { e => fail bloodtable.store.Error { message: "Beekeeper Studio's connections cannot be read: ${e.message}" } }
     out
 }

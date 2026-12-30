@@ -26,6 +26,8 @@ pub struct Form {
     /// Show what is wrong. Not before the user is done typing.
     pub checked: bool = false
     pub trial: Trial = .None
+    /// How the search for the password went, if that alone was tried.
+    pub source_trial: Trial = .None
     pub pane: Pane = .General
     /// Choosing the connection to take this from.
     pub borrowing: Option<connections.Part> = .None
@@ -81,8 +83,8 @@ pub fn Pane.label(p: Pane) -> str { match p { .General => "General", .Network =>
 priv fn pane_of(field: connections.Field) -> Pane {
     match field {
         .Name | .File | .Host | .Port | .Database | .User | .Password | .Secret | .Group | .Tags => .General
-        .Socket | .Proxy | .Command | .SshHost | .SshPort | .SshUser | .SshPassword | .SshKeyFile | .SshAgent | .SshJumps | .CaFile | .Options => .Network
-        .FirstSql | .ConnectLimit | .StatementLimit => .Advanced
+        .Socket | .Proxy | .Command | .SshHost | .SshPort | .SshUser | .SshPassword | .SshKeyFile | .SshAgent | .SshJumps | .CaFile | .Options | .Others => .Network
+        .FirstSql | .ConnectLimit | .StatementLimit | .ValueLimit | .Attached => .Advanced
     }
 }
 
@@ -219,9 +221,17 @@ pub enum FormMsg {
     /// Asks for the path in this field.
     Choose(connections.Field)
     NewFile
+    /// Asks for a file to attach, or for another one at this place.
+    Attach(Option<u64>)
+    Attached { at: Option<u64>, path: str }
+    NameAttached { at: u64, name: str }
+    Detach(u64)
+    ShowAttached(u64)
     /// Shows the password in this field, or hides it again.
     Reveal(connections.Field)
     Test
+    /// Only looks for the password where the form says.
+    TestSource
     StopTest
     /// Goes to the field that is named beside the buttons.
     GoToProblem
@@ -234,7 +244,8 @@ pub enum FormMsg {
 }
 
 pub fn App.show_form(mut app: App, draft: connections.Draft) {
-    app.form = .Some(Form.new(draft))
+    // What is new goes where the list is, or it could not be seen there.
+    app.form = .Some(Form.new(if draft.saved is .None && draft.project == "" { connections.Draft { project: app.project(), ..draft.clone() } } else { draft.clone() }))
     app.focus = .Some(.Form)
 }
 
@@ -247,6 +258,7 @@ fn App.show_field(mut app: App, field: connections.Field) {
 fn App.on_form(mut app: App, move msg: FormMsg) {
     let .Some(form) = app.form.clone() else { return }
     let had_ssh = form.shows_ssh()
+    let before = form.draft.clone()
     match move msg {
         .Set { field: .Host, text } => {
             let (shown, secret) = hide_password(text, form.secret)
@@ -329,6 +341,11 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
         .Choose(field) => app.wishes.push(.ChoosePath(field))
         .Reveal(field) => form.shown = if form.shown == .Some(field) { .None } else { .Some(field) }
         .NewFile => app.wishes.push(.NewFile)
+        .Attach(at) => app.wishes.push(.ChooseAttached(at))
+        .Attached { at, path } => { if at is .Some(i) { if i < form.draft.attached.len() { form.draft.attached[i].path = path } } else { form.draft.attach(path) }; form.trial = .None }
+        .NameAttached { at, name } => { if at < form.draft.attached.len() { form.draft.attached[at].name = name }; form.trial = .None }
+        .Detach(at) => { if at < form.draft.attached.len() { let _ = (try form.draft.attached.remove(at)) is .Ok(_) }; form.trial = .None }
+        .ShowAttached(at) => if at < form.draft.attached.len() { app.wishes.push(.ShowFile(form.draft.attached[at].path.clone())) }
         .Cancel => { if !form.is_changed() { app.close_form(); return }; form.asking = .Some(.Close) }
         .KeepEditing => form.asking = .None
         .Settle(how) => if std.mem.replace(mut form.clash, .None) is .Some(clash) {
@@ -349,17 +366,28 @@ fn App.on_form(mut app: App, move msg: FormMsg) {
             return
         }
         .Test => if !app.is_testing() && app.is_ready(mut form) { form.trial = .Running; app.wishes.push(.Test) }
+        .TestSource => if !app.is_testing() {
+            form.source_trial = .None
+            for p in form.draft.problems() { if p.field == .Secret { form.source_trial = .Failed(p.message.clone()) } }
+            if form.source_trial is .None {
+                app.cancel_trial()
+                app.trials += 1
+                form.source_trial = .Running
+                app.calls.push(.Start { link: app.trial_link(), job: .FindPassword(form.draft.connection("")) })
+            }
+        }
         .Save => {
             let quits = form.asking == .Some(.Quit)
             form.asking = .None
             if app.is_ready(mut form) { form.quits = quits; app.wishes.push(.Save { connect: false }) }
         }
-        .StopTest => { app.cancel_trial(); form.trial = .None }
+        .StopTest => { app.cancel_trial(); form.trial = .None; form.source_trial = .None }
         .GoToProblem => app.go_to_problem(mut form)
         .Connect => if app.is_ready(mut form) { app.wishes.push(.Save { connect: true }) }
     }
     if form.sql.text() != form.draft.first_sql { form.sql = codeedit.Editor.new(form.draft.first_sql) }
     if form.shows_ssh() && !had_ssh { app.wishes.push(.ReadSshHosts) }
+    if form.draft != before { form.source_trial = .None }
     // After any other change, undoing would take that back too.
     if form.filled is .Some(f) && form.draft != f.after { form.filled = .None }
     app.form = .Some(form)
@@ -551,13 +579,19 @@ const TRIAL: u64 = 0
 
 priv fn App.trial_link(app: App) -> bloodtable.session.Link { bloodtable.session.Link { work: TRIAL, attempt: app.trials } }
 
-fn App.is_testing(app: App) -> bool { app.form is .Some(form) && form.trial is .Running }
+fn App.is_testing(app: App) -> bool { app.form is .Some(form) && (form.trial is .Running || form.source_trial is .Running) }
 
 /// Gives up the running test, if there is one.
 fn App.cancel_trial(mut app: App) { if app.trials > 0 { app.calls.push(.Cut(app.trial_link())) } }
 
 fn App.tested(mut app: App, move reply: bloodtable.session.Reply) {
     app.calls.push(.End(app.trial_link()))
+    if app.form.clone() is .Some(form) && form.source_trial is .Running {
+        if reply is .New(who) { app.newcomer = .Some(Meeting { who: who.clone(), next: .TestSource }) }
+        form.source_trial = match reply { .PasswordFound => .Passed("There is a password."), .Failed(message) | .Lost(message) => .Failed(message.clone()), _ => .None }
+        app.form = .Some(form)
+        return
+    }
     if reply is .New(who) {
         app.newcomer = .Some(Meeting { who: who.clone(), next: .Test })
     }

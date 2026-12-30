@@ -348,3 +348,55 @@ test "a file whose tables were changed by another program is noticed once, and o
         assert [a is .Stale for a in answers if a is .Stale || a == .Alive] == [false, false, true, false]
     }
 }
+
+test "long values are cut to what the connection says" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let targets: Vec<bloodtable.session.Target> = [.Sqlite(dir.join("a.db")?)]
+        bloodtable.session.sqlite_create(dir.join("a.db")?)?
+        if bloodtable.duckdb_tests.place(dir.join("a.duckdb")?)? is .Some(duck) { targets.push(duck) }
+        if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .Some(url) { targets.push(.Postgres(bloodtable.session.Address { url })) }
+        if std.sys.Env.var("BLOODTABLE_TEST_MYSQL") is .Some(url) { targets.push(.Mysql(bloodtable.session.Address { url })) }
+        let long = "x".repeat(3000)
+        for t in targets {
+            let asks: Vec<bloodtable.session.Request> = [.Run(["select '${long}' as a"])]
+            for (cut, there) in [(3000u64, bloodtable.session.Cell.Text(long.clone())), (2000, .Partial("${"x".repeat(2000)}…"))] {
+                let all = ask(.Open { target: t.clone(), writable: false, start: bloodtable.session.Start { cut } }, asks.clone())?
+                assert all[1] is .Rows(r) && r.rows[0][0] == there
+            }
+        }
+    }
+}
+
+test "files are attached to a file, and only those" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (a, b) = (dir.join("a.db")?, dir.join("it's b.db")?)
+        for path in [a.clone(), b.clone()] { bloodtable.session.sqlite_create(path)? }
+        let both = connections.Connection { attached: [connections.Attached { name: "old", path: b.clone() }], ..connections.at_file(a) }
+        let targets: Vec<(bloodtable.session.Target, bloodtable.session.Target)> = [(.Sqlite(b.clone()), bloodtable.target_of(both, connections.Secrets {}))]
+        let (c, d) = (dir.join("c.duckdb")?, dir.join("d.duckdb")?)
+        if bloodtable.duckdb_tests.place(c)? is .Some(_) && bloodtable.duckdb_tests.place(d)? is .Some(second) {
+            targets.push((second, bloodtable.target_of(connections.Connection { attached: [connections.Attached { name: "old", path: d.clone() }], ..connections.at_file(c) }, connections.Secrets {})))
+        }
+        for (second, whole) in targets {
+            assert ask(.Open { target: second.clone(), writable: true }, [.Run(["create table t(id int)", "insert into t values (7)"])])?[1] == .Done(1)
+            assert ask(.Test(whole.clone()), [])?[0] is .Tested { .. }
+            let all = ask(.Open { target: whole.clone(), writable: true }, [.Run(["create table u(id int)", "insert into u select id from old.t"]), .Run(["insert into old.t values (8)"]), .Run(["select count(*) from old.t join u on true"])])?
+            assert all[1] == .Done(1) && all[2] == .Done(1) && all[3] is .Rows(r) && r.rows == [[.Text("2")]]
+            // Read-only is for all of them.
+            let fixed = ask(.Open { target: whole.clone(), writable: false }, [.Run(["insert into old.t values (9)"]), .Run(["select count(*) from old.t"])])?
+            assert fixed[1] is .Failed(_) && fixed[2] is .Rows(r) && r.rows == [[.Text("2")]]
+            if whole is .DuckDb(f) {
+                let out = dir.join("out.csv")?
+                let closed = ask(.Open { target: whole.clone(), writable: true }, [.Run(["copy u to '${out}'"]), .Run(["set enable_external_access = true"]), .Export(bloodtable.session.Export { path: d.clone(), sql: "select 1", table: "u", format: .Csv })])?
+                assert closed[1] is .Failed(_) && closed[2] is .Failed(_) && closed[3] is .Failed(why) && why.contains("the open database itself") && !std.sys.Fs.exists(out)?
+                assert f.attached.len() == 1
+            }
+        }
+        let gone = connections.Connection { attached: [connections.Attached { name: "x", path: "/none/x.db" }], ..connections.at_file(a) }
+        assert ask(.Test(bloodtable.target_of(gone, connections.Secrets {})), [])?[0] is .Failed(why) && why.contains("/none/x.db could not be attached") && !(std.sys.Fs.exists("/none/x.db") ?? true)
+    }
+}
