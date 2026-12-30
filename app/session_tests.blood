@@ -400,3 +400,42 @@ test "files are attached to a file, and only those" {
         assert ask(.Test(bloodtable.target_of(gone, connections.Secrets {})), [])?[0] is .Failed(why) && why.contains("/none/x.db could not be attached") && !(std.sys.Fs.exists("/none/x.db") ?? true)
     }
 }
+
+test "an extension is loaded once exactly this file is accepted" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (home, file, db) = (dir.join("home")?, dir.join("answer.dylib")?, dir.join("a.db")?)
+        sqlite_with_answer(file, 42)?
+        bloodtable.session.sqlite_create(db)?
+        let target = bloodtable.target_of(connections.Connection { extensions: [file.clone()], ..connections.at_file(db) }, connections.Secrets {})
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+            let first = ask(.Test(target.clone()), [])?[0].clone()
+            let .New(who) = first else { std.r#test.fail_msg("${first}"); return }
+            assert who is .Extension { path, sum } && path == file && sum.len() == 64
+            bloodtable.store.accept(home, who)?
+            assert ask(.Test(target.clone()), [])?[0] is .Tested { .. }
+            for writable in [true, false] { assert ask(.Open { target: target.clone(), writable }, [.Run(["select answer()"])])?[1] is .Rows(r) && r.rows == [[.Text("42")]] }
+            // Another file with this name is another one, also if the first is loaded.
+            sqlite_with_answer(file, 43)?
+            let second = ask(.Open { target: target.clone(), writable: true }, [])?[0].clone()
+            assert second is .New(who) && who is .Extension { .. }
+            if second is .New(who) { bloodtable.store.accept(home, who)? }
+            assert ask(.Open { target: target.clone(), writable: true }, [.Run(["select answer()"])])?[1] is .Rows(r) && r.rows == [[.Text("43")]]
+            std.sys.Fs.write_atomic(file, "no library")?
+            if bloodtable.extensions.sum_of(file) is .Some(sum) { bloodtable.store.accept(home, .Extension { path: file.clone(), sum })? }
+            assert ask(.Test(target.clone()), [])?[0] is .Failed(why) && why.contains("answer.dylib could not be loaded")
+            std.sys.Fs.remove(file)?
+            assert ask(.Test(target), [])?[0] is .Failed(why) && why.contains("is not there")
+        }
+    }
+}
+
+/// Makes an extension whose function `answer()` gives `n`.
+priv fn sqlite_with_answer(file: str, n: u64) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let source = "${file}.c"
+    std.sys.Fs.write_atomic(source, "#include <sqlite3ext.h>\nstatic const sqlite3_api_routines *a;\nstatic void f(sqlite3_context *c, int n, sqlite3_value **v) { a->result_int(c, ${n}); }\nint sqlite3_answer_init(sqlite3 *db, char **why, const sqlite3_api_routines *api) { a = api; return a->create_function(db, \"answer\", 0, SQLITE_UTF8, 0, f, 0, 0); }\n")?
+    let run = std.sys.command("/usr/bin/cc")
+    run.args = ["-dynamiclib", "-w", "-o", file.clone(), source]
+    let _ = std.sys.Process.run_status(run)?
+}
