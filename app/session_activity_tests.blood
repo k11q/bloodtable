@@ -241,3 +241,60 @@ test "who blocks others is in a transaction" {
     bloodtable.session.note_waits(mut all, [["2", "1"].to_vec(), ["2", "1"].to_vec(), ["2", "2"].to_vec()])
     assert all[0].doing == .Open && all[1].doing == .Waiting && all[1].blockers == ["1"]
 }
+
+/// The numbers are there, and a second look shows that something happened. Nothing stays open after it.
+priv fn look_at_vitals(name: str, wanted: [str])
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if std.sys.Env.var("BLOODTABLE_TEST_${name}") is .None { std.r#test.skip("no test server") }
+    for server in servers() {
+        if server.name != name { continue }
+        with_lines(server, 48) { _, _, looks =>
+            let .Vitals(first) = looks.ask(.Vitals { size: true }) else { assert false; return }
+            let names = [v.name.clone() for v in first.all]
+            for n in wanted { if !names.contains(n) { std.r#test.fail_msg("no ${n} in ${first}") } }
+            for v in first.all { if v.value == 0 && (v.name == "Connections" || v.name == "Running for") || v.measure == .Share && v.value > 10000 { std.r#test.fail_msg("${v}") } }
+            let .Vitals(next) = looks.ask(.Vitals { size: false }) else { assert false; return }
+            for v in next.all { if v.measure == .Rate { let before = [b.value for b in first.all if b.name == v.name][0]; if v.value < before { std.r#test.fail_msg("${v} after ${before}") } } }
+            assert first.missing == "" && looks.ask(.Ping) == .Alive
+        }?
+    }
+}
+
+test "PostgreSQL: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("POSTGRES", ["Connections", "Transactions", "Cache hits", "Read from disk", "Running for", "Size"])? } }
+test "CockroachDB: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("COCKROACH", ["Connections", "Statements", "Received", "Sent"])? } }
+test "MySQL: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("MYSQL", ["Connections", "Statements", "Received", "Sent", "Cache hits", "Running for"])? } }
+test "MariaDB: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("MARIADB", ["Connections", "Statements", "Received", "Sent", "Cache hits", "Running for"])? } }
+test "TiDB: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("TIDB", [])? } }
+test "SQL Server: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("MSSQL", ["Connections", "Batches", "Cache hits", "Running for", "Size"])? } }
+test "ClickHouse: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("CLICKHOUSE", ["Connections", "Statements", "Received", "Sent", "Running for", "Size"])? } }
+test "Redis: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("REDIS", ["Connections", "Commands", "Received", "Sent", "Memory", "Running for"])? } }
+test "Valkey: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("VALKEY", ["Connections", "Commands", "Received", "Sent", "Memory", "Running for"])? } }
+test "MongoDB: numbers of the server" { provide { bloodtable.session.Machine } { look_at_vitals("MONGO", ["Connections", "Operations", "Received", "Sent", "Running for", "Size"])? } }
+
+test "Redis: slow commands" {
+    provide { bloodtable.session.Machine } {
+        if std.sys.Env.var("BLOODTABLE_TEST_REDIS") is .None { std.r#test.skip("no test server") }
+        for server in servers() {
+            if server.name != "REDIS" { continue }
+            with_lines(server, 64) { busy, _, looks =>
+                assert !(busy.ask(.Run(["eval \"local n = 0; for i = 1, 30000000 do n = n + i end; return 'bt_slow'\" 0"])) is .Failed(_))
+                let .Vitals(found) = looks.ask(.Vitals { size: true }) else { assert false; return }
+                let all = [s.clone() for s in found.slow if s.sql.contains("bt_slow")]
+                if all.is_empty() { std.r#test.fail_msg("${found}") }
+                assert all[0].ms > 10 && all[0].client != "" && !all[0].can_stop
+            }?
+        }
+    }
+}
+
+test "numbers are read from what a server says" {
+    let all = bloodtable.session.vitals_of([("Connections", .Count), ("Cache hits", .Share), ("Size", .Bytes)], ["14/100", "", "12.0000"])
+    assert all == [bloodtable.session.Vital { name: "Connections", measure: .Count, value: 14, most: 100 }, bloodtable.session.Vital { name: "Size", measure: .Bytes, value: 12 }]
+    let mysql = bloodtable.session.mysql_vitals_of([["Threads_connected", "3"], ["Innodb_buffer_pool_read_requests", "1000"], ["Innodb_buffer_pool_reads", "9"], ["Uptime", "61"]], 151)
+    assert [(v.name.clone(), v.value, v.most) for v in mysql] == [("Connections", 3, 151), ("Cache hits", 9910, 0), ("Running for", 61000, 0)]
+    let redis = bloodtable.session.redis_vitals_of("# Clients\r\nconnected_clients:2\r\nmaxclients:10000\r\nkeyspace_hits:0\r\nkeyspace_misses:0\r\nused_memory:2048\r\nmaxmemory:0\r\n")
+    assert [(v.name.clone(), v.value, v.most) for v in redis] == [("Connections", 2, 10000), ("Memory", 2048, 0)]
+    let status = mongo.Doc { fields: [("connections", .Doc(mongo.Doc { fields: [("current", .Int(5)), ("available", .Int(95))] })), ("opcounters", .Doc(mongo.Doc { fields: [("insert", .Int(1)), ("query", .Int(2))] }))] }
+    let mongo = bloodtable.session.mongo_vitals_of(status)
+    assert mongo[0].most == 100 && mongo[1].value == 3
+}
