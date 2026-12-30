@@ -196,6 +196,16 @@ only stop statements.
 takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
+**Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
+ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
+CockroachDB, SQL Server and DuckDB. PostgreSQL also changes their owner and comment. You see the SQL before it runs. To drop
+one, type its name. What is in a schema only goes with it if you switch that on. The open database cannot be renamed or
+dropped, so open another one first.
+
+**Maintenance…** in the menu of a table cleans up: Vacuum, Analyze and Reindex in PostgreSQL, Optimize, Check and Analyze in
+MySQL and MariaDB, Analyze in CockroachDB and TiDB, Optimize in ClickHouse, and statistics and indexes in SQL Server. It can
+go on while its window is hidden, and be stopped. **Refresh…** fills a materialized view of PostgreSQL or CockroachDB again.
+
 ## Write SQL
 
 While you type, a list shows the tables, columns and keywords that fit. After `on` it has whole
@@ -298,7 +308,7 @@ SQLite must make a table again for many changes. The review says so, and opens t
 about it, such as its size.
 
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of
-the list, and that of the table is above it.
+the list, and that of the table is above it. **Edit comment…** in the menu of a table changes that too.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
@@ -375,8 +385,8 @@ table that fails does not stop the others.
 **Save Database as SQL…** in the File menu does the same with all tables and views, and the file also makes them again,
 with keys, indexes, checks, comments and foreign keys. You choose structure, rows or both, and whether the file first
 drops tables that are there. All of it is from one moment. Triggers, functions, types and users are not in the file: what
-a table needs of them is named before, and at the top of the file. To bring it back, import the file into an empty
-database. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
+a table needs of them is named before, and at the top of the file. To bring it back, open an empty database and choose
+**Restore Database…** in the File menu. It says where the file goes and which tables are there already, and only runs files of SQL. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
 **Compare Structure with…** in the File menu shows what is different between this database and another one of the same
 kind: tables and views that only one has, and for the others each column, key, index, foreign key, check and comment. It
@@ -552,6 +562,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood` | The window for imports |
+| `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
+| `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
