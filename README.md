@@ -338,7 +338,8 @@ be typed too. Yes and no turn around at once. Under **More** are the parts of a 
 
 Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
 to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
-can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The lists can be
+can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The panel at the right (⌥⌘I) shows and
+changes all fields of the selected parts at once. The lists can be
 filtered, sorted by a click on a header, searched with ⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
 and leads to that user. The SQL of a table can have its owner and privileges too. Indexes that are never used, or not valid, have a note. A table of MySQL and all its
 columns can change to another character set. **Review** shows every change and
