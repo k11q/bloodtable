@@ -290,7 +290,8 @@ its values. bloodtable remembers this for each table of a saved connection.
 
 Click the name of a column in a query result to sort the rows that are here. **Choose columns** in the menu of a header
 hides several at once, and **⇧⌘J** goes to a column by its name.
-**Filter by value** in that menu narrows a query result to some values, without running the query again.
+**Filter by value** in that menu narrows a query result to some values, without running the query again. **Clear value filter** takes that back, and
+**Add a condition…** begins one on that column in the filter of a table.
 
 Drag the name of a column to move it: a line shows where it lands. **Move left**, **Move right** and **Reset the order of
 columns** in its menu do the same. The order is remembered for each table, and copies and exports of its rows use it. An export of
@@ -324,7 +325,7 @@ all of it first, and changes nothing if one of the rows was changed since. The a
 
 ## Look at whole values
 
-**⌥↩** shows the selected value above the rows. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
+**⌥↩** shows the selected value above the rows. Invisible characters in it, such as a no-break space, have a red line below them. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
 longer, the bar says so. PNG, JPEG, GIF, WebP and BMP are shown as pictures, up to 32 megapixels; an animation shows only its first
 picture. An SVG is drawn by macOS, which loads nothing that it links to; one that takes longer than two seconds stays text. TIFF, HEIC
 and AVIF are recognised, but only shown as hex. A picture can be copied. **Edit** changes bytes as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
@@ -364,7 +365,7 @@ be typed too. Yes and no turn around at once. Under **More** are the parts of a 
 
 Right-click a part, or press **⋯** below the list, to duplicate it, to copy it as SQL and paste it into another table, or
 to go to the table of a foreign key. MySQL and SQLite can also move columns up and down. **Review** shows every change and
-all SQL before anything runs, and says what gets lost. If something is missing, it says what, and a click goes there.
+all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
 SQLite must make a table again for many changes. The review says so, and opens the SQL as a query if you want to run it yourself.
 
 **Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
