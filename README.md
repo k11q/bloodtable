@@ -122,7 +122,7 @@ into the app instead.
 | Option-Shift-Command-U | Show its users and roles |
 | Control-Command-] and [ | Go to the row that a foreign key means, and back |
 | Command-T, Command-W | Open or close a tab. Shift-Command-T brings the last closed one back |
-| Control-Tab | Go back to the tab you used last |
+| Control-Tab | Go back to the tab you used last. Hold Control for the list of all tabs, also those of other connections, and press Tab to go on or Shift-Tab to go back in it |
 | Shift-Command-[ and ] | Go to the tab before or after. Command-1 to 8 go to a place, Command-9 to the last |
 | Option-Command-[ and ] | Show the result before or after |
 | Option-Command-P, Option-Command-W | Pin or close the shown result |
