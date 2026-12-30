@@ -1,0 +1,74 @@
+namespace bloodtable.clients_tests
+
+priv fn at(engine: connections.Engine, host: str = "db.example.com") -> connections.Connection {
+    connections.Connection { engine, place: .Host { host: host.clone(), port: engine.info().port ?? 0 }, user: "me", database: "shop", ..connections.at_file("") }
+}
+
+priv fn start(c: connections.Connection, password: str = "p:w\"\\", port: Option<u16> = .None, input: str = "") -> bloodtable.clients.Launch {
+    bloodtable.clients.launch(c, password, port, input) ?? bloodtable.clients.Launch { names: [] }
+}
+
+priv fn env(l: bloodtable.clients.Launch, name: str) -> str { for (key, value) in l.env { if key == name { return value.clone() } }; "none" }
+
+test "a password is never among the arguments, and in the environment only for Redis" {
+    for e in connections.engines() {
+        for port in [Option<u16>.None, .Some(7000)] {
+            let l = start(at(e), "hunter2", port, "select 1")
+            for a in l.args { assert !a.contains("hunter2") }
+            for (key, value) in l.env { assert !value.contains("hunter2") || key == "REDISCLI_AUTH" }
+        }
+    }
+    assert env(start(at(.Redis), "hunter2"), "REDISCLI_AUTH") == "hunter2"
+}
+
+test "psql gets a password file for this server alone" {
+    let l = start(at(.Postgres))
+    assert l.names == ["psql"] && l.args.is_empty() && l.secret == "db.example.com:5432:*:me:p\\:w\"\\\\\n"
+    assert [env(l, n) for n in ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSFILE"]] == ["db.example.com", "5432", "me", "shop", bloodtable.clients.SECRET]
+    assert (env(l, "PGSSLMODE"), env(l, "PGSSLROOTCERT")) == ("verify-full", "/etc/ssl/cert.pem") && l.unset.contains("PGHOSTADDR")
+    assert env(start(at(.Postgres, "localhost")), "PGSSLMODE") == "prefer"
+    assert env(start(at(.Postgres), ""), "PGPASSFILE") == "none"
+    assert start(at(.Postgres), "", .None, "select 1").args == ["--file=${bloodtable.clients.INPUT}"]
+}
+
+test "through a port on this Mac, psql still checks the name of the server" {
+    let l = start(connections.Connection { tls: .Required, ..at(.Postgres) }, "x", .Some(7000))
+    assert (env(l, "PGHOST"), env(l, "PGHOSTADDR"), env(l, "PGPORT"), env(l, "PGSSLMODE")) == ("db.example.com", "127.0.0.1", "7000", "verify-full")
+    assert l.secret == "db.example.com:7000:*:me:x\n" && !l.unset.contains("PGHOSTADDR")
+    let s = start(connections.Connection { route: .Socket("/tmp/pg/.s.PGSQL.5433"), ..at(.Postgres) }, "x")
+    assert (env(s, "PGHOST"), env(s, "PGPORT")) == ("/tmp/pg", "5433") && s.secret == "/tmp/pg:5433:*:me:x\nlocalhost:5433:*:me:x\n"
+}
+
+test "mysql reads one file, and the arguments name the server" {
+    let l = start(at(.Mysql))
+    assert l.args == ["--defaults-file=${bloodtable.clients.SECRET}", "--protocol=TCP", "--host=db.example.com", "--port=3306", "--user=me", "--database=shop"]
+    assert l.secret.starts_with("[client]\npassword=\"p:w\\\"\\\\\"\n") && l.secret.contains("VERIFY_IDENTITY")
+    assert start(at(.Mariadb)).names[0] == "mariadb" && start(at(.Tidb)).names[0] == "mysql"
+    assert start(at(.Mysql), "", .Some(7000)).args.contains("--host=127.0.0.1")
+    assert start(at(.Mysql), "", .None, "select 1").args.contains("--execute=source ${bloodtable.clients.INPUT}")
+}
+
+test "the other clients, and connections that have none" {
+    assert start(at(.Redis, "localhost"), "").args == ["-h", "localhost", "-p", "6379", "-n", "shop"]
+    assert start(at(.Redis)).args.contains("--tls")
+    let m = start(at(.Mongo), "secret", .Some(7000)).args
+    assert m.len() == 1 && m[0].starts_with("mongodb://me@127.0.0.1:7000/shop") && m[0].contains("directConnection=true")
+    let file = connections.at_file("/tmp/a.sqlite")
+    assert start(file).args == ["/tmp/a.sqlite"] && start(file, "", .None, "x").args[1] == ".read \"${bloodtable.clients.INPUT}\""
+    for e in [connections.Engine.Mssql, .Clickhouse, .Elastic, .Libsql] { assert bloodtable.clients.name(at(e)) is .None }
+    assert bloodtable.clients.name(connections.Connection { route: .Socks(connections.Socks { host: "p" }), ..at(.Postgres) }) is .None
+    assert !bloodtable.clients.runs_files(at(.Redis)) && bloodtable.clients.runs_files(at(.Postgres))
+}
+
+test "ssh gets what the tunnel has, and a host is never an option" {
+    let l = bloodtable.clients.server_shell(connections.Ssh { host: "-oProxyCommand=x", port: 2222, user: "me", key_file: "~/k", jumps: "a, b" }, "/k h", "/Users/me")
+    assert l.names == ["ssh"] && l.args[l.args.len() - 2..l.args.len()] == ["--", "-oProxyCommand=x"]
+    assert l.args.contains("/Users/me/k") && l.args.contains("a,b") && l.args.contains("2222") && l.args.contains("UserKnownHostsFile=\"/Users/me/.ssh/known_hosts\" \"/k h\"")
+}
+
+test "a program is found in the usual folders" {
+    provide { std.sys.SystemFs } {
+    assert bloodtable.clients.find(["no-such-client", "ssh"], "") == .Some("/usr/bin/ssh")
+    assert bloodtable.clients.find(["no-such-client"], "/usr/bin") is .None && bloodtable.clients.find(["/bin/zsh"], "") == .Some("/bin/zsh")
+    }
+}

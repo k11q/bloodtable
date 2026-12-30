@@ -1,0 +1,195 @@
+/// The programs that run in terminal tabs. Only the thread of the window has them.
+namespace bloodtable.programs
+
+/// How long a program may take to end by itself.
+const GRACE_NS: u64 = 2_000_000_000
+/// How much of its output is taken at once, so that the window can still draw.
+const TURN_BYTES: u64 = 262_144
+
+/// What a tab wants. Each program is known by its link.
+@derive(Eq, Show)
+pub enum Step {
+    Start { link: bloodtable.session.Link, launch: bloodtable.clients.Launch, rows: u64, cols: u64 }
+    Send { link: bloodtable.session.Link, bytes: Vec<u8> }
+    Size { link: bloodtable.session.Link, rows: u64, cols: u64 }
+    End(bloodtable.session.Link)
+}
+
+/// What happened to a program.
+@derive(Eq, Show)
+pub enum News {
+    /// There is something to read once `fd` says so.
+    Began { fd: i32 }
+    Missing
+    Failed(str)
+    Said(Vec<u8>)
+    /// Whether closing it now would cut something off, and whether it waits for a password.
+    Doing { busy: bool, secret: bool }
+    /// Empty `how` is a good end.
+    Ended { how: str, ok: bool }
+}
+
+priv struct Program { link: bloodtable.session.Link, pty: pty.Pty, files: Vec<str>, unsent: std.bytes.Bytes, doing: (bool, bool), until: u64 = 0 }
+
+/// `ending` are those that nobody sees any more.
+pub struct Programs { priv all: Vec<Program> = [], priv ending: Vec<Program> = [], priv folder: str, priv made: u64 = 0 }
+
+/// `folder` is for the files with passwords. Those of the last time are gone, however it ended.
+pub fn Programs.new(folder: str) -> Programs needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove_tree(folder)) is .Ok(_)
+    Programs { folder: folder.clone() }
+}
+
+/// Whether it must be looked at soon, although nothing can be read.
+pub fn Programs.is_waiting(p: Programs) -> bool { !p.ending.is_empty() || [x.unsent.len() > 0 || x.pty.is_eof() for x in p.all].contains(true) }
+
+pub fn Programs.is_empty(p: Programs) -> bool { p.all.is_empty() && p.ending.is_empty() }
+
+pub fn Programs.take(mut p: Programs, step: Step) -> Option<News> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match step {
+        .Start { link, launch, rows, cols } => return .Some(p.start(link, launch, rows, cols))
+        .Send { link, bytes } => for i in 0..p.all.len() { if p.all[i].link == link { p.all[i].unsent.push_bytes(bytes); p.all[i].flush() } }
+        .Size { link, rows, cols } => for i in 0..p.all.len() { if p.all[i].link == link { let _ = (try p.all[i].pty.resize(size_of(rows, cols))) is .Ok(_) } }
+        .End(link) => for i in 0..p.all.len() {
+            if p.all[i].link != link { continue }
+            if (try p.all.swap_remove(i)) is .Ok(x) {
+                let _ = (try x.pty.signal(.Hangup)) is .Ok(_)
+                x.until = std.sys.Clock.now() + GRACE_NS
+                p.ending.push(move x)
+            }
+            break
+        }
+    }
+    .None
+}
+
+priv fn size_of(rows: u64, cols: u64) -> pty.WinSize { pty.WinSize { rows: std.num.min(rows, 10_000).to_u16(), cols: std.num.min(cols, 10_000).to_u16(), xpixel: 0, ypixel: 0 } }
+
+priv fn Programs.start(mut p: Programs, link: bloodtable.session.Link, launch: bloodtable.clients.Launch, rows: u64, cols: u64) -> News needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let .Some(program) = bloodtable.clients.find(launch.names, path) else { return .Missing }
+    let files: Vec<str> = []
+    let args = launch.args.clone()
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "bloodtable")]
+    // Apps that were not started in Terminal have none, and programs would then show only ASCII.
+    if std.sys.Env.var("LANG") is .None && std.sys.Env.var("LC_ALL") is .None { env.push(("LC_CTYPE", "UTF-8")) }
+    for e in launch.env { env.push(e.clone()) }
+    try {
+        for (mark, text) in [(bloodtable.clients.SECRET, launch.secret.clone()), (bloodtable.clients.INPUT, launch.input.clone())] {
+            if text == "" { continue }
+            p.made += 1
+            let file = "${p.folder}/${p.made}"
+            write_private(p.folder, file, text)?
+            files.push(file.clone())
+            args = [a.replace(mark, file) for a in args]
+            env = [(e.0.clone(), e.1.replace(mark, file)) for e in env]
+        }
+        let options = pty.SpawnOptions { cwd: std.sys.Env.var("HOME") ?? "", env: .Overlay { set: env, unset: launch.unset.clone() }, size: size_of(rows, cols) }
+        let child = pty.Pty.spawn(program, args, options)?
+        let fd = child.wait_handle().as_raw_fd() ?? -1
+        // A full pipe must not stop the window.
+        let _ = (try std.os.fcntl_nonblocking(fd, true)) is .Ok(_)
+        p.all.push(Program { link, pty: move child, files, unsent: std.bytes.Bytes.new(), doing: (true, false) })
+        .Began { fd }
+    } catch { e => { remove(files); .Failed("${program} could not be started: ${e}") } }
+}
+
+/// Only this user can read it.
+priv fn write_private(folder: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? {
+        std.sys.Fs.make_dir_all(std.path.parent(folder) ?? "/")?
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600)?
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
+priv fn remove(files: [str]) needs { std.sys.Fs } { for f in files { let _ = (try std.sys.Fs.remove(f)) is .Ok(_) } }
+
+/// Sends what there is room for.
+priv fn Program.flush(mut x: Program) needs { pty.PtySys, std.os.Libc } {
+    while x.unsent.len() > 0 {
+        match try x.pty.write_some(x.unsent.view_of()) {
+            .Ok(n) => { if n == 0 { return }; let rest = std.bytes.Bytes.new(); rest.push_bytes(x.unsent.view_of()[n..x.unsent.len()]); x.unsent = move rest }
+            // Without anybody there, nobody needs it.
+            .Err(e) => { if !(e.kind is .WouldBlock) { x.unsent = std.bytes.Bytes.new() }; return }
+        }
+    }
+}
+
+/// What happened since the last time.
+pub fn Programs.look(mut p: Programs) -> Vec<(bloodtable.session.Link, News)> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock, macshell.Sys } {
+    let out: Vec<(bloodtable.session.Link, News)> = []
+    let i: u64 = 0
+    while i < p.all.len() {
+        let link = p.all[i].link
+        p.all[i].flush()
+        let said = p.all[i].read()
+        if !said.is_empty() { out.push((link, .Said(said))) }
+        if p.all[i].pty.is_eof() && p.all[i].pty.try_wait() is .Some(status) {
+            if (try p.all.swap_remove(i)) is .Ok(x) { (move x).drop_now(false) }
+            out.push((link, .Ended { how: how(status), ok: status == .Exited(0) }))
+            continue
+        }
+        let doing = p.all[i].look()
+        if doing != p.all[i].doing { p.all[i].doing = doing; out.push((link, .Doing { busy: doing.0, secret: doing.1 })) }
+        i += 1
+    }
+    p.end_some()
+    out
+}
+
+priv fn how(status: pty.ExitStatus) -> str { match status { .Exited(code) => "Exit code ${code}.", .Signaled(n) => "Ended by signal ${n}.", .Unknown => "The connection closed." } }
+
+priv fn Program.read(mut x: Program) -> Vec<u8> needs { pty.PtySys, std.os.Libc } {
+    let into = std.bytes.Bytes.new()
+    while into.len() < TURN_BYTES && !x.pty.is_eof() {
+        match try x.pty.read_some(mut into) { .Ok(n) => if n == 0 { break }, .Err(_) => break }
+    }
+    into.view_of().to_vec()
+}
+
+/// A shell or a client that waits for a line has the keyboard itself, and reads each key.
+priv fn Program.look(x: Program) -> (bool, bool) needs { pty.PtySys, macshell.Sys } {
+    let mode = x.pty.line_mode()
+    let own = x.pty.process_id().raw() == macshell.foreground(x.pty.wait_handle().as_raw_fd() ?? -1).to_u32()
+    (!(own && (mode == .RawNoEcho || mode == .RawEcho)), mode.is_password_prompt())
+}
+
+priv fn Program.drop_now(move x: Program, kill: bool) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    let Program { pty: child, files, .. } = move x
+    let _ = if kill { (move child).kill_and_close() } else { (move child).close() }
+    remove(files)
+}
+
+/// Lets go of those that have ended, or had their time.
+priv fn Programs.end_some(mut p: Programs) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    while i < p.ending.len() {
+        // Whoever cannot write does not end.
+        let _ = p.ending[i].read()
+        let ended = p.ending[i].pty.try_wait() is .Some(_)
+        if !ended && std.sys.Clock.now() < p.ending[i].until { i += 1; continue }
+        if (try p.ending.swap_remove(i)) is .Ok(x) { (move x).drop_now(!ended) }
+    }
+}
+
+/// Ends all of them, because the app ends.
+pub fn Programs.leave(move p: Programs) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let links = [x.link for x in p.all]
+    for link in links { let _ = p.take(.End(link)) }
+    let until = std.sys.Clock.now() + GRACE_NS
+    while !p.ending.is_empty() && std.sys.Clock.now() < until { p.end_some(); std.sys.Clock.sleep(std.time.millis(10)) }
+    let Programs { all, ending, folder, .. } = move p
+    for x in move all { (move x).drop_now(true) }
+    for x in move ending { (move x).drop_now(true) }
+    let _ = (try std.sys.Fs.remove_tree(folder)) is .Ok(_)
+}
+
+pub fn bytes_of(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.view_of().to_vec()
+}
