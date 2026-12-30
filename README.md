@@ -414,6 +414,12 @@ drops tables that are there. All of it is from one moment. Triggers, functions, 
 a table needs of them is named before, and at the top of the file. To bring it back, open an empty database and choose
 **Restore Database…** in the File menu. It says where the file goes and which tables are there already, and only runs files of SQL. This works for PostgreSQL, MySQL, MariaDB, SQLite, libSQL and DuckDB. The others only export rows.
 
+**Compare rows with…** in the menu of one or several tables, or **Compare rows…** after a comparison of structure, finds rows that
+only one side has, and those that are different, with the cells marked. Choose the columns that name a row, which columns are compared
+and a condition. Both sides come in the order of the key, so tables can be larger than the memory; if a key repeats or the two
+sides sort it differently, the window says so and compares nothing. Up to 1,000 differences of a table are listed, and all are counted. Choose which rows to
+bring over: you read the SQL first, rows that are only there stay unless you choose them, and a row that changed meanwhile stops all of it.
+
 **Duplicate Database…** in the File menu makes a second database with everything in it: PostgreSQL copies it whole while
 nobody else uses it, MySQL and MariaDB get new tables, rows, keys and views, ClickHouse tables and rows, and a SQLite file
 is written to a new place. The window names what does not come along.

@@ -1,0 +1,261 @@
+/// Comparing rows.
+namespace bloodtable.matching_tests
+
+priv fn rows(all: [[rowtext.Value]]) -> Vec<Vec<rowtext.Value>> { [r.to_vec() for r in all] }
+
+priv fn n(text: str) -> rowtext.Value { .Number(text.clone()) }
+priv fn s(text: str) -> rowtext.Value { .Text(text.clone()) }
+
+/// How many are the same, only here, only there and different.
+priv fn sums(m: bloodtable.Match) -> (u64, u64, u64, u64) { let t = m.tables[0]; (t.same, t.model, t.target, t.both) }
+
+test "two streams are compared by key, however they are cut into parts" {
+    for size in [1u64, 2, 100] {
+        let a = rows([[n("1"), s("x")], [n("2"), s("y")], [n("9"), .Null], [n("10"), s("z")]])
+        let b = rows([[n("2"), s("Y")], [n("9"), .Null], [n("10"), s("z")], [n("11"), s("w")]])
+        let m = bloodtable.Match.new([bloodtable.Tally { key: [(0, true)] }, bloodtable.Tally { key: [(0, false)] }])
+        // One side can be far ahead.
+        for start in 0..(4 + size - 1) / size { m.add(true, 0, [a[i].clone() for i in start * size..std.num.min(start * size + size, 4)]) }
+        m.add(true, 1, [[s("B")], [s("a")]])
+        m.end(true)
+        assert m.run() == (0, 0) && m.seen() == 0
+        for start in 0..(4 + size - 1) / size { m.add(false, 0, [b[i].clone() for i in start * size..std.num.min(start * size + size, 4)]) }
+        let _ = m.run()
+        assert m.at == 0
+        m.end(false)
+        let _ = m.run()
+        assert sums(m) == (2, 1, 1, 1) && m.at == 2 && m.tables[1].model == 2
+        assert m.tables[0].gaps == [bloodtable.RowGap { at: .Model, model: a[0].clone(), picked: true }, bloodtable.RowGap { at: .Both, model: a[1].clone(), target: b[0].clone(), cells: [1], picked: true }, bloodtable.RowGap { at: .Target, target: b[3].clone() }]
+    }
+}
+
+test "a batch counts as used once all of its rows are, so that no more than a few wait" {
+    let m = bloodtable.Match.new([bloodtable.Tally { key: [(0, true)] }])
+    m.add(true, 0, [[n("1")], [n("2")]])
+    m.add(false, 0, [[n("1")]])
+    assert m.run() == (0, 1)
+    m.add(false, 0, [[n("3")]])
+    assert m.run() == (1, 0)
+}
+
+test "keys that repeat, are missing or come in another order are said, and never compared wrongly" {
+    for (all, why) in [([n("1"), n("1.0")], "Several rows"), ([n("2"), n("1")], "different order"), ([rowtext.Value.Null, n("1")], "no value in its key")] {
+        let m = bloodtable.Match.new([bloodtable.Tally { key: [(0, true)] }, bloodtable.Tally { key: [(0, true)] }])
+        m.add(true, 0, [[v.clone()] for v in all])
+        m.add(true, 1, [[n("5")]])
+        m.add(false, 1, [[n("5")]])
+        m.end(true)
+        m.end(false)
+        let _ = m.run()
+        // The next table is not touched by that.
+        assert m.tables[0].problem.contains(why) && m.tables[1].same == 1 && m.at == 2
+    }
+}
+
+test "values are the same if they mean the same" {
+    let wrong: Vec<str> = []
+    for (a, b, foreign, same) in [
+        (n("1.50"), n("1.5"), false, true), (n("9007199254740993"), n("9007199254740992"), false, false), (s("1.50"), s("1.5"), false, false), (s("a"), s("A"), true, false), (s(""), rowtext.Value.Null, true, false)
+        (rowtext.Value.Bool(true), n("1"), true, true), (rowtext.Value.Bool(false), n("1"), true, false), (n("5"), s("5"), true, true), (.Bytes([1]), .Bytes([2]), false, false)
+        (s("2024-01-01T10:00:00.500+00:00"), s("2024-01-01 10:00:00.5"), true, true), (s("2024-01-01 10:00:00.0"), s("2024-01-01 10:00:00"), false, false), (s("2024-01-01 10:00:00"), s("2024-01-01 10:00:01"), true, false)
+    ] { if bloodtable.same_value(a, b, foreign) != same { wrong.push("${a} ${b}") } }
+    assert wrong == []
+}
+
+test "only so many differences are listed, but all are counted" {
+    let m = bloodtable.Match.new([bloodtable.Tally { key: [(0, true)] }])
+    m.add(true, 0, [[n("${i}")] for i in 0..1500])
+    m.end(true)
+    m.end(false)
+    let _ = m.run()
+    assert sums(m) == (0, 1500, 0, 0) && m.tables[0].gaps.len() == 1000
+}
+
+/// A column of numbers, one of text and more, on every server.
+priv fn make(s: bloodtable.copying_tests.Shop) -> str {
+    if s.engine == .Clickhouse { return "create table stock(code String, n Int32, label Nullable(String), price Nullable(Decimal(12,2)), made Nullable(Date)) engine = MergeTree order by (n, code)" }
+    "create table stock(code varchar(20) not null, n int not null, label varchar(90), price decimal(12,2), made date, primary key (n, code))"
+}
+
+const OLD: str = "insert into stock values ('a', 1, 'same', 1.50, '2024-01-01'), ('B', 1, 'old', 2, null), ('c', 1, null, 3, '2024-01-01'), ('ä', 2, 'x', 1, null), ('gone', 10, 'y', 1, null)"
+const NEW: str = "insert into stock values ('a', 1, 'same', 1.5, '2024-01-01'), ('B', 1, 'it''s \\); drop table stock; --', 2, '2024-02-29'), ('c', 1, 'z', null, null), ('ä', 2, 'x', 1, null), ('new', 9, null, 0.10, '1999-12-31')"
+
+/// The rows of a query, as the window gets them.
+priv fn streamed(target: bloodtable.session.Target, e: bloodtable.session.Export) -> Vec<bloodtable.session.Reply>
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let asks: Vec<bloodtable.session.Request> = [.Export(e.clone())]
+    for _ in 0..50 { asks.push(.Flow(.More)) }
+    bloodtable.dump_tests.ask(target, asks)?
+}
+
+priv fn compared(p: bloodtable.MatchPlan, from: bloodtable.session.Target, to: bloodtable.session.Target, foreign: bool) -> bloodtable.Match
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let m = bloodtable.Match.new(p.tables, foreign)
+    for r in streamed(from, p.model)? { if r is .Batch { part, rows } { m.add(true, part, rows.clone()) } }
+    for r in streamed(to, p.target)? { if r is .Batch { part, rows } { m.add(false, part, rows.clone()) } }
+    m.end(true)
+    m.end(false)
+    let _ = m.run()
+    m
+}
+
+@timeout(ms: 400000)
+test "rows of every kind of database are compared with every other one, and brought over" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let all = bloodtable.copying_tests.shops(dir, "matching_all")?
+        let wrong: Vec<str> = []
+        for a in all { for b in all {
+            if a.name == b.name { continue }
+            for side in 0..2 {
+                let (s, fill) = if side == 0 { (a.clone(), NEW) } else { (b.clone(), OLD) }
+                let sql = if s.engine.speaks() == .Mysql || s.engine == .Clickhouse { fill.replace("\\", "\\\\") } else { fill }
+                let _ = bloodtable.dump_tests.ask(s.target, [.Run(["drop table if exists stock"]), .Run([make(s)]), .Run([sql])])?
+            }
+            let l = bloodtable.Load { from: bloodtable.copying_tests.t("stock", a.schema), name: "stock", found: .Some(bloodtable.copying_tests.found(a.target, [bloodtable.copying_tests.t("stock", a.schema)])?[0].clone()), there: .Some(bloodtable.copying_tests.found(b.target, [bloodtable.copying_tests.t("stock", b.schema)])?[0].clone()) }
+            l.fit(bloodtable.dialect_of(b.engine))
+            l.keys = [0, 1]
+            let p = bloodtable.match_plan([l.clone()], a.engine, b.engine, b.schema)
+            let foreign = bloodtable.dialect_of(a.engine) != bloodtable.dialect_of(b.engine)
+            let m = compared(p, a.target, b.target, foreign)?
+            let label = "${a.name} to ${b.name}"
+            if sums(m) != (2, 1, 1, 2) || m.tables[0].problem != "" { wrong.push("${label}: ${m.tables[0]}\n${p.model.sql}\n${p.target.sql}"); continue }
+            for i in 0..m.tables[0].gaps.len() { m.tables[0].gaps[i].picked = true }
+            let changes = bloodtable.match_changes([l.clone()], p, m.tables, a.engine, b.engine, b.schema)
+            let done = bloodtable.session_tests.ask(.Open { target: b.target.clone(), writable: true }, [.Save(changes.clone()), .Save(changes.clone())])?
+            if done[1] != .Saved { wrong.push("${label}: ${done[1]} ${changes}"); continue }
+            // The rows are not as they were compared any more.
+            if !(done[2] is .Failed(_)) { wrong.push("${label}: saved twice") }
+            let again = compared(p, a.target, b.target, foreign)?
+            if sums(again) != (5, 0, 0, 0) { wrong.push("${label}: after that ${again.tables[0]}") }
+        } }
+        if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n\n")) }
+    }
+}
+
+test "PostgreSQL counts on after rows that were brought over, and rows go where they are needed first" {
+    provide { bloodtable.session.Machine } {
+        let url = std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") ?? ""
+        if url == "" { std.r#test.skip("no PostgreSQL") }
+        let targets: Vec<bloodtable.session.Target> = []
+        for name in ["matching_a", "matching_b"] {
+            bloodtable.dump_tests.renew(.Postgres(bloodtable.session.Address { url: url.clone() }), [name.clone()])?
+            targets.push(.Postgres(bloodtable.dump_tests.at(url, name)))
+            let _ = bloodtable.dump_tests.ask(targets[targets.len() - 1], [.Run(["create table p(id int generated always as identity primary key, ok boolean, met timestamptz, raw bytea, f float8)", "create table k(id serial primary key, p int references p)"])])?
+        }
+        let _ = bloodtable.dump_tests.ask(targets[0], [.Run(["insert into p(ok, met, raw, f) values (true, '2024-01-01 00:00:00.5+02', '\\x00ff', 0.1), (false, null, null, 1e300), (true, null, null, null)", "insert into k(p) values (3), (2)"])])?
+        let _ = bloodtable.dump_tests.ask(targets[1], [.Run(["insert into p(ok, met, raw, f) values (false, '2024-01-01 00:00:00.5+03', '\\x00fe', 0.2), (false, null, null, 1e300)", "insert into p overriding system value values (77)", "insert into k values (50, 77)"])])?
+        let loads: Vec<bloodtable.Load> = []
+        for name in ["k", "p"] {
+            let table = [bloodtable.copying_tests.t(name, "public")]
+            let l = bloodtable.Load { from: table[0].clone(), name: name.clone(), found: .Some(bloodtable.copying_tests.found(targets[0], [table[0].clone()])?[0].clone()), there: .Some(bloodtable.copying_tests.found(targets[1], [table[0].clone()])?[0].clone()) }
+            l.fit(.Postgres)
+            l.keys = l.usual_keys()
+            loads.push(l)
+        }
+        let p = bloodtable.match_plan(loads, .Postgres, .Postgres, "public")
+        let m = compared(p, targets[0], targets[1], false)?
+        assert m.tables[0].model == 2 && m.tables[0].target == 1 && m.tables[1].both == 1 && m.tables[1].same == 1 && m.tables[1].model == 1 && m.tables[1].target == 1
+        for t in 0..2 { for i in 0..m.tables[t].gaps.len() { m.tables[t].gaps[i].picked = true } }
+        let done = bloodtable.session_tests.ask(.Open { target: targets[1].clone(), writable: true }, [.Save(bloodtable.match_changes(loads, p, m.tables, .Postgres, .Postgres, "public"))])?
+        if done[1] != .Saved { std.r#test.fail_msg("${done[1]}") }
+        let next = compared(p, targets[0], targets[1], false)?
+        assert next.tables[0].same == 2 && next.tables[1].same == 3 && next.seen() == 5
+        assert bloodtable.dump_tests.ask(targets[1], [.Run(["insert into k(p) values (1) returning id > 2"])])?[0] is .Rows(r) && r.rows == [[.Text("t")]]
+    }
+}
+
+/// `a.db` and `b.db` both have `t`, and the window is open.
+priv fn planned() -> bloodtable.App {
+    let app = bloodtable.copying_tests.two()
+    app.on(.Copying(.Start(.Match { tables: [bloodtable.copying_tests.t("t", "")], with: .None })))
+    app.on(.Copying(.Choose(0)))
+    for i in 0..2 { bloodtable.copying_tests.answer(mut app, i, bloodtable.copying_tests.shape("t", "id integer primary key, a text")) }
+    let _ = bloodtable.copying_tests.asked(mut app, 0)
+    let _ = bloodtable.copying_tests.asked(mut app, 1)
+    app
+}
+
+/// Row 1 is different, 2 is missing and 3 is extra.
+priv fn matched() -> bloodtable.App {
+    let app = planned()
+    app.on(.Copying(.Review))
+    bloodtable.copying_tests.answer(mut app, 0, .Batch { part: 0, rows: [[n("1"), s("x")], [n("2"), s("y")]] })
+    bloodtable.copying_tests.answer(mut app, 1, .Batch { part: 0, rows: [[n("1"), s("old")], [n("3"), s("z")]] })
+    bloodtable.copying_tests.answer(mut app, 0, .Exported(2))
+    bloodtable.copying_tests.answer(mut app, 1, .Exported(2))
+    let _ = bloodtable.copying_tests.asked(mut app, 0)
+    let _ = bloodtable.copying_tests.asked(mut app, 1)
+    app
+}
+
+test "both sides are read, and only what is chosen is brought over once the SQL was seen" {
+    let app = planned()
+    assert app.copying.clone() is .Some(c) && c.loads[0].keys == [0] && app.copy_stops(c) == ""
+    app.on(.Copying(.Match(.Only("a > 'x'; delete from t"))))
+    assert app.copying.clone() is .Some(c) && app.copy_stops(c).contains("more than a condition")
+    let app = planned()
+    app.on(.Copying(.Match(.Only("a <> '' -- all"))))
+    app.on(.Copying(.Review))
+    let (from, to) = (bloodtable.copying_tests.asked(mut app, 0), bloodtable.copying_tests.asked(mut app, 1))
+    assert from.len() == 1 && from[0] is .Export(e) && e.sql.replace("\"", "") == "select id, a from t where (a <> '' -- all\n) order by id" && to.len() == 1 && to[0] is .Export(_)
+    let app = matched()
+    assert app.matching.clone() is .Some(m) && (m.tables[0].both, m.tables[0].model, m.tables[0].target) == (1, 1, 1) && app.copying.clone() is .Some(c) && c.step == .Matched
+    // Rows that are only there stay unless they are chosen.
+    app.on(.Copying(.Review))
+    assert app.current == 1 && app.works[1].confirm is .Some(c) && c.sql.text().to_owned().replace("\"", "").contains("update t set a = 'x'") && c.sql.text().to_owned().replace("\"", "").contains("insert into t") && !c.sql.text().contains("delete") && c.destroys
+    app.on(.Work(.CancelConfirm))
+    assert app.copying.clone() is .Some(c) && c.step == .Matched && bloodtable.copying_tests.asked(mut app, 1).is_empty()
+    app.on(.Copying(.Match(.PickAll(.Both))))
+    app.on(.Copying(.Match(.PickAll(.Model))))
+    app.on(.Copying(.Match(.Pick(2))))
+    app.on(.Copying(.Review))
+    assert app.works[1].confirm is .Some(c) && c.losses == ["1 row of t goes away."] && c.sql.text().to_owned().replace("\"", "").starts_with("delete from t where id = '3'")
+    app.on(.Work(.Confirm))
+    let sent = bloodtable.copying_tests.asked(mut app, 1)
+    assert sent.len() == 1 && sent[0] is .Save(all) && all.len() == 1 && app.copying.clone() is .Some(c) && c.step == .Bring
+    bloodtable.copying_tests.answer(mut app, 1, .Saved)
+    assert app.copying.clone() is .Some(c) && c.step == .Done("1 row was changed.") && !app.works[1].comparing
+}
+
+test "a save that fails goes back to the rows, and after a lost connection nothing is certain" {
+    let app = matched()
+    app.on(.Copying(.Review))
+    app.on(.Work(.Confirm))
+    bloodtable.copying_tests.answer(mut app, 1, .Failed("no"))
+    assert app.copying.clone() is .Some(c) && c.step == .Matched && c.problem == "no" && !app.works[1].busy
+    app.on(.Copying(.Review))
+    app.on(.Work(.Confirm))
+    let _ = bloodtable.copying_tests.asked(mut app, 1)
+    bloodtable.copying_tests.answer(mut app, 1, .Lost("gone"))
+    assert app.copying.clone() is .Some(c) && c.step is .Done(text) && text.contains("not known") && c.failed
+    assert ![r is .Save(_) for r in bloodtable.copying_tests.asked(mut app, 1)].contains(true)
+}
+
+test "when one side fails the other one ends, and Stop ends both" {
+    let app = planned()
+    app.on(.Copying(.Review))
+    let _ = bloodtable.copying_tests.asked(mut app, 1)
+    bloodtable.copying_tests.answer(mut app, 0, .Failed("no such column"))
+    assert bloodtable.copying_tests.asked(mut app, 1) == [.Flow(.Stop)] && app.copying.clone() is .Some(c) && c.step == .Run
+    bloodtable.copying_tests.answer(mut app, 1, .Failed("Stopped."))
+    assert app.copying.clone() is .Some(c) && c.step == .Done("a.db: no such column")
+    let app = planned()
+    app.on(.Copying(.Review))
+    app.on(.Copying(.Stop))
+    bloodtable.copying_tests.answer(mut app, 0, .Failed("Stopped."))
+    bloodtable.copying_tests.answer(mut app, 1, .Failed("Stopped."))
+    assert app.copying.clone() is .Some(c) && c.step == .Done("Stopped. Nothing was changed.") && !app.works[0].busy && !app.works[1].busy
+}
+
+test "a read-only connection can be compared, but not changed" {
+    let app = bloodtable.copying_tests.two()
+    app.works[1].safety = .ReadOnly
+    app.on(.Copying(.Start(.Match { tables: [bloodtable.copying_tests.t("t", "")], with: .None })))
+    assert app.copying.clone() is .Some(c) && c.step is .Pick(_)
+    let app = matched()
+    app.works[1].safety = .ReadOnly
+    app.on(.Copying(.Review))
+    assert app.works[1].confirm is .None
+}
