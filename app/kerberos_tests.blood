@@ -76,3 +76,48 @@ test "Kerberos needs no password, and only PostgreSQL has it" {
     d.others = "db-2"
     assert d.problems()[0].field == .Others
 }
+
+/// Passes on between these two until one side ends. Returns what went wrong.
+priv fn passed(move outer: std.os.Fd, move inner: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move inner)
+    std.sys.Net.set_nonblocking(inner, true) ?? ()
+    try {
+        let wire = bloodtable.kerberos.open(move outer)?
+        defer wire.close()
+        bloodtable.kerberos.pump(mut wire, inner)?
+        ""
+    } catch { e => e.message }
+}
+
+/// How much comes until there are `size` bytes. Nothing is read at first, so that the way there is full.
+priv fn read_late(fd: std.os.Fd, size: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(300))
+    let got = std.bytes.Bytes.new()
+    while got.len() < size && (try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0 {}
+    got.len()
+}
+
+test "nothing is lost while one side does not read" {
+    provide { bloodtable.session.Machine } {
+        let size: u64 = 3_000_000
+        for from_client in [true, false] {
+            let (client, inner) = std.sys.Unix.pair()?
+            errdefer { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move inner) }
+            let (server, outer) = std.sys.Unix.pair()?
+            let (from, to) = if from_client { (move client, move server) } else { (move server, move client) }
+            let (why, sent, got) = scope {
+                let sending = fork {
+                    let sent = (try std.sys.Net.send(from, [7u8 for _ in 0..size])) is .Ok(_)
+                    std.sys.Net.shutdown_write(from) ?? ()
+                    sent
+                }
+                let reading = fork { read_late(to, size) }
+                let why = passed(move outer, move inner)
+                (why, sending.join_ok(), reading.join_ok())
+            }
+            std.sys.Net.close_quiet(move from)
+            std.sys.Net.close_quiet(move to)
+            assert (why, sent, got) == ("", true, size)
+        }
+    }
+}
