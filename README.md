@@ -332,6 +332,10 @@ JSON is shown as a tree. Return or a click on an arrow opens and closes a part, 
 a right click copies a value, its name or its path, such as `$.user.emails[0]`. JSON of more than 100,000 parts or 100 levels
 stays text. **⌥↩** again, or **Edit**, changes the text. Values of query results can be read there too, but not changed.
 
+A list has a row for each element: arrays of PostgreSQL, ClickHouse and DuckDB, vectors of pgvector, and JSON arrays of plain values.
+Return changes an element, Delete removes it, and the buttons add one, move it or set it to NULL. A vector shows its dimensions and
+takes no other number of them.
+
 **Show as…** in the menu of a column name shows its values in another form: text, JSON, hex, a UUID (also one that MySQL's
 `uuid_to_bin(…, 1)` swapped), or Unix time in seconds or milliseconds as the time where you are, with its distance from UTC. Such
 values are blue, and the name says how they are shown. Only what you see changes: editing, copying, finding, filters and
@@ -647,6 +651,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/chart.blood` | A chart of the loaded rows |
+| `app/elements.blood` | The elements of a list in a cell |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
 | `app/lines.blood` | Gives each connection its own worker |
@@ -673,6 +678,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
 | `packages/textdiff/` | Compares two texts line by line |
+| `packages/lists/` | Reads and writes lists as each database does |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
 | `packages/plans/` | Reads query plans |

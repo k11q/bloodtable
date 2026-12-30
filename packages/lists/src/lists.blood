@@ -1,0 +1,176 @@
+/// Reads a list into its elements and writes it again.
+namespace lists
+
+/// More elements than this stay text.
+pub const MAX_ITEMS: u64 = 50_000
+
+/// Whose way of writing it is. ClickHouse shows its lists as JSON, but only reads its own way, with single quotes. A vector
+/// is one of pgvector.
+@derive(Copy, Eq, Show) pub enum Form { Postgres, DuckDb, House, Json, Vector }
+
+/// `None` is NULL. What is `plain` is written without quotes: a number, or a list in the list.
+@derive(Eq, Show) pub struct Item { pub text: Option<str>, pub plain: bool = false }
+
+/// `fresh` is what a new element is, unless its neighbour is a number or a list.
+@derive(Eq, Show) pub struct List { pub form: Form, pub items: Vec<Item> = [], pub fresh: Item = Item { text: .Some("") } }
+
+/// The list that `text` is, or nothing if it is another thing or too long. JSON with lists or objects in it is a tree instead.
+pub fn read(text: str, form: Form) -> Option<List> {
+    let b = std.bytes.of_str(text)
+    let (first, last) = (skip(b, 0), b.len())
+    while last > first && is_blank(b[last - 1]) { last -= 1 }
+    let (open, close): (u8, u8) = if form == .Postgres { ('{', '}') } else { ('[', ']') }
+    if last < first + 2 || b[first] != open || b[last - 1] != close { return .None }
+    let out = List { form }
+    let at = skip(b, first + 1)
+    if at == last - 1 { return .Some(out) }
+    loop {
+        if out.items.len() == MAX_ITEMS { return .None }
+        let end = piece_end(b, at, last - 1, form)?
+        out.items.push(item_of(text[at..end].clone(), form)?)
+        at = skip(b, end)
+        if at == last - 1 { return .Some(out) }
+        if at >= last || b[at] != ',' { return .None }
+        at = skip(b, at + 1)
+        if at >= last - 1 { return .None }
+    }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn skip(b: [u8], start: u64) -> u64 {
+    let at = start
+    while at < b.len && is_blank(b[at]) { at += 1 }
+    at
+}
+
+priv fn is_quote(c: u8, form: Form) -> bool { c == '"' || c == '\'' && (form == .DuckDb || form == .House) }
+
+/// Where the element at `start` ends, without spaces behind it.
+priv fn piece_end(b: [u8], start: u64, limit: u64, form: Form) -> Option<u64> {
+    if is_quote(b[start], form) { return quoted_end(b, start, limit) }
+    let (at, depth, end) = (start, 0u64, start)
+    while at < limit {
+        let c = b[at]
+        // In the middle of a word, it is only a sign.
+        if is_quote(c, form) && depth > 0 { at = quoted_end(b, at, limit)?; end = at; continue }
+        if c == '{' || c == '[' || c == '(' && form == .DuckDb { depth += 1 }
+        else if c == '}' || c == ']' || c == ')' && form == .DuckDb { if depth == 0 { return .None }; depth -= 1 }
+        else if c == ',' && depth == 0 { break }
+        at += if c == '\\' { 2 } else { 1 }
+        if !is_blank(c) { end = at }
+    }
+    if depth > 0 || end == start || end > limit { .None } else { .Some(end) }
+}
+
+priv fn quoted_end(b: [u8], start: u64, limit: u64) -> Option<u64> {
+    let at = start + 1
+    while at < limit && b[at] != b[start] { at += if b[at] == '\\' { 2 } else { 1 } }
+    if at < limit { .Some(at + 1) } else { .None }
+}
+
+priv fn item_of(piece: str, form: Form) -> Option<Item> {
+    let c = piece.byte(0)
+    if is_quote(c, form) {
+        if form == .Vector { return .None }
+        if form == .Json || form == .House && c == '"' { return .Some(Item { text: .Some(std.json.decode<str>(piece) ?? return .None) }) }
+        return .Some(Item { text: .Some(unmarked(piece[1..piece.len() - 1].clone(), form)) })
+    }
+    if form != .Vector && std.text.lower(piece) == "null" { return .Some(Item { text: .None }) }
+    if c == '{' || c == '[' || c == '(' {
+        if form == .Json || form == .Vector || form == .Postgres && c != '{' { return .None }
+        // What is in it goes back as this database writes it.
+        if form == .House { return .Some(Item { text: .Some(read(piece, form)?.write()), plain: true }) }
+        return .Some(Item { text: .Some(piece.clone()), plain: true })
+    }
+    if form == .Postgres { return .Some(Item { text: .Some(unmarked(piece, form)) }) }
+    if form == .DuckDb { return .Some(Item { text: .Some(piece.clone()) }) }
+    if is_plain(piece, form) { .Some(Item { text: .Some(piece.clone()), plain: true }) } else { .None }
+}
+
+/// A number, or a word that needs no quotes.
+priv fn is_plain(text: str, form: Form) -> bool {
+    if form != .Vector && (text == "true" || text == "false") { return true }
+    if form == .House && (text == "inf" || text == "-inf" || text == "nan") { return true }
+    text != "" && text != "null" && text.byte(0) != '"' && text.byte(0) != '[' && text.byte(0) != '{' && !is_blank(text.byte(0)) && !is_blank(text.byte(text.len() - 1)) && (try std.json.format_pretty(text)) is .Ok(_)
+}
+
+/// Without the backslashes. Only ClickHouse has some that mean another sign.
+priv fn unmarked(text: str, form: Form) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let (out, from, at): (str, u64, u64) = ("", 0, 0)
+    while at < text.len() {
+        if text.byte(at) != '\\' || at + 1 == text.len() { at += 1; continue }
+        out.push(text[from..at])
+        let sign = if form == .House { match text.byte(at + 1) { 'n' => "\n", 't' => "\t", 'r' => "\r", 'b' => "\u{8}", 'f' => "\u{c}", '0' => "\u{0}", _ => "" } } else { "" }
+        out.push(sign)
+        from = if sign == "" { at + 1 } else { at + 2 }
+        at += 2
+    }
+    out.push(text[from..])
+    out
+}
+
+pub fn List.write(l: List) -> str {
+    let (open, close) = if l.form == .Postgres { ("{", "}") } else { ("[", "]") }
+    "${open}${std.text.join([item_text(i, l.form) for i in l.items], if l.form == .DuckDb || l.form == .Json { ", " } else { "," })}${close}"
+}
+
+priv fn item_text(i: Item, form: Form) -> str {
+    let .Some(text) = i.text else { return if form == .Json { "null" } else { "NULL" } }
+    if i.plain { return text.clone() }
+    match form {
+        .Json => std.json.encode(text.clone())
+        .Vector => text.clone()
+        .Postgres => if text != "" && std.text.lower(text) != "null" && !has_any(text, "{}\",\\ \n\t\r\u{b}\u{c}") { text.clone() } else { "\"${marked(text, "\"")}\"" }
+        .DuckDb => if text != "" && std.text.lower(text) != "null" && !has_any(text, "[]{}(),:='\"\\\n\t\r") && !is_blank(text.byte(0)) && !is_blank(text.byte(text.len() - 1)) { text.clone() } else { "'${marked(text, "'")}'" }
+        .House => "'${marked(text, "'").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r").replace("\u{0}", "\\0")}'"
+    }
+}
+
+priv fn marked(text: str, quote: str) -> str { text.replace("\\", "\\\\").replace(quote, "\\${quote}") }
+
+priv fn has_any(text: str, signs: str) -> bool {
+    let all = std.bytes.of_str(signs)
+    for c in std.bytes.of_str(text) { if all.contains(c) { return true } }
+    false
+}
+
+/// The place whose element says what a new one at `at` is like.
+priv fn List.near(l: List, at: u64) -> Option<u64> { if l.items.is_empty() { .None } else { .Some(std.num.min(if at > 0 { at - 1 } else { 0 }, l.items.len() - 1)) } }
+
+/// Gives an element another text. Returns false if the list cannot have that.
+pub fn List.set(mut l: List, at: u64, text: Option<str>) -> bool {
+    let .Some(new) = text else {
+        if l.form == .Vector { return false }
+        l.items[at] = Item { text: .None, plain: false }
+        return true
+    }
+    let plain = l.items[at].plain
+    // The others say what it is.
+    if l.items[at].text is .None { plain = l.fresh.plain; for i in l.items { if i.text is .Some(_) { plain = i.plain; break } } }
+    if l.form == .Json { plain = plain && is_plain(new, .Json) }
+    else if l.form == .Vector { if !is_plain(new, .Vector) { return false }; plain = true }
+    else if plain && !fits(new, l.form) { return false }
+    l.items[at] = Item { text: .Some(new.clone()), plain }
+    true
+}
+
+/// Whether it can stand in a list without quotes.
+priv fn fits(text: str, form: Form) -> bool { read(text, form) is .Some(_) || form == .House && is_plain(text, form) || form == .DuckDb && text.starts_with("{") && read("[${text}]", form) is .Some(l) && l.items.len() == 1 }
+
+pub fn List.add(mut l: List, at: u64) {
+    let zero = Item { text: .Some("0"), plain: true }
+    let item = if l.form == .Vector { zero.clone() } else { l.fresh.clone() }
+    if l.near(at) is .Some(i) && l.items[i].plain { item = if is_plain(l.items[i].text ?? "", .House) { zero } else { l.items[i].clone() } }
+    let _ = (try l.items.insert(std.num.min(at, l.items.len()), item)) is .Ok(_)
+}
+
+pub fn List.remove(mut l: List, at: u64) { let _ = (try l.items.remove(at)) is .Ok(_) }
+
+pub fn List.move_to(mut l: List, from: u64, to: u64) {
+    if from >= l.items.len() || to >= l.items.len() { return }
+    let item = l.items[from].clone()
+    l.remove(from)
+    let _ = (try l.items.insert(to, item)) is .Ok(_)
+}

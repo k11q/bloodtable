@@ -26,6 +26,7 @@ pub struct Viewer {
     /// If it is text, that is here too, so that parts of it can be selected.
     pub text: Option<codeedit.Editor> = .None
     pub tree: Option<jsontree.Tree> = .None
+    pub elements: Option<Elements> = .None
     /// Why there is no tree.
     pub problem: str = ""
     pub face: Face = .Hex
@@ -39,7 +40,7 @@ pub struct Viewer {
 }
 
 /// A way to look at a value.
-@derive(Copy, Eq, Show) pub enum Face { Picture, Hex, Tree, Text }
+@derive(Copy, Eq, Show) pub enum Face { Picture, Hex, Tree, List, Text }
 
 @derive(Copy, Eq, Show) pub enum PartAction { CopyValue, CopyName, CopyPath, OpenAll, CloseAll }
 
@@ -58,7 +59,8 @@ pub enum ViewerMsg {
     Search(str)
     /// Does something with the selected part, or closes its menu.
     Pick(Option<PartAction>)
-    /// In the hex view or the tree.
+    Element(ElementMsg)
+    /// In the hex view, the tree or the list.
     Grid { action: datagrid.Action, view: datagrid.Size }
 }
 
@@ -68,6 +70,7 @@ pub fn Viewer.is_whole(x: Viewer) -> bool { !x.cut && x.bytes.len() == x.size }
 pub fn Viewer.says(x: Viewer) -> str {
     if x.is_null { return "NULL" }
     if x.says != "" && (x.tree is .None || x.tree is .Some(t) && t.search == "") { return x.says.clone() }
+    if x.elements is .Some(e) { return e.says() }
     if !x.is_whole() { return "The first ${grouped(x.bytes.len())} of ${count(x.size, "byte")}" }
     if x.tree is .Some(t) && t.search != "" { return if t.found == 0 { "Nothing found" } else { "${grouped(t.found)} found" } }
     if x.text is .Some(_) { return "${if x.tree is .Some(_) || x.problem != "" { "JSON" } else { "Text" }}, ${count(x.size, "byte")}${if x.problem == "" { "" } else { ". ${x.problem}" }}" }
@@ -80,9 +83,9 @@ pub fn Viewer.says(x: Viewer) -> str {
 priv fn Viewer.has_picture(x: Viewer) -> bool { x.look is .Some(l) && l.pixels is .Some(_) || x.image is .Some(_) }
 
 /// The ways to look at it, if there are several.
-pub fn Viewer.faces(x: Viewer) -> Vec<Face> { if x.has_picture() { [.Picture, .Hex] } else if x.tree is .Some(_) { [.Tree, .Text] } else { [] } }
+pub fn Viewer.faces(x: Viewer) -> Vec<Face> { if x.has_picture() { [.Picture, .Hex] } else if x.elements is .Some(_) { [.List, .Text] } else if x.tree is .Some(_) { [.Tree, .Text] } else { [] } }
 
-pub fn Face.label(f: Face) -> str { match f { .Picture => "Picture", .Hex => "Hex", .Tree => "Tree", .Text => "Text" } }
+pub fn Face.label(f: Face) -> str { match f { .Picture => "Picture", .Hex => "Hex", .Tree => "Tree", .List => "List", .Text => "Text" } }
 
 /// A name for the file with it.
 priv fn Viewer.file_name(x: Viewer) -> str {
@@ -121,6 +124,7 @@ fn Workspace.view_value(mut w: Workspace, cell: datagrid.Cell) {
     w.apply_cell()
     if w.tab.cell is .Some(_) { return }
     w.tab.viewer = .None
+    if w.elements_at(cell) is .Some(e) { w.show_list(cell, e); return }
     if w.cell_at(cell) is .Null && w.can_load(cell) {
         w.show_bytes(cell, bloodtable.session.Binary { bytes: [], size: 0 }, true)
         return
@@ -205,6 +209,7 @@ pub fn Viewer.part_items(x: Viewer) -> Vec<(PartAction, MenuItem)> {
 fn Workspace.keep_viewer(mut w: Workspace) {
     let gone = w.tab.viewer is .Some(x) && x.rows is .None && (x.cell != w.tab.grid.cursor || x.shown != w.cell_at(x.cell))
     if !gone { return }
+    if w.renew_list() { return }
     w.tab.viewer = .None
     if w.focus is .None || w.focus == .Some(.Viewer) { w.focus = .Some(.Grid) }
 }
@@ -238,6 +243,11 @@ fn Workspace.take_bytes(mut w: Workspace, move found: bloodtable.session.Binary)
 }
 
 fn Workspace.on_viewer(mut w: Workspace, move msg: ViewerMsg) {
+    if msg is .Element(m) { w.on_element(m); return }
+    if w.tab.viewer is .Some(x) && x.face == .List && msg is .Grid { action, view } { w.on_list(action.clone(), view); return }
+    // What was typed in the list is not lost with it.
+    w.apply_cell()
+    if w.tab.cell is .Some(_) { return }
     let .Some(x) = std.mem.replace(mut w.tab.viewer, .None) else { return }
     match move msg {
         .Close => { w.focus = .Some(.Grid); if x.rows is .Some(_) { w.tab.as_json = false }; return }
@@ -266,6 +276,7 @@ fn Workspace.on_viewer(mut w: Workspace, move msg: ViewerMsg) {
         }
         .Save => if x.is_whole() { w.file_wish = .Some(.Bytes { name: x.file_name(), bytes: x.bytes.clone() }) } else { w.warn("Only the start of this value is here, so it cannot be saved. Export the rows instead.") }
         .Show(face) => { x.face = face; w.focus = .Some(face.focus()) }
+        .Element(_) => {}
         .Load => if x.rows is .None && w.can_load(x.cell) { w.file_wish = .Some(.LoadBytes) }
         .Grid { action, view } => {
             if action is .Copy { w.copied = .Some(x.taken()) }
@@ -281,9 +292,10 @@ fn Workspace.on_viewer(mut w: Workspace, move msg: ViewerMsg) {
 }
 
 /// The selected lines as hex, or as text if only that is selected. Of a tree, the names or the values.
-priv fn Viewer.taken(x: Viewer) -> str {
+fn Viewer.taken(x: Viewer) -> str {
     let (rows, (_, cols)) = (each_row(picked_rows(x.grid)), x.grid.selection())
     if x.tree is .Some(t) { return std.text.join([if cols.first == 0 && cols.end == 1 { t.name(t.rows[i]) } else { t.value(t.rows[i]) } for i in rows if i < t.rows.len()], "\n") }
+    if x.elements is .Some(e) { return std.text.join([e.list.items[i].text.clone() ?? "NULL" for i in rows if i < e.list.items.len()], "\n") }
     if cols.first == 2 { return std.text.join([x.hex_row(row).2.clone() for row in rows], "\n") }
     std.text.join([std.enc.hex_str(x.bytes[row * HEX_BYTES..std.num.min((row + 1) * HEX_BYTES, x.bytes.len())]) for row in rows], "")
 }
