@@ -65,8 +65,8 @@ SQL and unsaved changes, and tries to connect again for about 8 minutes, or at o
 a statement that was running. If a statement does not react to **Stop**, press it again to connect anew. **Disconnect**, in
 the Database menu and in the list, lets go of the server and leaves everything on screen, and **Connect** brings it back.
 
-Under **General**, a connection can have a colour, an environment, tags, and a group such as `Client A/Internal`. The
-search finds all of these. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
+Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
+search finds all of these. Right-click a tag beside the list to rename it or to take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
 Shift to select several connections, and with Command to choose several tags at the left. After moving or tagging there is an **Undo**.
 Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
@@ -190,8 +190,9 @@ click opens it. Its menu also puts it into the editor, runs it, or moves it to a
 to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: choose **Move to folder…** in the menu of a table.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
-The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs or those of all
-connections, and pauses the history or clears it.
+The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs, those of
+some days or those of all connections, and pauses the history or clears it, or only what is listed. **Show all of it…** in the menu of a run
+has its whole SQL. A saved query keeps its last 20 texts: **Earlier versions…** in its menu shows them beside what it is now, and goes back to one.
 
 **Search** looks through tables, saved queries and the history, and switches databases and connections. Some letters of
 a name in their order are enough: `ordit` finds `order_items`. Before you type, it shows what you opened last. A query
@@ -604,6 +605,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
 | `app/edits.blood` | Unsaved changes, and the SQL that saves them |
 | `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
+| `app/versions.blood` | Earlier texts of a saved query, and one query of the history as a whole |
 | `app/tablefolders.blood`, `app/queryfolders.blood` | Folders in the sidebar |
 | `app/moving.blood` | Moves a query to another connection |
 | `app/rewind.blood` | Puts back what the last save of a table replaced |
