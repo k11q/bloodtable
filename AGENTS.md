@@ -2,9 +2,12 @@
 
 Read `ARCHITECTURE.md` first. It says where things are and what the rules are.
 
+Every change starts with an issue and reaches `main` through a pull request that names it, also a small one. `CONTRIBUTING.md` says how, and the skill
+`change` in `.claude/skills/` has the commands.
+
 - `. tools/env.sh` in each new shell, in the root of the repository.
 - `blood check` for types, `blood lint` must have no warnings, `blood test bloodtable.edits_tests` for one group of tests.
-- `./check.sh` runs everything, with real servers if Docker is running. It has to pass before a push.
+- `./check.sh` runs everything, with real servers if Docker is running. It has to pass before a merge.
 - `blood build bloodtable.main -o build/bloodtable --release` makes the program, `bin/app` the app to install.
 - Write the test first. A bug gets a test that fails without the fix.
 - Moving, renaming and splitting get commits of their own, in which nothing behaves differently.
