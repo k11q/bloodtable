@@ -12,7 +12,7 @@ LIMITS = {
     # Functions of more than 50 lines.
     "long": 209,
     # Functions with something six or more steps in.
-    "deep": 124,
+    "deep": 123,
     # Conditions with four or more parts.
     "conditions": 211,
     # Functions with six or more parameters.
