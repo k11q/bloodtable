@@ -22,20 +22,14 @@ pub fn mssql_errand(url: str, by_token: bool, door: bloodtable.route.Door, erran
                 }
                 // It has no sessions that only read, so this app looks at the SQL.
                 serve(talk) { request =>
-                    (
-                        if !writable && may_change(request, .Mssql) { Reply.Failed(READ_ONLY) } else { mssql_answer(mut conn, talk, manual, request) },
-                        mssql_transaction(conn)
-                    )
+                    let r = if !writable && may_change(request, .Mssql) { Reply.Failed(READ_ONLY) } else { mssql_answer(mut conn, talk, manual, request) }
+                    (r, mssql_transaction(conn))
                 }
             }
-            .Version => .Some(
-                .Tested {
-                    server: mssql_name(
-                        mssql_texts(mut conn, "select cast(serverproperty('ProductVersion') as nvarchar(50)), cast(serverproperty('EngineEdition') as int)")?[0]
-                    ),
-                    ms: 0
-                }
-            )
+            .Version => {
+                let sql = "select cast(serverproperty('ProductVersion') as nvarchar(50)), cast(serverproperty('EngineEdition') as int)"
+                .Some(.Tested { server: mssql_name(mssql_texts(mut conn, sql)?[0]), ms: 0 })
+            }
             // The worker itself stops.
             .Halt(_) => .None
         }
@@ -131,21 +125,23 @@ priv fn mssql_do(mut conn: tds.Conn, talk: Talk, request: Request) -> Reply need
             .Shapes { .. } => .Failed("The structure of this database cannot be compared.")
             .Alter { statements, .. } => { for sql in statements { let _ = mssql_read(mut conn, stop, sql) { _ => true }? }; .Altered }
             .Try(_) => .Failed(NO_TRY)
-            .Whole(sql) => {
-                let found = conn.query(mssql_scoped(sql, []), 1)?
-                if found.rows.is_empty() {
-                    .Failed(NO_ROW)
-                } else {
-                    match found.rows[0][0] {
-                        .Null => whole("")
-                        .Text(text) => whole(text)
-                        .Bytes(bytes) => whole_bytes(bytes.clone(), if found.rows[0].len() > 1 && found.rows[0][1] is .Text(size) { size.clone() } else { "" })
-                    }
-                }
-            }
+            .Whole(sql) => mssql_whole(mut conn, sql)?
             .EndTransaction { commit } => .Ended { commit }
         }
     } catch { e => mssql_failure(e, true) }
+}
+
+priv fn mssql_whole(mut conn: tds.Conn, sql: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
+    let found = conn.query(mssql_scoped(sql, []), 1)?
+    if found.rows.is_empty() {
+        .Failed(NO_ROW)
+    } else {
+        match found.rows[0][0] {
+            .Null => whole("")
+            .Text(text) => whole(text)
+            .Bytes(bytes) => whole_bytes(bytes.clone(), if found.rows[0].len() > 1 && found.rows[0][1] is .Text(size) { size.clone() } else { "" })
+        }
+    }
 }
 
 /// Runs `sql` with `values`, and reads dates in it as this app writes them, whatever the language of the user is.
@@ -512,6 +508,28 @@ priv fn mssql_structure(mut conn: tds.Conn, table: Table) -> Reply needs { std.s
         out.comment = row[0].clone()
     }
     if table.is_view { return .Structure { found: out, sql: mssql_look(mut conn, "select object_definition(object_id(${rel}))")?[0][0].clone() } }
+    mssql_keys(mut conn, rel, mut out)?
+    mssql_links(mut conn, rel, mut out)?
+    for row in mssql_look(mut conn, "select name, definition from sys.check_constraints where parent_object_id = object_id(${rel}) order by name")? {
+        // The server puts brackets around it, and so does the SQL that makes it.
+        out.checks.push(
+            structure.Check {
+                name: row[0].clone(),
+                sql: if row[1].starts_with("(") && row[1].ends_with(")") { row[1][1..row[1].len() - 1].clone() } else { row[1].clone() }
+            }
+        )
+    }
+    let sql = all_sql(structure.create(out, .Mssql))
+    for row in mssql_look(mut conn, "select name, object_definition(object_id) from sys.triggers where parent_id = object_id(${rel}) order by name")? {
+        out.triggers.push(structure.Trigger { name: row[0].clone(), sql: row[1].clone() })
+        // It must be alone in its batch.
+        sql.push("\nGO\n${std.text.trim(row[1])}\nGO")
+    }
+    .Structure { found: out, sql }
+}
+
+/// The primary key and the indexes.
+priv fn mssql_keys(mut conn: tds.Conn, rel: str, mut out: structure.Structure) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     for row in mssql_look(mut conn, MSSQL_INDEXES_SQL.replace("REL", rel))? {
         let name = sqltext.name_as(row[6], .Mssql)
         if row[1] == "1" {
@@ -538,6 +556,10 @@ priv fn mssql_structure(mut conn: tds.Conn, table: Table) -> Reply needs { std.s
         if out.indexes[at].columns != "" { out.indexes[at].columns.push(", ") }
         out.indexes[at].columns.push("${name}${if row[7] == "1" { " desc" } else { "" }}")
     }
+}
+
+/// The foreign keys.
+priv fn mssql_links(mut conn: tds.Conn, rel: str, mut out: structure.Structure) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tds.Error } {
     for row in mssql_look(mut conn, MSSQL_FOREIGN_SQL.replace("REL", rel))? {
         let last = out.links.len()
         let (from, to) = (sqltext.name_as(row[1], .Mssql), sqltext.name_as(row[4], .Mssql))
@@ -553,20 +575,4 @@ priv fn mssql_structure(mut conn: tds.Conn, table: Table) -> Reply needs { std.s
             }
         )
     }
-    for row in mssql_look(mut conn, "select name, definition from sys.check_constraints where parent_object_id = object_id(${rel}) order by name")? {
-        // The server puts brackets around it, and so does the SQL that makes it.
-        out.checks.push(
-            structure.Check {
-                name: row[0].clone(),
-                sql: if row[1].starts_with("(") && row[1].ends_with(")") { row[1][1..row[1].len() - 1].clone() } else { row[1].clone() }
-            }
-        )
-    }
-    let sql = all_sql(structure.create(out, .Mssql))
-    for row in mssql_look(mut conn, "select name, object_definition(object_id) from sys.triggers where parent_id = object_id(${rel}) order by name")? {
-        out.triggers.push(structure.Trigger { name: row[0].clone(), sql: row[1].clone() })
-        // It must be alone in its batch.
-        sql.push("\nGO\n${std.text.trim(row[1])}\nGO")
-    }
-    .Structure { found: out, sql }
 }

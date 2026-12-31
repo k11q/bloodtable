@@ -111,37 +111,11 @@ priv fn elastic_import(mut e: Elastic, talk: Talk, i: Import) -> Reply
     let .Some(into) = i.into else { return .Failed("Only JSON, CSV and Excel files can be imported here.") }
     let data = try { bloodtable.files.read(i.path)? } catch { problem => return .Failed(problem.message) }
     if !i.mark.is_empty() && i.mark != std.crypto.sha256(data).to_vec() { return .Failed(bloodtable.files.CHANGED) }
-    let names: Vec<str> = []
-    let known = std.Set.new<str>()
-    let columns = try {
-        bloodtable.sourcefile.each(into.format, data, into.how) { d =>
-            for (name, _) in d.fields { if known.insert(name.clone()) { names.push(name.clone()) } }
-            true
-        }?
-    } catch {
-        problem => return .Failed(problem.message)
-    }
-    // This is the order in which `peek` found them.
-    for name in columns { if known.insert(name.clone()) { names.push(name.clone()) } }
-    let to: Map<str, str> = Map.new()
-    for at in 0..names.len() {
-        if into.takes.is_empty() { let _ = to.insert(names[at].clone(), names[at].clone()) }
-        else if at < into.takes.len() && into.takes[at] is .Some(col) && col < into.columns.len() {
-            let _ = to.insert(names[at].clone(), into.columns[col].clone())
-        }
-    }
+    let names = try { elastic_names(into, data)? } catch { problem => return .Failed(problem.message) }
+    let to = into.goals(names)
     if into.mode != .Add {
-        if into.by != ["_id"] { return .Failed("Documents that are there are only found by their _id.") }
-        if i.upset != .Skip {
-            let (at, bad): (u64, u64) = (0, 0)
-            let read = try bloodtable.sourcefile.each(into.format, data, into.how) { d =>
-                at += 1
-                if elastic_wish(d, to).0 == "" { bad = at }
-                bad == 0
-            }
-            if read is .Err(problem) { return .Failed(problem.message.clone()) }
-            if bad > 0 { return .Failed("Document ${bad}: ${ELASTIC_NO_ID}\nNothing was added.") }
-        }
+        let why = elastic_unfit(i, into, data, to)
+        if why != "" { return .Failed(why) }
     }
     let path = "/${elastic.part(into.table)}/_bulk"
     let (body, at): (str, u64) = ("", 0)
@@ -161,13 +135,7 @@ priv fn elastic_import(mut e: Elastic, talk: Talk, i: Import) -> Reply
             }
         }
         if id == "" && into.mode != .Add { t.refuse(at, row.why, row.values); return true }
-        let source = bloodtable.sources.Doc { fields }.to_text()
-        let which = if id == "" { "{}" } else { "{\"_id\":${std.json.encode(id)}}" }
-        body.push(match into.mode {
-            .Add | .New => "{\"create\":${which}}\n${source}\n"
-            .Both => "{\"update\":${which}}\n{\"doc\":${source},\"doc_as_upsert\":true}\n"
-            .Update => "{\"update\":${which}}\n{\"doc\":${source}}\n"
-        })
+        body.push(elastic_action(into.mode, id, bloodtable.sources.Doc { fields }.to_text()))
         rows.push(row)
         if rows.len() >= MONGO_BATCH || body.len() >= MONGO_BATCH_BYTES {
             stopped = elastic_add(mut e, path, body, rows, into, i.upset == .Skip, mut t)
@@ -184,6 +152,55 @@ priv fn elastic_import(mut e: Elastic, talk: Talk, i: Import) -> Reply
         let _ = (try elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(into.table)}/_refresh" })) is .Ok(_)
     }
     if stopped is .Some(why) { why } else { .Imported(t) }
+}
+
+/// The names of all fields in the file.
+priv fn elastic_names(into: Into, data: [u8]) -> Vec<str> fails { bloodtable.store.Error } {
+    let names: Vec<str> = []
+    let known = std.Set.new<str>()
+    let columns = bloodtable.sourcefile.each(into.format, data, into.how) { d =>
+        for (name, _) in d.fields { if known.insert(name.clone()) { names.push(name.clone()) } }
+        true
+    }?
+    // This is the order in which `peek` found them.
+    for name in columns { if known.insert(name.clone()) { names.push(name.clone()) } }
+    names
+}
+
+/// The field that each column of the file goes to.
+pub fn Into.goals(into: Into, names: [str]) -> Map<str, str> {
+    let to: Map<str, str> = Map.new()
+    for at in 0..names.len {
+        if into.takes.is_empty() { let _ = to.insert(names[at].clone(), names[at].clone()) }
+        else if at < into.takes.len() && into.takes[at] is .Some(col) && col < into.columns.len() {
+            let _ = to.insert(names[at].clone(), into.columns[col].clone())
+        }
+    }
+    to
+}
+
+/// Why the documents of the file cannot be found in the index, or nothing.
+priv fn elastic_unfit(i: Import, into: Into, data: [u8], to: Map<str, str>) -> str {
+    if into.by != ["_id"] { return "Documents that are there are only found by their _id." }
+    if i.upset == .Skip { return "" }
+    let (at, bad): (u64, u64) = (0, 0)
+    let read = try bloodtable.sourcefile.each(into.format, data, into.how) { d =>
+        at += 1
+        if elastic_wish(d, to).0 == "" { bad = at }
+        bad == 0
+    }
+    if read is .Err(problem) { return problem.message.clone() }
+    if bad > 0 { "Document ${bad}: ${ELASTIC_NO_ID}\nNothing was added." } else { "" }
+}
+
+/// The two lines that add or change a document.
+priv fn elastic_action(mode: Mode, id: str, source: str) -> str {
+    let which = if id == "" { "{}" } else { "{\"_id\":${std.json.encode(id)}}" }
+    match mode {
+        .Add | .New => "{\"create\":${which}}\n${source}\n"
+        .Both => "{\"update\":${which}}\n{\"doc\":${source},\"doc_as_upsert\":true}\n"
+        .Update => "{\"update\":${which}}\n{\"doc\":${source}}\n"
+    }
 }
 
 priv const ELASTIC_NO_ID: str = "It has no _id, which tells whether it is there already."

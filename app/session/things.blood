@@ -103,70 +103,9 @@ priv fn postgres_thing(mut conn: pg.Conn, t: Thing) -> Reply needs { std.sys.Net
     let row = rows[0]
     let named = bloodtable.thing_named(t.schema, t.name, .Postgres)
     match t.kind {
-        .Function | .Procedure => {
-            let inputs = [
-                Input {
-                    name: i[0].clone(), kind: i[1].clone(), mode: match i[2] { "o" => "out", "b" => "inout", "v" => "variadic", _ => "in" },
-                    optional: i[3] == "t" && i[2] != "o"
-                }
-                for i in postgres_texts(mut conn, PG_INPUTS.replace("OID", row[0]))? if i[2] != "t"
-            ]
-            .Thing(
-                Definition {
-                    sql: row[1].clone(), args: row[2].clone(), about: [row[3].clone(), "owned by ${row[4]}"], comment: row[5].clone(), inputs,
-                    inner: row[6] is "trigger" | "event_trigger"
-                }
-            )
-        }
-        .Sequence => {
-            let next = ""
-            if row[9] == "t" {
-                let now = postgres_texts(mut conn, "select case when is_called then last_value::numeric + ${row[1]} else last_value end from ${named}")?
-                if !now.is_empty() { next = now[0][0].clone() }
-            }
-            // One that belongs to an identity column always stays with that.
-            let owner = if row[10].ends_with("|a") { "\n    owned by ${row[10][0..row[10].len() - 2]}" } else { "" }
-            let about: Vec<str> = ["owned by ${row[7]}"]
-            if row[10].ends_with("|i") { about.push("numbers ${row[10][0..row[10].len() - 2]}") }
-            let steps = "increment by ${row[1]}\n    minvalue ${row[2]}\n    maxvalue ${row[3]}\n    start with ${row[4]}"
-            let cycle = if row[6] == "t" { "cycle" } else { "no cycle" }
-            let named_owner = "alter sequence ${named} owner to ${sqltext.name_as(row[7], .Postgres)};"
-            .Thing(
-                Definition {
-                    sql: "create sequence ${named}\n    as ${row[0]}\n    ${steps}\n    cache ${row[5]}\n    ${cycle}${owner};\n\n${named_owner}",
-                    about,
-                    comment: row[8].clone(),
-                    next
-                }
-            )
-        }
-        .Type => {
-            if row[1] == "r" {
-                let parts = postgres_texts(mut conn, "select format_type(rngsubtype, null) from pg_range where rngtypid = ${row[0]}")?[0][0].clone()
-                return .Thing(
-                    Definition {
-                        sql: "create type ${named} as range (\n    subtype = ${parts}\n)",
-                        about: ["owned by ${row[2]}"],
-                        comment: row[3].clone()
-                    }
-                )
-            }
-            let (kind, query): (TypeKind, str) = match row[1] {
-                "e" => (.Enum, "select enumlabel, '' from pg_enum where enumtypid = ${row[0]} order by enumsortorder")
-                "d" => (.Domain, "select conname, pg_get_expr(conbin, 0) from pg_constraint where contypid = ${row[0]} and contype = 'c' order by conname")
-                _ => (
-                    .Fields,
-                    "select a.attname, format_type(a.atttypid, a.atttypmod) || case when a.attcollation <> f.typcollation and a.attcollation <> 0 then ' collate ' || a.attcollation::regcollation::text else '' end from pg_attribute a join pg_type t on t.typrelid = a.attrelid join pg_type f on f.oid = a.atttypid where t.oid = ${row[0]} and a.attnum > 0 and not a.attisdropped order by a.attnum"
-                )
-            }
-            let shape = TypeShape { kind, parts: [(p[0].clone(), p[1].clone()) for p in postgres_texts(mut conn, query)?] }
-            if kind == .Domain {
-                shape.base = row[4].clone()
-                shape.default = row[6].clone()
-                shape.needed = row[5] == "t"
-            }
-            .Thing(Definition { sql: bloodtable.type_sql(named, shape), about: ["owned by ${row[2]}"], comment: row[3].clone(), shape: .Some(shape) })
-        }
+        .Function | .Procedure => postgres_routine(mut conn, row)?
+        .Sequence => postgres_sequence(mut conn, named, row)?
+        .Type => postgres_own_type(mut conn, named, row)?
         .Trigger => .Thing(
             Definition {
                 sql: row[0].clone(), comment: row[2].clone(),
@@ -174,6 +113,73 @@ priv fn postgres_thing(mut conn: pg.Conn, t: Thing) -> Reply needs { std.sys.Net
             }
         )
     }
+}
+
+priv fn postgres_routine(mut conn: pg.Conn, row: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let inputs = [
+        Input {
+            name: i[0].clone(), kind: i[1].clone(), mode: match i[2] { "o" => "out", "b" => "inout", "v" => "variadic", _ => "in" },
+            optional: i[3] == "t" && i[2] != "o"
+        }
+        for i in postgres_texts(mut conn, PG_INPUTS.replace("OID", row[0]))? if i[2] != "t"
+    ]
+    .Thing(
+        Definition {
+            sql: row[1].clone(), args: row[2].clone(), about: [row[3].clone(), "owned by ${row[4]}"], comment: row[5].clone(), inputs,
+            inner: row[6] is "trigger" | "event_trigger"
+        }
+    )
+}
+
+priv fn postgres_sequence(mut conn: pg.Conn, named: str, row: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let next = ""
+    if row[9] == "t" {
+        let now = postgres_texts(mut conn, "select case when is_called then last_value::numeric + ${row[1]} else last_value end from ${named}")?
+        if !now.is_empty() { next = now[0][0].clone() }
+    }
+    // One that belongs to an identity column always stays with that.
+    let owner = if row[10].ends_with("|a") { "\n    owned by ${row[10][0..row[10].len() - 2]}" } else { "" }
+    let about: Vec<str> = ["owned by ${row[7]}"]
+    if row[10].ends_with("|i") { about.push("numbers ${row[10][0..row[10].len() - 2]}") }
+    let steps = "increment by ${row[1]}\n    minvalue ${row[2]}\n    maxvalue ${row[3]}\n    start with ${row[4]}"
+    let cycle = if row[6] == "t" { "cycle" } else { "no cycle" }
+    let named_owner = "alter sequence ${named} owner to ${sqltext.name_as(row[7], .Postgres)};"
+    .Thing(
+        Definition {
+            sql: "create sequence ${named}\n    as ${row[0]}\n    ${steps}\n    cache ${row[5]}\n    ${cycle}${owner};\n\n${named_owner}",
+            about,
+            comment: row[8].clone(),
+            next
+        }
+    )
+}
+
+priv fn postgres_own_type(mut conn: pg.Conn, named: str, row: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if row[1] == "r" {
+        let parts = postgres_texts(mut conn, "select format_type(rngsubtype, null) from pg_range where rngtypid = ${row[0]}")?[0][0].clone()
+        return .Thing(
+            Definition {
+                sql: "create type ${named} as range (\n    subtype = ${parts}\n)",
+                about: ["owned by ${row[2]}"],
+                comment: row[3].clone()
+            }
+        )
+    }
+    let (kind, query): (TypeKind, str) = match row[1] {
+        "e" => (.Enum, "select enumlabel, '' from pg_enum where enumtypid = ${row[0]} order by enumsortorder")
+        "d" => (.Domain, "select conname, pg_get_expr(conbin, 0) from pg_constraint where contypid = ${row[0]} and contype = 'c' order by conname")
+        _ => (
+            .Fields,
+            "select a.attname, format_type(a.atttypid, a.atttypmod) || case when a.attcollation <> f.typcollation and a.attcollation <> 0 then ' collate ' || a.attcollation::regcollation::text else '' end from pg_attribute a join pg_type t on t.typrelid = a.attrelid join pg_type f on f.oid = a.atttypid where t.oid = ${row[0]} and a.attnum > 0 and not a.attisdropped order by a.attnum"
+        )
+    }
+    let shape = TypeShape { kind, parts: [(p[0].clone(), p[1].clone()) for p in postgres_texts(mut conn, query)?] }
+    if kind == .Domain {
+        shape.base = row[4].clone()
+        shape.default = row[6].clone()
+        shape.needed = row[5] == "t"
+    }
+    .Thing(Definition { sql: bloodtable.type_sql(named, shape), about: ["owned by ${row[2]}"], comment: row[3].clone(), shape: .Some(shape) })
 }
 
 priv fn sqlite_thing(mut db: Lite, t: Thing) -> Reply

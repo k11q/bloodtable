@@ -10,15 +10,15 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 113,
+    "long": 99,
     # Functions with something six or more steps in.
-    "deep": 68,
+    "deep": 56,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
     "parameters": 165,
     # Blocks of four lines that are there more than once.
-    "copies": 43,
+    "copies": 37,
 }
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
@@ -36,6 +36,17 @@ STAY = {
     "draw_box": "One box of the diagram, where each part is placed with the same ten measures.",
     "Workspace.on_filter": "One arm for each message.",
     "Workspace.on_row_menu": "One arm for each action.",
+    "house_answer": "One arm for each request.",
+    "mongo_do": "One arm for each request.",
+    "mssql_do": "One arm for each request.",
+    "mysql_do": "One arm for each request.",
+    "postgres_do": "One arm for each request.",
+    "redis_answer": "One arm for each request.",
+    "sqlite_do": "One arm for each request.",
+    "postgres_visit": "The life of one connection, which closes at the end however that comes.",
+    "sqlite_serve": "The life of one open file, which closes at the end however that comes.",
+    "mongo_import": "One transaction, which ends where it began, with a count of what is in already.",
+    "helper": "A program in Python, line by line.",
     "grant": "One arm for each wish.",
     "logo_of": "One drawing for each database.",
     "App.has_dialog": "One long question, and each part names a dialog.",
