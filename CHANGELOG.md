@@ -2,6 +2,7 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- The app can lock itself while you are away, and Touch ID or the password of the Mac unlocks it
 - Each database has its logo, in the list of connections and wherever you choose one
 - Controls are beside what they change: Run is below the editor, and filters are above their lists
 - Buttons that are only a symbol say what they do when the pointer rests on them

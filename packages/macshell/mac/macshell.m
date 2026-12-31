@@ -1,5 +1,6 @@
 // Puts the menus of `ui.Menu` (its wire format is in Blood's pkg/ui/menu.blood) into the menu bar that the toolkit made.
 #import <AppKit/AppKit.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #include <fcntl.h>
 #include <objc/runtime.h>
 #include <unistd.h>
@@ -507,4 +508,38 @@ int32_t blood_macshell_closing(void) {
     if (e.type != NSEventTypeLeftMouseDown && e.type != NSEventTypeLeftMouseUp) return 0;
     NSWindow *window = e.window;
     return window != nil && (window.styleMask & NSWindowStyleMaskClosable) && e.locationInWindow.y > window.contentLayoutRect.size.height - 40;
+}
+
+uint64_t blood_macshell_idle(void) {
+    double s = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+    return s > 0 ? (uint64_t)s : 0;
+}
+
+static LAContext *g_ask;
+static BOOL g_unlocked;
+
+void blood_macshell_ask(const uint8_t *reason, uint64_t len) {
+    if (g_ask) return;
+    @autoreleasepool {
+        // Loaded only now, because it is seldom needed and would slow down every start.
+        [[NSBundle bundleWithPath:@"/System/Library/Frameworks/LocalAuthentication.framework"] load];
+        g_ask = [NSClassFromString(@"LAContext") new];
+        NSString *why = [[NSString alloc] initWithBytes:reason length:len encoding:NSUTF8StringEncoding];
+        [g_ask evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:why reply:^(BOOL ok, NSError *error) {
+            // Without a password, whoever is at this Mac may use all of it anyway.
+            BOOL open = ok || error.code == LAErrorPasscodeNotSet;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                g_ask = nil;
+                g_unlocked = open;
+                uint32_t none = 0;
+                (void)!write(g_pipe[1], &none, sizeof none);
+            });
+        }];
+    }
+}
+
+int32_t blood_macshell_unlocked(void) {
+    BOOL was = g_unlocked;
+    g_unlocked = NO;
+    return was;
 }
