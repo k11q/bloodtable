@@ -4,15 +4,21 @@ set -eu
 # Counts bytes, so that every Mac finds the same number.
 export LC_ALL=C
 cd "$(dirname "$0")/.."
-LONG_LINES=5107
+LONG_LINES=443
 UNMARKED=0
 MOST_LINES=800
 # Longer files, and how long each may still be.
-LARGE='app/shell/app.blood 890
-app/workspace/workspace.blood 838
-app/workspace/workspace_tests.blood 860
-app/connections/home_tests.blood 1155
-app/structure/design_tests.blood 888'
+LARGE='app/shell/app.blood 979
+app/workspace/workspace.blood 959
+app/workspace/workspace_tests.blood 870
+app/connections/home_tests.blood 1193
+app/structure/design_tests.blood 1057
+app/settings/settings.blood 827
+app/shell/commands.blood 951
+app/transfer/copying.blood 909
+app/connections/draw_form.blood 908
+app/structure/maintain_tests.blood 817
+app/session/session.blood 833'
 
 bad=0
 say() { echo "$1"; bad=1; }

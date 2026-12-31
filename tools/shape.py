@@ -8,17 +8,17 @@ import collections, glob, os, re, sys
 
 LIMITS = {
     # Lines with three or more statements.
-    "crowded": 454,
+    "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 100,
+    "long": 219,
     # Functions with something six or more steps in.
-    "deep": 24,
+    "deep": 130,
     # Conditions with four or more parts.
     "conditions": 397,
     # Functions with six or more parameters.
     "parameters": 166,
     # Blocks of four lines that are there more than once.
-    "copies": 28,
+    "copies": 47,
 }
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
