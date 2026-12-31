@@ -8,6 +8,8 @@ const LISTEN_POLL_MS: i64 = 200
 const NOTE_CLICK_MS: u64 = 3000
 const TICK_MS: i64 = 10_000
 const BEAT_MS: i64 = 1000
+/// How long after the start the app looks for a new version, when the window has long been there.
+const LOOK_NS: u64 = 3_000_000_000
 /// The toolkit offers the system's font only upright. This one is on every Mac and looks close to it.
 pub const ITALIC_FONT: str = "HelveticaNeue-MediumItalic"
 
@@ -30,7 +32,10 @@ priv struct Links {
 }
 
 pub fn main() -> u8 {
-    provide { bloodtable.session.Machine, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, macshell.Sys, macshell.Waker, pty.PtySys, std.os.Libc } {
+    provide { bloodtable.session.Machine, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, macshell.Keys, Keychain, macshell.Sys, macshell.Waker, pty.PtySys, std.os.Libc, std.sys.SystemStdio } {
+        if std.os.args() == ["--version"] {
+            return if (try std.sys.Stdio.write_out(std.bytes.of_str("bloodtable ${bloodtable.update.VERSION}\n"))) is .Ok(_) { 0 } else { 1 }
+        }
         let board = try { bloodtable.lines.Board.new((std.rand.below(std.rand.Bound(1 << 58)) ?? 0) * bloodtable.lines.LINES)? } catch { sqlite.Error { .. } => return 1 }
         let stops = [board.stop(i) for i in 0..bloodtable.lines.LINES]
         let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
@@ -52,11 +57,11 @@ pub fn main() -> u8 {
         let said: Vec<std.sync.Channel<bloodtable.mcp_server.Said>> = []
         for _ in 0..bloodtable.mcp_server.SLOTS { said.push(std.sync.Channel.unbounded<bloodtable.mcp_server.Said>()) }
         let app = App.new()
-        let args = std.os.args()
+        let args = [a.clone() for a in std.os.args() if a != bloodtable.update.FAILED]
         app.user_folder = std.sys.Env.var("HOME") ?? ""
         let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
         read_connections(mut app, file)
-        try { app.use_settings(bloodtable.papers.load_settings(std.path.parent(file) ?? ".")?) } catch { e => app.warn(e.message) }
+        try { app.start_with(bloodtable.papers.load_settings(std.path.parent(file) ?? ".")?) } catch { e => app.warn(e.message) }
         let oldest = if app.settings.history_days == 0 { 0 } else { (std.time.wall_ns() / 1_000_000_000).to_u64().saturating_sub(app.settings.history_days * 86_400) }
         try { app.papers = bloodtable.papers.load(std.path.parent(file) ?? ".", oldest)? } catch { e => app.warn(e.message) }
         // Without it, times are shown in UTC.
@@ -65,7 +70,11 @@ pub fn main() -> u8 {
         let _ = (try bloodtable.datafile.sweep("${std.path.parent(file) ?? "."}/files", std.time.Timestamp { ns: std.time.wall_ns() - 7 * 86_400_000_000_000 })) is .Ok(_)
         app.duck.here = std.sys.Fs.exists(bloodtable.library.file_in(std.sys.Env.var("HOME") ?? "")) ?? false
         if args.is_empty() { app.reopen() }
+        if std.os.args().contains(bloodtable.update.FAILED) { app.warn("The update could not be installed, so this is still ${bloodtable.update.VERSION}.") }
         for a in args { open_address(mut app, a) }
+        let home = app.user_folder.clone()
+        app.updates.place = bloodtable.update.place_of(std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? "", std.sys.Fs.resolve(home) ?? home, std.sys.Fs.exists(bloodtable.update.CASK) ?? false)
+        let ended = (Option<bloodtable.update.Staged>.None, false)
         scope {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
             for i in 0..orders.len() {
@@ -78,7 +87,7 @@ pub fn main() -> u8 {
             app.read_sources()
             app.wishes.push(.ReadThemes)
             let programs = bloodtable.programs.Programs.new("${std.path.parent(file) ?? "."}/terminals")
-            run_window(move app, mut board, mut programs, Links { orders, answers, meters, halts, folders, folded, ports, news, said, file })
+            ended = run_window(move app, mut board, mut programs, Links { orders, answers, meters, halts, folders, folded, ports, news, said, file })
             (move programs).leave()
             for o in orders { o.close() }
             halts.close()
@@ -93,6 +102,7 @@ pub fn main() -> u8 {
         for o in move orders { (move o).release() }
         for s in move said { (move s).release() }
         for m in move meters { (move m).release() }
+        if ended.0 is .Some(s) { bloodtable.update.finish(s, home, ended.1) }
         0
     }
 }
@@ -103,8 +113,10 @@ priv fn read_connections(mut app: App, file: str) needs { std.sys.Fs } {
     try { app.connections = bloodtable.store.load(file)?.connections } catch { e => app.home.broken = .Some(e.message) }
 }
 
-priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, links: Links) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys, pty.PtySys, std.os.Libc } {
+priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut programs: bloodtable.programs.Programs, links: Links) -> (Option<bloodtable.update.Staged>, bool) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, sqlite.Sys, duckdb.Sys, macshell.Sys, pty.PtySys, std.os.Libc } {
     let ws = Windows.new(move first)
+    ws.all[0].now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    if ws.all[0].looks_today() { ws.all[0].updates.due = .Some(std.sys.Clock.now() + LOOK_NS) }
     post(mut ws.all[0], mut board, links)
     try { ws.desk.log = bloodtable.papers.load_app_notes(std.path.parent(links.file) ?? ".")? } catch { e => ws.all[0].warn(e.message) }
     let menus = macshell.Bar.new<Msg>()
@@ -118,11 +130,14 @@ priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut progr
     let (font, data_font, icon) = ("", "", DockIcon.Usual)
     defer r.close()
     let kept: Vec<Held> = []
+    // Files and links wait here while the user has a dialog open.
+    let came: Vec<str> = []
     while r.next(mut ws, { ws, mut shell => declare(ws, mut shell, chosen) }, { screen, ws, mut v => draw_screen(ws, screen, mut v) }, { mut ws, move msg, mut cmds =>
         if msg is .MenuBar {
             for i in 0..ws.all.len() { ws.all[i].light_mac = !macshell.is_dark() }
             let dropped = macshell.dropped()
             if dropped.len() > 1 { handle(mut ws, mut board, mut programs, sent_by(ws.titled(dropped[0]), .Dropped([dropped[k].clone() for k in 1..dropped.len()])), mut cmds, links, false) }
+            came.append_move(macshell.opened())
             if macshell.unlocked() { ws.unlock() }
             while menus.chosen() is .Some(wanted) {
                 let id = ws.all[ws.in_front()].id
@@ -131,6 +146,8 @@ priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut progr
             // Other apps wake it the same way.
             handle(mut ws, mut board, mut programs, .MenuBar, mut cmds, links)
         } else { handle(mut ws, mut board, mut programs, move msg, mut cmds, links) }
+        let i = ws.in_front()
+        if !came.is_empty() && !ws.all[i].has_dialog() { let id = ws.all[i].id; handle(mut ws, mut board, mut programs, sent_by(id, .Opened(std.mem.take(mut came))), mut cmds, links, false) }
     }) {
         menus.show(ws.all[ws.in_front()].menus())
         let is_new = false
@@ -165,6 +182,7 @@ priv fn run_window(move first: App, mut board: bloodtable.lines.Board, mut progr
         carry_out(mut ws, i, links)
         post(mut ws.all[i], mut board, links)
     }
+    (ws.staged.clone(), ws.restarts)
 }
 
 /// What belongs to one window as long as it is open.
@@ -234,6 +252,7 @@ priv fn declare(ws: Windows, mut shell: ui.app.Shell<Screen, Msg>, chosen: i32) 
     // Without output, a program that has ended is noticed here.
     for fd in ws.all[0].fds { shell.fd(fd, .Programs) }
     if ws.all[0].programs_wait { shell.every("programs", std.time.millis(POLL_MS), .Programs) }
+    if ws.all[0].updates.due is .Some(at) { shell.at("updates", at, .Update(.Daily)) }
     let soon: Option<u64> = .None
     for app in ws.all { if app.terminal_deadline() is .Some(at) { soon = .Some(std.num.min(at, soon ?? at)) } }
     if soon is .Some(at) { shell.at("terminal", at, .Programs) }

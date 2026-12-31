@@ -1,5 +1,6 @@
 // Puts the menus of `ui.Menu` (its wire format is in Blood's pkg/ui/menu.blood) into the menu bar that the toolkit made.
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #include <fcntl.h>
 #include <objc/runtime.h>
@@ -36,6 +37,21 @@ static BOOL files_dropped(id self, SEL name, id<NSDraggingInfo> info) {
     uint32_t none = 0;
     (void)!write(g_pipe[1], &none, sizeof none);
     return YES;
+}
+
+static NSMutableArray<NSString *> *g_opened;
+
+// Only one link can wait, so that a web page cannot pile them up.
+static void open_urls(id self, SEL name, NSApplication *app, NSArray<NSURL *> *urls) {
+    (void)self, (void)name, (void)app;
+    if (!g_opened) g_opened = [NSMutableArray new];
+    for (NSURL *url in urls) {
+        NSString *one = url.fileURL ? url.path : url.absoluteString;
+        if (!url.fileURL) [g_opened filterUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH '/'"]];
+        if (one) [g_opened addObject:one];
+    }
+    uint32_t none = 0;
+    (void)!write(g_pipe[1], &none, sizeof none);
 }
 
 @interface BloodMenuTarget : NSObject <NSMenuItemValidation>
@@ -155,6 +171,8 @@ int32_t blood_macshell_fd(void) {
         [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(colorsChanged:) name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         [NSNotificationCenter.defaultCenter addObserver:g_target selector:@selector(windowShown:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
         watch_pointer();
+        // The toolkit's delegate does not know this. macOS asks for it when the delegate is set, so it learns it before.
+        class_addMethod(NSClassFromString(@"UiAppDelegate"), @selector(application:openURLs:), (IMP)open_urls, "v@:@@");
     }
     return g_pipe[0];
 }
@@ -191,11 +209,11 @@ uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
 }
 
 // One path at a time, and zero after the last.
-uint64_t blood_macshell_dropped(uint8_t *out, uint64_t cap) {
+static uint64_t take_first(NSMutableArray<NSString *> *all, uint8_t *out, uint64_t cap) {
     @autoreleasepool {
-        while (g_dropped.count > 0) {
-            NSData *path = [g_dropped.firstObject dataUsingEncoding:NSUTF8StringEncoding];
-            [g_dropped removeObjectAtIndex:0];
+        while (all.count > 0) {
+            NSData *path = [all.firstObject dataUsingEncoding:NSUTF8StringEncoding];
+            [all removeObjectAtIndex:0];
             if (path.length == 0 || path.length > cap) continue;
             memcpy(out, path.bytes, path.length);
             return path.length;
@@ -203,6 +221,10 @@ uint64_t blood_macshell_dropped(uint8_t *out, uint64_t cap) {
         return 0;
     }
 }
+
+uint64_t blood_macshell_dropped(uint8_t *out, uint64_t cap) { return take_first(g_dropped, out, cap); }
+
+uint64_t blood_macshell_opened(uint8_t *out, uint64_t cap) { return take_first(g_opened, out, cap); }
 
 // Zero if nothing was chosen.
 uint32_t blood_macshell_take(void) {
@@ -509,6 +531,26 @@ int32_t blood_macshell_closing(void) {
     NSWindow *window = e.window;
     return window != nil && (window.styleMask & NSWindowStyleMaskClosable) && e.locationInWindow.y > window.contentLayoutRect.size.height - 40;
 }
+
+int32_t blood_macshell_swap(const uint8_t *one, uint64_t one_len, const uint8_t *other, uint64_t other_len) {
+    @autoreleasepool {
+        NSString *a = [[NSString alloc] initWithBytes:one length:one_len encoding:NSUTF8StringEncoding];
+        NSString *b = [[NSString alloc] initWithBytes:other length:other_len encoding:NSUTF8StringEncoding];
+        return a != nil && b != nil && renamex_np(a.fileSystemRepresentation, b.fileSystemRepresentation, RENAME_SWAP) == 0;
+    }
+}
+
+// `SecItemDelete` refuses if another version of the app saved the password, but these older functions do not. Whether it is gone.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+int32_t blood_macshell_forget(const uint8_t *service, uint64_t service_len, const uint8_t *account, uint64_t account_len) {
+    SecKeychainItemRef found = NULL;
+    if (SecKeychainFindGenericPassword(NULL, (UInt32)service_len, (const char *)service, (UInt32)account_len, (const char *)account, NULL, NULL, &found) != errSecSuccess) return 0;
+    OSStatus status = SecKeychainItemDelete(found);
+    CFRelease(found);
+    return status == errSecSuccess;
+}
+#pragma clang diagnostic pop
 
 uint64_t blood_macshell_idle(void) {
     double s = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);

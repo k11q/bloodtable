@@ -1,10 +1,15 @@
 # What is new
 
-bloodtable has no numbered releases yet. The newest changes are first.
+The newest changes are first. A release has the lines below its version.
+
+## 0.1.0
 
 - Connect to MongoDB replica sets and `mongodb+srv://`, Redis and Valkey Sentinel and Cluster, and OpenSearch
 - A slow query says why it is slow and which index may help, and on PostgreSQL you can try that index without keeping it
+- Every state has a symbol and a word: Safe Mode, the connection, an open transaction, how a query or an export ended. A tab whose query ended while you were elsewhere is marked
+- The strip of tabs scrolls smoothly, and scrollbars of rows react to the pointer
 - Tabs look like tabs: lines are between them, and the open one goes over into what it shows. A line also sets off the side panel
+- An app to install, with updates that install after a click, links to connections, and files opened from the Finder
 - The app can lock itself while you are away, and Touch ID or the password of the Mac unlocks it
 - Vim keys in the editor and in the rows, and Emacs keys in the editor, if you choose them in the settings
 - Each database has its logo, in the list of connections and wherever you choose one
