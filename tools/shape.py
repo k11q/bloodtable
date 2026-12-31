@@ -13,8 +13,8 @@ LIMITS = {
     "long": 0,
     # Functions with something six or more steps in.
     "deep": 0,
-    # Conditions with four or more parts.
-    "conditions": 153,
+    # Conditions with four or more parts that mix `&&` and `||`. A plain list of what must all hold reads from left to right, so it is not counted.
+    "conditions": 58,
     # Functions with six or more parameters.
     "parameters": 0,
     # Blocks of four lines that are there more than once.
@@ -218,7 +218,8 @@ def measure():
             if x.count("; ") >= 2:
                 found["crowded"].append(f"{f}:{n}")
         for m in re.finditer(r"\b(?:if|while) ([^{]*)\{", "\n".join(lines)):
-            if len(re.findall(r"&&|\|\|", m.group(1))) >= 3:
+            joins = re.findall(r"&&|\|\|", m.group(1))
+            if len(joins) >= 3 and len(set(joins)) == 2:
                 line = "\n".join(lines)[:m.start()].count("\n") + 1
                 found["conditions"].append(f"{f}:{line}")
         for name, at, body in functions(lines):
