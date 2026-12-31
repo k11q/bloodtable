@@ -1,0 +1,269 @@
+/// Why a query is slow, in words, and what would help.
+namespace plans
+
+/// `index` would help. `sql` is what to run in any case, such as for new statistics.
+@derive(Eq, Show) pub struct Finding { pub step: u64, pub text: str, pub index: Option<Index> = .None, pub sql: str = "" }
+
+/// A query that takes less than this in ms is fast enough.
+const FAST: f64 = 50.0
+/// Reading fewer rows than this is quick in any way.
+const FEW_READ: f64 = 10_000.0
+/// PostgreSQL counts a page read as 1.
+const CHEAP: f64 = 1_000.0
+/// So many times more rows must be read than are needed.
+const WASTE: f64 = 5.0
+const JOIN_WASTE: f64 = 20.0
+/// A step that is less than this part of all work is not the reason.
+const LEAST_PART: f64 = 0.1
+const MOST_FINDINGS: u64 = 3
+
+/// The worst first. `took` is how long all of it took in ms, if it was measured.
+pub fn findings(steps: [Step], sql: str, known: [Known], took: f64, dialect: sqltext.Dialect) -> Vec<Finding> {
+    let measured = [s.measured for s in steps].contains(true)
+    if measured && took < FAST { return [] }
+    let work = Work { steps: told([s.clone() for s in steps], sql, dialect), part: shares(steps), plain: plain(sql, dialect), known: [k.clone() for k in known], dialect }
+    let all: Vec<(f64, Finding)> = []
+    for i in 0..steps.len {
+        // SQLite does not say how much each step is.
+        let part = if i < work.part.len() { work.part[i] } else { 1.0 }
+        if work.waste(i) is .Some(f) { if part >= LEAST_PART { all.push((part, f)); continue } }
+        if work.disk(i) is .Some(f) { let whole = std.f64.max(part, work.part_with(i)); if whole >= LEAST_PART { all.push((whole, f)); continue } }
+        if work.often(i) is .Some((whole, f)) { all.push((whole, f)); continue }
+        // A wrong guess can lead to a bad plan above it, while the step itself is quick.
+        if work.guess(i) is .Some(f) { if part >= LEAST_PART || steps[i].planned * 100.0 <= steps[i].real_rows { all.push((std.f64.max(part, 0.2) / 2.0, f)) } }
+    }
+    let out: Vec<Finding> = []
+    for _ in 0..std.num.min(all.len(), MOST_FINDINGS) {
+        let best: u64 = 0
+        for i in 0..all.len() { if all[i].0 > all[best].0 { best = i } }
+        out.push(all[best].1.clone())
+        all[best].0 = -1.0
+    }
+    out
+}
+
+/// The tables that it would help to know more about.
+pub fn asks(steps: [Step], sql: str, took: f64, dialect: sqltext.Dialect) -> Vec<Source> {
+    let measured = [s.measured for s in steps].contains(true)
+    let out: Vec<Source> = []
+    if measured && took < FAST { return out }
+    let all = sources(sql, dialect)
+    for s in steps {
+        if !(s.whole || s.thrown > 0.0 || s.measured && s.table != "" || automatic(s) is .Some(_)) { continue }
+        let alias = if automatic(s) is .Some((alias, _)) { alias } else { s.alias.clone() }
+        // The same name for two tables could be either.
+        let fits: Vec<Source> = []
+        for one in all { if std.text.eq_ignore_ascii_case(one.alias, alias) && !fits.contains(one) { fits.push(one.clone()) } }
+        if fits.len() == 1 && !out.contains(fits[0]) && out.len() < 6 { out.push(fits[0].clone()) }
+    }
+    out
+}
+
+/// SQLite makes an index for one query if there is none: the table, and what it looks up.
+priv fn automatic(s: Step) -> Option<(str, str)> {
+    if !s.name.contains(" USING AUTOMATIC ") { return .None }
+    let words = s.name.split(" ")
+    let (a, b) = (s.name.find("(") ?? return .None, s.name.find(")") ?? return .None)
+    .Some((if words.len() > 3 && words[2] == "AS" { words[3].clone() } else if words[1] == "TABLE" { words[2].clone() } else { words[1].clone() }, s.name[a + 1..b].clone()))
+}
+
+/// Some plans do not say what a query of one table looks for. Then it is in its text.
+priv fn told(move steps: Vec<Step>, sql: str, dialect: sqltext.Dialect) -> Vec<Step> {
+    if dialect != .Sqlite { return steps }
+    if plain(sql, dialect) is .Some(p) { for i in 0..steps.len() { if steps[i].whole && std.text.eq_ignore_ascii_case(steps[i].alias, p.source.alias) { steps[i].filter = p.filter.clone() } } }
+    steps
+}
+
+priv struct Work { steps: Vec<Step>, part: Vec<f64>, plain: Option<Plain>, known: Vec<Known>, dialect: sqltext.Dialect }
+
+priv fn Work.above(w: Work, i: u64) -> Option<u64> {
+    for k in 0..i { let j = i - 1 - k; if w.steps[j].depth < w.steps[i].depth { return .Some(j) } }
+    .None
+}
+
+priv fn Work.about(w: Work, alias: str) -> Option<Known> {
+    for k in w.known { if std.text.eq_ignore_ascii_case(k.alias, alias) { return .Some(k.clone()) } }
+    .None
+}
+
+/// The share of a step and all below it.
+priv fn Work.part_with(w: Work, i: u64) -> f64 {
+    if i >= w.part.len() { return 0.0 }
+    let sum = w.part[i]
+    for j in i + 1..w.steps.len() { if w.steps[j].depth <= w.steps[i].depth { break }; sum += w.part[j] }
+    sum
+}
+
+/// Rows that are read only to be thrown away.
+priv fn Work.waste(w: Work, i: u64) -> Option<Finding> {
+    let s = w.steps[i].clone()
+    let known = w.about(if automatic(s) is .Some((alias, _)) { alias } else { s.alias.clone() })
+    if automatic(s) is .Some((_, looks)) {
+        let .Some(k) = known else { return .None }
+        if k.rows < FEW_READ { return .None }
+        let choice = choose(about(looks, k.alias, w.dialect), [], k, w.dialect)
+        return .Some(Finding { step: i, text: "Makes an index on ${k.table.name} only for this query, and throws it away.", index: choice.index })
+    }
+    if !(s.whole || s.cond != "" && s.thrown > 0.0) || s.table == "" { return .None }
+    // SQLite looks only at rows, and says nothing about how many.
+    let blind = w.dialect == .Sqlite
+    let rows = if known is .Some(k) { k.rows } else { 0.0 }
+    let read = if s.measured { s.read } else { std.f64.max(if s.whole { rows } else { 0.0 }, std.f64.max(s.read, s.planned)) }
+    if read < FEW_READ || !s.measured && s.cost > 0.0 && s.cost < CHEAP && w.dialect == .Postgres { return .None }
+    let kept = if s.measured || s.read > 0.0 { std.f64.max(read - s.thrown * (if s.read > 0.0 { read / s.read } else { 1.0 }), 0.0) } else { s.planned }
+    // Workers only say how many rows they had on average. What gathers them knows it.
+    let shared = w.is_shared(i)
+    if s.measured && w.above(i) is .Some(j) && w.steps[j].name.starts_with("Gather") { kept = w.steps[j].real_rows; shared = false }
+    let (sort, limit) = w.order(i)
+    if !s.measured && w.stops_early(i) { return .None }
+    let few = !blind && s.filter != "" && kept * WASTE <= read
+    let (join, found) = w.join_of(i, read)
+    let top = limit > 0.0 && !sort.is_empty() && limit * JOIN_WASTE <= read
+    let conds = if s.cond != "" { about(s.cond, s.alias, w.dialect) } else { [] }
+    if s.filter != "" { for c in about(s.filter, s.alias, w.dialect) { conds.push(c.clone()) } }
+    let looks = blind && [c.op != .Other || c.open != "" for c in conds].contains(true)
+    if !few && join == "" && !top && !looks { return .None }
+    let how = if s.measured { num(read) } else if known is .Some(k) && k.at_least { "more than ${num(read)}" } else { "about ${num(read)}" }
+    let guess = if s.measured || blind { "" } else { ", by the estimate" }
+    let name = if known is .Some(k) { k.table.name.clone() } else { s.table.clone() }
+    let all = if !s.whole { "Finds ${how} rows of ${name} by an index" } else if s.loops >= 2.0 { "Reads all of ${name} ${num(s.loops)} times, ${how} rows together," } else if s.measured { "Reads all ${how} rows of ${name}" } else { "Reads all of ${name}, ${how} rows," }
+    let text = if few { "${all} and keeps ${if s.measured { "${if shared && kept < 1.0 { "almost " } else { "" }}${num(kept)}" } else { "about ${num(kept)}" }} of them${guess}." }
+        else if join != "" { "${all} for a join that finds ${if s.measured { num(found) } else { "about ${num(found)}" }}${guess}." }
+        else if top { "${all} and sorts ${if s.filter == "" { "them" } else { "those that fit" }} to show ${num(limit)}${guess}." }
+        else { "${all} and compares each. An index helps if few of them fit." }
+    let finding = Finding { step: i, text }
+    let .Some(k) = known else { return .Some(finding) }
+    // What is looked up for each row of another table only helps if those are few.
+    let usable: Vec<Cond> = []
+    let near = join == "" && w.few_before(i, read)
+    for c in conds { usable.push(if c.other == "" || near || s.cond != "" && about(s.cond, s.alias, w.dialect).contains(c) { c.clone() } else { Cond {} }) }
+    if join != "" { for c in about(join, s.alias, w.dialect) { usable.push(c.clone()) } }
+    // Only with all conditions in the index do the rows come out in order and stop early.
+    let alone = !few && join == "" && !looks
+    if alone && [!(c.op == .Same && !c.list) for c in usable].contains(true) { return .Some(finding) }
+    if join != "" { sort = [] }
+    let choice = choose(usable, sort, k, w.dialect)
+    if choice.why != "" { finding.text = "${finding.text} ${choice.why}" }
+    if choice.covered != "" { finding.text = "${finding.text} The ${choice.covered} fits, but was not used." }
+    finding.index = choice.index
+    .Some(finding)
+}
+
+/// Whether workers share the step.
+priv fn Work.is_shared(w: Work, i: u64) -> bool {
+    let at = i
+    while w.above(at) is .Some(j) { if w.steps[j].name.starts_with("Gather") { return true }; at = j }
+    false
+}
+
+/// What the rows of a step are sorted by right after it, and how many of them are shown.
+priv fn Work.order(w: Work, i: u64) -> (Vec<str>, f64) {
+    let sort: Vec<str> = []
+    let at = i
+    while w.above(at) is .Some(j) {
+        let s = w.steps[j].clone()
+        if s.name.starts_with("Limit") { if !sort.is_empty() { return (sort, if s.measured { std.f64.max(s.real_rows, 1.0) } else { s.planned }) }; break }
+        if s.name.starts_with("Sort") && sort.is_empty() && !s.sort.is_empty() { sort = [one.clone() for one in s.sort] }
+        else if !s.name.starts_with("Gather") && !s.name.starts_with("Filter: ") { break }
+        at = j
+    }
+    let .Some(p) = w.plain else { return (sort, 0.0) }
+    let sorts = [s.name.starts_with("Sort") || s.name.contains("B-TREE FOR ORDER BY") for s in w.steps].contains(true)
+    if !sorts || w.dialect == .Postgres { return (sort, 0.0) }
+    ([one.clone() for one in p.sort], p.limit)
+}
+
+/// A `limit` can end a step long before it read everything.
+priv fn Work.stops_early(w: Work, i: u64) -> bool {
+    if w.dialect == .Mysql && w.plain is .Some(p) && p.limit > 0.0 && p.sort.is_empty() { return true }
+    let at = i
+    while w.above(at) is .Some(j) {
+        let name = w.steps[j].name.clone()
+        if name.starts_with("Limit") { return true }
+        for all in ["Sort", "Hash", "Aggregate", "Group", "Unique", "WindowAgg", "Materialize"] { if name == all || name.starts_with("${all}: ") { return false } }
+        at = j
+    }
+    false
+}
+
+/// The condition of the join that a whole table is read for, if an index would find the few rows of it, and what the join finds.
+priv fn Work.join_of(w: Work, i: u64, read: f64) -> (str, f64) {
+    let at = i
+    while w.above(at) is .Some(j) {
+        let s = w.steps[j].clone()
+        if s.join != "" {
+            let first = j + 1 == at
+            // The side that must be shown whole must also be read whole.
+            let right_side = if s.name.contains("Anti") || s.name.contains("Full") || s.name.contains("Right Semi") { false } else if s.name.starts_with("Left") { !first } else if s.name.starts_with("Right") || s.name.contains("Semi") { first } else { true }
+            let gathers = s.measured && j > 0 && w.steps[j - 1].name.starts_with("Gather") && w.steps[j - 1].depth < s.depth
+            let (other, found): (f64, f64) = (0.0, if gathers { w.steps[j - 1].real_rows } else if s.measured { s.real_rows } else { s.planned })
+            for k in below_of(w.steps, j) { if k != at { other = if w.steps[k].measured { w.steps[k].real_rows / w.steps[k].loops } else { w.steps[k].planned } } }
+            let many = other * JOIN_WASTE > read || found * WASTE > read
+            return if right_side && !many { (s.join, found) } else { ("", 0.0) }
+        }
+        if s.name != "Hash" && s.name != "Materialize" && s.name != "Sort" && !s.name.starts_with("Gather") && !s.name.starts_with("Filter: ") { break }
+        at = j
+    }
+    ("", 0.0)
+}
+
+/// Whether what comes before a step in a nested loop is little.
+priv fn Work.few_before(w: Work, i: u64, read: f64) -> bool {
+    let at = i
+    while w.above(at) is .Some(j) {
+        if std.text.lower(w.steps[j].name).contains("nested loop") {
+            let before: f64 = 0.0
+            for k in below_of(w.steps, j) { if k >= at { break }; let s = w.steps[k]; before = if s.whole && s.read > 0.0 { s.read - s.thrown } else if s.measured { s.real_rows } else { s.planned } }
+            return before > 0.0 && before * JOIN_WASTE <= read
+        }
+        if !w.steps[j].name.starts_with("Filter: ") { break }
+        at = j
+    }
+    false
+}
+
+/// Work that did not fit in memory. Only PostgreSQL says so.
+priv fn Work.disk(w: Work, i: u64) -> Option<Finding> {
+    let s = w.steps[i]
+    if !s.measured || s.disk == 0.0 && s.batches <= 1.0 { return .None }
+    let what = if s.name.contains("Sort") { "sort" } else if s.name == "Hash" { "join" } else { "grouping" }
+    let size = if s.disk > 0.0 { "wrote ${megabytes(s.disk)} to disk" } else { "went over the disk in ${num(s.batches)} parts" }
+    .Some(Finding { step: i, text: "The ${what} did not fit in memory and ${size}. A higher work_mem can keep it in memory." })
+}
+
+/// A step that runs again for each row of another one.
+priv fn Work.often(w: Work, i: u64) -> Option<(f64, Finding)> {
+    let s = w.steps[i]
+    if !s.measured || s.loops < FEW_READ { return .None }
+    if w.above(i) is .Some(j) { if w.steps[j].loops >= FEW_READ { return .None } }
+    let whole = w.part_with(i)
+    if whole < 0.3 { return .None }
+    .Some((whole, Finding { step: i, text: "Runs \"${s.name}\" ${num(s.loops)} times, once for each row that it is needed for. Each run is quick, but there are many." }))
+}
+
+/// An estimate that is far from the truth.
+priv fn Work.guess(w: Work, i: u64) -> Option<Finding> {
+    let s = w.steps[i].clone()
+    if s.table == "" || !is_far(s) || std.f64.max(s.planned, s.real_rows) < 1_000.0 { return .None }
+    if s.planned > s.real_rows {
+        // These can stop before they have all rows.
+        let at = i
+        while w.above(at) is .Some(j) { for stop in ["Limit", "Merge", "Semi", "Anti"] { if w.steps[j].name.contains(stop) { return .None } }; at = j }
+    }
+    let sql = match w.about(s.alias) {
+        .Some(k) => { let schema = if k.table.schema == "" { "" } else { "${sqltext.name_as(k.table.schema, w.dialect)}." }; "${if w.dialect == .Mysql { "analyze table" } else { "analyze" }} ${schema}${sqltext.name_as(k.table.name, w.dialect)}" }
+        .None => ""
+    }
+    .Some(Finding { step: i, text: "Expected ${num(s.planned)} rows of ${s.table} and got ${num(s.real_rows)}. Its statistics may be old, and then the database picks a bad plan.", sql })
+}
+
+/// A whole number with commas, or `none`.
+fn num(n: f64) -> str {
+    let digits = "${std.f64.round(n).to_i64()}"
+    if digits == "0" { return "none" }
+    let out = ""
+    for i in 0..digits.len() { if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }; out.push(digits[i..i + 1]) }
+    out
+}
+
+priv fn megabytes(kb: f64) -> str { if kb < 1024.0 { "${num(kb)} kB" } else { "${num(kb / 1024.0)} MB" } }

@@ -1,0 +1,416 @@
+/// Which index would help a step of a plan. Where a condition is not understood, there is none.
+namespace plans
+
+/// A table that a statement reads, and its name in there.
+@derive(Eq, Show) pub struct Source { pub alias: str, pub schema: str, pub name: str }
+
+/// What the database says about a table. `at_least` means that it was not counted further than `rows`.
+@derive(Eq, Show) pub struct Known { pub alias: str, pub table: structure.Structure, pub rows: f64 = 0.0, pub bytes: f64 = 0.0, pub at_least: bool = false }
+
+/// An index to make. `columns` are written as in SQL.
+@derive(Eq, Show) pub struct Index { pub schema: str, pub table: str, pub columns: Vec<str>, pub name: str = "", pub rows: f64 = 0.0, pub bytes: f64 = 0.0 }
+
+pub fn Index.sql(x: Index, dialect: sqltext.Dialect) -> str {
+    let table = "${if x.schema == "" { "" } else { "${sqltext.name_as(x.schema, dialect)}." }}${sqltext.name_as(x.table, dialect)}"
+    let name = if x.name == "" { "" } else { "${sqltext.name_as(x.name, dialect)} " }
+    // SQLite has the schema at the name of the index.
+    if dialect == .Sqlite && x.schema != "" { return "create index ${sqltext.name_as(x.schema, dialect)}.${name}on ${sqltext.name_as(x.table, dialect)} (${std.text.join(x.columns, ", ")})" }
+    "create index ${name}on ${table} (${std.text.join(x.columns, ", ")})"
+}
+
+struct Word { text: str, low: str, kind: sqltext.Kind }
+
+@derive(Copy, Eq, Show) enum Op { Same, Range, Other }
+
+/// One part of a condition. `column` is empty if it is not about one column of a table.
+@derive(Eq, Show) struct Cond {
+    owner: str = ""
+    column: str = ""
+    op: Op = .Other
+    /// The table that the other side is from, if it is a column too.
+    other: str = ""
+    /// What the statement does to the column before it compares, and the name of that function or the type of that cast.
+    around: str = ""
+    by: str = ""
+    /// It can be one of several values.
+    list: bool = false
+    /// It is compared with a number.
+    number: bool = false
+    /// It starts with any text.
+    open: str = ""
+    /// Such as `<>`, which most rows fit.
+    mild: bool = false
+}
+
+/// The conditions that must all be true. Where two columns are compared, there is one for each of them.
+priv fn conditions(text: str, dialect: sqltext.Dialect) -> Vec<(Cond, Cond)> {
+    let out: Vec<(Cond, Cond)> = []
+    let words = words_of(text, dialect)
+    add_conditions(words, 0, words.len(), mut out)
+    out
+}
+
+fn words_of(text: str, dialect: sqltext.Dialect) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for t in sqltext.tokens(text, dialect) {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        let word = text[t.start..t.end].clone()
+        let quoted = t.kind == .Name && (word.starts_with("\"") || word.starts_with("`") || word.starts_with("["))
+        // Names without quotes are the same in small letters.
+        let name = if quoted { let end = word[word.len() - 1..].clone(); word[1..word.len() - 1].clone().replace("${end}${end}", end) } else if dialect == .Postgres { std.text.lower(word) } else { word.clone() }
+        out.push(Word { low: if quoted { "" } else { std.text.lower(word) }, text: if t.kind == .Name { name } else { word }, kind: t.kind })
+    }
+    out
+}
+
+/// How deep in brackets it is after `w`.
+priv fn deeper(depth: i64, w: Word) -> i64 { if w.kind != .Symbol { depth } else if w.text == "(" || w.text == "[" { depth + 1 } else if w.text == ")" || w.text == "]" { depth - 1 } else { depth } }
+
+/// Without the brackets around all of it.
+priv fn bared(words: [Word], a: u64, b: u64) -> (u64, u64) {
+    let (a, b) = (a, b)
+    while b > a + 1 && words[a].text == "(" && words[a].kind == .Symbol {
+        let (depth, i) = (deeper(0, words[a]), a + 1)
+        while i < b && depth > 0 { depth = deeper(depth, words[i]); i += 1 }
+        if i != b || depth != 0 { break }
+        a += 1
+        b -= 1
+    }
+    (a, b)
+}
+
+priv fn add_conditions(words: [Word], from: u64, to: u64, mut out: Vec<(Cond, Cond)>) {
+    let (a, b) = bared(words, from, to)
+    if a >= b { return }
+    let (depth, start, between): (i64, u64, bool) = (0, a, false)
+    let parts: Vec<(u64, u64)> = []
+    for i in a..b {
+        depth = deeper(depth, words[i])
+        if depth != 0 { continue }
+        let w = words[i]
+        if w.low == "or" || w.low == "xor" || w.low == "case" || w.text == "|" { out.push((Cond {}, Cond {})); return }
+        if w.low == "between" { between = true }
+        if w.low == "and" { if between { between = false } else { parts.push((start, i)); start = i + 1 } }
+    }
+    if parts.is_empty() { out.push(comparison(words, a, b)); return }
+    parts.push((start, b))
+    for (x, y) in parts { add_conditions(words, x, y, mut out) }
+}
+
+priv fn is_one(word: str, of: [str]) -> bool { for one in of { if one == word { return true } }; false }
+
+priv fn is_compare(w: Word) -> bool { w.kind == .Symbol && is_one(w.text, ["=", "<", ">", "!", "~", "@", "&", "?", "#"]) }
+
+priv fn comparison(words: [Word], a: u64, b: u64) -> (Cond, Cond) {
+    let none = Cond {}
+    let (depth, i): (i64, u64) = (0, a)
+    while i < b {
+        depth = deeper(depth, words[i])
+        if depth == 0 && (is_compare(words[i]) || is_one(words[i].low, ["like", "ilike", "in", "between", "is", "not"])) { break }
+        i += 1
+    }
+    if i >= b { return (Cond {}, none) }
+    let (j, op) = (i + 1, if words[i].low != "" { words[i].low.clone() } else { words[i].text.clone() })
+    if is_compare(words[i]) { while j < b && is_compare(words[j]) { op.push(words[j].text); j += 1 } }
+    let (left, right) = (side(words, a, i), side(words, j, b))
+    if op == "is" || op == "<>" || op == "!=" { return (Cond { mild: op != "is" || j + 1 < b && words[j].low == "not", ..Cond {} }, none) }
+    if op == "~~" || op == "~~*" || op == "like" || op == "ilike" {
+        let text = if j < b && words[j].kind == .Text { words[j].text.clone() } else { "" }
+        return (Cond { owner: left.owner, column: left.column, open: if text.starts_with("'%") || text.starts_with("'_") { "like ${text}" } else { "" }, ..Cond {} }, none)
+    }
+    if op == "in" {
+        if j >= b || words[j].text != "(" || !all_values(words, j, b) { return (Cond {}, none) }
+        return (Cond { op: .Same, list: true, ..left }, none)
+    }
+    if op == "between" {
+        let middle = j
+        while middle < b && words[middle].low != "and" { middle += 1 }
+        return (if all_values(words, j, middle) && all_values(words, middle + 1, b) { Cond { op: .Range, ..left } } else { Cond {} }, none)
+    }
+    let any = op == "=" && j < b && words[j].low == "any"
+    if any { return (if all_values(words, j + 1, b) { Cond { op: .Same, list: true, ..left } } else { Cond {} }, none) }
+    let kind: Op = match op { "=" => .Same, "<" | ">" | "<=" | ">=" => .Range, _ => { return (Cond {}, Cond {}) } }
+    if left.column != "" && right.column != "" {
+        if left.owner == right.owner { return (Cond {}, Cond {}) }
+        return (Cond { op: kind, other: right.owner.clone(), ..left.clone() }, Cond { op: kind, other: left.owner.clone(), ..right })
+    }
+    if left.column != "" && all_values(words, j, b) { return (Cond { op: kind, number: is_number(words, j, b), ..left }, none) }
+    if right.column != "" && all_values(words, a, i) { return (Cond { op: kind, number: is_number(words, a, i), ..right }, none) }
+    (Cond {}, Cond {})
+}
+
+priv fn is_number(words: [Word], from: u64, to: u64) -> bool { let (a, b) = bared(words, from, to); b == a + 1 && words[a].kind == .Number }
+
+/// Only values that stay the same while the statement runs.
+priv fn all_values(words: [Word], a: u64, b: u64) -> bool {
+    if a >= b { return false }
+    let i = a
+    while i < b {
+        let w = words[i]
+        // A type after `::` can have several words.
+        if w.text == ":" && i + 1 < b && words[i + 1].text == ":" {
+            i += 2
+            while i < b && (words[i].kind == .Name || words[i].kind == .Keyword && words[i].low == "without" || words[i].low == "with") { i += 1 }
+            continue
+        }
+        let known = match w.low { "now" | "current_date" | "current_timestamp" | "current_time" | "localtimestamp" | "localtime" | "interval" | "date" | "timestamp" | "array" | "day" | "month" | "year" | "hour" | "minute" | "week" | "true" | "false" | "null" => true, _ => false }
+        if (w.kind == .Name || w.kind == .Keyword) && !known && !w.low.starts_with("_") { return false }
+        i += 1
+    }
+    true
+}
+
+/// A column, maybe with something around it. If there is none, `column` is empty.
+priv fn side(words: [Word], from: u64, to: u64) -> Cond {
+    let (a, b) = bared(words, from, to)
+    if a >= b { return Cond {} }
+    if words[b - 1].kind == .Name && ((b - a) == 1 || (b - a) % 2 == 1 && (b - a) <= 7) {
+        let plain = true
+        for k in 0..b - a { if k % 2 == 1 { plain = plain && words[a + k].text == "." } else { plain = plain && words[a + k].kind == .Name } }
+        if plain { return if b - a == 1 && words[a].low.starts_with("current_") { Cond {} } else { Cond { owner: if b - a >= 3 { words[b - 3].text.clone() } else { "" }, column: words[b - 1].text.clone() } } }
+    }
+    let written = written_of(words, a, b)
+    let (depth, cast): (i64, Option<u64>) = (0, .None)
+    for i in a..b { depth = deeper(depth, words[i]); if depth == 0 && words[i].text == ":" && i + 1 < b && words[i + 1].text == ":" { cast = .Some(i) } }
+    if cast is .Some(i) {
+        let inner = side(words, a, i)
+        return if inner.column == "" { Cond {} } else if inner.around != "" { inner } else { Cond { around: written, by: "::${written_of(words, i + 2, b)}", ..inner } }
+    }
+    // A function, or `cast(…)`.
+    if b - a < 4 || words[a + 1].text != "(" || words[a].kind != .Name && words[a].low != "cast" { return Cond {} }
+    let end = a + 1
+    let level: i64 = 0
+    while end < b { level = deeper(level, words[end]); end += 1; if level == 0 { break } }
+    if end != b { return Cond {} }
+    let only = side(words, a + 2, b - 1)
+    if only.column != "" { return Cond { around: written, by: words[a].low.clone(), ..only } }
+    // With more than one argument, the one column in there.
+    let found = Cond {}
+    for i in a + 2..b - 1 {
+        let ends = i + 1 >= b - 1 || words[i + 1].text == "," || words[i + 1].low == "as" || words[i + 1].low == "using" || words[i + 1].text == ")"
+        let starts = is_one(words[i - 1].text, ["(", ",", "."])
+        if words[i].kind != .Name || !ends || !starts { continue }
+        if found.column != "" { return Cond {} }
+        found = Cond { owner: if words[i - 1].text == "." { words[i - 2].text.clone() } else { "" }, column: words[i].text.clone(), around: written.clone(), by: "${words[a].low}()" }
+    }
+    found
+}
+
+/// The words with as few spaces as can be read, and `a::text` for `(a)::text`.
+priv fn written_of(words: [Word], a: u64, b: u64) -> str {
+    let out = ""
+    if b > a + 3 && words[a].text == "(" && words[a + 2].text == ")" { return "${words[a + 1].text}${written_of(words, a + 3, b)}" }
+    for i in a..b {
+        if i > a && (words[i].kind != .Symbol && words[i - 1].kind != .Symbol || words[i - 1].text == ",") { out.push(" ") }
+        out.push(words[i].text)
+    }
+    out
+}
+
+/// The parts of a condition that are about the table `alias`, seen from there. What is about others alone has no column.
+fn about(text: str, alias: str, dialect: sqltext.Dialect) -> Vec<Cond> {
+    let out: Vec<Cond> = []
+    for (left, right) in conditions(text, dialect) {
+        out.push(if is_of(left, alias) { left.clone() } else if is_of(right, alias) { right.clone() } else { Cond { mild: left.mild, ..Cond {} } })
+    }
+    out
+}
+
+/// PostgreSQL names the table only if there are more of them.
+priv fn is_of(c: Cond, alias: str) -> bool { c.column != "" && (c.owner == "" || std.text.eq_ignore_ascii_case(c.owner, alias)) }
+
+/// Each table that is read, also those of queries in it.
+pub fn sources(sql: str, dialect: sqltext.Dialect) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let words = words_of(sql, dialect)
+    let (i, wanted): (u64, bool) = (0, false)
+    while i < words.len() {
+        let low = words[i].low.clone()
+        if low == "from" || low == "join" || low == "straight_join" { wanted = true; i += 1; continue }
+        if !wanted || words[i].kind != .Name { wanted = false; i += 1; continue }
+        let parts: Vec<str> = [words[i].text.clone()]
+        i += 1
+        while i + 1 < words.len() && words[i].text == "." { parts.push(words[i + 1].text.clone()); i += 2 }
+        // A function that gives rows.
+        if i < words.len() && words[i].text == "(" { wanted = false; continue }
+        let name = parts[parts.len() - 1].clone()
+        let alias = name.clone()
+        if i < words.len() && words[i].low == "as" { i += 1 }
+        if i < words.len() && words[i].kind == .Name { alias = words[i].text.clone(); i += 1 }
+        out.push(Source { alias, schema: if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }, name })
+        wanted = i < words.len() && words[i].text == ","
+        if wanted { i += 1 }
+    }
+    out
+}
+
+/// What a plain `select` of one table asks for: its condition, order and limit, for databases whose plans do not say it.
+struct Plain { source: Source, filter: str, sort: Vec<str>, limit: f64 }
+
+fn plain(sql: str, dialect: sqltext.Dialect) -> Option<Plain> {
+    let words = words_of(sql, dialect)
+    for w in words { if is_one(w.low, ["join", "union", "intersect", "except", "with", "group", "having", "distinct", "over", "offset"]) { return .None } }
+    let found = sources(sql, dialect)
+    if found.len() != 1 || [true for w in words if w.low == "select"].len() != 1 || words[0].low != "select" { return .None }
+    let out = Plain { source: found[0].clone(), filter: "", sort: [], limit: 0.0 }
+    let (depth, at, part, start): (i64, u64, str, u64) = (0, 0, "", 0)
+    for t in sqltext.tokens(sql, dialect) {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        let w = words[at]
+        at += 1
+        depth = deeper(depth, w)
+        let ends = depth == 0 && (is_one(w.low, ["where", "order", "limit", "for"]) || w.text == ";")
+        if ends || at == words.len() {
+            let text = std.text.trim(sql[start..(if ends { t.start } else { t.end })]).clone()
+            match part {
+                "where" => out.filter = text
+                "order" => out.sort = [std.text.trim(one).clone() for one in split_list(text[(text.find(" ") ?? 0)..].clone())]
+                "limit" => out.limit = std.num.parse_f64(text) ?? 0.0
+                _ => {}
+            }
+            part = w.low.clone()
+            start = t.end
+        }
+    }
+    .Some(out)
+}
+
+/// The parts between commas that are not in brackets.
+fn split_list(text: str) -> Vec<str> {
+    let (out, depth, start): (Vec<str>, i64, u64) = ([], 0, 0)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' { depth += 1 } else if b == ')' { depth -= 1 } else if b == ',' && depth == 0 { out.push(std.text.trim(text[start..i]).clone()); start = i + 1 }
+    }
+    if std.text.trim(text[start..]) != "" { out.push(std.text.trim(text[start..]).clone()) }
+    out
+}
+
+/// An index, or why there is none. `covered` is one that is there already.
+struct Choice { index: Option<Index> = .None, covered: str = "", why: str = "" }
+
+/// Those with `=` first, then one range or else what is sorted by.
+fn choose(conds: [Cond], sort: [str], known: Known, dialect: sqltext.Dialect) -> Choice {
+    let (same, lists, ranges): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for c in conds {
+        if c.mild { continue }
+        if c.open != "" { return Choice { why: "An index cannot help with ${c.open}, because the text may start with anything." } }
+        if c.op == .Other { return Choice {} }
+        let .Some(column) = column_of(known.table, c.column, dialect) else { return Choice {} }
+        let kind = std.text.lower(column.kind)
+        let name = sqltext.name_as(column.name, dialect)
+        let texts = kind.contains("char") || kind.contains("text")
+        // PostgreSQL shows a cast between these two, but an index does not mind it.
+        let free = c.around == "" || dialect == .Postgres && c.by == "::text" && (kind.starts_with("character varying") || kind == "text")
+        let lowers = (c.by == "lower" || c.by == "upper") && texts && (dialect == .Postgres || dialect == .Sqlite)
+        if !free && !lowers {
+            return Choice { why: "${if dialect == .Postgres { "A plain" } else { "An" }} index on ${name} cannot help, because the query compares ${c.around}. It can if ${name} itself is compared." }
+        }
+        if dialect == .Mysql && c.number && texts { return Choice { why: "An index on ${name} cannot help, because ${name} is text and is compared with a number. It can if the number is in quotes." } }
+        if !can_index(kind, dialect) { return Choice {} }
+        let key = if lowers { "${c.by}(${name})" } else { name }
+        if same.contains(key) || lists.contains(key) || ranges.contains(key) { continue }
+        if c.op == .Range { ranges.push(key) } else if c.list { lists.push(key) } else { same.push(key) }
+    }
+    let equal = same.len() + lists.len()
+    let keys = same.clone()
+    for key in lists { keys.push(key.clone()) }
+    // A column with `=` does not need its range too.
+    for key in ranges { if !keys.contains(key) { keys.push(key.clone()); break } }
+    // After a range or several values, the rows do not come in the order of the next column.
+    if keys.len() == same.len() {
+        let .Some(sorted) = sort_keys(sort, known, dialect) else { return if keys.is_empty() { Choice {} } else { picked(keys, equal, known, dialect) } }
+        for key in sorted { if !keys.contains(key) { keys.push(key.clone()) } }
+    }
+    if keys.is_empty() { return Choice {} }
+    picked(keys, equal, known, dialect)
+}
+
+priv fn picked(move keys: Vec<str>, equal: u64, known: Known, dialect: sqltext.Dialect) -> Choice {
+    if keys.len() > MOST_COLUMNS { return Choice {} }
+    if covering(keys, equal, known.table, dialect) is .Some(name) { return Choice { covered: name.clone() } }
+    // The server of PostgreSQL finds a name that is free.
+    let name = if dialect == .Postgres { "" } else { free_name(keys, known.table) }
+    Choice { index: .Some(Index { schema: known.table.schema.clone(), table: known.table.name.clone(), columns: keys, name, rows: known.rows, bytes: known.bytes }) }
+}
+
+/// More columns make an index large, and seldom better.
+const MOST_COLUMNS: u64 = 4
+
+priv fn column_of(t: structure.Structure, name: str, dialect: sqltext.Dialect) -> Option<structure.Column> {
+    for c in t.columns { if c.name == name || dialect != .Postgres && std.text.eq_ignore_ascii_case(c.name, name) { return .Some(c.clone()) } }
+    .None
+}
+
+/// Whether an index of the usual kind can be made of it. MySQL needs a length for long texts.
+priv fn can_index(kind: str, dialect: sqltext.Dialect) -> bool {
+    if dialect == .Sqlite { return true }
+    for start in ["json", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "tsvector", "geo", "multi", "bytea", "vector"] { if kind.starts_with(start) { return false } }
+    if dialect == .Postgres { return !kind.ends_with("[]") }
+    if kind.contains("text") || kind.contains("blob") || kind.contains("binary") { return false }
+    let open = kind.find("(") ?? return true
+    !kind.contains("char") || (std.num.parse_u64(kind[open + 1..kind.find(")") ?? kind.len()]) ?? 0) <= 255
+}
+
+/// The columns to sort by, or nothing if an index cannot give that order.
+priv fn sort_keys(sort: [str], known: Known, dialect: sqltext.Dialect) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let down: Option<bool> = .None
+    for one in sort {
+        let words = words_of(one, dialect)
+        let end = words.len()
+        if end == 0 { return .None }
+        let desc = words[end - 1].low == "desc"
+        if desc || words[end - 1].low == "asc" { end -= 1 }
+        // Both ways in one index would need to be said in it.
+        if down is .Some(d) && d != desc { return .None }
+        down = .Some(desc)
+        let c = side(words, 0, end)
+        if c.column == "" || c.around != "" || c.owner != "" && !std.text.eq_ignore_ascii_case(c.owner, known.alias) { return .None }
+        let .Some(column) = column_of(known.table, c.column, dialect) else { return .None }
+        if !can_index(std.text.lower(column.kind), dialect) { return .None }
+        out.push(sqltext.name_as(column.name, dialect))
+    }
+    .Some(out)
+}
+
+/// The index that starts with these columns already. The order of the first `equal` ones does not matter.
+priv fn covering(keys: [str], equal: u64, t: structure.Structure, dialect: sqltext.Dialect) -> Option<str> {
+    let all: Vec<(str, Vec<str>)> = [("primary key", [bare_key(sqltext.name_as(k, dialect), dialect) for k in t.key])]
+    if t.key.is_empty() { all = [("primary key", [bare_key(sqltext.name_as(c.name, dialect), dialect) for c in t.columns if c.key])] }
+    for x in t.indexes { if x.condition == "" && (x.kind == "" || std.text.eq_ignore_ascii_case(x.kind, "btree")) { all.push(("index ${x.name}", [bare_key(c, dialect) for c in split_list(x.columns)])) } }
+    let wanted = [bare_key(k, dialect) for k in keys]
+    for (name, columns) in all {
+        if columns.len() < wanted.len() { continue }
+        let (head, fits) = ([columns[i].clone() for i in 0..equal], true)
+        for i in 0..wanted.len() { fits = fits && if i < equal { head.contains(wanted[i]) } else { columns[i] == wanted[i] } }
+        if fits { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// A column of an index in the one way that all of them can be compared.
+priv fn bare_key(key: str, dialect: sqltext.Dialect) -> str {
+    let words = words_of(key, dialect)
+    let out = ""
+    for i in 0..words.len() {
+        let w = words[i]
+        if w.low == "asc" || w.low == "desc" || w.text == "(" && i == 0 || w.text == ":" || w.low == "text" && i > 0 && words[i - 1].text == ":" { continue }
+        // A length after a name stays, since such an index has only the start of the text.
+        if w.text == "(" && words[i - 1].text == "(" || w.text == ")" { continue }
+        out.push(if dialect == .Postgres { w.text.clone() } else { std.text.lower(w.text) })
+    }
+    out
+}
+
+priv fn free_name(keys: Vec<str>, t: structure.Structure) -> str {
+    let base = "${t.name}_${std.text.join(keys, "_")}"
+    let clean = ""
+    for i in 0..base.len() { let b = base.byte(i); if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' { clean.push(base[i..i + 1]) } else if clean != "" && !clean.ends_with("_") { clean.push("_") } }
+    while clean.ends_with("_") { clean = clean[..clean.len() - 1].clone() }
+    // MySQL takes 64 letters.
+    if clean.len() > 50 { clean = clean[..50].clone() }
+    let (name, n): (str, u64) = ("${clean}_idx", 2)
+    while [std.text.eq_ignore_ascii_case(x.name, name) for x in t.indexes].contains(true) { name = "${clean}_idx${n}"; n += 1 }
+    name
+}

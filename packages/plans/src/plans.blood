@@ -18,6 +18,22 @@ pub struct Step {
     pub whole: bool = false
     pub table: str = ""
     pub filter: str = ""
+    /// The name of the table in the statement.
+    pub alias: str = ""
+    /// The rows that it looked at, and those of them that did not fit, over all runs. By the estimate if it was not measured.
+    pub read: f64 = 0.0
+    pub thrown: f64 = 0.0
+    /// The rows that were expected over all runs.
+    pub planned: f64 = 0.0
+    /// How often it ran. Workers that share a run count as one.
+    pub loops: f64 = 1.0
+    /// What it wrote to disk in kB, and in how many parts it worked, since its memory was too small.
+    pub disk: f64 = 0.0
+    pub batches: f64 = 0.0
+    /// What it looks up in an index, how it joins, and what it sorts by.
+    pub cond: str = ""
+    pub join: str = ""
+    pub sort: Vec<str> = []
 }
 
 /// The answer of `explain query plan`: the number of each step, of the one it belongs to, and its text.
@@ -26,7 +42,10 @@ pub fn sqlite(rows: [(str, str, str)]) -> Vec<Step> {
     for i in 0..rows.len {
         let depth: u64 = 0
         for j in 0..i { if rows[j].0 == rows[i].1 { depth = out[j].depth + 1 } }
-        out.push(Step { depth, name: rows[i].2.clone() })
+        let (name, words) = (rows[i].2.clone(), rows[i].2.replace("SCAN TABLE ", "SCAN ").split(" "))
+        let whole = words.len() > 1 && words[0] == "SCAN" && !name.contains(" USING ") && !name.contains("SUBQUERY") && !name.contains("CONSTANT ROW") && !name.contains("VIRTUAL TABLE")
+        let table = if whole { words[1].clone() } else { "" }
+        out.push(Step { depth, name, whole, table, alias: if whole && words.len() > 3 && words[2] == "AS" { words[3].clone() } else { table.clone() } })
     }
     out
 }
@@ -35,12 +54,12 @@ pub fn sqlite(rows: [(str, str, str)]) -> Vec<Step> {
 pub fn postgres(json: str) -> Vec<Step> {
     let out: Vec<Step> = []
     let .Ok(all) = try std.json.Value.parse(json) else { return out }
-    for entry in items(all) { if field(entry, "Plan") is .Some(plan) { let _ = postgres_step(plan, 0, mut out) } }
+    for entry in items(all) { if field(entry, "Plan") is .Some(plan) { let _ = postgres_step(plan, 0, 1.0, mut out) } }
     out
 }
 
-/// Adds a step and those below it, and returns their cost and time together.
-priv fn postgres_step(v: std.json.Value, depth: u64, mut out: Vec<Step>) -> (f64, f64) {
+/// Adds a step and those below it, and returns their cost and time together. `workers` do it at the same time.
+priv fn postgres_step(v: std.json.Value, depth: u64, workers: f64, mut out: Vec<Step>) -> (f64, f64) {
     let name = text(v, "Node Type")
     if text(v, "Join Type") != "" && text(v, "Join Type") != "Inner" { name = "${text(v, "Join Type")} ${name}" }
     let table = text(v, "Relation Name")
@@ -54,11 +73,23 @@ priv fn postgres_step(v: std.json.Value, depth: u64, mut out: Vec<Step>) -> (f64
     let loops = number(v, "Actual Loops")
     if loops > 1.0 { details.push("${short(loops)} times") }
     let at = out.len()
+    let measured = field(v, "Actual Loops") is .Some(_)
+    let (rows, real_rows) = (number(v, "Plan Rows"), number(v, "Actual Rows") * loops)
+    let thrown = (number(v, "Rows Removed by Filter") + number(v, "Rows Removed by Join Filter")) * loops
+    let disk = number(v, "Disk Usage")
+    if text(v, "Sort Space Type") == "Disk" { disk += number(v, "Sort Space Used") }
+    if field(v, "Workers") is .Some(all) { for w in items(all) { disk += number(w, "Disk Usage"); if text(w, "Sort Space Type") == "Disk" { disk += number(w, "Sort Space Used") } } }
     let (cost, ms) = (number(v, "Total Cost"), number(v, "Actual Total Time") * loops)
-    out.push(Step { depth, name, cost, ms, rows: number(v, "Plan Rows"), real_rows: number(v, "Actual Rows") * loops, measured: field(v, "Actual Loops") is .Some(_), whole: text(v, "Node Type").ends_with("Seq Scan"), table, filter: text(v, "Filter"), details: std.text.join(details, "; ") })
+    out.push(Step { depth, name, cost, ms, rows, real_rows, measured, whole: text(v, "Node Type").ends_with("Seq Scan"), table, filter: text(v, "Filter"), details: std.text.join(details, "; ")
+        alias, read: real_rows + thrown, thrown, planned: rows * (if measured { loops } else { workers }), loops: if measured { loops / workers } else { 1.0 }, disk, batches: number(v, "Hash Batches")
+        cond: first(v, ["Index Cond", "Recheck Cond"]), join: first(v, ["Hash Cond", "Merge Cond", "Join Filter"]), sort: texts(v, "Sort Key")
+    })
+    let hands = number(v, "Workers Planned")
+    // The planner counts on less help from the first process the more workers there are.
+    let inner = if hands == 0.0 { workers } else if measured { number(v, "Workers Launched") + 1.0 } else { hands + std.f64.max(1.0 - 0.3 * hands, 0.0) }
     if field(v, "Plans") is .Some(below) {
         for child in items(below) {
-            let (c, t) = postgres_step(child, depth + 1, mut out)
+            let (c, t) = postgres_step(child, depth + 1, inner, mut out)
             out[at].cost -= c
             out[at].ms -= t
         }
@@ -95,7 +126,7 @@ priv fn depth_of(rows: [Vec<str>], at: u64) -> u64 {
 pub fn mysql(json: str) -> Vec<Step> {
     let out: Vec<Step> = []
     let .Ok(all) = try std.json.Value.parse(json) else { return out }
-    if field(all, "query_plan") is .Some(plan) { mysql_new(plan, 0, mut out) }
+    if field(all, "query_plan") is .Some(plan) { mysql_new(plan, 0, mut out); mysql_told(mut out) }
     else if field(all, "query_block") is .Some(block) { mysql_parts(block, 0, mut out) }
     out
 }
@@ -126,7 +157,8 @@ priv fn mysql_parts(v: std.json.Value, depth: u64, mut out: Vec<Step>) {
             "nested_loop" if items(values[i]).len() > 1 => "Nested loop"
             _ => ""
         }
-        let inner = if name == "" { depth } else { out.push(Step { depth, name }); depth + 1 }
+        let sort = if field(values[i], "sort_key") is .Some(.Str { value }) { value.split(", ") } else { [] }
+        let inner = if name == "" { depth } else { out.push(Step { depth, name, sort }); depth + 1 }
         mysql_parts(values[i], inner, mut out)
         for item in items(values[i]) { mysql_parts(item, inner, mut out) }
     }
@@ -142,10 +174,14 @@ priv fn mysql_table(v: std.json.Value, depth: u64, mut out: Vec<Step>) {
     }
     let cost = number(v, "cost")
     if field(v, "cost_info") is .Some(info) { cost = number(info, "read_cost") + number(info, "eval_cost") }
-    let rows = number(v, "rows_examined_per_scan")
-    out.push(Step { depth, name, cost, rows: if rows > 0.0 { rows } else { number(v, "rows") }, details: text(v, "attached_condition")
+    let rows = std.f64.max(number(v, "rows_examined_per_scan"), number(v, "rows"))
+    let measured = field(v, "r_loops") is .Some(_)
+    let read = if measured { number(v, "r_rows") * number(v, "r_loops") } else { rows }
+    let filtered = if field(v, "filtered") is .None { 100.0 } else { number(v, if measured { "r_filtered" } else { "filtered" }) }
+    out.push(Step { depth, name, cost, rows, details: text(v, "attached_condition")
+        whole: text(v, "access_type") == "ALL" && !table.starts_with("<"), alias: table.clone(), table, filter: text(v, "attached_condition"), read, thrown: read * (1.0 - filtered / 100.0), planned: rows * (if measured { number(v, "r_loops") } else { 1.0 }), loops: std.f64.max(number(v, "r_loops"), 1.0)
         // MariaDB, when it measured.
-        real_rows: number(v, "r_rows") * number(v, "r_loops"), ms: number(v, "r_table_time_ms") + number(v, "r_other_time_ms"), measured: field(v, "r_loops") is .Some(_)
+        real_rows: number(v, "r_rows") * number(v, "r_loops"), ms: number(v, "r_table_time_ms") + number(v, "r_other_time_ms"), measured
     })
     mysql_parts(v, depth + 1, mut out)
 }
@@ -159,8 +195,9 @@ pub fn mysql_tree(tree: str) -> Vec<Step> {
         let end = whole.find("  (cost=") ?? whole.find("  (actual") ?? whole.find("  (never") ?? whole.len()
         let (said, real) = if (try whole.find("(actual ")) is .Ok(at) { (whole[end..at].clone(), whole[at..].clone()) } else { (whole[end..].clone(), "") }
         let loops = after(real, "loops=")
-        out.push(Step { depth: start / 4, name: whole[0..end].clone(), cost: after(said, "cost="), rows: after(said, "rows="), real_rows: after(real, "rows=") * loops, ms: after(real, "..") * loops, measured: real != "" })
+        out.push(Step { depth: start / 4, name: whole[0..end].clone(), cost: after(said, "cost="), rows: after(said, "rows="), real_rows: after(real, "rows=") * loops, ms: after(real, "..") * loops, measured: real != "", loops: std.f64.max(loops, 1.0) })
     }
+    mysql_told(mut out)
     // MySQL counts the steps below with each step.
     let own = out.clone()
     for i in 0..out.len() {
@@ -169,6 +206,25 @@ pub fn mysql_tree(tree: str) -> Vec<Step> {
         own[i].ms = std.f64.max(own[i].ms, 0.0)
     }
     own
+}
+
+/// Finds in the names of MySQL's steps what other databases say in fields. A filter is a step above the one that reads.
+priv fn mysql_told(mut steps: Vec<Step>) {
+    for i in 0..steps.len() {
+        let s = steps[i].clone()
+        s.planned = s.rows * s.loops
+        s.read = if s.measured { s.real_rows } else { s.rows }
+        s.whole = s.name.starts_with("Table scan on ") && !s.name.starts_with("Table scan on <")
+        for start in ["Table scan on ", "Index lookup on ", "Covering index lookup on ", "Single-row index lookup on ", "Index range scan on "] { if s.name.starts_with(start) { s.table = s.name[start.len()..].clone().split(" ")[0].replace("`", "") } }
+        s.alias = s.table.clone()
+        if s.name.starts_with("Sort: ") { s.sort = [part.clone() for part in s.name[6..].clone().split(", ") if !part.starts_with("limit input to ")] }
+        if (try s.name.find(" hash join (")) is .Ok(at) { s.join = s.name[at + 11..].clone() }
+        if i > 0 && s.table != "" && steps[i - 1].name.starts_with("Filter: ") {
+            s.filter = steps[i - 1].name[8..].clone()
+            s.thrown = std.f64.max(s.read - (if s.measured { steps[i - 1].real_rows } else { steps[i - 1].rows }), 0.0)
+        }
+        steps[i] = s
+    }
 }
 
 /// The number that stands behind `mark`, or zero.
@@ -244,6 +300,11 @@ priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
     let .List { items } = v else { return [] }
     [items[i].clone() for i in 0..items.len()]
 }
+
+/// The text of the first of these fields that has one.
+priv fn first(v: std.json.Value, keys: [str]) -> str { for key in keys { if text(v, key) != "" { return text(v, key) } }; "" }
+
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> { if field(v, key) is .Some(found) { [if item is .Str { value } { value.clone() } else { "" } for item in items(found)] } else { [] } }
 
 /// The text of a field. A list becomes one text.
 priv fn text(v: std.json.Value, key: str) -> str {
