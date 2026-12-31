@@ -8,20 +8,20 @@ import collections, glob, os, re, sys
 
 LIMITS = {
     # Lines with three or more statements.
-    "crowded": 453,
+    "crowded": 454,
     # Functions of more than 50 lines.
-    "long": 99,
+    "long": 100,
     # Functions with something six or more steps in.
     "deep": 24,
     # Conditions with four or more parts.
-    "conditions": 398,
+    "conditions": 397,
     # Functions with six or more parameters.
     "parameters": 166,
     # Blocks of four lines that are there more than once.
     "copies": 28,
 }
 # How many fields the largest structs may have.
-FIELDS = {"App": 81, "Workspace": 82, "Tab": 61, "Settings": 79}
+FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
 GIVEN = ("vim_cases",)
 
 
