@@ -81,16 +81,19 @@ priv fn setting(all: [(str, str)], name: str) -> str {
 
 priv const FORM: str = "application/x-www-form-urlencoded"
 
-/// The headers for a `POST` of the form `body` to `/` on `host`, with Signature Version 4. `at` is the time, such as `20150830T123600Z`.
-pub fn aws_headers(keys: AwsKeys, area: str, service: str, host: str, body: str, at: str) -> Vec<(str, str)> {
-    let signed: Vec<(str, str)> = [("content-type", FORM), ("host", host.clone()), ("x-amz-date", at.clone())]
+/// Where a service of AWS answers, such as `rds` in one region. A signature is only good for this one.
+pub struct AwsEndpoint { pub host: str, pub area: str, pub service: str }
+
+/// The headers for a `POST` of the form `body` to `/` there, with Signature Version 4. `at` is the time, such as `20150830T123600Z`.
+pub fn aws_headers(keys: AwsKeys, to: AwsEndpoint, body: str, at: str) -> Vec<(str, str)> {
+    let signed: Vec<(str, str)> = [("content-type", FORM), ("host", to.host.clone()), ("x-amz-date", at.clone())]
     if keys.token != "" { signed.push(("x-amz-security-token", keys.token.clone())) }
     let names = std.text.join([name.clone() for (name, _) in signed], ";")
     let lines = std.text.join(["${name}:${value}\n" for (name, value) in signed], "")
-    let scope_text = "${at[0..std.num.min(8, at.len())]}/${area}/${service}/aws4_request"
+    let scope_text = "${at[0..std.num.min(8, at.len())]}/${to.area}/${to.service}/aws4_request"
     let request = "POST\n/\n\n${lines}\n${names}\n${sum_of(body)}"
     let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${keys.secret}"), std.bytes.of_str(at[0..std.num.min(8, at.len())]))
-    for part in [area.clone(), service.clone(), "aws4_request", "AWS4-HMAC-SHA256\n${at}\n${scope_text}\n${sum_of(request)}"] {
+    for part in [to.area.clone(), to.service.clone(), "aws4_request", "AWS4-HMAC-SHA256\n${at}\n${scope_text}\n${sum_of(request)}"] {
         key = std.crypto.hmac_sha256(key, std.bytes.of_str(part))
     }
     let out = [(name.clone(), value.clone()) for (name, value) in signed if name != "host"]
@@ -117,16 +120,16 @@ pub struct AwsPage { pub found: Vec<Found>, pub marker: str = "" }
 pub fn aws_page(text: str, area: str, profile: str, iam: bool) -> Option<AwsPage> {
     let top = parse_xml(text)?
     if !top.name.starts_with("DescribeDB") { return .None }
+    let password: Option<str> = if iam { .Some(aws_password(area, profile)) } else { .None }
     let out: Vec<Found> = []
     for e in top.all("DBCluster") {
         let name = e.child_text("DBClusterIdentifier")
         // The element of an instance that says which cluster it is in has the same name.
         if name == "" || e.child_text("Engine") == "" { continue }
-        out.push(database(e, name, e.child_text("Endpoint"), e.child_text("Port"), e.child_text("DatabaseName"), area, profile, iam))
-        let reader = e.child_text("ReaderEndpoint")
-        if reader != "" {
-            out.push(Found { spare: true, ..database(e, "${name} (reader)", reader, e.child_text("Port"), e.child_text("DatabaseName"), area, profile, iam) })
-        }
+        let (port, base) = (e.child_text("Port"), e.child_text("DatabaseName"))
+        let reader = Raw { name: "${name} (reader)", host: e.child_text("ReaderEndpoint"), port: port.clone(), database: base.clone() }
+        out.push(database(e, Raw { name, host: e.child_text("Endpoint"), port, database: base }, password))
+        if reader.host != "" { out.push(Found { spare: true, ..database(e, reader, password) }) }
     }
     for e in top.all("DBInstance") {
         if e.child_text("DBClusterIdentifier") != "" { continue }
@@ -134,23 +137,24 @@ pub fn aws_page(text: str, area: str, profile: str, iam: bool) -> Option<AwsPage
             all if all.is_empty() => ("", "")
             all => (all[0].child_text("Address"), all[0].child_text("Port"))
         }
-        out.push(database(e, e.child_text("DBInstanceIdentifier"), host, port, e.child_text("DBName"), area, profile, iam))
+        out.push(database(e, Raw { name: e.child_text("DBInstanceIdentifier"), host, port, database: e.child_text("DBName") }, password))
     }
     let markers = top.all("Marker")
     .Some(AwsPage { found: out, marker: if markers.is_empty() { "" } else { std.text.trim(markers[0].text).clone() } })
 }
 
-priv fn database(e: Element, name: str, host: str, port: str, base: str, area: str, profile: str, iam: bool) -> Found {
+/// The database that `e` describes, with the name and the address in `at`. `password` is the command for one, where the database allows that.
+priv fn database(e: Element, at: Raw, password: Option<str>) -> Found {
     let out = Raw {
-        name: name.clone(), engine: e.child_text("Engine"), host: host.clone(), port: port.clone(), database: base.clone(),
+        name: at.name.clone(), engine: e.child_text("Engine"), host: at.host.clone(), port: at.port.clone(), database: at.database.clone(),
         user: e.child_text("MasterUsername"), needs_tls: true
     }.found()
     if out.problem != "" { return out }
     // It gets one when it is ready.
-    if host == "" { return Found { problem: "It has no address yet.", ..out } }
+    if at.host == "" { return Found { problem: "It has no address yet.", ..out } }
     let speaks = out.connection.engine.speaks()
-    if iam && e.child_text("IAMDatabaseAuthenticationEnabled") == "true" && (speaks is .Postgres | .Mysql) {
-        out.connection.password = .Command(aws_password(area, profile))
+    if password is .Some(command) && e.child_text("IAMDatabaseAuthenticationEnabled") == "true" && (speaks is .Postgres | .Mysql) {
+        out.connection.password = .Command(command.clone())
     }
     out
 }

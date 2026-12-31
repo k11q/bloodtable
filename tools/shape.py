@@ -16,7 +16,7 @@ LIMITS = {
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 164,
+    "parameters": 0,
     # Blocks of four lines that are there more than once.
     "copies": 0,
 }
@@ -158,19 +158,47 @@ def functions(lines):
             while end < len(lines):
                 depth += lines[end].count("{") - lines[end].count("}")
                 opened = opened or "{" in lines[end]
-                if opened and depth == 0 and (end + 1 == len(lines) or not lines[end + 1].startswith((" ", "}"))):
+                if opened and depth == 0 and (end + 1 == len(lines) or not lines[end + 1].startswith((" ", "}", ")"))):
                     break
                 end += 1
             yield m.group(1), at, lines[at:end + 1]
             at = end
         at += 1
 
+# Functions that may have six or more parameters, and why fewer would not make them clearer.
+WIDGET = "A widget: all of it is on the line that draws it, and nothing of it belongs together anywhere else."
+CELL = "A cell of the structure is named by its section, its row and its column, as in all functions beside it."
+MANY = {
+    "tool": WIDGET,
+    "dialog": WIDGET,
+    "draw_items": WIDGET,
+    "named_field": WIDGET,
+    "file_button": WIDGET,
+    "ask": WIDGET,
+    "draw_ends": WIDGET,
+    "draw_nothing": WIDGET,
+    "side_row": WIDGET,
+    "draw_sql": WIDGET,
+    "choices": WIDGET,
+    "draw_picks": WIDGET,
+    "view": WIDGET,
+    "Structure.set": CELL,
+    "Structure.before": CELL,
+    "Structure.differs": CELL,
+    "Picturing.mark": "A shape: its place, its size and its colour.",
+    "handle": "The windows, the workers, the programs, the message, the commands and the links are separate things, and four of them change.",
+    "count_rows": "Four are the fields of one request, which as a whole would bring a case that never happens.",
+}
+
 
 def parameters(text):
-    """How many parameters the function has that begins this text."""
+    """How many parameters the function has that begins this text. All that draws gets the view and the theme, so those two are not counted.
+    A comma between the lines of a closure, as in `|str, str|`, separates what the closure gets, and `->` closes nothing."""
+    text = re.sub(r",\s*\)", ")", text.replace("->", " "))
     m = re.match(r"(?:pub |priv )?fn [\w.]+(?:<[^(]*>)?\(", text)
-    depth, count, some = 1, 0, False
+    depth, count, some, own, inside = 1, 0, False, "", False
     for c in text[m.end():] if m else "":
+        inside ^= c == "|"
         if c in "([{<":
             depth += 1
         elif c in ")]}>":
@@ -178,8 +206,9 @@ def parameters(text):
         if depth == 0:
             break
         some = some or not c.isspace()
-        count += c == "," and depth == 1
-    return count + some
+        count += c == "," and depth == 1 and not inside
+        own += c if depth == 1 else " "
+    return count + some - len(re.findall(r"\bmut v: ui\.View|\btheme: (?:ui\.)?Theme\b", own))
 
 
 def measure():
@@ -206,7 +235,10 @@ def measure():
                 found["long"] += [f"{place} {len(body)}"] if len(body) > 50 else []
                 found["deep"] += [place] if deep else []
             if parameters(" ".join(body[:12])) >= 6:
-                found["parameters"].append(place)
+                if name in MANY:
+                    needed.add(name)
+                else:
+                    found["parameters"].append(place)
         for m in re.finditer(r"(?ms)^pub struct (\w+) \{\n(.*?)^\}", "\n".join(lines)):
             if m.group(1) in FIELDS and f.startswith("app/"):
                 fields[m.group(1)] = len(re.findall(r"(?m)^    (?:pub|priv) ", m.group(2)))
@@ -220,7 +252,7 @@ def measure():
             needed.add(pair)
         elif len(v) > 1:
             found["copies"].append(" ".join(v))
-    return found, fields, (STAY.keys() | APART.keys()) - needed
+    return found, fields, (STAY.keys() | MANY.keys() | APART.keys()) - needed
 
 
 def main():

@@ -44,6 +44,9 @@ priv struct Again { cmd: Cmd, seen: Option<(Mode, u64, u64)> = .None, text: str 
 /// A line that is typed below the editor: a command, or something to find, which can be the motion of `cmd`.
 pub struct Line { kind: str, text: str = "", cmd: Cmd = Cmd {}, back: u64 = 0 }
 
+/// What `:s/{pattern}/{new}/{flags}` says.
+@derive(Eq, Show) priv struct Swap { pattern: str, new: str, flags: str }
+
 /// One line of a `.vimrc`.
 @derive(Eq, Show) priv struct Mapping { normal: bool, visual: bool, insert: bool, from: Vec<str>, to: Vec<str> }
 
@@ -68,7 +71,7 @@ pub struct Vim {
     regs: Vec<(u8, Reg)> = []
     /// What went to the clipboard last, as only that says whether it was lines.
     clip: Reg = Reg {}
-    find: Option<(str, str)> = .None
+    find: Option<Find> = .None
     search: str = ""
     upward: bool = false
     /// The places that were found, and the change of the text that they belong to.
@@ -79,8 +82,8 @@ pub struct Vim {
     dark: bool = false
     /// Whether a typed command has a line that does not exist.
     lost: bool = false
-    /// The last replacement: pattern, text and flags.
-    swap: Option<(str, str, str)> = .None
+    /// The last replacement.
+    swap: Option<Swap> = .None
     last: Option<Again> = .None
     /// The columns of a block that `.` selects, where lines can be shorter.
     wide: Option<(u64, u64)> = .None
@@ -386,7 +389,10 @@ pub fn Vim.do(mut v: Vim, mut e: Editor, c: Cmd, frame: Frame) -> bool {
             e.start_typing()
         }
         "r" => return v.write_over(mut e, c)
-        "J" | "gJ" => return v.join_lines(mut e, c, at, std.num.max(n, 2), c.key == "J")
+        "J" | "gJ" => {
+            if !v.join_lines(mut e, at, std.num.max(n, 2), c.key == "J") { return false }
+            v.keep(c)
+        }
         "~" => {
             let end = at
             for _ in 0..n { end = after_in_line(text, end) }
@@ -415,8 +421,8 @@ pub fn Vim.do(mut v: Vim, mut e: Editor, c: Cmd, frame: Frame) -> bool {
         "@" => return v.play(c)
         "m" => e.set_mark(if c.arg == "`" { '\'' } else { c.arg.byte(0) }, at)
         ":" | "/" | "?" => { if c.arg != "" { return v.move_to(mut e, c, goal, frame) }; v.open(c) }
-        "&" => return v.swap_again(mut e, line_start(text, at), line_end(text, at), "")
-        "g&" => return v.swap_again(mut e, 0, text.len(), "&")
+        "&" => return v.swap_again(mut e, (line_start(text, at), line_end(text, at)), "")
+        "g&" => return v.swap_again(mut e, (0, text.len()), "&")
         "z" => return v.scroll_to(mut e, c, frame)
         "<C-e>" | "<C-y>" | "<C-d>" | "<C-u>" | "<C-f>" | "<C-b>" | "<PageDown>" | "<PageUp>" => return v.scroll(mut e, c, goal, frame)
         "Z" => { if c.arg == "Z" { v.asks.push(.Save) } else if c.arg != "Q" { return false }; v.asks.push(.Close) }
@@ -485,7 +491,8 @@ priv fn Vim.do_operator(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, fr
     }
     if around != "" { return v.surround(mut e, Cmd { arg: "${c.arg}${around}", ..c }, picked, around) }
     if c.op != "y" { v.keep(c) }
-    v.operate(mut e, c, picked, 1, frame)
+    // The motion has used up the count.
+    v.operate(mut e, Cmd { count: 0, ..c }, picked, frame)
 }
 
 /// What a motion covers. One that ends before the first character of a line does not take the break before it.
@@ -517,8 +524,8 @@ priv fn is_white_after(text: str, at: u64) -> bool {
     at_end(text, i)
 }
 
-/// Applies an operator. `steps` is how far `<` and `>` go.
-pub fn Vim.operate(mut v: Vim, mut e: Editor, c: Cmd, picked: Picked, steps: u64, frame: Frame) -> bool {
+/// Applies an operator. The count is how far `<` and `>` go.
+pub fn Vim.operate(mut v: Vim, mut e: Editor, c: Cmd, picked: Picked, frame: Frame) -> bool {
     let (lo, hi) = (picked.parts[0].0, picked.parts[picked.parts.len() - 1].1)
     let shape = picked.shape
     e.set_mark('[', lo)
@@ -541,7 +548,7 @@ pub fn Vim.operate(mut v: Vim, mut e: Editor, c: Cmd, picked: Picked, steps: u64
         "y" => v.at = picked.home
         "d" => v.delete_parts(mut e, picked)
         "c" => v.change_parts(mut e, picked, frame)
-        ">" | "<" => v.at = shift_parts(mut e, picked, what == ">", steps, frame.tab)
+        ">" | "<" => v.at = shift_parts(mut e, picked, what == ">", c.times(), frame.tab)
         "gu" | "gU" | "g~" => {
             e.commit([Part { lo: p.0, hi: p.1, text: in_case(text[p.0..p.1], what) } for p in picked.parts])
             v.at = if c.key == "line" { first_place(e.text(), lo) } else { picked.home }
@@ -736,15 +743,23 @@ priv fn Vim.put_over(mut v: Vim, mut e: Editor, c: Cmd, reg: Reg, frame: Frame) 
     v.leave_selection(mut e)
     let kept = (v.clip.clone(), v.asks.clone())
     if mode == .VisualBlock {
-        let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame)
+        let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, frame)
         if !ends { v.clip = kept.0; v.asks = kept.1 }
         v.at = picked.home
-        return v.put_block_or(mut e, reg, n, picked.parts.len(), ends, frame)
+        let rows = picked.parts.len()
+        return match reg.shape {
+            .Block => v.put_block(mut e, reg, n, frame)
+            .Lines => {
+                if ends { for _ in 1..rows { v.at = line_end(e.text(), v.at) + 1 } }
+                v.put(mut e, Cmd { key: if ends { "p" } else { "P" }, count: n }, reg, frame)
+            }
+            .Chars => v.fill_block(mut e, reg.text.repeat(n), rows, frame.tab)
+        }
     }
     // Nothing in the place of something deletes it.
-    if reg.text == "" { return v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame) }
+    if reg.text == "" { return v.operate(mut e, Cmd { op: "d", key: "v" }, picked, frame) }
     if reg.shape == .Block && mode == .Visual {
-        let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame)
+        let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, frame)
         if !ends { v.clip = kept.0; v.asks = kept.1 }
         v.at = picked.home
         return v.put_block(mut e, reg, n, frame)
@@ -769,24 +784,16 @@ priv fn Vim.put_over(mut v: Vim, mut e: Editor, c: Cmd, reg: Reg, frame: Frame) 
 priv fn bare(r: Reg) -> str { if r.shape == .Lines && r.text.ends_with("\n") { r.text[0..r.text.len() - 1].clone() } else { r.text.clone() } }
 priv fn has_break_in(text: str) -> bool { std.bytes.count_byte(text, '\n') > 0 }
 
-/// Puts something where a block with `rows` lines was. A short text goes into each of them, and lines go below or above.
-priv fn Vim.put_block_or(mut v: Vim, mut e: Editor, reg: Reg, n: u64, rows: u64, ends: bool, frame: Frame) -> bool {
-    if reg.shape == .Block { return v.put_block(mut e, reg, n, frame) }
+/// Puts `body` into each of the `rows` lines where a block was, or only into the first if it has several lines itself.
+priv fn Vim.fill_block(mut v: Vim, mut e: Editor, body: str, rows: u64, tab: u64) -> bool {
     let text = e.text()
     let at = v.at
-    if reg.shape == .Lines {
-        let last = line_start(text, at)
-        if ends { for _ in 1..rows { last = line_end(text, last) + 1 } }
-        v.at = last
-        return v.put(mut e, Cmd { key: if ends { "p" } else { "P" }, count: n }, reg, frame)
-    }
-    let body = reg.text.repeat(n)
-    let col = column_of(text, at, frame.tab)
+    let col = column_of(text, at, tab)
     let parts: Vec<Part> = []
     let line = line_start(text, at)
     for _ in 0..if has_break_in(body) { 1 } else { rows } {
-        let to = at_column(text, line, col, frame.tab)
-        if column_of(text, to, frame.tab) == col { parts.push(Part { lo: to, hi: to, text: body.clone() }) }
+        let to = at_column(text, line, col, tab)
+        if column_of(text, to, tab) == col { parts.push(Part { lo: to, hi: to, text: body.clone() }) }
         line = line_end(text, line) + 1
     }
     e.commit(parts)
@@ -837,17 +844,16 @@ priv fn Vim.write_over(mut v: Vim, mut e: Editor, c: Cmd) -> bool {
     true
 }
 
-/// Makes one line of `n`. With `gap`, one blank is between them, and none before a closing bracket.
-pub fn Vim.join_lines(mut v: Vim, mut e: Editor, c: Cmd, at: u64, n: u64, gap: bool) -> bool {
+/// Makes one line of `n`, from the one with `at` on. With `gap`, one blank is between them, and none before a closing bracket.
+pub fn Vim.join_lines(mut v: Vim, mut e: Editor, at: u64, n: u64, gap: bool) -> bool {
     let text = e.text()
     let end = line_end(text, at)
     if end == text.len() { return false }
-    v.keep(c)
     let start = line_start(text, at)
     let out = text[start..end].clone()
     let to = out.len()
-    for k in 1..n {
-        if end == text.len() { if k == 1 { return false }; break }
+    for _ in 1..n {
+        if end == text.len() { break }
         let next = end + 1
         end = line_end(text, next)
         if gap { while next < end && is_blank(text.byte(next)) { next += 1 } }
