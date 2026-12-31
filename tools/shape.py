@@ -10,9 +10,9 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 152,
+    "long": 134,
     # Functions with something six or more steps in.
-    "deep": 83,
+    "deep": 76,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
@@ -25,6 +25,7 @@ FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
 GIVEN = ("vim_cases",)
 # Functions that may be long or deep, and why splitting them would make them harder to follow.
 LISTS = "One entry for each command, in the order of the menu."
+SETTINGS = "One line for each setting."
 STAY = {
     "App.on": "One arm for each message.",
     "App.on_form": "One arm for each message.",
@@ -40,6 +41,11 @@ STAY = {
     "App.query_commands": LISTS,
     "data_commands": LISTS,
     "database_commands": LISTS,
+    "draw_over": "One line for each menu and dialog, in the order in which they lie over each other.",
+    "focus_id": "One line for each field of the window.",
+    "Setting.label": SETTINGS,
+    "Setting.chosen": SETTINGS,
+    "Setting.pick": SETTINGS,
     "Hrana.run": "The steps of one conversation with the server, where each needs what the last one left.",
     "read_lines": "One pass over the file that remembers where it is.",
 }
