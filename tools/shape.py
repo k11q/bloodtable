@@ -14,7 +14,7 @@ LIMITS = {
     # Functions with something six or more steps in.
     "deep": 0,
     # Conditions with four or more parts that mix `&&` and `||`. A plain list of what must all hold reads from left to right, so it is not counted.
-    "conditions": 35,
+    "conditions": 0,
     # Functions with six or more parameters.
     "parameters": 0,
     # Blocks of four lines that are there more than once.
@@ -77,7 +77,6 @@ STAY = {
     "write_kind": "One arm for each kind of column.",
     "pattern_of": "One pass over the text that remembers where it is.",
     "avro_value": "One pass over the text that remembers where it is.",
-    "php": "One pass over the text that remembers where it is.",
     "Reader.read_column": "One pass over the text that remembers where it is.",
     "Reader.read_sources": "One pass over the text that remembers where it is.",
     "complete": "One pass over the text that remembers where it is.",
