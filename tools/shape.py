@@ -14,7 +14,7 @@ LIMITS = {
     # Functions with something six or more steps in.
     "deep": 130,
     # Conditions with four or more parts.
-    "conditions": 321,
+    "conditions": 297,
     # Functions with six or more parameters.
     "parameters": 166,
     # Blocks of four lines that are there more than once.
