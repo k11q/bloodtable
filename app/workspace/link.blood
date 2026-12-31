@@ -1,12 +1,38 @@
 /// Connecting to a server: how far that is.
 namespace bloodtable
 
+/// How far connecting is, why it failed, and what is known of the server and the way to it.
+pub struct Dial {
+    /// It took a code to connect, which cannot be used again.
+    pub coded: bool = false
+    /// What the worker did so far to connect, and when each began.
+    pub steps: Vec<(bloodtable.session.Step, u64)> = []
+    /// Why that failed, if the worker is sure.
+    pub cause: Option<bloodtable.session.Cause> = .None
+    /// Attempts to connect since the connection was lost.
+    pub tries: u64 = 0
+    /// The connection was open and is not any more, with the reason if the user did not want that.
+    pub broken: bool = false
+    pub gone: str = ""
+    /// The connection was lost while something was running.
+    pub interrupted: bool = false
+    /// Ticks since the server was last checked.
+    pub idle: u64 = 0
+    /// A check is waiting for its answer.
+    pub pinging: bool = false
+    /// What the server calls itself, once someone looked. Until its answer, `greeting` is on.
+    pub server: str = ""
+    pub greeting: bool = false
+    /// What went through its tunnel or proxy when someone last looked.
+    pub passed: bloodtable.traffic.Passed = bloodtable.traffic.Passed {}
+}
+
 /// After this many milliseconds, connecting takes longer than usual.
 const LATE_MS: u64 = 10_000
 
 /// What the step at this place does.
 pub fn Workspace.step_text(w: Workspace, i: u64) -> str {
-    match w.steps[i].0 {
+    match w.dial.steps[i].0 {
         .Password => "Look up the password"
         .Tunnel(host) => "Go through the SSH server ${host}"
         .Command => "Run the command that leads to the server"
@@ -20,12 +46,12 @@ pub fn Workspace.step_text(w: Workspace, i: u64) -> str {
 
 /// How long it took, or takes so far. Workers and the window use the same clock.
 pub fn Workspace.step_time(w: Workspace, i: u64, clock: u64) -> str {
-    if i + 1 < w.steps.len() { return shown_time(w.steps[i + 1].1.saturating_sub(w.steps[i].1)) }
-    let ms = clock.saturating_sub(w.steps[i].1)
+    if i + 1 < w.dial.steps.len() { return shown_time(w.dial.steps[i + 1].1.saturating_sub(w.dial.steps[i].1)) }
+    let ms = clock.saturating_sub(w.dial.steps[i].1)
     if ms < 1000 { "" } else { "${ms / 1000} s" }
 }
 
-fn Workspace.is_late(w: Workspace, clock: u64) -> bool { !w.steps.is_empty() && clock.saturating_sub(w.steps[0].1) >= LATE_MS }
+fn Workspace.is_late(w: Workspace, clock: u64) -> bool { !w.dial.steps.is_empty() && clock.saturating_sub(w.dial.steps[0].1) >= LATE_MS }
 
 /// What to say about a failure, and what helps.
 @derive(Eq, Show) pub struct Obstacle {
@@ -41,10 +67,10 @@ fn Workspace.is_late(w: Workspace, clock: u64) -> bool { !w.steps.is_empty() && 
 /// Why connecting failed, in words for the user.
 pub fn Workspace.obstacle(w: Workspace) -> Obstacle {
     let c = w.connection
-    let step: Option<bloodtable.session.Step> = if w.steps.is_empty() { .None } else { .Some(w.steps[w.steps.len() - 1].0.clone()) }
-    let passes = w.cause == .Some(.Unreachable)
+    let step: Option<bloodtable.session.Step> = if w.dial.steps.is_empty() { .None } else { .Some(w.dial.steps[w.dial.steps.len() - 1].0.clone()) }
+    let passes = w.dial.cause == .Some(.Unreachable)
     let hop = if step is .Some(.Tunnel(host)) { host.clone() } else { "" }
-    match w.cause {
+    match w.dial.cause {
         .Some(.Password) => return match c.password {
             .Keychain | .Ask => Obstacle { text: "The server does not accept this user or password.", field: .Some(if c.engine == .Libsql { .Password } else { .User }), retypes: .Some(.Login) }
             .Pgpass => Obstacle { text: "The server does not accept the user, or the password in the password file.", field: .Some(.User) }
@@ -98,11 +124,11 @@ const TICK_S: u64 = 10
 
 /// What the bar says while there is no connection, and the reason.
 pub fn Workspace.broken_text(w: Workspace) -> (str, str) {
-    let reason = w.gone.split("\n")[0].clone()
+    let reason = w.dial.gone.split("\n")[0].clone()
     match w.state {
-        .Lost(wait) => ("The connection was lost. Next try in about ${wait * TICK_S} s, ${w.tries} of ${TRIES} did not work.", reason)
-        .Closed => if w.gone == "" { ("Disconnected. Everything here stays as it is.", "") } else { ("Not connected. ${w.obstacle().text}", reason) }
-        .Connecting | .Ready => (if w.gone == "" { "Connecting…" } else { "The connection was lost. Try ${w.tries} of ${TRIES}…" }, if w.steps.is_empty() { "" } else { w.step_text(w.steps.len() - 1) })
+        .Lost(wait) => ("The connection was lost. Next try in about ${wait * TICK_S} s, ${w.dial.tries} of ${TRIES} did not work.", reason)
+        .Closed => if w.dial.gone == "" { ("Disconnected. Everything here stays as it is.", "") } else { ("Not connected. ${w.obstacle().text}", reason) }
+        .Connecting | .Ready => (if w.dial.gone == "" { "Connecting…" } else { "The connection was lost. Try ${w.dial.tries} of ${TRIES}…" }, if w.dial.steps.is_empty() { "" } else { w.step_text(w.dial.steps.len() - 1) })
     }
 }
 
@@ -121,11 +147,11 @@ fn Workspace.disconnect(mut w: Workspace) {
     w.leave_backup()
     w.leave_probe()
     w.close("Disconnected")
-    w.gone = ""
+    w.dial.gone = ""
     w.tab.failed = false
     // What still comes from that worker is about nothing any more.
     w.link.attempt += 1
-    w.pinging = false
+    w.dial.pinging = false
     w.counting = false
     w.side.asks = false
 }
@@ -138,7 +164,7 @@ fn Workspace.resume(mut w: Workspace, c: connections.Connection, secrets: connec
 }
 
 /// What getting the connection back is called.
-pub fn Workspace.connect_label(w: Workspace) -> str { if w.broken && w.gone == "" { "Connect" } else if w.state is .Lost(_) { "Reconnect now" } else { "Reconnect" } }
+pub fn Workspace.connect_label(w: Workspace) -> str { if w.dial.broken && w.dial.gone == "" { "Connect" } else if w.state is .Lost(_) { "Reconnect now" } else { "Reconnect" } }
 
 /// The workspace that has the connection with this `id` open.
 pub fn App.connected(app: App, id: str) -> Option<u64> {
