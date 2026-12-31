@@ -82,19 +82,7 @@ pub fn Match.run(mut m: Match) -> (u64, u64) {
         }
         let key = m.tables[m.at].key.clone()
         if m.tables[m.at].problem == "" {
-            let why = ""
-            for (coming, last) in [(a.clone(), m.model.last.clone()), (b.clone(), m.target.last.clone())] {
-                let .Row(row) = coming else { continue }
-                if [row[k.0] == .Null for k in key].contains(true) { why = "A row has no value in its key." }
-                if last is .Some(old) && key_order(old, row, key) != .Less {
-                    why = if key_order(old, row, key) == .Equal {
-                        "Several rows have the same key. Choose other columns as the key."
-                    } else {
-                        "The two sides put these keys in a different order. Choose other columns as the key."
-                    }
-                }
-            }
-            m.tables[m.at].problem = why
+            m.tables[m.at].problem = m.wrong_key(a, b, key)
         }
         if m.tables[m.at].problem != "" {
             // The rest of this table goes by.
@@ -129,6 +117,23 @@ pub fn Match.run(mut m: Match) -> (u64, u64) {
         }
     }
     (std.mem.replace(mut m.model.used, 0), std.mem.replace(mut m.target.used, 0))
+}
+
+/// Why the next rows cannot be told apart, or nothing.
+priv fn Match.wrong_key(m: Match, a: Coming, b: Coming, key: [(u64, bool)]) -> str {
+    let why = ""
+    for (coming, last) in [(a.clone(), m.model.last.clone()), (b.clone(), m.target.last.clone())] {
+        let .Row(row) = coming else { continue }
+        if [row[k.0] == .Null for k in key].contains(true) { why = "A row has no value in its key." }
+        if last is .Some(old) && key_order(old, row, key) != .Less {
+            why = if key_order(old, row, key) == .Equal {
+                "Several rows have the same key. Choose other columns as the key."
+            } else {
+                "The two sides put these keys in a different order. Choose other columns as the key."
+            }
+        }
+    }
+    why
 }
 
 /// `Over` means that the rows of this table have ended.
@@ -338,53 +343,9 @@ pub fn match_changes(
             let table = bloodtable.session.Table {
                 schema: schema.clone(), name: some[i].name.clone(), key: [columns[k.0].name.clone() for k in p.tables[i].key]
             }
-            let rows = bloodtable.session.Rows {
-                columns: [c.name.clone() for c in columns],
-                kinds: [match structure.sort_of(c.kind, b) { .Number => bloodtable.session.Kind.Number, .Moment => .Exact, .Other => .Text } for c in columns]
-            }
-            let edits = bloodtable.edits.Edits {}
-            for g in gaps {
-                let row = if at == .Model { edits.added } else { rows.rows.len() }
-                if at == .Model {
-                    edits.added += 1
-                } else {
-                    rows.rows.push(
-                        [if read_there(columns[c], a, b).1 { cell_of(g.target[c], b) } else { bloodtable.session.Cell.Partial("") } for c in 0..columns.len()]
-                    )
-                }
-                if at == .Target { edits.deleted.push(row); continue }
-                for c in 0..columns.len() {
-                    if at == .Both && !g.cells.contains(c) || columns[c].is_computed(b) { continue }
-                    let is_bytes = g.model[c] is .Bytes(_) && b != .Clickhouse
-                    edits.cells.push(
-                        bloodtable.edits.Edit {
-                            row,
-                            col: c,
-                            value: if g.model[c] is .Bytes(bytes) && is_bytes {
-                                .Some(std.enc.hex_str(bytes))
-                            } else if cell_of(g.model[c], b) is .Text(text) {
-                                .Some(text)
-                            } else if g.model[c] is .Bytes(_) {
-                                .Some(rowtext.plain(g.model[c]))
-                            } else {
-                                .None
-                            },
-                            is_bytes
-                        }
-                    )
-                }
-            }
+            let (edits, rows) = gap_edits(gaps, columns, at, a, b)
             for c in edits.changes(table, rows, b) {
-                match at { .Target => gone.push(c.clone()), .Both => changed.push(c.clone()), .Model => {
-                    let numbered = [c.more.contains("generated always as identity") for c in columns].contains(true) && b == .Postgres
-                    added.push(
-                        if numbered {
-                            bloodtable.session.Change { sql: c.sql.replace(") values (", ") overriding system value values ("), ..c.clone() }
-                        } else {
-                            c.clone()
-                        }
-                    )
-                } }
+                match at { .Target => gone.push(c.clone()), .Both => changed.push(c.clone()), .Model => added.push(with_numbers(c, columns, b)) }
             }
             if at == .Model && to == .Postgres {
                 for c in columns { if c.counts(b) { after.push(bloodtable.session.Change { sql: counted_on(bloodtable.look.table_name(table, b), c.name) }) } }
@@ -393,6 +354,53 @@ pub fn match_changes(
     }
     for part in [changed, added, after] { for c in part { gone.push(c.clone()) } }
     gone
+}
+
+/// The changes that make the gaps go away, and the rows as they were compared.
+priv fn gap_edits(
+    gaps: [RowGap], columns: Vec<structure.Column>, at: Where, a: sqltext.Dialect, b: sqltext.Dialect
+) -> (bloodtable.edits.Edits, bloodtable.session.Rows) {
+    let rows = bloodtable.session.Rows {
+        columns: [c.name.clone() for c in columns],
+        kinds: [match structure.sort_of(c.kind, b) { .Number => bloodtable.session.Kind.Number, .Moment => .Exact, .Other => .Text } for c in columns]
+    }
+    let edits = bloodtable.edits.Edits {}
+    for g in gaps {
+        let row = if at == .Model { edits.added } else { rows.rows.len() }
+        if at == .Model {
+            edits.added += 1
+        } else {
+            rows.rows.push(
+                [if read_there(columns[c], a, b).1 { cell_of(g.target[c], b) } else { bloodtable.session.Cell.Partial("") } for c in 0..columns.len()]
+            )
+        }
+        if at == .Target { edits.deleted.push(row); continue }
+        for c in 0..columns.len() {
+            if at == .Both && !g.cells.contains(c) || columns[c].is_computed(b) { continue }
+            let is_bytes = g.model[c] is .Bytes(_) && b != .Clickhouse
+            let value: Option<str> = if g.model[c] is .Bytes(bytes) && is_bytes {
+                .Some(std.enc.hex_str(bytes))
+            } else if cell_of(g.model[c], b) is .Text(text) {
+                .Some(text)
+            } else if g.model[c] is .Bytes(_) {
+                .Some(rowtext.plain(g.model[c]))
+            } else {
+                .None
+            }
+            edits.cells.push(bloodtable.edits.Edit { row, col: c, value, is_bytes })
+        }
+    }
+    (edits, rows)
+}
+
+/// What adds a row, also if the server would number it itself.
+priv fn with_numbers(c: bloodtable.session.Change, columns: Vec<structure.Column>, b: sqltext.Dialect) -> bloodtable.session.Change {
+    let numbered = [c.more.contains("generated always as identity") for c in columns].contains(true) && b == .Postgres
+    if numbered {
+        bloodtable.session.Change { sql: c.sql.replace(") values (", ") overriding system value values ("), ..c.clone() }
+    } else {
+        c.clone()
+    }
 }
 
 /// Makes PostgreSQL go on after the largest number that is there.

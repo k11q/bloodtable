@@ -10,27 +10,50 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 193,
+    "long": 0,
     # Functions with something six or more steps in.
-    "deep": 120,
+    "deep": 0,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 166,
+    "parameters": 164,
     # Blocks of four lines that are there more than once.
-    "copies": 46,
+    "copies": 36,
 }
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
 GIVEN = ("vim_cases",)
 # Functions that may be long or deep, and why splitting them would make them harder to follow.
 LISTS = "One entry for each command, in the order of the menu."
+SETTINGS = "One line for each setting."
 STAY = {
     "App.on": "One arm for each message.",
     "App.on_form": "One arm for each message.",
     "App.on_home": "One arm for each message.",
+    "App.on_lists": "One arm for each message.",
+    "Workspace.on": "One arm for each message.",
     "Workspace.on_people": "One arm for each message.",
+    "Workspace.on_chore": "One arm for each message.",
+    "Workspace.on_design": "One arm for each message.",
+    "Workspace.on_diagram": "One arm for each message.",
+    "draw_box": "One box of the diagram, where each part is placed with the same ten measures.",
+    "Workspace.on_filter": "One arm for each message.",
+    "Workspace.on_row_menu": "One arm for each action.",
+    "house_answer": "One arm for each request.",
+    "mongo_do": "One arm for each request.",
+    "mssql_do": "One arm for each request.",
+    "mysql_do": "One arm for each request.",
+    "postgres_do": "One arm for each request.",
+    "redis_answer": "One arm for each request.",
+    "sqlite_do": "One arm for each request.",
+    "postgres_visit": "The life of one connection, which closes at the end however that comes.",
+    "sqlite_serve": "The life of one open file, which closes at the end however that comes.",
+    "mongo_import": "One transaction, which ends where it began, with a count of what is in already.",
+    "helper": "A program in Python, line by line.",
+    "Workspace.on_side": "One arm for each message.",
+    "Workspace.on_tabs": "One arm for each message.",
     "grant": "One arm for each wish.",
+    "run_app": "It closes the channels and threads that it opens, in this order.",
     "logo_of": "One drawing for each database.",
     "App.has_dialog": "One long question, and each part names a dialog.",
     "App.file_commands": LISTS,
@@ -40,8 +63,33 @@ STAY = {
     "App.query_commands": LISTS,
     "data_commands": LISTS,
     "database_commands": LISTS,
+    "draw_over": "One line for each menu and dialog, in the order in which they lie over each other.",
+    "focus_id": "One line for each field of the window.",
+    "Setting.label": SETTINGS,
+    "Setting.chosen": SETTINGS,
+    "Setting.pick": SETTINGS,
     "Hrana.run": "The steps of one conversation with the server, where each needs what the last one left.",
     "read_lines": "One pass over the file that remembers where it is.",
+    "Editor.change": "One arm for each action of the editor.",
+    "Emacs.run": "One arm for each action of the editor.",
+    "Vim.do": "One arm for each key of Vim.",
+    "Vim.do_selected": "One arm for each key of Vim.",
+    "Vim.way": "One arm for each key of Vim.",
+    "collection_call": "One arm for each command.",
+    "holds": "One arm for each kind of column.",
+    "write_kind": "One arm for each kind of column.",
+    "pattern_of": "One pass over the text that remembers where it is.",
+    "avro_value": "One pass over the text that remembers where it is.",
+    "php": "One pass over the text that remembers where it is.",
+    "Reader.read_column": "One pass over the text that remembers where it is.",
+    "Reader.read_sources": "One pass over the text that remembers where it is.",
+    "complete": "One pass over the text that remembers where it is.",
+    "read_server": "One pass over the text that remembers where it is.",
+    "paint_text": "Each step needs the measures of those before it.",
+    "Vim.obey": "Each step needs what the command before it left.",
+    "Work.waste": "Each sum needs most of the others.",
+    "layered": "The steps share the order that they change.",
+    "layers_of": "The steps share the order that they change.",
 }
 
 

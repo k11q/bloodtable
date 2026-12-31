@@ -424,32 +424,12 @@ priv fn McpLine.request(l: McpLine, tool: bloodtable.mcp.Tool, rows: u64) -> std
 pub fn McpDesk.receive(mut d: McpDesk, answer: bloodtable.session.Answer, app: App) {
     let .Some(i) = d.line_at(answer.link.work - MCP) else { return }
     if !d.lines[i].greeted {
-        match answer.reply {
-            .Alive | .Tables(_) => {
-                d.lines[i].greeted = true
-                d.lines[i].waited = 0
-                d.pump(app)
-            }
-            .Failed(message) | .Lost(message) => d.fail_line(i, .Failed, "The connection did not open: ${message}", app)
-            .New(_) | .AsksCode { .. } | .SignIn { .. } | .NeedsSso { .. } | .NoLibrary => d.fail_line(
-                i, .Failed, "This connection needs the person. Open it in bloodtable once, and try again.", app
-            )
-            _ => {}
-        }
+        d.greet(i, answer.reply, app)
         return
     }
     let .Some((slot, n)) = d.lines[i].running else { if answer.reply is .Lost(_) { d.drop_line(i) }; return }
     let .Some(k) = d.place(slot, n) else {
-        // Whoever asked is gone, but the server was still at it.
-        match answer.reply {
-            .Lost(_) => d.drop_line(i)
-            .Tables(_) | .Databases(_) | .Rows(_) | .Done(_) | .Failed(_) | .Structure { .. } | .Counted { .. } => {
-                d.lines[i].running = .None
-                d.lines[i].waited = 0
-            }
-            _ => {}
-        }
-        d.pump(app)
+        d.pass_over(i, answer.reply, app)
         return
     }
     let call = d.calls[k].call.clone()
@@ -470,16 +450,7 @@ pub fn McpDesk.receive(mut d: McpDesk, answer: bloodtable.session.Answer, app: A
         .Databases(all) => .Ok(bloodtable.mcp.object([("databases", bloodtable.mcp.list([bloodtable.mcp.text(name) for name in all]))]))
         .Structure { found, sql } => .Ok(bloodtable.mcp.structure(found, sql))
         .Rows(all) => {
-            let every: Vec<str> = []
-            let (shown, columns, most) = match call.tool {
-                .Browse { schema, table, columns, .. } => (
-                    d.lines[i].view.hidden_rows(match d.lines[i].table(schema, table) { .Ok(t) => table_label(t), .Err(_) => table.clone() }, all),
-                    columns.clone(),
-                    bloodtable.session.PAGE_ROWS
-                )
-                .Run { rows: wanted, .. } => (all.clone(), every, if wanted == 0 { rows } else { wanted })
-                _ => (all.clone(), every, bloodtable.mcp.MOST_ROWS)
-            }
+            let (shown, columns, most) = d.lines[i].answered(call.tool, all, rows)
             .Ok(bloodtable.mcp.rows(shown, columns, most, answer.ms))
         }
         .Done(changed) => .Ok(bloodtable.mcp.object([("rows_affected", "${changed}"), ("execution_time_ms", "${answer.ms}")]))
@@ -488,19 +459,7 @@ pub fn McpDesk.receive(mut d: McpDesk, answer: bloodtable.session.Answer, app: A
             .Ok(bloodtable.mcp.object([("row_count", n), ("is_approximate", bloodtable.mcp.json(about))]))
         }
         .Failed(message) | .Lost(message) => {
-            let late = message == bloodtable.session.STOPPED || message == bloodtable.session.TOO_LONG
-            .Err(
-                (
-                    if late { .Late } else { .Failed },
-                    if late {
-                        "It took longer than ${app.settings.mcp.seconds} seconds."
-                    } else if hides {
-                        "The server refused this. Its message is left out, because this connection hides values."
-                    } else {
-                        message.clone()
-                    }
-                )
-            )
+            .Err(refusal(message, hides, app.settings.mcp.seconds))
         }
         _ => return
     }
@@ -510,6 +469,66 @@ pub fn McpDesk.receive(mut d: McpDesk, answer: bloodtable.session.Answer, app: A
     }
     if answer.reply is .Lost(_) { d.drop_line(i) } else { d.lines[i].running = .None; d.lines[i].waited = 0 }
     d.pump(app)
+}
+
+/// The first answer of a connection says whether it is open.
+priv fn McpDesk.greet(mut d: McpDesk, i: u64, reply: bloodtable.session.Reply, app: App) {
+    match reply {
+        .Alive | .Tables(_) => {
+            d.lines[i].greeted = true
+            d.lines[i].waited = 0
+            d.pump(app)
+        }
+        .Failed(message) | .Lost(message) => d.fail_line(i, .Failed, "The connection did not open: ${message}", app)
+        .New(_) | .AsksCode { .. } | .SignIn { .. } | .NeedsSso { .. } | .NoLibrary => d.fail_line(
+            i, .Failed, "This connection needs the person. Open it in bloodtable once, and try again.", app
+        )
+        _ => {}
+    }
+}
+
+/// Whoever asked is gone, but the server was still at it.
+priv fn McpDesk.pass_over(mut d: McpDesk, i: u64, reply: bloodtable.session.Reply, app: App) {
+    match reply {
+        .Lost(_) => d.drop_line(i)
+        .Tables(_) | .Databases(_) | .Rows(_) | .Done(_) | .Failed(_) | .Structure { .. } | .Counted { .. } => {
+            d.lines[i].running = .None
+            d.lines[i].waited = 0
+        }
+        _ => {}
+    }
+    d.pump(app)
+}
+
+/// The rows of an answer as they may be seen, the columns that were asked for, and how many rows at most. Of the user's own SQL, so many are `usual`.
+priv fn McpLine.answered(
+    l: McpLine, tool: bloodtable.mcp.Tool, all: bloodtable.session.Rows, usual: u64
+) -> (bloodtable.session.Rows, Vec<str>, u64) {
+    let every: Vec<str> = []
+    match tool {
+        .Browse { schema, table, columns, .. } => (
+            l.view.hidden_rows(match l.table(schema, table) { .Ok(t) => table_label(t), .Err(_) => table.clone() }, all),
+            columns.clone(),
+            bloodtable.session.PAGE_ROWS
+        )
+        .Run { rows: wanted, .. } => (all.clone(), every, if wanted == 0 { usual } else { wanted })
+        _ => (all.clone(), every, bloodtable.mcp.MOST_ROWS)
+    }
+}
+
+/// Why a server did not do it.
+priv fn refusal(message: str, hides: bool, seconds: u64) -> (bloodtable.mcp.Why, str) {
+    let late = message == bloodtable.session.STOPPED || message == bloodtable.session.TOO_LONG
+    (
+        if late { .Late } else { .Failed },
+        if late {
+            "It took longer than ${seconds} seconds."
+        } else if hides {
+            "The server refused this. Its message is left out, because this connection hides values."
+        } else {
+            message.clone()
+        }
+    )
 }
 
 /// A second went by.

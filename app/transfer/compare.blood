@@ -140,17 +140,7 @@ pub fn App.on_compare(mut app: App, move msg: CompareMsg) {
             return
         }
         .Choose(i) => {
-            let .Pick(others) = c.step else { return }
-            if i >= others.len() { return }
-            match others[i].clone() {
-                .Open(work) => { c.target = work; app.read_both(c) }
-                .Kept(saved) => app.start_kept(c, saved)
-                .Saved(saved) => {
-                    c.step = .Open(saved.clone())
-                    app.compare = .Some(c)
-                    app.start(saved)
-                }
-            }
+            app.choose_other(c, i)
             return
         }
         .Again => { if c.step == .Show { app.read_both(c) }; return }
@@ -175,41 +165,68 @@ pub fn App.on_compare(mut app: App, move msg: CompareMsg) {
             app.show_items(mut c)
         }
         .Keep => {
-            let .Some(saved) = app.kept_as(c) else { return }
-            let s = app.settings.clone()
-            let had = s.compares.contains(saved)
-            s.compares = [k.clone() for k in s.compares if k.model != saved.model || k.target != saved.target]
-            if !had { s.compares.push(saved) }
-            app.keep_settings(s)
+            app.keep_compare(c)
         }
-        .Copy | .Export | .Script => {
-            let .Some(t) = app.place_of(c.target) else { return }
-            let sql = app.picked_sql(c)
-            if sql == "" { return }
-            match msg {
-                .Copy => app.works[t].copied = .Some(sql)
-                .Export => app.works[t].file_wish = .Some(.Text { name: "changes.sql", text: sql })
-                _ => {
-                    app.compare = .None
-                    app.switch(t)
-                    app.works[t].open_query(Kept { name: "Changes", sql })
-                    return
-                }
-            }
-            app.collect(t)
-        }
+        .Copy | .Export | .Script => if !app.give_changes(c, msg) { return }
         .Toggle(i) => { if i < c.items.len() && c.items[i].problem == "" { c.items[i].picked = !c.items[i].picked }; c.at = i }
         .Look(i) => c.at = i
         .Rows => {
-            let (.Some(has), .Some(m)) = (c.model_has.clone(), app.place_of(c.model)) else { return }
-            app.compare = .None
-            app.switch(m)
-            app.on_copying(.Start(.Match { tables: [s.made.table.clone() for s in has if !s.made.table.is_view], with: .Some(c.target) }))
+            app.compare_both_rows(c)
             return
         }
         .Review => { app.review_match(c); return }
     }
     app.compare = .Some(c)
+}
+
+priv fn App.choose_other(mut app: App, move c: Compare, i: u64) {
+    let .Pick(others) = c.step else { return }
+    if i >= others.len() { return }
+    match others[i].clone() {
+        .Open(work) => { c.target = work; app.read_both(c) }
+        .Kept(saved) => app.start_kept(c, saved)
+        .Saved(saved) => {
+            c.step = .Open(saved.clone())
+            app.compare = .Some(c)
+            app.start(saved)
+        }
+    }
+}
+
+/// Saves the comparison, or forgets it.
+priv fn App.keep_compare(mut app: App, c: Compare) {
+    let .Some(saved) = app.kept_as(c) else { return }
+    let s = app.settings.clone()
+    let had = s.compares.contains(saved)
+    s.compares = [k.clone() for k in s.compares if k.model != saved.model || k.target != saved.target]
+    if !had { s.compares.push(saved) }
+    app.keep_settings(s)
+}
+
+/// Copies the SQL for what is picked, saves it, or opens it as a query. Gives whether the window stays.
+priv fn App.give_changes(mut app: App, c: Compare, msg: CompareMsg) -> bool {
+    let .Some(t) = app.place_of(c.target) else { return false }
+    let sql = app.picked_sql(c)
+    if sql == "" { return false }
+    match msg {
+        .Copy => app.works[t].copied = .Some(sql)
+        .Export => app.works[t].file_wish = .Some(.Text { name: "changes.sql", text: sql })
+        _ => {
+            app.compare = .None
+            app.switch(t)
+            app.works[t].open_query(Kept { name: "Changes", sql })
+            return false
+        }
+    }
+    app.collect(t)
+    true
+}
+
+priv fn App.compare_both_rows(mut app: App, c: Compare) {
+    let (.Some(has), .Some(m)) = (c.model_has.clone(), app.place_of(c.model)) else { return }
+    app.compare = .None
+    app.switch(m)
+    app.on_copying(.Start(.Match { tables: [s.made.table.clone() for s in has if !s.made.table.is_view], with: .Some(c.target) }))
 }
 
 /// Shows an item that is listed.
@@ -575,58 +592,26 @@ priv fn different(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dial
         )
     }
     if table.is_view {
-        if m.made.make.len() == t.made.make.len()
-            && ![structure.same_text(m.made.make[i], t.made.make[i], dialect) for i in 0..m.made.make.len()].contains(false) {
-            return .None
-        }
-        let steps: Vec<(Turn, str)> = [(Turn.DropViews, drop_sql(table, false, dialect))]
-        for sql in m.made.make { steps.push((.MakeViews, sql.clone())) }
-        return .Some(Gap { table, at: .Both, what: ["Makes the view again with other SQL"], steps, picked: true })
+        return different_view(m, t, dialect)
     }
-    let (what, risks, steps): (Vec<str>, Vec<str>, Vec<(Turn, str)>) = ([], [], [])
+    let out = Gap { table, at: .Both }
     let old = t.found.clone()
     if ways.triggers {
-        // A table that is built again takes along only those that stay.
-        old.triggers = []
-        for x in t.found.triggers {
-            let there = [g.sql.clone() for g in m.found.triggers if g.name == x.name]
-            if !there.is_empty() && structure.same_text(there[0], x.sql, dialect) { old.triggers.push(x.clone()); continue }
-            steps.push(
-                (
-                    .DropTriggers,
-                    drop_thing(
-                        bloodtable.session.Thing { kind: .Trigger, schema: table.schema.clone(), name: x.name.clone(), table: table.name.clone() },
-                        dialect
-                    )
-                )
-            )
-            if there.is_empty() {
-                what.push("Drops the trigger ${x.name}")
-                risks.push("The trigger ${x.name} goes away.")
-            } else {
-                what.push("Changes the trigger ${x.name}")
-            }
-        }
-        for g in m.found.triggers {
-            if [x.name == g.name for x in old.triggers].contains(true) { continue }
-            steps.push((.Triggers, g.sql.clone()))
-            if ![x.name == g.name for x in t.found.triggers].contains(true) { what.push("Adds the trigger ${g.name}") }
-        }
+        change_triggers(m, t, dialect, mut old, mut out)
     }
     let new = structure.like(old, m.found, dialect)
     if ways.order && new.other_order(m.found) {
         if dialect == .Postgres {
-            what.push("Its columns have another order, which PostgreSQL cannot change")
+            out.what.push("Its columns have another order, which PostgreSQL cannot change")
         } else {
             new.order_as(m.found)
-            what.push("Puts the columns in the same order")
+            out.what.push("Puts the columns in the same order")
         }
     }
-    for text in structure.differences(old, new) { what.push(text.clone()) }
+    for text in structure.differences(old, new) { out.what.push(text.clone()) }
     let options = !structure.same_text(m.found.more, t.found.more, dialect)
-    if what.is_empty() && !options { return .None }
-    for risk in structure.risks(old, new, dialect) { risks.push(risk.clone()) }
-    let out = Gap { table, at: .Both, risks, what, steps }
+    if out.what.is_empty() && !options { return .None }
+    for risk in structure.risks(old, new, dialect) { out.risks.push(risk.clone()) }
     try {
         for sql in structure.changes(old, new, dialect)? { out.steps.push((if dialect == .Postgres && adds_link(sql) { .Link } else { .Change }, sql.clone())) }
     } catch {
@@ -644,6 +629,47 @@ priv fn different(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dial
     }
     out.picked = out.risks.is_empty() && out.problem == ""
     .Some(out)
+}
+
+priv fn different_view(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dialect: sqltext.Dialect) -> Option<Gap> {
+    let table = t.made.table.clone()
+    if m.made.make.len() == t.made.make.len()
+        && ![structure.same_text(m.made.make[i], t.made.make[i], dialect) for i in 0..m.made.make.len()].contains(false) {
+        return .None
+    }
+    let steps: Vec<(Turn, str)> = [(Turn.DropViews, drop_sql(table, false, dialect))]
+    for sql in m.made.make { steps.push((.MakeViews, sql.clone())) }
+    .Some(Gap { table, at: .Both, what: ["Makes the view again with other SQL"], steps, picked: true })
+}
+
+/// Drops the triggers that are other ones in `m`, and makes those of `m`. Only those that stay are left in `old`.
+priv fn change_triggers(m: bloodtable.session.Shape, t: bloodtable.session.Shape, dialect: sqltext.Dialect, mut old: structure.Structure, mut out: Gap) {
+    // A table that is built again takes along only those that stay.
+    old.triggers = []
+    for x in t.found.triggers {
+        let there = [g.sql.clone() for g in m.found.triggers if g.name == x.name]
+        if !there.is_empty() && structure.same_text(there[0], x.sql, dialect) { old.triggers.push(x.clone()); continue }
+        out.steps.push(
+            (
+                .DropTriggers,
+                drop_thing(
+                    bloodtable.session.Thing { kind: .Trigger, schema: t.made.table.schema.clone(), name: x.name.clone(), table: t.made.table.name.clone() },
+                    dialect
+                )
+            )
+        )
+        if there.is_empty() {
+            out.what.push("Drops the trigger ${x.name}")
+            out.risks.push("The trigger ${x.name} goes away.")
+        } else {
+            out.what.push("Changes the trigger ${x.name}")
+        }
+    }
+    for g in m.found.triggers {
+        if [x.name == g.name for x in old.triggers].contains(true) { continue }
+        out.steps.push((.Triggers, g.sql.clone()))
+        if ![x.name == g.name for x in t.found.triggers].contains(true) { out.what.push("Adds the trigger ${g.name}") }
+    }
 }
 
 /// Whether it adds a foreign key, which needs the keys of all other tables.
