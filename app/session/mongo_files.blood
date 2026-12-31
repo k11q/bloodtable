@@ -14,26 +14,26 @@ priv fn mongo_export(mut conn: mongo.Conn, m: MongoWork, talk: Talk, e: Export) 
     let out = try { bloodtable.files.Out.create(e.path, e.fresh)? } catch { problem => return .Failed(problem.message) }
     out.talk = .Some(talk)
     errdefer out.abort()
-    let parts = e.parts(.Mongo)
-    for i in 0..parts.len() {
+    let outlets = e.outlets(.Mongo)
+    for i in 0..outlets.len() {
         e.each(talk, i)
-        if mongo_write(mut conn, m, e, parts[i].0, parts[i].1, mut out)? is .Some(why) { out.abort(); return .Failed(why) }
+        if mongo_write(mut conn, m, e.by_app, outlets[i], mut out)? is .Some(why) { out.abort(); return .Failed(why) }
     }
     out.finish()
 }
 
 /// Says why there can be no file, if that is so.
-priv fn mongo_write(mut conn: mongo.Conn, m: MongoWork, e: Export, sql: str, options: rowtext.Options, mut out: bloodtable.files.Out) -> Option<str>
+priv fn mongo_write(mut conn: mongo.Conn, m: MongoWork, by_app: bool, outlet: Outlet, mut out: bloodtable.files.Out) -> Option<str>
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
         mongo.Error
     } {
-    let r = match try mongosh.read(sql, if e.by_app { m.home } else { m.database }) {
+    let r = match try mongosh.read(outlet.sql, if by_app { m.home } else { m.database }) {
         .Ok(.Send(r)) => r
         .Ok(.Use(_)) => return .Some(MONGO_NO_DOCS)
         .Err(p) => return .Some(p.message)
     }
     if r.answer != .Rows && r.answer != .First { return .Some(MONGO_NO_DOCS) }
-    let as_json = e.format is .Json | .JsonLines | .Mql
+    let as_json = outlet.format is .Json | .JsonLines | .Mql
     let names = bloodtable.docfile.Names.new()
     // Each document can have other fields, so a table has to know all of them first.
     if !as_json {
@@ -45,14 +45,14 @@ priv fn mongo_write(mut conn: mongo.Conn, m: MongoWork, e: Export, sql: str, opt
     if names.all.len() > MONGO_WIDEST { return .Some("These documents have more than ${MONGO_WIDEST} different fields. Export them as JSON.") }
     let columns: Vec<str> = if names.all.contains("_id") { ["_id"] } else { [] }
     for name in names.all { if name != "_id" { columns.push(name.clone()) } }
-    out.start(e.format, columns, options)
+    out.start(outlet.format, columns, outlet.options)
     let known = std.Set.new<str>()
     for c in columns { let _ = known.insert(c.clone()) }
     let late = false
     let _ = mongo_read(mut conn, m, r.database, r.command) { event =>
         if event is .Docs(docs) {
             for d in docs {
-                if as_json { out.document(d.to_text(if e.format == .Mql { .Shell } else { .Relaxed })); continue }
+                if as_json { out.document(d.to_text(if outlet.format == .Mql { .Shell } else { .Relaxed })); continue }
                 for (name, _) in d.fields { if !known.contains(name) { late = true } }
                 out.row([if d.get_view(c) is .Some(v) { mongo_plain(v) } else { rowtext.Value.Null } for c in columns])
             }
@@ -112,14 +112,19 @@ priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) 
             while at < docs.len() {
                 // shortcut: one at a time, because the driver does not say which update of many was refused. Send more when it does.
                 let end = if i.upset == .Skip && into.mode != .Add { at + 1 } else { docs.len() }
-                let put = try mongo_put(mut conn, m, place, docs[at..end], into.mode, mut t)
-                if put is .Err(e) {
+                let put = try mongo_put(mut conn, m, place, docs[at..end], into.mode)
+                if put is .Ok(some) {
+                    t.added += some.added
+                    t.changed += some.changed
+                    t.skipped += some.skipped
+                    at = end
+                } else if put is .Err(e) {
                     let .Server { code, message, changed, .. } = e else { fail e.clone() }
                     if i.upset != .Skip || !mongo_refuses(code) { fail e.clone() }
                     if into.mode == .Add { at += changed; t.added += changed }
                     if at < rows.len() { t.refuse(rows[at].0, message, mongo_row(rows[at].1, names)) }
                     at += 1
-                } else { at = end }
+                }
             }
             reply(talk, .Moved(file.count))
         }
@@ -145,8 +150,8 @@ priv fn mongo_import(mut conn: mongo.Conn, m: MongoWork, talk: Talk, i: Import) 
 /// Whether the document is the problem: its key, its fields, its size or a rule of the collection.
 priv fn mongo_refuses(code: i32) -> bool { code is 2 | 9 | 52 | 53 | 56 | 57 | 66 | 121 | 10334 | 11000 | 17280 | 17419 }
 
-/// Adds or changes documents, and counts them.
-priv fn mongo_put(mut conn: mongo.Conn, m: MongoWork, place: mongosh.Request, docs: [mongo.Doc], mode: Mode, mut t: Tally)
+/// Adds or changes documents, and says what became of them.
+priv fn mongo_put(mut conn: mongo.Conn, m: MongoWork, place: mongosh.Request, docs: [mongo.Doc], mode: Mode) -> Tally
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
         mongo.Error
     } {
@@ -160,8 +165,7 @@ priv fn mongo_put(mut conn: mongo.Conn, m: MongoWork, place: mongosh.Request, do
         ) { _ =>
             true
         }?
-        t.added += docs.len()
-        return
+        return Tally { added: docs.len() }
     }
     // With `$eq`, a pattern as the key does not find others. The key is also in the new fields, because there must be one.
     let updates = [mongo.Value.Doc(mongo.Doc { fields: [
@@ -177,9 +181,8 @@ priv fn mongo_put(mut conn: mongo.Conn, m: MongoWork, place: mongosh.Request, do
         }
         true
     }?
-    t.added += added
-    t.skipped += docs.len() - std.num.min(found, docs.len())
-    if mode == .New { t.skipped += found - added } else { t.changed += found - added }
+    let missing = docs.len() - std.num.min(found, docs.len())
+    if mode == .New { Tally { added, skipped: missing + found - added } } else { Tally { added, changed: found - added, skipped: missing } }
 }
 
 /// Why this document cannot be found or changed, or nothing.

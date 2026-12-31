@@ -16,7 +16,7 @@ LIMITS = {
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 82,
+    "parameters": 57,
     # Blocks of four lines that are there more than once.
     "copies": 0,
 }
@@ -183,10 +183,12 @@ MANY = {
 
 
 def parameters(text):
-    """How many parameters the function has that begins this text. All that draws gets the view and the theme, so those two are not counted."""
+    """How many parameters the function has that begins this text. All that draws gets the view and the theme, so those two are not counted.
+    A comma between the lines of a closure, as in `|str, str|`, separates what the closure gets."""
     m = re.match(r"(?:pub |priv )?fn [\w.]+(?:<[^(]*>)?\(", text)
-    depth, count, some, own = 1, 0, False, ""
+    depth, count, some, own, inside = 1, 0, False, "", False
     for c in text[m.end():] if m else "":
+        inside ^= c == "|"
         if c in "([{<":
             depth += 1
         elif c in ")]}>":
@@ -194,7 +196,7 @@ def parameters(text):
         if depth == 0:
             break
         some = some or not c.isspace()
-        count += c == "," and depth == 1
+        count += c == "," and depth == 1 and not inside
         own += c if depth == 1 else " "
     return count + some - len(re.findall(r"\bmut v: ui\.View|\btheme: (?:ui\.)?Theme\b", own))
 
