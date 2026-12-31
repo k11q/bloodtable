@@ -2,10 +2,19 @@ namespace bloodtable.update
 
 priv const SUM: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-/// GitHub's answer about a release with this tag, where the zip has this digest.
-priv fn answer(tag: str, digest: str, name: str = ZIP) -> str { "{\"tag_name\":\"${tag}\",\"draft\":false,\"body\":\"- One\\r\\n- Two\",\"assets\":[{\"name\":\"other.txt\",\"size\":3,\"digest\":null},{\"name\":\"${name}\",\"size\":900,\"digest\":\"${digest}\",\"browser_download_url\":\"https://evil.example/a.zip\"}]}" }
+/// What the tool in packaging/sign.swift makes with the key that is only for tests.
+priv const TEST_KEY: str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+priv const SIGNED: str = "bloodtable update 1\nversion 0.2.0\nsha256 ${SUM}\nsize 900\ncdhash bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+priv const SIGNATURE: str = "88c5b710cce4ccf0ebde6ce1066037dff50b2a439e367c2bbbdd6d45b740da5406ee81e6dcaf5ceea737d1bd3d46ce68a6456d6ab271abef4cea1ecc8b263805"
+
+priv fn answer(tag: str) -> str { "{\"tag_name\":\"${tag}\",\"draft\":false,\"body\":\"- One\\r\\n- Two\",\"assets\":[{\"name\":\"${ZIP}\",\"browser_download_url\":\"https://evil.example/a.zip\"}]}" }
 
 priv fn said(text: str) -> str { match try read(text, "0.1.0") { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+/// `body` with a signature of the test key, whatever it says.
+priv fn sign(body: str) -> str { "${body}signature ${std.enc.hex_str(std.crypto.ed25519_sign_bytes([7; 32], std.bytes.of_str(body)))}\n" }
+
+priv fn refused(manifest: str, version: str = "0.2.0", than: str = "0.1.0", key: str = TEST_KEY) -> str { match try checked(std.bytes.of_str(manifest), version, than, key) { .Ok(_) => "", .Err(e) => e.message.clone() } }
 
 test "only an app in Applications replaces itself" {
     let home = "/Users/me"
@@ -21,24 +30,38 @@ test "versions are compared as numbers, and nothing else is one" {
     assert numbers(VERSION) is .Some(_)
 }
 
-test "a newer release is offered with what is new, and its address is not taken from the answer" {
-    let .Newer(r) = read(answer("v0.2.0", "sha256:${SUM}"), "0.1.0")? else { assert false; return }
-    assert r == Release { version: "0.2.0", notes: "- One\n- Two", sum: SUM, size: 900 }
-    assert source(r).url == "https://github.com/k11q/bloodtable/releases/download/v0.2.0/bloodtable-macos-arm64.zip"
-    assert read(answer("v0.1.0", "sha256:${SUM}"), "0.1.0")? == .Newest && read(answer("v0.0.9", ""), "0.1.0")? == .Newest
+test "GitHub only says that there is a newer release and what is new, and the addresses are not taken from it" {
+    assert read(answer("v0.2.0"), "0.1.0")? == .Some(("0.2.0", "- One\n- Two"))
+    assert source("0.2.0", ZIP, 900).url == "https://github.com/k11q/bloodtable/releases/download/v0.2.0/bloodtable-macos-arm64.zip"
+    assert read(answer("v0.1.0"), "0.1.0")? is .None && read(answer("v0.0.9"), "0.1.0")? is .None
+    assert said(answer("nightly")).contains("no version") && said("<html>").contains("could not be read")
 }
 
-test "a release that cannot be checked is not offered" {
-    assert said(answer("v0.2.0", "")).contains("no checksum") && said(answer("v0.2.0", "md5:${SUM}")).contains("no checksum")
-    assert said(answer("v0.2.0", "sha256:${SUM}", "bloodtable-linux.zip")).contains("no app for this Mac")
-    assert said(answer("nightly", "sha256:${SUM}")).contains("no version") && said("<html>").contains("could not be read")
+test "what the tool of the maintainer signs is an update" {
+    let whole = "${SIGNED}signature ${SIGNATURE}\n"
+    assert checked(std.bytes.of_str(whole), "0.2.0", "0.1.0", TEST_KEY)? == Release { version: "0.2.0", sum: SUM, size: 900, cdhash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+}
+
+test "without the right signature over exactly these bytes, nothing is an update" {
+    let whole = "${SIGNED}signature ${SIGNATURE}\n"
+    for bad in ["", SIGNED, "${SIGNED}signature \n", "${SIGNED}signature ${SUM}${SUM}\n", whole.replace("size 900", "size 901"), whole.replace("sha256 a", "sha256 c"), whole.replace("cdhash b", "cdhash c"), "${whole}\n", "x${whole}", whole.replace("\n", "\r\n"), whole[0..whole.len() - 1].clone(), whole.replace(SIGNATURE, std.text.upper(SIGNATURE)), "${whole}${whole}"] { assert refused(bad).contains("not signed by the maker") }
+    let other = std.enc.hex_32(std.crypto.ed25519_public([8; 32]))
+    assert refused(whole, "0.2.0", "0.1.0", other).contains("not signed by the maker")
+    for key in ["NO KEY YET", "", SUM[0..62].clone()] { assert refused(whole, "0.2.0", "0.1.0", key).contains("no key") }
+}
+
+test "a signature for something else is no update, also not an older one" {
+    assert refused(sign(SIGNED), "0.3.0").contains("not for an update to 0.3.0")
+    assert refused(sign(SIGNED), "0.2.0", "0.2.0").contains("not for an update") && refused(sign(SIGNED), "0.2.0", "0.3.0").contains("not for an update")
+    assert refused(sign(SIGNED.replace("update 1", "update 2"))).contains("not for an update")
+    for (from, to) in [("size 900", "size 0"), ("size 900", "size 999999999"), ("size 900", "size x"), ("sha256 a", "sha256 g"), ("sha256 a", "sha256 "), ("cdhash b", "cdhash \" or true"), ("cdhash", "hash")] { assert refused(sign(SIGNED.replace(from, to))).contains("cannot be read") }
 }
 
 test "GitHub only learns that a bloodtable asks" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let news: Vec<str> = []
-        let asked = bloodtable.fakeweb_tests.with_site([(200, answer("v99.0.0", "sha256:${SUM}")), (404, "{}"), (503, "")]) { site =>
-            for _ in 0..3 { news.push(match try look(site) { .Ok(.Newer(r)) => r.version.clone(), .Ok(_) => "newest", .Err(e) => e.message.clone() }) }
+        let asked = bloodtable.fakeweb_tests.with_site([(200, answer("v99.0.0")), (404, "{}"), (503, "")]) { site =>
+            for _ in 0..3 { news.push(match try look(site) { .Ok(.Some((version, _))) => version.clone(), .Ok(_) => "newest", .Err(e) => e.message.clone() }) }
         }?
         assert news[0] == "99.0.0" && news[1] == "newest" && news[2].contains("503")
         assert asked.len() == 3 && asked[0].starts_with("GET ${NEWEST}")
@@ -49,18 +72,21 @@ test "GitHub only learns that a bloodtable asks" {
 /// An app beside which an update is put, and a zip with another that says it is `version`.
 priv const MAKE: str = "cd \"$$1\"; a=make/bloodtable.app/Contents; mkdir -p $$a/MacOS apps/bloodtable.app; printf '#include <stdio.h>\\nint main(void) { puts(\"bloodtable %s\"); }' \"$$2\" > m.c; cc m.c -o $$a/MacOS/bloodtable; plutil -create xml1 $$a/Info.plist; plutil -insert CFBundleIdentifier -string \"$$3\" $$a/Info.plist; plutil -insert CFBundleExecutable -string bloodtable $$a/Info.plist; codesign --force --sign - make/bloodtable.app 2>/dev/null; ditto -c -k --keepParent make/bloodtable.app new.zip"
 
-/// What staging a zip with this version and id leads to, when 0.2.0 was offered: the program's path, or the problem.
-priv fn staged(version: str, id: str, damage: bool = false) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } {
+/// The problem with a zip that has this version and id, when 0.2.0 was signed.
+priv fn staged(version: str, id: str, damage: bool = false, other: bool = false) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } {
     let dir = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move dir)
     let make = std.sys.command("/bin/sh")
     make.args = ["-c", MAKE, "sh", dir.path().clone(), version.clone(), id.clone()]
     let _ = std.sys.Process.run(make)?
     let zip = std.sys.Fs.read("${dir.path()}/new.zip")?.view_of().to_vec()
-    let r = Release { version: "0.2.0", notes: "", sum: std.enc.hex_32(std.crypto.sha256(zip)), size: zip.len() }
+    let about = std.sys.command("/bin/sh")
+    about.args = ["-c", "codesign -dvvv \"$$1\" 2>&1 | sed -n s/^CDHash=//p", "sh", "${dir.path()}/make/bloodtable.app"]
+    let cdhash = std.text.trim(std.sys.Process.run(about)?.stdout)
+    let r = Release { version: "0.2.0", sum: std.enc.hex_32(std.crypto.sha256(zip)), size: zip.len(), cdhash: if other { SUM[0..40].clone() } else { cdhash.clone() } }
     if damage { zip[100] = zip[100] ^ 1 }
     match try stage(r, zip, "${dir.path()}/apps/bloodtable.app") {
-        .Ok(s) => { assert s.version == "0.2.0" && bloodtable.library.is_whole("${s.path}/${PROGRAM}", s.sum) && [e.name.clone() for e in std.sys.Fs.list("${dir.path()}/apps/${FOLDER}")?] == ["bloodtable.app"]; "" }
+        .Ok(s) => { assert s.version == "0.2.0" && is_app(s.path, s.cdhash) && [e.name.clone() for e in std.sys.Fs.list("${dir.path()}/apps/${FOLDER}")?] == ["bloodtable.app"]; "" }
         .Err(e) => e.message.clone()
     }
 }
@@ -68,8 +94,9 @@ priv fn staged(version: str, id: str, damage: bool = false) -> str needs { std.s
 test "only this app in the offered version is made ready" {
     provide { std.sys.Host } {
         assert staged("0.2.0", ID)? == ""
-        assert staged("0.2.0", ID, true)?.contains("not what the release says")
-        assert staged("0.2.0", "com.example.other")?.contains("signature")
+        assert staged("0.2.0", ID, true)?.contains("not what was signed")
+        assert staged("0.2.0", "com.example.other")?.contains("not the one that was signed")
+        assert staged("0.2.0", ID, false, true)?.contains("not the one that was signed")
         assert staged("0.1.5", ID)?.contains("does not start")
     }
 }

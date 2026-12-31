@@ -28,9 +28,13 @@ You can also download the zip from the [releases](https://github.com/k11q/bloodt
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
-**Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app checks the download, asks about unsaved
-work, and starts again with your passwords still in place. After an update with the line above, macOS asks once for each saved password.
+**Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
+work, and starts again. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
+
+The app only installs an update that is signed with a key that is not on GitHub, so whoever takes over the GitHub account cannot send you one. If that key is ever
+lost, no update can be signed any more, and everybody has to install the app once by hand. The line above, a download from the releases and Homebrew do not check that
+signature: they trust GitHub and the encrypted connection to it.
 
 The app also opens database, SQL, CSV, TSV, JSON and Excel files from the Finder, with **Open With**. **Copy link without password**, in the menu of a
 connection, makes a `bloodtable://` link for a colleague. Such a link, or an address like `postgres://` that another app hands over, only fills in the form. Nothing connects before you press a button there.

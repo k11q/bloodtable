@@ -540,107 +540,15 @@ int32_t blood_macshell_swap(const uint8_t *one, uint64_t one_len, const uint8_t 
     }
 }
 
-// Which apps may read a password without a question is only in the older functions for the Keychain, which macOS still has.
+// `SecItemDelete` refuses if another version of the app saved the password, but these older functions do not. Whether it is gone.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-
-static NSDictionary *item(NSString *service, NSString *account) {
-    return @{(id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: service, (id)kSecAttrAccount: account};
-}
-
-static NSDictionary *with(NSDictionary *query, NSDictionary *more) {
-    NSMutableDictionary *all = [query mutableCopy];
-    [all addEntriesFromDictionary:more];
-    return all;
-}
-
-static OSStatus forget(NSString *service, NSString *account) {
-    NSData *s = [service dataUsingEncoding:NSUTF8StringEncoding], *a = [account dataUsingEncoding:NSUTF8StringEncoding];
-    SecKeychainItemRef found = NULL;
-    OSStatus status = SecKeychainFindGenericPassword(NULL, (UInt32)s.length, s.bytes, (UInt32)a.length, a.bytes, NULL, NULL, &found);
-    if (status != errSecSuccess) return status;
-    status = SecKeychainItemDelete(found);
-    CFRelease(found);
-    return status;
-}
-
-// `SecItemDelete` refuses if another version of the app saved the password, but this does not. Whether it is gone.
 int32_t blood_macshell_forget(const uint8_t *service, uint64_t service_len, const uint8_t *account, uint64_t account_len) {
-    @autoreleasepool {
-        NSString *s = [[NSString alloc] initWithBytes:service length:service_len encoding:NSUTF8StringEncoding];
-        NSString *a = [[NSString alloc] initWithBytes:account length:account_len encoding:NSUTF8StringEncoding];
-        return s != nil && a != nil && forget(s, a) == errSecSuccess;
-    }
-}
-
-static NSMutableDictionary<NSString *, NSData *> *g_secrets;
-static NSString *const COPY = @" (update)";
-
-// Without an Apple certificate, macOS knows an app only by its exact contents, and lets only the one that saved a password read
-// it. So after an update it would ask for each of them. Instead, the old version reads them here, and gives them to the new one,
-// which saves them again as its own. This never asks: those that this version cannot read stay as they are. Returns how many there are.
-int32_t blood_macshell_gather(const uint8_t *service_name, uint64_t len) {
-    @autoreleasepool {
-        NSString *service = [[NSString alloc] initWithBytes:service_name length:len encoding:NSUTF8StringEncoding];
-        CFTypeRef found = NULL;
-        g_secrets = [NSMutableDictionary new];
-        SecKeychainSetUserInteractionAllowed(false);
-        SecItemCopyMatching((__bridge CFDictionaryRef)@{(id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: service, (id)kSecMatchLimit: (id)kSecMatchLimitAll, (id)kSecReturnAttributes: @YES}, &found);
-        for (NSDictionary *one in (__bridge_transfer NSArray *)found) {
-            NSString *account = one[(id)kSecAttrAccount];
-            // An update that was cut off left this. It is the only one, unless its name is taken.
-            if ([account isKindOfClass:NSString.class] && [account hasSuffix:COPY]) {
-                NSString *was = [account substringToIndex:account.length - COPY.length];
-                if (SecItemUpdate((__bridge CFDictionaryRef)item(service, account), (__bridge CFDictionaryRef)@{(id)kSecAttrAccount: was}) != errSecSuccess) { forget(service, account); continue; }
-                account = was;
-            }
-            CFTypeRef secret = NULL;
-            if ([account isKindOfClass:NSString.class] && SecItemCopyMatching((__bridge CFDictionaryRef)with(item(service, account), @{(id)kSecReturnData: @YES}), &secret) == errSecSuccess)
-                g_secrets[account] = (__bridge_transfer NSData *)secret;
-        }
-        SecKeychainSetUserInteractionAllowed(true);
-        return (int32_t)g_secrets.count;
-    }
-}
-
-// Gives what was gathered to the program at `path`, through a pipe that nobody else can read. Whether it took all.
-int32_t blood_macshell_give(const uint8_t *path, uint64_t len) {
-    @autoreleasepool {
-        NSData *all = [NSPropertyListSerialization dataWithPropertyList:g_secrets ?: @{} format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-        g_secrets = nil;
-        NSTask *task = [NSTask new];
-        NSPipe *pipe = [NSPipe pipe];
-        task.executableURL = [NSURL fileURLWithPath:[[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding]];
-        task.arguments = @[@"--keep-passwords"];
-        task.standardInput = pipe;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        task.terminationHandler = ^(NSTask *ended) { (void)ended; dispatch_semaphore_signal(done); };
-        if (![task launchAndReturnError:nil]) return 0;
-        fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1);
-        BOOL sent = [pipe.fileHandleForWriting writeData:all error:nil] && [pipe.fileHandleForWriting closeAndReturnError:nil];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) != 0) { [task terminate]; return 0; }
-        return sent && task.terminationStatus == 0;
-    }
-}
-
-// The new version's side: saves each password that is still there again. There is always a whole one, also if this ends in between.
-int32_t blood_macshell_keep(const uint8_t *service_name, uint64_t len) {
-    @autoreleasepool {
-        NSString *service = [[NSString alloc] initWithBytes:service_name length:len encoding:NSUTF8StringEncoding];
-        NSDictionary *all = [NSPropertyListSerialization propertyListWithData:[NSFileHandle.fileHandleWithStandardInput readDataToEndOfFile] options:0 format:nil error:nil];
-        if (![all isKindOfClass:NSDictionary.class]) return 0;
-        int32_t whole = 1;
-        SecKeychainSetUserInteractionAllowed(false);
-        for (NSString *account in all) {
-            if (SecItemCopyMatching((__bridge CFDictionaryRef)item(service, account), NULL) != errSecSuccess) continue;
-            NSString *copy = [account stringByAppendingString:COPY];
-            forget(service, copy);
-            if (SecItemAdd((__bridge CFDictionaryRef)with(item(service, copy), @{(id)kSecValueData: all[account]}), NULL) != errSecSuccess) { whole = 0; continue; }
-            if (forget(service, account) != errSecSuccess) { forget(service, copy); whole = 0; continue; }
-            if (SecItemUpdate((__bridge CFDictionaryRef)item(service, copy), (__bridge CFDictionaryRef)@{(id)kSecAttrAccount: account}) != errSecSuccess) whole = 0;
-        }
-        return whole;
-    }
+    SecKeychainItemRef found = NULL;
+    if (SecKeychainFindGenericPassword(NULL, (UInt32)service_len, (const char *)service, (UInt32)account_len, (const char *)account, NULL, NULL, &found) != errSecSuccess) return 0;
+    OSStatus status = SecKeychainItemDelete(found);
+    CFRelease(found);
+    return status == errSecSuccess;
 }
 #pragma clang diagnostic pop
 

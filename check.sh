@@ -123,6 +123,7 @@ fi
 if [ "${1:-}" = sh ]; then "$@"; exit; fi
 packaging/install_test.sh
 packaging/keychain_test.sh
+packaging/sign_test.sh
 blood check
 blood lint
 blood test "$@"
