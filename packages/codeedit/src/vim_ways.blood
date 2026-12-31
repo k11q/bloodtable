@@ -1,0 +1,204 @@
+/// The motions of Vim, and scrolling.
+namespace codeedit
+
+/// Where a motion leads. Some remember something for the next one, such as the column.
+fn Vim.way(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, frame: Frame) -> Option<Way> {
+    let (at, n) = (v.at, c.times())
+    // Read first, as going there sets the mark for the way back.
+    let there = if c.key == "'" || c.key == "`" { e.mark(if c.arg == "`" { '\'' } else { c.arg.byte(0) }) } else { Option<u64>.None }
+    if (c.key == "gg" || std.text.contains("G/?nN*#%{}HML'`", c.key)) { e.set_mark('\'', at) }
+    let text = e.text()
+    let start = line_start(text, at)
+    match c.key {
+        "h" | "<Left>" | "<C-h>" => {
+            let to = at
+            for _ in 0..n { if to > start { to = before(text, to) } }
+            if to == at && c.op != "c" && c.op != ">" && c.op != "<" { .None } else { .Some(Way { to, cover: .Before }) }
+        }
+        "l" | "<Right>" => {
+            let to = at
+            for _ in 0..n { if !at_end(text, to) { to = after(text, to) } }
+            // At its last character, only an operator has something to go over.
+            if c.op == "" && !v.is_visual() { to = on_text(text, to) }
+            if to == at && c.op != "c" { .None } else { .Some(Way { to, cover: .Before }) }
+        }
+        " " => {
+            let to = at
+            for _ in 0..n { to = after(text, to); if c.op == "" && to < text.len() && at_end(text, to) && !at_start(text, to) { to += 1 } }
+            .Some(Way { to, cover: .Before })
+        }
+        "<BS>" => {
+            let to = at
+            for _ in 0..n { to = before(text, to); if at_end(text, to) && !at_start(text, to) { to = before(text, to) } }
+            .Some(Way { to, cover: .Before })
+        }
+        "j" | "<Down>" | "<C-j>" | "<C-n>" | "k" | "<Up>" | "<C-p>" => {
+            let down = c.key == "j" || c.key == "<Down>" || c.key == "<C-j>" || c.key == "<C-n>"
+            let .Some(line) = v.line_from(e, at, n, down) else { return .None }
+            let col = goal ?? column_of(text, at, frame.tab)
+            v.goal = .Some(col)
+            .Some(Way { to: at_column(text, line, col, frame.tab), cover: .Lines })
+        }
+        "gj" | "gk" => {
+            let rows = e.rows(frame)
+            let col = goal ?? columns(text[rows[row_of(rows, at)].start..at], frame.tab)
+            v.goal = .Some(col)
+            .Some(Way { to: vertical(text, rows, at, col, n, c.key == "gj", frame.tab), cover: .Before })
+        }
+        "+" | "<CR>" | "-" => {
+            let .Some(line) = v.line_from(e, at, n, c.key != "-") else { return .None }
+            .Some(Way { to: first_text(text, line), cover: .Lines })
+        }
+        "_" => {
+            let line = if n == 1 { start } else { let .Some(l) = v.line_from(e, at, n - 1, true) else { return .None }; l }
+            .Some(Way { to: first_text(text, line), cover: .Lines })
+        }
+        "w" | "W" => { let to = word_start(text, at, c.key == "W", n, c.op != ""); if to == at { .None } else { .Some(Way { to, cover: .Before }) } }
+        "b" | "B" => { let to = word_back(text, at, c.key == "B", n); if to == at { .None } else { .Some(Way { to, cover: .Before }) } }
+        "e" | "E" => { let to = word_end(text, at, c.key == "E", n, false); .Some(Way { to, cover: .With }) }
+        "ge" | "gE" => { 
+            if end_back(text, at, c.key == "gE", n) is .Some(to) { return .Some(Way { to, cover: .With }) }
+            // It goes as far as it can, but does nothing there.
+            if c.op == "" { return if at == 0 { .None } else { .Some(Way { to: 0, cover: .Before }) } }
+            v.at = 0
+            .None
+        }
+        "0" | "<Home>" => .Some(Way { to: start, cover: .Before })
+        "^" => .Some(Way { to: first_place(text, at), cover: .Before })
+        "|" => .Some(Way { to: if v.is_visual() { at_column(text, start, n - 1, frame.tab) } else { on_text(text, at_column(text, start, n - 1, frame.tab)) }, cover: .Before })
+        "$" | "<End>" | "g_" => {
+            let line = if n == 1 { start } else { let .Some(l) = v.line_from(e, at, n - 1, true) else { return .None }; l }
+            let end = line_end(text, line)
+            if c.key == "g_" {
+                while end > line && is_blank(text.byte(end - 1)) { end -= 1 }
+                return .Some(Way { to: if end > line { before(text, end) } else { line }, cover: .With })
+            }
+            v.goal = .Some(FAR)
+            .Some(Way { to: if end == line { line } else { before(text, end) }, cover: .With })
+        }
+        "G" | "gg" => .Some(Way { to: first_text(text, if c.count == 0 && c.key == "G" { line_start(text, text.len()) } else { line_at(text, n - 1) }), cover: .Lines })
+        "{" | "}" => paragraph(text, at, c.key == "}", n)
+        "%" => {
+            if c.count > 0 {
+                if c.count > 100 { return .None }
+                let lines = line_of(text, text.len()) + 1
+                return .Some(Way { to: first_text(text, line_at(text, (c.count * lines + 99) / 100 - 1)), cover: .Lines })
+            }
+            let .Some(to) = percent(text, at) else { return .None }
+            .Some(Way { to, cover: .With })
+        }
+        "[(" | "[{" | "])" | "]}" => {
+            let forward = c.key.byte(0) == ']'
+            let (open, close): (u8, u8) = if c.key.byte(1) == '(' || c.key.byte(1) == ')' { ('(', ')') } else { ('{', '}') }
+            let to = at
+            for _ in 0..n { let .Some(next) = unmatched(text, if forward { std.num.min(to + 1, text.len()) } else { to }, open, close, forward) else { return .None }; to = next }
+            .Some(Way { to, cover: .Before })
+        }
+        "f" | "F" | "t" | "T" => { v.find = .Some((c.key.clone(), c.arg.clone())); in_line(text, at, c.key, c.arg, n, false) }
+        ";" | "," => {
+            let .Some((key, arg)) = v.find else { return .None }
+            let key = if c.key == ";" { key.clone() } else { match key { "f" => "F", "F" => "f", "t" => "T", _ => "t" } }
+            in_line(text, at, key, arg, n, n == 1)
+        }
+        "H" | "M" | "L" => {
+            let rows = e.rows(frame)
+            let top = std.num.min(std.f32.ceil(e.origin(rows.len(), frame).y / frame.line_h).to_u64(), rows.len() - 1)
+            let last = std.num.min(top + std.num.max((frame.h / frame.line_h).to_u64(), 1), rows.len()) - 1
+            let row = match c.key { "H" => std.num.min(top + n - 1, last), "L" => std.num.max(last.saturating_sub(n - 1), top), _ => (top + last) / 2 }
+            .Some(Way { to: first_text(text, rows[row].start), cover: .Lines })
+        }
+        "'" | "`" => {
+            let .Some(to) = there else { v.asks.push(.Say("No mark ${c.arg}")); return .None }
+            let to = std.num.min(to, text.len())
+            .Some(if c.key == "'" { Way { to: first_text(text, to), cover: .Lines } } else { Way { to, cover: .Before } })
+        }
+        "/" | "?" => {
+            v.search = c.arg.clone()
+            v.upward = c.key == "?"
+            v.search_way(e, at, n, v.upward)
+        }
+        "n" | "N" => v.search_way(e, at, n, v.upward != (c.key == "N"))
+        "*" | "#" => {
+            let i = at
+            while !at_end(text, i) && !is_word(text.byte(i)) { i += 1 }
+            let (lo, hi) = if at_end(text, i) { signs_around(text, at) } else { word_around(text, i) }
+            if lo == hi { return .None }
+            v.search = if at_end(text, i) { "\\V${text[lo..hi].clone().replace("\\", "\\\\")}" } else { "\\<${text[lo..hi]}\\>" }
+            v.upward = c.key == "#"
+            v.lines.push(("/", v.search.clone()))
+            v.search_way(e, lo, n, v.upward)
+        }
+        _ => .None
+    }
+}
+
+/// The signs that are together with the one at `at`.
+priv fn signs_around(text: str, at: u64) -> (u64, u64) {
+    let (lo, hi) = (at, at)
+    if at_end(text, at) || is_blank(text.byte(at)) { return (at, at) }
+    while hi < text.len() && !at_end(text, hi) && !is_blank(text.byte(hi)) && !is_word(text.byte(hi)) { hi += 1 }
+    while !at_start(text, lo) && !is_blank(text.byte(lo - 1)) && !is_word(text.byte(lo - 1)) { lo -= 1 }
+    (lo, hi)
+}
+
+priv fn in_line(text: str, at: u64, key: str, arg: str, n: u64, skip: bool) -> Option<Way> {
+    let forward = key == "f" || key == "t"
+    let .Some(to) = find_in_line(text, at, arg, forward, key == "t" || key == "T", n, skip) else { return .None }
+    .Some(Way { to, cover: if forward { .With } else { .Before } })
+}
+
+/// The start of the line `n` lines away, or of the last one there is. Hidden lines count as part of the one that hides them.
+fn Vim.line_from(v: Vim, e: Editor, at: u64, n: u64, down: bool) -> Option<u64> {
+    let text = e.text()
+    let line = e.shown_start(at)
+    for k in 0..n {
+        let end = e.fold_end(line_end(text, line))
+        if if down { end == text.len() } else { line == 0 } { if k == 0 { return .None }; break }
+        line = if down { end + 1 } else { e.shown_start(line - 1) }
+    }
+    .Some(line)
+}
+
+/// `z` and a key: scrolls, so that the line with the caret is in one place, or folds.
+fn Vim.scroll_to(mut v: Vim, mut e: Editor, c: Cmd, frame: Frame) -> bool {
+    let rows = e.rows(frame)
+    let y = row_of(rows, v.at).to_f32() * frame.line_h
+    let folded = e.is_folded(line_end(e.text(), v.at))
+    match c.arg {
+        "t" | "\n" => e.scroll.y = y
+        "z" | "." => e.scroll.y = y - (frame.h - frame.line_h) / 2.0
+        "b" | "-" => e.scroll.y = y + frame.line_h - frame.h
+        "a" => v.asks.push(.Fold)
+        "o" => if folded { v.asks.push(.Fold) }
+        "c" => if !folded { v.asks.push(.Fold) }
+        "M" => v.asks.push(.FoldAll(true))
+        "R" => v.asks.push(.FoldAll(false))
+        _ => return false
+    }
+    if c.arg == "\n" || c.arg == "." || c.arg == "-" { v.at = first_place(e.text(), v.at) }
+    e.scroll = e.clamp_scroll(e.scroll, frame)
+    true
+}
+
+/// Scrolls by a row, half a page or a page, and takes the caret along.
+fn Vim.scroll(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, frame: Frame) -> bool {
+    let rows = e.rows(frame)
+    let page = std.num.max((frame.h / frame.line_h).to_u64(), 1)
+    let row = row_of(rows, v.at)
+    let down = c.key == "<C-e>" || c.key == "<C-d>" || c.key == "<C-f>" || c.key == "<PageDown>"
+    let half = c.key == "<C-d>" || c.key == "<C-u>"
+    let one = c.key == "<C-e>" || c.key == "<C-y>"
+    let by = if one { c.times() } else if half { if c.count > 0 { c.count } else { std.num.max(page / 2, 1) } } else { std.num.max(page.saturating_sub(2), 1) * c.times() }
+    let to = if one { row } else if down { std.num.min(row + by, rows.len() - 1) } else { row.saturating_sub(by) }
+    if !one && to == row { return false }
+    let dy = by.to_f32() * frame.line_h
+    e.scroll = e.clamp_scroll(Point { x: e.scroll.x, y: e.origin(rows.len(), frame).y + if down { dy } else { -dy } }, frame)
+    if one {
+        let top = std.f32.ceil(e.scroll.y / frame.line_h).to_u64()
+        let seen = std.num.min(std.num.max(row, top), top + page - 1)
+        if seen != row { let col = goal ?? column_of(e.text(), v.at, frame.tab); v.goal = .Some(col); v.at = at_column(e.text(), rows[std.num.min(seen, rows.len() - 1)].start, col, frame.tab) }
+        return true
+    }
+    v.at = first_place(e.text(), rows[to].start)
+    true
+}

@@ -75,6 +75,7 @@ fn Editor.set_carets(mut e: Editor, all: [Caret], main: u64) {
         if last_is_main { out.main = out.all.len() - 1 }
     }
     e.carets = out
+    e.block = .None
     e.open_at_carets()
 }
 
@@ -205,6 +206,7 @@ fn Editor.delete_to(mut e: Editor, step: Step) {
 /// Changes all parts in one step to undo. They must be in order and not overlap. The caller moves the carets.
 fn Editor.commit(mut e: Editor, parts: [Part]) {
     if parts.is_empty() { return }
+    if e.typed is .Some(t) && parts[0].lo < t.low { e.typed = .Some(Typed { low: parts[0].lo, ..t.clone() }) }
     let (start, end) = (parts[0].lo, parts[parts.len() - 1].hi)
     let new = ""
     let at = start
@@ -213,13 +215,51 @@ fn Editor.commit(mut e: Editor, parts: [Part]) {
         new.push(p.text)
         at = p.hi
     }
+    // The document takes no step for this, so there is none to undo either.
+    if e.doc.text()[start..end] == new { return }
     let before = e.carets.clone()
     if !e.folds.is_empty() { let old = e.doc.text().to_owned(); e.move_folds(parts, .Some(old)) }
+    e.move_marks(parts)
+    if e.typed is .Some(_) || e.joins { e.set_mark('.', moved(parts, parts[parts.len() - 1].lo, false)) }
+    if e.joined is .Some(j) { e.join(j, start, end, new); return }
+    if e.joins { e.joined = .Some((start, end - start, new.len())) }
     if e.doc.apply(e.doc.rev(), .Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: new }) is .None { return }
     e.redo = []
     e.undo.push(Past { before })
     e.undo.drop_front(e.undo.len() - e.doc.undo_len())
 }
+
+/// From here on, all changes are one step to undo, until `end_step`.
+fn Editor.begin_step(mut e: Editor) { e.joins = true; e.joined = .None }
+
+fn Editor.end_step(mut e: Editor) { e.joins = false; e.joined = .None }
+
+/// Adds a change to the running step `j`, by undoing that and doing both at once. The history has room for only so many changes.
+priv fn Editor.join(mut e: Editor, j: (u64, u64, u64), start: u64, end: u64, new: str) {
+    let (lo, hi) = (std.num.min(j.0, start), std.num.max(j.0 + j.2, end))
+    let text = "${e.doc.text()[lo..start]}${new}${e.doc.text()[end..hi]}"
+    let old_hi = hi - j.2 + j.1
+    let _ = e.doc.apply(e.doc.rev(), .Undo)
+    if e.doc.text()[lo..old_hi] == text {
+        let _ = try e.undo.pop()
+        e.joined = .None
+        return
+    }
+    e.joined = .Some((lo, old_hi - lo, text.len()))
+    let _ = e.doc.apply(e.doc.rev(), .Replace { selection: ui.doc.Selection { anchor: lo, caret: old_hi }, text })
+}
+
+fn Editor.set_mark(mut e: Editor, name: u8, at: u64) {
+    e.marks.retain { m => m.0 != name }
+    e.marks.push((name, at))
+}
+
+fn Editor.mark(e: Editor, name: u8) -> Option<u64> {
+    for m in e.marks { if m.0 == name { return .Some(m.1) } }
+    .None
+}
+
+priv fn Editor.move_marks(mut e: Editor, parts: [Part]) { for m in mut e.marks { m.1 = moved(parts, m.1, false) } }
 
 /// The same, and the carets stay at their text. With `outside`, what is put in at an end of a selection belongs to it.
 fn Editor.commit_around(mut e: Editor, parts: [Part], outside: bool) {
@@ -248,9 +288,15 @@ fn moved(parts: [Part], at: u64, after: bool) -> u64 {
 
 /// Undoes or repeats a change. Several carets come back, and one goes after what changed.
 fn Editor.travel(mut e: Editor, back: bool) {
+    e.joined = .None
+    // The document can still repeat a step that changed nothing in the end.
+    if !back && e.redo.is_empty() { return }
     let .Some(delta) = e.doc.apply(e.doc.rev(), if back { .Undo } else { .Redo }) else { return }
     let part = Part { lo: delta.at, hi: delta.at + delta.deleted_len, text: e.doc.text()[delta.at..delta.at + delta.inserted_len].clone() }
-    e.move_folds([part], .None)
+    let parts = [part]
+    e.move_folds(parts, .None)
+    e.move_marks(parts)
+    e.touched = .Some((delta.at, delta.at + delta.inserted_len))
     let end = ui.doc.boundary(e.doc.text(), delta.at + delta.inserted_len, .After)
     e.select(end, end)
     let last = if back { try e.undo.pop() } else { try e.redo.pop() }
