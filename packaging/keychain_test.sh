@@ -15,7 +15,7 @@ case $(security default-keychain) in *"$t"*) ;; *) echo "This Mac did not make a
 security unlock-keychain -p test "$keys"
 
 for v in one two; do
-    ${BLOOD_CC:-cc} -std=c23 -fobjc-arc "-DVERSION=\"$v\"" tools/keychain.m -framework AppKit -framework Security -o "$t/$v"
+    ${BLOOD_CC:-cc} -std=c23 -fobjc-arc "-DVERSION=\"$v\"" tools/keychain.m -framework AppKit -framework Security -framework UserNotifications -o "$t/$v"
     codesign --force --sign - "$t/$v" 2>/dev/null
 done
 # is WANTED COMMAND...

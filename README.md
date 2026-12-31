@@ -349,6 +349,27 @@ You can ignore a finding, save the list or all fixes, and see what was solved si
 **Query Insights** counts the queries in the history of this Mac: which ran most, which take the most time, which became slower, and which fail.
 Queries that only differ in their values are one.
 
+## Run by the clock
+
+Backups and saved queries can run by themselves, also while bloodtable is closed. Choose **Run by the clock…** in the menu of a saved query, or **By the clock…** where you back up databases. For a file with a database, it is **Back Up by the Clock…** in the File menu. **Runs by the Clock…** there lists all schedules and what came of each run.
+
+- A run is every hour, every day, on some days of the week, or on a day of the month. Times end with 0 or 5 minutes. In a month without that day, it is the last day
+- A query becomes a CSV, JSON or Excel file. A backup is one SQL file for each database
+- Only your account can read the files. After a run that worked, the oldest files of that schedule are deleted, down to the number that you keep. A file that was changed since stays, and so does everything else in the folder
+- A query may only read. This is checked in its text, and the connection is opened so that the server refuses changes, where the server can do that. SQL Server cannot, so queries there do not run by the clock
+- A failure sends a notification, and a button shows it in the app until you look. The exact error is in **Past runs**
+
+What it cannot do:
+
+- The Mac must be on, and you logged in. If it sleeps at that time, the run is made up once when it wakes up
+- The app must be in an Applications folder. If you move it, open it once
+- After an update, macOS asks once whether the new version may read a saved password. Until then, runs that need it fail and say so. Choose **Allow password…** in the list, and then **Always Allow**
+- A connection that asks for its password each time, or that hides values, cannot run by the clock
+- A DuckDB file cannot be read while bloodtable has it open
+- A run stops after two hours
+
+macOS starts bloodtable for this every five minutes with `~/Library/LaunchAgents/io.github.k11q.bloodtable.clock.plist`. That file is only there as long as there is a schedule. If you delete the app, delete the file too.
+
 ## AI apps (MCP)
 
 bloodtable can let AI apps on this Mac use your connections, without giving them a password. It is off until you make a token under **Connect AI

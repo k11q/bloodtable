@@ -2,8 +2,10 @@
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <UserNotifications/UserNotifications.h>
 #include <fcntl.h>
 #include <objc/runtime.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_pipe[2] = {-1, -1};
@@ -584,4 +586,44 @@ int32_t blood_macshell_unlocked(void) {
     BOOL was = g_unlocked;
     g_unlocked = NO;
     return was;
+}
+
+static id g_awake;
+
+// Before anything else of a run that nobody watches. Its files are only for the user, and the Mac stays awake until it ends.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+void blood_macshell_alone(void) {
+    umask(077);
+    // A password that needs the user is an error then, instead of a question that waits for ever.
+    SecKeychainSetUserInteractionAllowed(false);
+    g_awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated reason:@"Runs by the clock"];
+}
+#pragma clang diagnostic pop
+
+void blood_macshell_end_after(uint32_t seconds) { alarm(seconds); }
+
+// Only an app in a bundle has these. The others would crash.
+static UNUserNotificationCenter *notes(void) { return NSBundle.mainBundle.bundleIdentifier ? UNUserNotificationCenter.currentNotificationCenter : nil; }
+
+void blood_macshell_may_tell(void) {
+    [notes() requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound completionHandler:^(BOOL ok, NSError *error) { (void)ok, (void)error; }];
+}
+
+// Waits until macOS has it, because the program ends right after.
+int32_t blood_macshell_tell(const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len) {
+    @autoreleasepool {
+        UNUserNotificationCenter *center = notes();
+        if (!center) return 0;
+        UNMutableNotificationContent *what = [UNMutableNotificationContent new];
+        what.title = [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] ?: @"";
+        what.body = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding] ?: @"";
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block int32_t ok = 0;
+        [center addNotificationRequest:[UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:what trigger:nil] withCompletionHandler:^(NSError *error) {
+            ok = error == nil;
+            dispatch_semaphore_signal(done);
+        }];
+        return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0 ? ok : 0;
+    }
 }

@@ -1,0 +1,202 @@
+namespace bloodtable.clock_tests
+
+/// Seconds since 1970 of a time in UTC.
+priv fn at(text: str) -> i64 { (std.time.parse_rfc3339("${text}:00Z") ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000 }
+
+/// Berlin in 2026: summer from 29 March 01:00 UTC to 25 October 01:00 UTC.
+priv fn berlin() -> bloodtable.Zone { bloodtable.Zone { steps: [(0, 3600), (at("2026-03-29T01:00"), 7200), (at("2026-10-25T01:00"), 3600)] } }
+
+priv fn utc() -> bloodtable.Zone { bloodtable.Zone {} }
+
+/// The next `n` times after `after`.
+priv fn times(w: bloodtable.clock.When, after: str, zone: bloodtable.Zone, n: u64) -> Vec<i64> {
+    let (out, t): (Vec<i64>, i64) = ([], at(after))
+    for _ in 0..n { t = w.next(t, zone) ?? return out; out.push(t) }
+    out
+}
+
+test "each kind of time" {
+    assert times(.Hourly { minute: 15 }, "2026-01-01T10:15", utc(), 2) == [at("2026-01-01T11:15"), at("2026-01-01T12:15")]
+    assert times(.Hourly { minute: 0 }, "2026-01-01T10:59", utc(), 1) == [at("2026-01-01T11:00")]
+    assert times(.Daily { at: 22 * 60 }, "2026-01-01T10:00", utc(), 2) == [at("2026-01-01T22:00"), at("2026-01-02T22:00")]
+    // 1 January 2026 is a Thursday.
+    assert times(.Weekly { days: [0, 4], at: 60 }, "2026-01-01T10:00", utc(), 3) == [at("2026-01-02T01:00"), at("2026-01-05T01:00"), at("2026-01-09T01:00")]
+    assert times(.Weekly { days: [], at: 60 }, "2026-01-01T10:00", utc(), 1).is_empty()
+}
+
+test "a day that a month does not have is its last one" {
+    assert times(.Monthly { day: 31, at: 0 }, "2027-12-31T10:00", utc(), 5) == [at("2028-01-31T00:00"), at("2028-02-29T00:00"), at("2028-03-31T00:00"), at("2028-04-30T00:00"), at("2028-05-31T00:00")]
+    assert times(.Monthly { day: 29, at: 0 }, "2027-02-01T00:00", utc(), 2) == [at("2027-02-28T00:00"), at("2027-03-29T00:00")]
+    assert times(.Monthly { day: 1, at: 0 }, "2026-12-01T00:00", utc(), 1) == [at("2027-01-01T00:00")]
+}
+
+test "a time that the clocks skip runs right after, and one that comes twice runs once" {
+    let half_past_two = bloodtable.clock.When.Daily { at: 150 }
+    assert times(half_past_two, "2026-03-28T00:00", berlin(), 3) == [at("2026-03-28T01:30"), at("2026-03-29T01:00"), at("2026-03-30T00:30")]
+    assert times(half_past_two, "2026-10-24T00:00", berlin(), 3) == [at("2026-10-24T00:30"), at("2026-10-25T00:30"), at("2026-10-26T01:30")]
+    // Each hour that passes has one.
+    assert times(.Hourly { minute: 30 }, "2026-10-24T23:45", berlin(), 3) == [at("2026-10-25T00:30"), at("2026-10-25T01:30"), at("2026-10-25T02:30")]
+    assert times(.Hourly { minute: 30 }, "2026-03-29T00:15", berlin(), 2) == [at("2026-03-29T00:30"), at("2026-03-29T01:30")]
+}
+
+test "another time zone moves the next run" {
+    let evening = bloodtable.clock.When.Daily { at: 22 * 60 }
+    assert times(evening, "2026-06-01T20:00", berlin(), 1) == [at("2026-06-02T20:00")]
+    let tokyo = bloodtable.Zone { steps: [(0, 9 * 3600)] }
+    assert times(evening, "2026-06-01T20:00", tokyo, 1) == [at("2026-06-02T13:00")]
+    let hawaii = bloodtable.Zone { steps: [(0, -10 * 3600)] }
+    assert times(evening, "2026-06-01T20:00", hawaii, 1) == [at("2026-06-02T08:00")]
+}
+
+priv fn nightly() -> bloodtable.clock.Schedule { bloodtable.clock.Schedule { id: "s", name: "Nightly", connection: "c", work: .Query { id: "q", format: .Csv }, when: .Daily { at: 22 * 60 }, folder: "/tmp", since: at("2026-01-01T10:00").to_u64() } }
+
+test "what the Mac slept through is due once" {
+    let (s, before, after) = (nightly(), at("2026-01-01T21:59").to_u64(), at("2026-01-09T08:00").to_u64())
+    assert !s.is_due(0, before, utc()) && s.next(0, before, utc()) == .Some(at("2026-01-01T22:00").to_u64())
+    assert s.is_due(0, after, utc())
+    assert !s.is_due(after, after + 300, utc()) && s.next(after, after, utc()) == .Some(at("2026-01-09T22:00").to_u64())
+    // Nothing from before it was made or changed.
+    assert !(bloodtable.clock.Schedule { since: after, ..s.clone() }).is_due(0, after + 60, utc())
+    assert !(bloodtable.clock.Schedule { paused: true, ..s.clone() }).is_due(0, after, utc())
+}
+
+test "a clock that goes back does not stop a schedule" {
+    let s = nightly()
+    let now = at("2026-01-05T10:00").to_u64()
+    // The last run was in a year that has not come yet.
+    let wrong = at("2031-01-05T10:00").to_u64()
+    assert s.next(wrong, now, utc()) == .Some(at("2026-01-05T22:00").to_u64())
+    // A few minutes back do not run it twice.
+    let ran = at("2026-01-05T22:00").to_u64() + 30
+    assert !s.is_due(ran, ran - 600, utc())
+}
+
+test "names of files have the local time" {
+    assert bloodtable.clock.stamp(at("2028-02-29T23:05").to_u64(), berlin()) == "2028-03-01 00-05-00"
+    assert bloodtable.clock.stamp(at("2026-06-30T10:00").to_u64() + 7, berlin()) == "2026-06-30 12-00-07"
+}
+
+test "a schedule says what is wrong with it" {
+    let s = nightly()
+    assert s.problem() == ""
+    for (wrong, part) in [(bloodtable.clock.Schedule { name: " ", ..s.clone() }, "name"), (bloodtable.clock.Schedule { folder: "", ..s.clone() }, "folder"), (bloodtable.clock.Schedule { when: .Daily { at: 3 }, ..s.clone() }, "0 or 5"), (bloodtable.clock.Schedule { when: .Weekly { days: [], at: 0 }, ..s.clone() }, "day"), (bloodtable.clock.Schedule { when: .Monthly { day: 32, at: 0 }, ..s.clone() }, "31"), (bloodtable.clock.Schedule { keep: 2000, ..s.clone() }, "1000"), (bloodtable.clock.Schedule { work: .Backup { databases: [], content: .Both, drops: false }, ..s.clone() }, "database")] { assert wrong.problem().contains(part) }
+}
+
+test "the file keeps what a newer version added, and one that is too new stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Without links in its path.
+        let folder = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text("${folder}/clock.json", "{\"version\":1,\"schedules\":[{\"id\":\"x\",\"when\":\"Moonrise\"}]}")?
+        let book = bloodtable.clock.load(folder)?
+        assert book.schedules.is_empty() && !book.is_empty()
+        book.put(nightly())
+        bloodtable.clock.save(folder, book)?
+        assert std.sys.Fs.read_text("${folder}/clock.json")?.contains("Moonrise") && bloodtable.clock.load(folder)?.get("s") == .Some(nightly())
+        assert (std.sys.Fs.stat("${folder}/clock.json")?.mode & 0o777u16) == 0o600u16
+        std.sys.write_text("${folder}/clock.json", "{\"version\":2,\"schedules\":[]}")?
+        assert (try bloodtable.clock.load(folder)) is .Err(_)
+    }
+}
+
+test "a lock is only for one at a time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Without links in its path.
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let one = bloodtable.clock.hold(folder, "s", false)?
+        let other = try bloodtable.clock.hold(folder, "s", false)
+        match move other { .Ok(fd) => { bloodtable.clock.let_go(move fd); assert false }, .Err(e) => { assert e.message == bloodtable.clock.BUSY } }
+        bloodtable.clock.let_go(move one)
+        bloodtable.clock.let_go(bloodtable.clock.hold(folder, "s", false)?)
+    }
+}
+
+/// Writes files as a run would.
+priv fn batch(folder: str, names: [str], whole: bool = true) -> bloodtable.clock.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in names { std.sys.write_text("${folder}/${n}", "rows of ${n}")? }
+    bloodtable.clock.Batch { folder: folder.clone(), files: [bloodtable.clock.look(folder, n) ?? bloodtable.clock.Written { name: "", size: 0, modified: 0, inode: 0 } for n in names], whole }
+}
+
+priv fn there(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { let all = [e.name.clone() for e in std.sys.Fs.list(folder)?]; all.sort(); all }
+
+test "only the oldest files go, and nothing else in the folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Without links in its path.
+        let folder = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text("${folder}/mine.txt", "mine")?
+        let all = [batch(folder, ["1a", "1b"])?, batch(folder, ["2a"], false)?, batch(folder, ["3a", "3b"])?, batch(folder, ["4a"], false)?, batch(folder, ["5a", "5b"])?]
+        let (kept, left) = bloodtable.clock.prune(all, 0)
+        assert kept == all && left.is_empty()
+        // What is not whole does not count, so that a bad night takes no good file away.
+        let (kept, left) = bloodtable.clock.prune(all, 2)
+        assert kept == all[2..5].to_vec() && left.is_empty() && there(folder)? == ["3a", "3b", "4a", "5a", "5b", "mine.txt"]
+        let (kept, _) = bloodtable.clock.prune(kept, 9)
+        assert kept.len() == 3
+    }
+}
+
+test "a file that is not the one that was written stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Without links in its path.
+        let folder = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text("${folder}/precious", "rows of linked")?
+        let all = [batch(folder, ["changed", "replaced", "linked", "renamed", "gone"])?, batch(folder, ["new"])?]
+        std.sys.write_text("${folder}/changed", "someone added to this")?
+        // Another file with the same name and as many bytes.
+        std.sys.write_text("${folder}/other", "ROWS OF REPLACED")?
+        std.sys.Fs.rename("${folder}/other", "${folder}/replaced")?
+        std.sys.Fs.remove("${folder}/linked")?
+        std.sys.Fs.symlink("${folder}/precious", "${folder}/linked")?
+        std.sys.Fs.rename("${folder}/renamed", "${folder}/my copy")?
+        std.sys.Fs.remove("${folder}/gone")?
+        let (kept, left) = bloodtable.clock.prune(all, 1)
+        assert kept == all[1..2].to_vec() && left == ["changed", "replaced"]
+        assert there(folder)? == ["changed", "linked", "my copy", "new", "precious", "replaced"]
+    }
+}
+
+test "nothing goes through a folder that is a link now, or not there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Without links in its path.
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let own = "${folder}/own"
+        std.sys.Fs.make_dir_all(own)?
+        let all = [batch(own, ["1"])?, batch(own, ["2"])?]
+        std.sys.Fs.rename(own, "${folder}/elsewhere")?
+        let (kept, _) = bloodtable.clock.prune(all, 1)
+        assert kept == all
+        std.sys.Fs.symlink("${folder}/elsewhere", own)?
+        let (kept, _) = bloodtable.clock.prune(all, 1)
+        assert kept == all && there("${folder}/elsewhere")? == ["1", "2"]
+    }
+}
+
+test "what a run left behind goes, and only that" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Without links in its path.
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let all = [".Nightly 1.csv.blood-tmp-7-1", ".Nightly 2.csv.blood-tmp-7-1", ".Nightly 1.csv", "Nightly 1.csv"]
+        for n in all { std.sys.write_text("${folder}/${n}", "x")? }
+        bloodtable.clock.sweep(folder, "Nightly 1")
+        bloodtable.clock.sweep(folder, "")
+        assert there(folder)? == [".Nightly 1.csv", ".Nightly 2.csv.blood-tmp-7-1", "Nightly 1.csv"]
+    }
+}
+
+test "the list of runs does not grow without end" {
+    let r = bloodtable.clock.Record {}
+    for i in 0..600u64 { r.put_run(bloodtable.clock.Run { id: "${i}", schedule: "s", name: "n", at: i }) }
+    r.put_run(bloodtable.clock.Run { id: "599", schedule: "s", name: "n", at: 599, state: .Done })
+    assert r.runs.len() == 500 && r.runs[0].at == 100 && r.last_run("s") is .Some(run) && run.state == .Done
+}

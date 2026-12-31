@@ -26,7 +26,8 @@ cask "bloodtable" do
     run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/bloodtable.app"]
   end
 
-  zap trash: "~/Library/Application Support/bloodtable"
+  zap launchctl: "io.github.k11q.bloodtable.clock",
+      trash:     ["~/Library/Application Support/bloodtable", "~/Library/LaunchAgents/io.github.k11q.bloodtable.clock.plist"]
 
   caveats "After an upgrade, macOS asks once for each saved password. Choose Always Allow."
 end
