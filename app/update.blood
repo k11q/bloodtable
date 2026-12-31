@@ -1,5 +1,156 @@
-/// New versions of this app.
+/// New versions of this app: asking GitHub, the download, and putting it in the place of the one that runs.
 namespace bloodtable.update
 
 /// The only place that has it. `bin/app` reads it from here.
 pub const VERSION: str = "0.1.0"
+const ID: str = "io.github.k11q.bloodtable"
+const RELEASES: str = "https://github.com/k11q/bloodtable/releases"
+const NEWEST: str = "/repos/k11q/bloodtable/releases/latest"
+const ZIP: str = "bloodtable-macos-arm64.zip"
+const PROGRAM: str = "Contents/MacOS/bloodtable"
+const MOST_ZIP: u64 = 200_000_000
+const MOST_NOTES: u64 = 4000
+/// Beside the app, because only there it can take its place in one step.
+const FOLDER: str = ".bloodtable-update"
+
+/// Where this app runs from. Only an app in Applications replaces itself.
+@derive(Eq, Show) pub enum Place { Here(str), Homebrew, Elsewhere }
+
+/// `sum` is the SHA-256 of its zip.
+@derive(Eq, Show) pub struct Release { pub version: str, pub notes: str, sum: str, pub size: u64 }
+
+/// A checked app that waits to take the place of the one at `app`. `sum` is that of its program.
+@derive(Eq, Show) pub struct Staged { pub version: str, path: str, app: str, sum: str }
+
+@derive(Eq, Show) pub enum Wish { Look, Get { release: Release, app: str } }
+
+@derive(Eq, Show) pub enum News { Newest, Newer(Release), Staged(Staged) }
+
+/// `program` and `home` are paths without links.
+pub fn place_of(program: str, home: str) -> Place {
+    if program.contains("/Cellar/") { return .Homebrew }
+    let end = ".app/${PROGRAM}"
+    if !program.ends_with(end) { return .Elsewhere }
+    let app = program[0..program.len() - PROGRAM.len() - 1]
+    let folder = std.path.parent(app) ?? ""
+    if folder == "/Applications" || folder == "${home}/Applications" { .Here(app.clone()) } else { .Elsewhere }
+}
+
+pub fn page_of(r: Release) -> str { "${RELEASES}/tag/v${r.version}" }
+
+/// The three numbers of a version such as `0.1.0`.
+fn numbers(version: str) -> Option<[u64; 3]> {
+    let parts = version.split(".")
+    if parts.len() != 3 { return .None }
+    let out = [0u64, 0, 0]
+    for i in 0..3u64 {
+        // Only digits, because the version becomes part of an address.
+        if parts[i] == "" || parts[i].len() > 6 || [b < '0' || b > '9' for b in std.bytes.of_str(parts[i])].contains(true) { return .None }
+        out[i] = std.num.parse_u64(parts[i]) ?? return .None
+    }
+    .Some(out)
+}
+
+fn is_newer(version: str, than: str) -> bool {
+    let (Some(a), Some(b)) = (numbers(version), numbers(than)) else { return false }
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+@derive(std.Json) priv struct Asset { name: str = "", digest: Option<str> = .None, size: u64 = 0 }
+@derive(std.Json) priv struct Latest { tag_name: str = "", body: Option<str> = .None, assets: Vec<Asset> = [] }
+
+/// What GitHub says about the newest release.
+fn read(text: str, than: str) -> News fails { bloodtable.store.Error } {
+    let latest = try { std.json.decode<Latest>(text)? } catch { _ => fail problem("GitHub's answer could not be read.") }
+    let version = if latest.tag_name.starts_with("v") { latest.tag_name[1..latest.tag_name.len()].clone() } else { "" }
+    if numbers(version) is .None { fail problem("The newest release has no version that this app knows: ${latest.tag_name}") }
+    if !is_newer(version, than) { return .Newest }
+    for a in latest.assets {
+        let digest = a.digest ?? ""
+        if a.name != ZIP { continue }
+        let sum = if digest.starts_with("sha256:") { digest["sha256:".len()..digest.len()].clone() } else { "" }
+        if sum.len() != 64 || a.size == 0 || a.size > MOST_ZIP { fail problem("The release ${version} has no checksum, or its size is wrong.") }
+        let notes = std.text.trim((latest.body ?? "").replace("\r", ""))
+        if notes.len() > MOST_NOTES { notes = "${std.text.from_utf8_lossy(std.bytes.of_str(notes)[0..MOST_NOTES])}…" }
+        return .Newer(Release { version, notes: notes.clone(), sum, size: a.size })
+    }
+    fail problem("The release ${version} has no app for this Mac yet.")
+}
+
+/// Asks for the newest release. Nothing about the user or this Mac is sent.
+fn look(site: bloodtable.web.Site) -> News
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodtable.store.Error } {
+    let (status, text) = bloodtable.web.ask(site, httpwire.Request { method: "GET", path: NEWEST, headers: [("User-Agent", "bloodtable"), ("Accept", "application/vnd.github+json")] })?
+    // There is no release yet.
+    if status == 404 { return .Newest }
+    if status != 200 { fail problem("GitHub answered with the status ${status}. Try again later.") }
+    read(text, VERSION)?
+}
+
+fn source(r: Release) -> bloodtable.library.Source {
+    bloodtable.library.Source { url: "${RELEASES}/download/v${r.version}/${ZIP}", hosts: ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"], archive: r.sum.clone(), library: "", size: r.size, most: r.size, what: "the update" }
+}
+
+pub fn work(talk: bloodtable.session.Talk, wish: Wish) -> bloodtable.session.Reply
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        match wish {
+            .Look => .Update(look(bloodtable.web.Site { host: "api.github.com" })?)
+            .Get { release, app } => {
+                let zip = bloodtable.library.download(source(release)) { n => bloodtable.session.reply(talk, .Moved(n)) }?
+                .Update(.Staged(stage(release, zip, app)?))
+            }
+        }
+    } catch { e => .Failed(e.message) }
+}
+
+/// Unpacks `zip` beside `app`, if it is what the release said, and is this app in that version. `app` itself is not touched.
+fn stage(r: Release, zip: [u8], app: str) -> Staged needs { std.sys.Process, std.sys.Fs } fails { bloodtable.store.Error } {
+    if std.enc.hex_32(std.crypto.sha256(zip)) != r.sum { fail problem("The download is not what the release says, so it was not used.") }
+    let folder = "${std.path.parent(app) ?? "."}/${FOLDER}"
+    let file = "${folder}/${ZIP}"
+    let path = "${folder}/bloodtable.app"
+    try {
+        if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        std.sys.Fs.write(file, zip.to_vec())?
+    } catch { _ => fail problem("The folder ${std.path.parent(app) ?? ""} cannot be changed by you. Download the new version from ${RELEASES} instead.") }
+    if run("/usr/bin/ditto", ["-x", "-k", file.clone(), folder.clone()]) is .None { fail problem("The download could not be unpacked. Is there enough room?") }
+    let _ = (try std.sys.Fs.remove(file)) is .Ok(_)
+    if run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=identifier \"${ID}\"", path.clone()]) is .None { fail problem("The signature of the download is wrong, so it was not used.") }
+    let program = std.sys.Fs.read("${path}/${PROGRAM}") ?? fail problem("The download has no program.")
+    if (run("${path}/${PROGRAM}", ["--version"]) ?? "") != "bloodtable ${r.version}\n" { fail problem("The new version does not start on this Mac.") }
+    Staged { version: r.version.clone(), path, app: app.clone(), sum: std.enc.hex_32(std.crypto.sha256(program)) }
+}
+
+/// What a program says, if it worked.
+priv fn run(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 120_000_000_000
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done is .Some(o) { .Some(o.stdout.clone()) } else { .None }
+}
+
+/// Puts `s` in the place of the app, as the last thing that this version does. With `again`, starts it.
+pub fn finish(s: Staged, home: str, again: bool) needs { macshell.Sys, std.sys.Process, std.sys.Fs } {
+    // It may have waited for hours.
+    let swapped = false
+    if bloodtable.library.is_whole("${s.path}/${PROGRAM}", s.sum) {
+        // macOS only lets this version read them while its files are there.
+        macshell.gather_passwords(bloodtable.store.SERVICE)
+        swapped = macshell.swap(s.path, s.app)
+        if swapped { let _ = macshell.give_passwords("${s.app}/${PROGRAM}") }
+    }
+    let _ = (try std.sys.Fs.remove_tree(std.path.parent(s.path) ?? s.path)) is .Ok(_)
+    if !again { return }
+    let args: Vec<str> = ["-n", "--env", "HOME=${home}", s.app.clone()]
+    if !swapped { args.push("--args"); args.push(FAILED.clone()) }
+    let _ = run("/usr/bin/open", args)
+}
+
+/// How the old version is told, after it was started again, that it is still the old one.
+pub const FAILED: str = "--update-failed"
+
+priv fn problem(message: str) -> bloodtable.store.Error { bloodtable.store.Error { message: message.clone() } }
