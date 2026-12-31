@@ -23,6 +23,11 @@ With `wrap` in `Look`, long lines go on in the next row. `light` marks the line 
 
 `flaws` are underlined, and `Editor.pointed` says which one the pointer is on, so that you can show what is wrong with it.
 
+`Vim` and `Emacs` are the keys of those editors. Keep one in your state and set `keys` in `Look`. Keys then come as
+`Action.Stroke`, which you give to `press`. It answers with what only the app can do, such as copying and saving. After every other
+action, call `Vim.typed`, or call `Emacs.turned` before it. `caret_place` is the place for the window of an input method.
+`vim_cases.py` compares Vim's behaviour with the real one and writes `src/vim_cases.blood`.
+
 Not included yet: showing text while an input method
 is still composing it. It rescans the text on every frame, so it suits files up to a few thousand
 lines.
@@ -55,5 +60,7 @@ The editor does not touch the clipboard. On `Copy` and `Cut`, put `editor.select
 | `src/folds.blood` | Hiding lines |
 | `src/search.blood` | Finding, replacing, and changes of whole lines |
 | `src/view.blood` | Painting and input |
+| `src/vim*.blood` | Vim keys: modes, motions, text objects, insert mode, command line, mappings |
+| `src/emacs.blood` | Emacs keys |
 
 Tests sit beside each file. Run them with `blood test`.
