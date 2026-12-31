@@ -982,76 +982,76 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 
 | Path | Contents |
 |---|---|
-| `app/app.blood` | What the window shows and how it reacts, without any input or output |
-| `app/settings.blood`, `app/draw_settings.blood` | What can be set for the whole app |
-| `app/notices.blood` | When to send a notification |
-| `app/leaving.blood`, `app/draw_leaving.blood` | What closing the window would lose, and the question about it |
-| `app/edits.blood` | Unsaved changes, and the SQL that saves them |
-| `app/cells.blood`, `app/review.blood` | Changing cells and rows with undo, and what a save will do |
-| `app/versions.blood` | Earlier texts of a saved query, and one query of the history as a whole |
-| `app/tablefolders.blood`, `app/queryfolders.blood` | Folders in the sidebar |
-| `app/windows.blood` | Several windows: what goes to a new one, what all of them know, and how they close |
-| `app/pane.blood` | A value in a window of its own |
-| `app/moving.blood` | Moves a query to another connection |
-| `app/rewind.blood` | Puts back what the last save of a table replaced |
-| `app/passwords.blood` | Finds passwords that the app does not keep |
-| `app/session_redis_servers.blood` | Finds the servers of Redis: one, the primary that sentinels know, or a cluster |
-| `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
-| `app/commands.blood` | Runs commands that lead to a server or print a password |
-| `app/look.blood`, `app/lookinside.blood` | Which rows of a table to show, and the SQL for that |
-| `app/actions.blood` | Copying, and the menu for that, exports and imports |
-| `app/files.blood` | Writes exported files safely, and reads imported ones |
-| `app/exporting.blood` | The window for exports |
-| `app/batch.blood` | Exports several tables |
-| `app/csv.blood`, `app/draw_csv.blood` | The choices for each format of a file |
-| `app/dictionary.blood` | A file that describes the tables |
-| `app/dump.blood`, `app/session_dump.blood` | SQL that makes tables again, and what each database tells for that |
-| `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
-| `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
-| `app/drop.blood` | Files that are dropped on the window |
-| `app/opened.blood` | Files and links from the Finder and other apps |
-| `app/update.blood`, `app/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
-| `app/keychain.blood` | Removes passwords that another version saved |
+| `app/shell/app.blood` | What the window shows and how it reacts, without any input or output |
+| `app/settings/settings.blood`, `app/settings/draw_settings.blood` | What can be set for the whole app |
+| `app/shell/notices.blood` | When to send a notification |
+| `app/shell/leaving.blood`, `app/shell/draw_leaving.blood` | What closing the window would lose, and the question about it |
+| `app/rows/edits.blood` | Unsaved changes, and the SQL that saves them |
+| `app/rows/cells.blood`, `app/rows/review.blood` | Changing cells and rows with undo, and what a save will do |
+| `app/query/versions.blood` | Earlier texts of a saved query, and one query of the history as a whole |
+| `app/sidebar/tablefolders.blood`, `app/sidebar/queryfolders.blood` | Folders in the sidebar |
+| `app/shell/windows.blood` | Several windows: what goes to a new one, what all of them know, and how they close |
+| `app/shell/pane.blood` | A value in a window of its own |
+| `app/workspace/moving.blood` | Moves a query to another connection |
+| `app/rows/rewind.blood` | Puts back what the last save of a table replaced |
+| `app/connections/passwords.blood` | Finds passwords that the app does not keep |
+| `app/session/redis_servers.blood` | Finds the servers of Redis: one, the primary that sentinels know, or a cluster |
+| `app/session/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
+| `app/session/commands.blood` | Runs commands that lead to a server or print a password |
+| `app/rows/look.blood`, `app/rows/lookinside.blood` | Which rows of a table to show, and the SQL for that |
+| `app/transfer/actions.blood` | Copying, and the menu for that, exports and imports |
+| `app/session/files.blood` | Writes exported files safely, and reads imported ones |
+| `app/transfer/exporting.blood` | The window for exports |
+| `app/transfer/batch.blood` | Exports several tables |
+| `app/transfer/csv.blood`, `app/transfer/draw_csv.blood` | The choices for each format of a file |
+| `app/transfer/dictionary.blood` | A file that describes the tables |
+| `app/transfer/dump.blood`, `app/session/dump.blood` | SQL that makes tables again, and what each database tells for that |
+| `app/transfer/compare.blood`, `app/session/compare.blood` | Compares the structure of two databases, and makes one like the other |
+| `app/transfer/intake.blood`, `app/session/filling.blood` | The window for imports, and how rows meet those that are there |
+| `app/shell/drop.blood` | Files that are dropped on the window |
+| `app/shell/opened.blood` | Files and links from the Finder and other apps |
+| `app/shell/update.blood`, `app/shell/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
+| `app/connections/keychain.blood` | Removes passwords that another version saved |
 | `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
-| `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
-| `app/scheme.blood` | The Avro or Protobuf schema of a column |
-| `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
-| `app/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
-| `app/server.blood` | When to use TLS, and which certificates to trust |
-| `app/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
-| `app/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
-| `app/alltables.blood` | The window with all tables |
-| `app/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
-| `app/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
-| `app/design.blood`, `app/designmenu.blood`, `app/about.blood`, `app/menu.blood` | Changing what a table is made of, and tables as a whole |
-| `app/drafts.blood` | Changes columns and foreign keys in the diagram |
-| `app/diagram.blood`, `app/picture.blood` | The diagram of the tables, and how it is exported |
-| `app/masking.blood` | Which values are hidden, and what the user revealed |
-| `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
-| `app/chart.blood` | A chart of the loaded rows |
-| `app/tiles.blood`, `app/tilelook.blood`, `app/boardfilters.blood`, `app/boardfile.blood` | Boards: when tiles run, what they show, their filters and their files |
-| `app/shapes.blood` | Pictures as shapes, which the window paints and a file gets as SVG |
-| `app/elements.blood` | The elements of a list in a cell |
-| `app/showas.blood` | Columns that show their values in another form |
-| `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
-| `app/traffic.blood` | Counts what goes through an SSH tunnel or a proxy |
-| `app/lines.blood` | Gives each connection its own worker |
-| `app/link.blood` | The steps while connecting, why it failed, and disconnecting |
-| `app/logos.blood` | The logos of the databases |
-| `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
-| `app/sample.blood` | Makes the sample database |
-| `app/store.blood` | The file with the connections, and their passwords in the Keychain |
-| `app/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
-| `app/kerberos.blood`, `packages/gss/` | Logs in to PostgreSQL with a Kerberos ticket |
-| `app/entra.blood` | Logs in to Microsoft Entra |
-| `app/aws.blood`, `app/cloud.blood`, `app/web.blood` | Finds the databases of an AWS account, asks for that, and speaks with services on the internet |
-| `app/foreign.blood`, `app/importing.blood` | Finds the connections of other apps, and lets you choose from them |
-| `app/draw*.blood` | Painting |
-| `app/session*.blood` | Database work, on its own thread |
-| `app/menubar.blood`, `app/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
-| `app/pull.blood` | Selected rows that are dragged to another app |
-| `app/keysets.blood` | Keys like those of another app |
-| `app/shortcuts.blood` | Other keys that the user chose for commands |
+| `app/rows/rowleads.blood` | Rows of other tables, opened in the row as JSON |
+| `app/rows/scheme.blood` | The Avro or Protobuf schema of a column |
+| `app/sidebar/databases.blood` | The lists of databases and schemas, and the SQL to change them |
+| `app/structure/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
+| `app/session/server.blood` | When to use TLS, and which certificates to trust |
+| `app/workspace/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
+| `app/sidebar/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |
+| `app/sidebar/alltables.blood` | The window with all tables |
+| `app/sidebar/facts.blood` | Comments, estimated rows and sizes of tables, and the tables of the server itself |
+| `app/sidebar/marks.blood` | Tables that are marked to be dropped or emptied with the next save |
+| `app/structure/design.blood`, `app/structure/designmenu.blood`, `app/structure/about.blood`, `app/sidebar/menu.blood` | Changing what a table is made of, and tables as a whole |
+| `app/structure/drafts.blood` | Changes columns and foreign keys in the diagram |
+| `app/structure/diagram.blood`, `app/structure/picture.blood` | The diagram of the tables, and how it is exported |
+| `app/rows/masking.blood` | Which values are hidden, and what the user revealed |
+| `app/rows/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
+| `app/boards/chart.blood` | A chart of the loaded rows |
+| `app/boards/tiles.blood`, `app/boards/tilelook.blood`, `app/boards/boardfilters.blood`, `app/boards/boardfile.blood` | Boards: when tiles run, what they show, their filters and their files |
+| `app/boards/shapes.blood` | Pictures as shapes, which the window paints and a file gets as SVG |
+| `app/rows/elements.blood` | The elements of a list in a cell |
+| `app/rows/showas.blood` | Columns that show their values in another form |
+| `app/connections/library.blood`, `app/connections/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |
+| `app/session/traffic.blood` | Counts what goes through an SSH tunnel or a proxy |
+| `app/session/lines.blood` | Gives each connection its own worker |
+| `app/workspace/link.blood` | The steps while connecting, why it failed, and disconnecting |
+| `app/ui/logos.blood` | The logos of the databases |
+| `app/connections/home.blood`, `app/connections/form.blood` | The list of connections, and the form for one |
+| `app/connections/sample.blood` | Makes the sample database |
+| `app/connections/store.blood` | The file with the connections, and their passwords in the Keychain |
+| `app/connections/arrange.blood` | Groups, tags and names in the list of connections, also for several at once |
+| `app/connections/kerberos.blood`, `packages/gss/` | Logs in to PostgreSQL with a Kerberos ticket |
+| `app/connections/entra.blood` | Logs in to Microsoft Entra |
+| `app/connections/aws.blood`, `app/connections/cloud.blood`, `app/connections/web.blood` | Finds the databases of an AWS account, asks for that, and speaks with services on the internet |
+| `app/connections/foreign.blood`, `app/connections/importing.blood` | Finds the connections of other apps, and lets you choose from them |
+| `app/*/draw_*.blood` | Painting, beside what it paints |
+| `app/session/` | Database work, on its own thread |
+| `app/shell/menubar.blood`, `app/shell/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
+| `app/rows/pull.blood` | Selected rows that are dragged to another app |
+| `app/shell/keysets.blood` | Keys like those of another app |
+| `app/shell/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Connects these to the window, file dialog and clipboard |
 | `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |

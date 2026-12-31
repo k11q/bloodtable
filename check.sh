@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 . tools/env.sh
 if git grep -nE '^(<{7} |={7}$|>{7} )'; then echo "A merge is not finished."; exit 1; fi
 # Icons are macOS symbols, never characters. Only the keys in menus are written with arrows, and hidden values with dots.
-if grep -rnE '[▲▼▴▾▸◂↑↓→←●◆☐☑✓✔✕✖⋯⋮⚠•＋]' app packages --include='*.blood' | grep -vE '^[^:]*(_tests|passwordfield|masks|session_roles|menubar|keysets)\.blood:|^[^:]*:[0-9]+: *//'; then echo "Draw these with an icon."; exit 1; fi
+if grep -rnE '[▲▼▴▾▸◂↑↓→←●◆☐☑✓✔✕✖⋯⋮⚠•＋]' app packages --include='*.blood' | grep -vE '^[^:]*(_tests|passwordfield|masks|session/roles|menubar|keysets)\.blood:|^[^:]*:[0-9]+: *//'; then echo "Draw these with an icon."; exit 1; fi
 logged() { docker logs "$1" 2>&1 | grep -q "$2"; }
 # Tries a command until it works, or the container is gone.
 wait_for() {

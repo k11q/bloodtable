@@ -3,7 +3,7 @@
 # Not a formula: without a package made by Homebrew, those need the newest developer tools of Apple on each Mac.
 set -eu
 [ $# = 1 ] || { echo "usage: $0 ZIP" >&2; exit 2; }
-version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$(dirname "$0")/../app/update.blood")
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$(dirname "$0")/../app/shell/update.blood")
 sum=$(shasum -a 256 "$1" | cut -d' ' -f1)
 cat <<RUBY
 cask "bloodtable" do

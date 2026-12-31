@@ -7,7 +7,7 @@ bloodtable is under the MIT licence. It is built with:
 - [DuckDB](https://duckdb.org), MIT licence, which is only downloaded if you install it
 - the symbols and fonts of macOS
 
-The logos of the databases in `app/logos.blood` are only there to say which database is meant. They are trademarks of their owners, who have nothing
+The logos of the databases in `app/ui/logos.blood` are only there to say which database is meant. They are trademarks of their owners, who have nothing
 to do with bloodtable. Their colours were changed where they could not be read.
 
 - PostgreSQL, MySQL (only the dolphin), MariaDB, SQLite, DuckDB, Turso (for libSQL), CockroachDB (the mark of Cockroach Labs), TiDB, Redis,

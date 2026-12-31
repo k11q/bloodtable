@@ -1,6 +1,6 @@
 #!/bin/sh
 # Signs updates on the Mac of the maintainer. The key stays in the Keychain there, and GitHub never sees it.
-#   packaging/sign.sh key       makes the key once, and prints the public one for KEY in app/update.blood
+#   packaging/sign.sh key       makes the key once, and prints the public one for KEY in app/shell/update.blood
 #   packaging/sign.sh v0.1.0    checks the draft that GitHub made from this tag, signs it, and publishes it
 set -eu
 cd "$(dirname "$0")/.."
@@ -15,7 +15,7 @@ sign=${BLOODTABLE_SIGN:-build/sign}
 if [ -z "${BLOODTABLE_SIGN:-}" ] && { [ ! -x "$sign" ] || [ packaging/sign.swift -nt "$sign" ]; }; then mkdir -p build; swiftc -suppress-warnings -O packaging/sign.swift -o "$sign"; fi
 
 case "${1:-}" in
-    key) $sign make; echo "Put this into KEY in app/update.blood. Then open Keychain Access, show the password of \"bloodtable update key\", and keep a copy in a safe place." >&2; exit;;
+    key) $sign make; echo "Put this into KEY in app/shell/update.blood. Then open Keychain Access, show the password of \"bloodtable update key\", and keep a copy in a safe place." >&2; exit;;
     v*) tag=$1;;
     *) echo "usage: $0 key | TAG" >&2; exit 2;;
 esac

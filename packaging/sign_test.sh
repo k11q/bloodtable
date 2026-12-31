@@ -9,9 +9,9 @@ swiftc -suppress-warnings -O sign.swift -o "$t/sign"
 export BLOODTABLE_SIGN="$t/sign --test" T="$t"
 key=$("$t/sign" --test public)
 
-mkdir -p "$t/bin" "$t/repo/app" "$t/repo/packaging" "$t/draft"
+mkdir -p "$t/bin" "$t/repo/app/shell" "$t/repo/packaging" "$t/draft"
 cp sign.sh notes.sh "$t/repo/packaging/"
-printf 'pub const VERSION: str = "1.2.0"\n' > "$t/repo/app/update.blood"
+printf 'pub const VERSION: str = "1.2.0"\n' > "$t/repo/app/shell/update.blood"
 printf '## 1.2.0\n\n- New\n' > "$t/repo/CHANGELOG.md"
 cd "$t/repo"
 git init -q; git config user.name test; git config user.email test@example.com; git add .; git commit -qm "The release"; git tag v1.2.0
