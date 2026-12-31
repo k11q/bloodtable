@@ -25,7 +25,8 @@ The newest changes are first. A release has the lines below its version.
 - Drop files on the window, and drag rows to other apps
 - Terminal tabs with a shell, the client of the database, or a shell on its SSH server
 - Numbers of the server, slow queries and tiles beside its sessions, and live messages of PostgreSQL, Redis and Valkey
-- Change tables in the diagram, and export it as a picture, Mermaid or DOT
+- Change tables in the diagram, and export it as a picture, Mermaid, DOT or DBML
+- Open a DBML file as the SQL that makes its tables
 - Save several databases at once
 - Projects, linked folders and encrypted exports for connections, and passwords of other apps
 - Hide values until they are revealed
