@@ -1,0 +1,134 @@
+/// Why a query is slow, above its plan, and trying an index.
+namespace bloodtable.advice_tests
+
+priv const FILTER: str = "[{\"Plan\":{\"Node Type\":\"Gather\",\"Parallel Aware\":false,\"Total Cost\":22731.2,\"Plan Rows\":962,\"Actual Total Time\":38.427,\"Actual Rows\":0,\"Actual Loops\":1,\"Workers Planned\":2,\"Workers Launched\":2,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parallel Aware\":true,\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Total Cost\":21635.0,\"Plan Rows\":401,\"Actual Total Time\":34.354,\"Actual Rows\":0,\"Actual Loops\":3,\"Filter\":\"((total > '100'::numeric) AND (status = 'open'::text))\",\"Rows Removed by Filter\":333333}]},\"Execution Time\":38.443}]"
+const SQL: str = "select * from orders where status = 'open' and total > 100"
+
+priv fn known(bytes: f64) -> plans.Known {
+    let columns: Vec<structure.Column> = [structure.Column { name: "id", kind: "integer" }, structure.Column { name: "status", kind: "text" }, structure.Column { name: "total", kind: "numeric(10,2)" }]
+    plans.Known { alias: "orders", rows: 1_000_000.0, bytes, table: structure.Structure { schema: "public", name: "orders", columns, key: ["id"] } }
+}
+
+priv fn explained(bytes: f64 = 126_000_000.0, sql: str = SQL) -> bloodtable.App {
+    let app = bloodtable.App.new()
+    app.connect(connections.Connection { id: "a", name: "Shop", engine: .Postgres, environment: .Staging, place: .Host { host: "db.example", port: 5432 }, database: "shop" }, connections.Secrets {})
+    let .Some(w) = app.attempt.clone() else { assert false; return app }
+    app.receive(bloodtable.session.Answer { link: w.link, reply: .Tables([bloodtable.session.Table { schema: "public", name: "orders", key: ["id"] }]) })
+    app.works[0].tab.editor = codeedit.Editor.new(sql)
+    app.on(.Work(.Explain { measure: true }))
+    app.works[0].receive(bloodtable.session.plan_rows(plans.postgres(FILTER), FILTER, [known(bytes)], 64.0))
+    app.calls = []
+    app
+}
+
+priv fn on(mut app: bloodtable.App, msg: bloodtable.AdviceMsg) { app.on(.Work(.Advice(msg))) }
+
+priv fn answer(mut app: bloodtable.App, move reply: bloodtable.session.Reply) { app.receive(bloodtable.session.Answer { link: app.works[0].probe_link(), reply: move reply }) }
+
+priv fn shown(app: bloodtable.App) -> str { bloodtable.draw_tests.written(bloodtable.draw_tests.open(app, 1100.0, 700.0)) }
+
+/// Whether a stop and then the end of the connection that tries were asked for.
+priv fn lets_go(app: bloodtable.App, link: bloodtable.session.Link) -> bool {
+    let n = app.calls.len()
+    n >= 2 && [app.calls[i] is .Stop { link: l, .. } && l == link for i in 0..n].contains(true) && [app.calls[i] == .Cut(link) for i in 0..n].contains(true)
+}
+
+test "a slow plan has a reason above it, which leads to its step" {
+    let app = explained()
+    let text = shown(app)
+    assert text.contains("Reads all 999,999 rows of orders and keeps none of them.") && text.contains("create index on public.orders (status, total)")
+    let scene = bloodtable.draw_tests.open(app, 1100.0, 700.0)
+    let advice = bloodtable.panel().child("body").child("main").child("advice").child("all")
+    bloodtable.draw_tests.click(mut scene, mut app, advice.child("reason 0"))
+    assert app.works[0].tab.grid.cursor.row == 1
+    bloodtable.draw_tests.click(mut scene, mut app, advice.child("offer 0").child("copy"))
+    assert app.copied == .Some("create index on public.orders (status, total);")
+    bloodtable.draw_tests.click(mut scene, mut app, advice.child("offer 0").child("try"))
+    assert app.works[0].probe is .Some(p) && p.step == .Ask && app.calls.is_empty()
+    on(mut app, .Close)
+    on(mut app, .Open(0))
+    assert app.works[0].count() == 2 && app.works[0].tab.editor.text().contains("\ncreate index on public.orders (status, total);")
+}
+
+test "a question comes first, and then the plans are compared" {
+    let app = explained()
+    on(mut app, .Try(0))
+    let text = shown(app)
+    assert text.contains("Try this index?") && text.contains("Writes to orders wait") && text.contains("about 1,000,000 rows and 126") && app.calls.is_empty()
+    on(mut app, .Start)
+    let link = app.works[0].probe_link()
+    assert app.calls.len() == 2 && app.calls[0] is .Start { link: l, .. } && l == link && app.calls[1] is .Ask { request: .Try(t), .. } && t.sql == SQL
+    // The user goes on in another tab.
+    app.on(.Work(.Tabs(.New)))
+    answer(mut app, .Trying(.Making))
+    let steps: Vec<plans.Step> = [plans.Step { depth: 0, name: "Index Scan on orders using bloodtable_new_index", ms: 0.1, measured: true }]
+    answer(mut app, .Tried(bloodtable.session.Tried { before: bloodtable.session.Plan { steps: plans.postgres(FILTER), raw: FILTER, took: 64.0 }, after: bloodtable.session.Plan { steps, raw: "{}", took: 0.1 } }))
+    assert app.works[0].tab.results.is_empty() && app.works[0].probe is .None && app.calls[app.calls.len() - 1] == .End(link)
+    app.on(.Work(.Tabs(.Go(0))))
+    let t = app.works[0].tab
+    assert t.results.len() == 3 && t.results[2].label == "New index" && t.plan_face() == .Compare && t.rows.columns == ["Step", "Before", "Now", "Change"]
+    let after = shown(app)
+    assert after.contains("With the index it took 0.1 ms instead of 64 ms. The index is gone again.") && !after.contains("Try it…")
+}
+
+test "an index is not tried where that could hurt" {
+    let hidden = explained()
+    hidden.works[0].connection.environment = .Production
+    assert !hidden.works[0].may_try() && !shown(hidden).contains("Try it…")
+    hidden.works[0].connection.environment = .None
+    assert hidden.works[0].may_try()
+    hidden.works[0].safety = .ReadOnly
+    assert !hidden.works[0].may_try()
+    hidden.works[0].safety = .Off
+    hidden.works[0].connection.engine = .Cockroach
+    assert !hidden.works[0].may_try()
+    hidden.works[0].connection.engine = .Postgres
+    hidden.works[0].settings.databases = [bloodtable.DatabaseMark { connection: "a", name: "shop", environment: .Production }]
+    assert !hidden.works[0].may_try()
+    let open = explained()
+    open.works[0].transaction = .Open
+    assert shown(open).contains("commit or roll back your transaction first") 
+    on(mut open, .Try(0))
+    assert open.works[0].probe is .None
+    let large = explained(5_000_000_000.0)
+    on(mut large, .Try(0))
+    assert large.works[0].probe is .None
+    // The transaction began while the question was there.
+    let late = explained()
+    on(mut late, .Try(0))
+    late.works[0].transaction = .Open
+    on(mut late, .Start)
+    assert late.calls.is_empty() && !late.works[0].is_probing()
+    assert !explained(1000.0, "update orders set total = 1 where status = 'open'").works[0].may_try()
+}
+
+test "a try ends with Stop, its tab, or the connection" {
+    for how in 0..3 {
+        let app = explained()
+        on(mut app, .Try(0))
+        on(mut app, .Start)
+        answer(mut app, .Trying(.Making))
+        assert app.is_waiting() && app.is_watching()
+        let link = app.works[0].probe_link()
+        // The query was never saved, so closing its tab asks first.
+        if how == 0 { app.on(.Work(.Tabs(.Close(0)))); app.on(.Closing(.Discard)) } else if how == 1 { app.on(.Work(.Disconnect)) } else { app.leave() }
+        assert lets_go(app, link) && !app.works[0].is_probing()
+    }
+    let app = explained()
+    on(mut app, .Try(0))
+    on(mut app, .Start)
+    answer(mut app, .Trying(.Making))
+    app.calls = []
+    on(mut app, .Stop)
+    assert app.calls.len() == 1 && app.calls[0] is .Stop { .. } && app.works[0].is_probing()
+    answer(mut app, .Failed(bloodtable.session.STOPPED))
+    assert !app.works[0].is_probing() && shown(app).contains("Stopped. The index is gone.")
+}
+
+test "a server that does not answer is given up" {
+    let app = explained()
+    on(mut app, .Try(0))
+    on(mut app, .Start)
+    for _ in 0..20 { app.works[0].beat(true) }
+    assert !app.works[0].is_probing() && app.works[0].calls[app.works[0].calls.len() - 1] == .Cut(app.works[0].probe_link())
+}

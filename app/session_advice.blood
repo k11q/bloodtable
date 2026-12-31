@@ -97,19 +97,27 @@ priv fn postgres_try(mut conn: pg.Conn, talk: Talk, t: Try) -> Reply needs { sql
     let why = untryable(t.sql)
     if why != "" { return .Failed(why) }
     if conn.tx_status() != .Idle { return .Failed("A transaction is open.") }
-    // Then the server notices at once if this app is gone. Not all of them can.
-    let _ = (try conn.simple_query("set client_connection_check_interval = 1000")) is .Ok(_)
+    // Some that speak like it commit after each change of a table.
+    let brand = postgres_texts(mut conn, "select version()")?[0][0].clone()
+    if !brand.starts_with("PostgreSQL ") || [brand.contains(other) for other in ["-YB-", "Redshift", "Greenplum", "EnterpriseDB", "Vertica"]].contains(true) { return .Failed(NO_TRY) }
     let _ = conn.simple_query("begin transaction isolation level read committed read write")?
     let r: Result<Reply, pg.Error> = try postgres_try_inside(mut conn, talk, t)
     // Without an answer to this the connection is lost, and then the server rolls back by itself.
     let _ = conn.simple_query("rollback")?
+    let name = try_name(talk)
+    if postgres_texts(mut conn, "select 1 from pg_class where relname = '${name}'")? != [] { return .Failed("This server did not undo the index. Drop it: ${name}") }
     r?
 }
 
+priv fn try_name(talk: Talk) -> str { "${TRY_INDEX}_${talk.stop.token}" }
+
 priv fn postgres_try_inside(mut conn: pg.Conn, talk: Talk, t: Try) -> Reply needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
     let table = "${sqltext.quote(t.index.schema, .Postgres)}.${sqltext.quote(t.index.table, .Postgres)}"
-    let name = "${TRY_INDEX}_${talk.stop.token}"
-    let _ = conn.simple_query("set local lock_timeout = ${TRY_LOCK_MS}; set local idle_in_transaction_session_timeout = 10000; set local statement_timeout = ${TRY_QUERY_MS}")?
+    let name = try_name(talk)
+    let _ = conn.simple_query("set local lock_timeout = ${TRY_LOCK_MS}; set local idle_in_transaction_session_timeout = 10000; set local statement_timeout = ${TRY_QUERY_MS}; savepoint bloodtable_try")?
+    // Then the server notices at once if this app is gone. Not all of them can.
+    if (try conn.simple_query("set local client_connection_check_interval = 1000")) is .Err(e) && !(e is .Server(_)) { fail e }
+    let _ = conn.simple_query("${if conn.tx_status() == .Failed { "rollback to savepoint bloodtable_try; " } else { "" }}release savepoint bloodtable_try")?
     // It can have grown since the plan was made.
     let size = std.num.parse_u64(postgres_texts(mut conn, "select pg_table_size(${sqltext.literal(table, .Postgres)}::regclass)")?[0][0]) ?? std.u64.MAX
     if size > MOST_TRY_BYTES { return .Failed("The table is too large to try an index.") }
@@ -159,6 +167,8 @@ priv fn postgres_measure(mut conn: pg.Conn, talk: Talk, sql: str, end: Option<u6
         json = cell_text(conn.query("explain (analyze, buffers, format json) ${sql}", [], 0, .None)?.rows[0][0]) ?? ""
     }
     let _ = conn.simple_query("rollback to savepoint bloodtable_try")?
+    // Only this app needs the token in it.
+    json = json.replace(try_name(talk), TRY_INDEX)
     let steps = plans.postgres(json)
     Plan { took: plans.took(steps, json), steps, raw: json }
 }

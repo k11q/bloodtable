@@ -365,6 +365,11 @@ work, and how many rows it expects. Steps with a large share are coloured, and *
 read as a whole and an index that may help. SQLite tells only the steps. **Picture** shows how the steps feed each other, **Text** what the
 server said itself, and **Compare** what changed since the last plan of the same statement, or one that you keep in the menu beside it.
 
+If a statement is slow, up to three sentences above its plan say why, and a click on one selects its step. For PostgreSQL, MySQL, MariaDB and
+SQLite they also name an index that may help, which you can copy or open in a tab. On PostgreSQL, **Try it…** measures the query without and
+with that index in a transaction that is always undone, and compares both plans. Writes to the table wait meanwhile, so it asks first. It is
+not offered on a connection marked Production, on a read-only one, or for statements that write.
+
 **Join Tables…** in the Query menu writes a query over several tables: choose them, their columns and conditions. They are joined by their
 foreign keys, and you can choose another one or another kind of join. The query opens in a tab and does not run by itself.
 

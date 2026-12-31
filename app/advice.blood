@@ -1,0 +1,198 @@
+/// Why a query is slow, above its plan, and trying the index that would help. That has a connection of its own, so the user can go on.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the connection that tries.
+const PROBE: u64 = 1 << 40
+/// How many seconds the server may take to let us in, and then for all of it.
+const PROBE_PATIENCE: u64 = 20
+const PROBE_MOST: u64 = 160
+
+@derive(Copy, Eq, Show) pub enum ProbeStep { Ask, Run, Done }
+
+/// An index that is tried for the plan in the tab with the number `tab`.
+pub struct Probe {
+    pub tab: u64
+    pub sql: str
+    pub index: plans.Index
+    pub step: ProbeStep = .Ask
+    /// How far it is, once the server let us in.
+    pub at: Option<bloodtable.session.TryStep> = .None
+    pub waited: u64 = 0
+    pub stopping: bool = false
+    pub problem: str = ""
+}
+
+/// The numbers are places in `Result.findings`.
+@derive(Copy)
+pub enum AdviceMsg {
+    /// Selects the step that it is about.
+    Go(u64)
+    /// Shows the SQL in a new tab.
+    Open(u64)
+    Copy(u64)
+    /// Asks before an index is tried.
+    Try(u64)
+    Start
+    Stop
+    Close
+}
+
+/// Files with rows have no tables that stay.
+fn Workspace.findings_of(w: Workspace, p: bloodtable.session.Plan, sql: str) -> Vec<plans.Finding> {
+    let all = plans.findings(p.steps, sql, p.known, p.took, w.dialect())
+    if w.data is .None { all } else { [plans.Finding { index: .None, ..f.clone() } for f in all] }
+}
+
+/// What is said above the shown plan.
+pub fn Tab.findings(t: Tab) -> Vec<plans.Finding> { if t.plan() is .Some(_) { [f.clone() for f in t.results[t.result].findings] } else { [] } }
+
+/// The SQL that a finding offers.
+pub fn Workspace.offer(w: Workspace, f: plans.Finding) -> str { if f.index is .Some(x) { x.sql(w.dialect()) } else { f.sql.clone() } }
+
+/// Whether an index could be tried here at all. PGlite has only one connection.
+pub fn Workspace.may_try(w: Workspace) -> bool {
+    let production = connections.Environment.Production
+    w.connection.engine == .Postgres && w.safety != .ReadOnly && w.connection.environment != production && w.mark_of(w.connection.database).environment != production
+        && w.tab.plan() is .Some(_) && bloodtable.session.untryable(w.tab.results[w.tab.result].planned) == ""
+}
+
+/// Why it cannot be tried right now.
+pub fn Workspace.try_problem(w: Workspace, x: plans.Index) -> str {
+    if w.state != .Ready { "There is no connection." }
+    else if w.is_probing() { "Another index is being tried." }
+    else if w.transaction != .None { "To try it, commit or roll back your transaction first." }
+    else if w.coded { "To try it needs a second connection, for which the SSH server would want another code." }
+    else if x.bytes > bloodtable.session.MOST_TRY_BYTES.to_f64() { "The table is too large to try it." }
+    else { "" }
+}
+
+pub fn Workspace.is_probing(w: Workspace) -> bool { w.probe is .Some(p) && p.step == .Run }
+
+pub fn Workspace.probe_link(w: Workspace) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + PROBE, attempt: w.probes } }
+
+fn Workspace.on_advice(mut w: Workspace, msg: AdviceMsg) {
+    let all = w.tab.findings()
+    match msg {
+        .Go(i) => if i < all.len() {
+            if w.tab.plan_face() != .Picture { w.on_plan(.Show(.Steps)) }
+            w.on_plan(.Step(all[i].step))
+            w.focus = .Some(.Grid)
+        }
+        .Open(i) => if i < all.len() {
+            let sql = w.offer(all[i])
+            // Only outside of a transaction, so it is said and not done.
+            let note = if all[i].index is .Some(_) && w.dialect() == .Postgres { "-- Others cannot write to the table while this runs. With concurrently after index they can, but not inside a transaction.\n" } else { "" }
+            w.add_tab()
+            w.tab.editor = codeedit.Editor.new("${note}${sql};")
+            w.focus = .Some(.Editor)
+        }
+        .Copy(i) => if i < all.len() { w.copied = .Some("${w.offer(all[i])};") }
+        .Try(i) => if i < all.len() && all[i].index is .Some(x) && w.may_try() && w.try_problem(x) == "" {
+            w.probe = .Some(Probe { tab: w.tab.id, sql: w.tab.results[w.tab.result].planned.clone(), index: x.clone() })
+        }
+        .Start => {
+            let .Some(p) = w.probe.clone() else { return }
+            // Something can have changed while the question was there.
+            if p.step != .Ask { return }
+            w.probe = .None
+            let problem = if w.may_try() { w.try_problem(p.index) } else { "This cannot be tried here." }
+            if problem != "" { w.warn(problem); return }
+            w.probes += 1
+            w.probe = .Some(Probe { step: .Run, ..p.clone() })
+            w.calls.push(.Start { link: w.probe_link(), job: .Open { target: w.target(), writable: true, start: bloodtable.session.Start { quiet: true, ..w.start() } } })
+            w.calls.push(.Ask { link: w.probe_link(), request: .Try(bloodtable.session.Try { sql: p.sql, index: p.index }) })
+        }
+        .Stop => {
+            let .Some(p) = w.probe.clone() else { return }
+            if p.step != .Run { return }
+            // The second time gives up on the connection, and then the server undoes everything.
+            if p.stopping || p.at is .None { w.leave_probe(); return }
+            p.stopping = true
+            w.probe = .Some(p)
+            w.calls.push(.Stop { link: w.probe_link(), target: w.target() })
+        }
+        .Close => if !w.is_probing() { w.probe = .None; w.focus_tab() }
+    }
+}
+
+pub fn Workspace.receive_probe(mut w: Workspace, move reply: bloodtable.session.Reply) {
+    let .Some(p) = w.probe.clone() else { return }
+    if p.step != .Run { return }
+    let problem = match move reply {
+        .Trying(at) => { p.at = .Some(at); w.probe = .Some(p); return }
+        .Tried(t) => {
+            w.calls.push(.End(w.probe_link()))
+            w.probe = .None
+            w.show_tried(p, t)
+            return
+        }
+        .Failed(message) => if p.stopping { "Stopped. The index is gone." } else { message }
+        .Lost(message) => "${message} The server undoes everything by itself."
+        .New(_) => "The way to the server is not trusted any more. Open this connection again from the list."
+        .AsksCode { host, .. } => "The SSH server ${host} wants a code for each connection."
+        _ => return
+    }
+    w.end_probe(p, problem)
+}
+
+priv fn Workspace.end_probe(mut w: Workspace, move p: Probe, problem: str) {
+    w.calls.push(.Cut(w.probe_link()))
+    p.step = .Done
+    p.problem = problem.clone()
+    w.probe = .Some(p)
+}
+
+/// Shows both plans as results of their own, compared with each other.
+priv fn Workspace.show_tried(mut w: Workspace, p: Probe, t: bloodtable.session.Tried) {
+    let clock = w.clock.clone()
+    // The tab can show something else by now, or have rows that are not saved.
+    let taken = false
+    w.at_tab(p.tab) { mut w => taken = w.tab.page is .Some(_) || !w.tab.is_saved() }
+    if taken { w.add_tab(); w.tab.editor = codeedit.Editor.new(p.sql) }
+    w.at_tab(if taken { w.tab.id } else { p.tab }) { mut w =>
+        w.tab.put_down()
+        for (label, plan) in [("No index", t.before.clone()), ("New index", t.after.clone())] {
+            let .Rows(rows) = bloodtable.session.plan_rows(plan.steps, plan.raw, [], plan.took) else { return }
+            w.tab.results.push(Result { label: "${label}", sql: "", grid: grid_for(rows), rows, planned: p.sql.clone() })
+        }
+        let last = w.tab.results.len() - 1
+        w.tab.results[last].base = .Some(PastPlan { sql: p.sql.clone(), at: clock.clone(), steps: t.before.steps.clone() })
+        w.tab.results[last].face = .Compare
+        w.tab.results[last].tried = true
+        w.tab.results[last].findings = [plans.Finding { step: 0, text: tried_text(t), index: if t.after.took < t.before.took { .Some(p.index.clone()) } else { .None } }]
+        w.tab.bring_up(last)
+    }
+}
+
+/// What came out, in a sentence.
+fn tried_text(t: bloodtable.session.Tried) -> str {
+    let (before, after) = ("${plans.short(t.before.took)} ms", "${plans.short(t.after.took)} ms")
+    let used = [s.name.contains("bloodtable_new_index") for s in t.after.steps].contains(true)
+    if t.late && !used { return "PostgreSQL cannot use a new index right after rows changed, so this says nothing. Try it again later." }
+    if !used { return "The database did not use the index, so it would not help. The index is gone again." }
+    if t.after.took < t.before.took * 0.8 { "With the index it took ${after} instead of ${before}. The index is gone again." }
+    else { "The index hardly helps: it took ${after} with it and ${before} without. The index is gone again." }
+}
+
+/// A second went by.
+fn Workspace.beat_probe(mut w: Workspace) {
+    let .Some(p) = w.probe.clone() else { return }
+    if p.step != .Run { return }
+    p.waited += 1
+    if p.waited >= PROBE_MOST || p.at is .None && p.waited >= PROBE_PATIENCE { w.end_probe(p, "The server did not answer in time. It undoes everything by itself."); return }
+    w.probe = .Some(p)
+}
+
+/// Lets go of an index that is tried. The server stops at once, and undoes everything when the connection is gone.
+fn Workspace.leave_probe(mut w: Workspace) {
+    if w.is_probing() {
+        w.calls.push(.Stop { link: w.probe_link(), target: w.target() })
+        w.calls.push(.Cut(w.probe_link()))
+    }
+    w.probe = .None
+}
+
+/// Nobody waits for it once its tab is closed.
+fn Workspace.settle_probe(mut w: Workspace) {
+    if w.probe is .Some(p) && !w.each({ tab => tab.id == p.tab }).contains(true) { w.leave_probe() }
+}

@@ -2,6 +2,7 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+- A slow query says why it is slow and which index may help, and on PostgreSQL you can try that index without keeping it
 - Controls are beside what they change: Run is below the editor, and filters are above their lists
 - Buttons that are only a symbol say what they do when the pointer rests on them
 - AI apps such as OpenCode can use your connections over MCP, as far as you let them
