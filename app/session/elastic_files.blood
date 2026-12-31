@@ -117,10 +117,9 @@ priv fn elastic_import(mut e: Elastic, talk: Talk, i: Import) -> Reply
         let why = elastic_unfit(i, into, data, to)
         if why != "" { return .Failed(why) }
     }
-    let path = "/${elastic.part(into.table)}/_bulk"
-    let (body, at): (str, u64) = ("", 0)
+    let bulk = Bulk {}
+    let at: u64 = 0
     let t = Tally {}
-    let rows: Vec<Refusal> = []
     let stopped: Option<Reply> = .None
     let read = try bloodtable.sourcefile.each(into.format, data, into.how) { d =>
         at += 1
@@ -135,18 +134,17 @@ priv fn elastic_import(mut e: Elastic, talk: Talk, i: Import) -> Reply
             }
         }
         if id == "" && into.mode != .Add { t.refuse(at, row.why, row.values); return true }
-        body.push(elastic_action(into.mode, id, bloodtable.sources.Doc { fields }.to_text()))
-        rows.push(row)
-        if rows.len() >= MONGO_BATCH || body.len() >= MONGO_BATCH_BYTES {
-            stopped = elastic_add(mut e, path, body, rows, into, i.upset == .Skip, mut t)
-            body = ""
-            rows = []
+        bulk.body.push(elastic_action(into.mode, id, bloodtable.sources.Doc { fields }.to_text()))
+        bulk.rows.push(row)
+        if bulk.rows.len() >= MONGO_BATCH || bulk.body.len() >= MONGO_BATCH_BYTES {
+            stopped = elastic_add(mut e, bulk, into, i.upset, mut t)
+            bulk = Bulk {}
             reply(talk, .Moved(at))
         }
         stopped is .None
     }
     if read is .Err(problem) { return .Failed(problem.message.clone()) }
-    if stopped is .None && !rows.is_empty() { stopped = elastic_add(mut e, path, body, rows, into, i.upset == .Skip, mut t) }
+    if stopped is .None && !bulk.rows.is_empty() { stopped = elastic_add(mut e, bulk, into, i.upset, mut t) }
     // Now they can be found. If that is not allowed, the server does it by itself a second later.
     if t.added + t.changed > 0 {
         let _ = (try elastic_send(mut e, elastic.Request { method: "POST", path: "/${elastic.part(into.table)}/_refresh" })) is .Ok(_)
@@ -215,19 +213,23 @@ priv fn elastic_wish(d: bloodtable.sources.Doc, to: Map<str, str>) -> (str, Vec<
     (id, fields)
 }
 
+/// Documents that go to the server at once: the lines that add or change them, and each of them as a row that may be refused.
+priv struct Bulk { body: str = "", rows: Vec<Refusal> = [] }
+
 /// Sends some documents, and says why the import ends if not all of them could be taken.
-priv fn elastic_add(mut e: Elastic, path: str, body: str, rows: [Refusal], into: Into, skips: bool, mut t: Tally) -> Option<Reply>
+priv fn elastic_add(mut e: Elastic, bulk: Bulk, into: Into, upset: Upset, mut t: Tally) -> Option<Reply>
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let heard = try { elastic_send(mut e, elastic.Request { method: "POST", path: path.clone(), body: body.clone(), lines: true })? } catch {
+    let path = "/${elastic.part(into.table)}/_bulk"
+    let heard = try { elastic_send(mut e, elastic.Request { method: "POST", path, body: bulk.body.clone(), lines: true })? } catch {
         ElasticError.Said { message, .. } => return .Some(.Failed("${message}\n${t.so_far()}"))
         ElasticError.Lost(message) => return .Some(
-            .Lost("${message}\n${t.so_far()} Whether the next ${bloodtable.count(rows.len, "document")} were added is not known.")
+            .Lost("${message}\n${t.so_far()} Whether the next ${bloodtable.count(bulk.rows.len(), "document")} were added is not known.")
         )
     }
     let v = heard.value ?? .Null
     let (bad, reasons): (u64, Vec<str>) = (0, [])
     let .Some(.List { items }) = v.get_view("items") else { return .Some(.Failed("The server did not say whether the documents were added.\n${t.so_far()}")) }
-    for i in 0..std.num.min(items.len(), rows.len) {
+    for i in 0..std.num.min(items.len(), bulk.rows.len()) {
         let .Some(o) = items[i].get_view(if into.mode is .Add | .New { "create" } else { "update" }) else { continue }
         let status = std.num.parse_u64(bloodtable.sources.shown(o.get("status") ?? .Null) ?? "") ?? 0
         let .Some(problem) = o.get_view("error") else {
@@ -237,9 +239,9 @@ priv fn elastic_add(mut e: Elastic, path: str, body: str, rows: [Refusal], into:
         let (why, kind) = elastic_reason(problem)
         if into.mode == .New && status == 409 || into.mode == .Update && kind == "document_missing_exception" { t.skipped += 1; continue }
         // Others, such as a full disk, are not about this document.
-        if skips && status is 400 | 409 && kind != "invalid_index_name_exception" { t.refuse(rows[i].row, why, rows[i].values); continue }
+        if upset == .Skip && status is 400 | 409 && kind != "invalid_index_name_exception" { t.refuse(bulk.rows[i].row, why, bulk.rows[i].values); continue }
         bad += 1
-        if reasons.len() < 5 { reasons.push("Document ${rows[i].row}: ${why}") }
+        if reasons.len() < 5 { reasons.push("Document ${bulk.rows[i].row}: ${why}") }
     }
     if bad == 0 { return .None }
     .Some(.Failed("${std.text.join(reasons, "\n")}\n${bloodtable.count(bad, "document")} of the file could not be added. ${t.so_far()}"))
