@@ -131,6 +131,8 @@ if docker info >/dev/null 2>&1; then
     export BLOODTABLE_TEST_SSH_SPREAD="$(inside "$near")" BLOODTABLE_TEST_SSH_REPLICAS="$(inside "$nearby")"
 
     # Docker cannot share a socket with a Mac, so `ssh` makes one.
+    # Git does not keep who may read a file, and `ssh` refuses a key that others can read.
+    chmod 600 app/testdata/ssh_key
     install -m 600 app/testdata/ssh_key "$keys/key"
     ssh -N -i "$keys/key" -p "$BLOODTABLE_TEST_SSH" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         -L "$keys/postgres:$BLOODTABLE_TEST_SSH_POSTGRES:5432" -L "$keys/mysql:$BLOODTABLE_TEST_SSH_MYSQL:3306" me@127.0.0.1 2>/dev/null &
@@ -151,4 +153,10 @@ blood check
 blood lint
 blood build bloodtable.main -o build/bloodtable
 BLOODTABLE_TEST_POSTGRES= packaging/clock_test.sh build/bloodtable
-blood test "$@"
+if [ $# -gt 0 ]; then blood test "$@"; exit; fi
+# Two runs, because it takes ten times as long in one: Blood then compiles nearly the whole app again for every few tests.
+blood test --skip-tag local > build/tests.log 2>&1 || { cat build/tests.log; exit 1; }
+tail -n 1 build/tests.log
+grep -q ' skipped=0 ' build/tests.log || { grep -B 1 'skip cases' build/tests.log; echo 'Tests that need a server or DuckDB begin with @tag("local").'; exit 1; }
+# GitHub has no servers.
+if [ -z "${CI:-}" ]; then blood test --tag local; fi
