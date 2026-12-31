@@ -25,26 +25,29 @@ FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
 GIVEN = ("vim_cases",)
 
 
-def bare(line):
-    """The line without comments and without what is in quotes, so that only code is counted."""
+def bare(text):
+    """The text without comments and without what is in quotes, so that only code is counted. A text in quotes may go over several lines."""
     out, i, quoted, inside = [], 0, False, []
-    while i < len(line):
-        c = line[i]
-        if quoted:
-            if c == "\\":
+    while i < len(text):
+        c = text[i]
+        if c == "\n":
+            out.append(c)
+        elif quoted:
+            if c == "\\" or text.startswith("$$", i):
                 i += 1
-            elif line.startswith("${", i):
+            elif text.startswith("${", i):
                 inside.append(0)
                 quoted = False
                 i += 1
             elif c == '"':
                 quoted = False
                 out.append('"')
-        elif c == "'" and re.match(r"'(\\.[^']*|[^\\'])'", line[i:]):
-            i += len(re.match(r"'(\\.[^']*|[^\\'])'", line[i:]).group(0)) - 1
+        elif c == "'" and re.match(r"'(\\.[^']*|[^\\'])'", text[i:]):
+            i += len(re.match(r"'(\\.[^']*|[^\\'])'", text[i:]).group(0)) - 1
             out.append("0")
-        elif line.startswith("//", i):
-            break
+        elif text.startswith("//", i):
+            i = text.find("\n", i) if "\n" in text[i:] else len(text)
+            continue
         elif c == '"':
             quoted = True
             out.append('"')
@@ -56,7 +59,7 @@ def bare(line):
                 inside[-1] += {"{": 1, "}": -1}.get(c, 0)
             out.append(c)
         i += 1
-    return "".join(out).rstrip()
+    return "".join(out)
 
 
 def functions(lines):
@@ -100,7 +103,7 @@ def measure():
     for f in sorted(files):
         if f.endswith(("_tests.blood", "package.blood")) or "zz_peek" in f or any(g in f for g in GIVEN):
             continue
-        lines = [bare(x) for x in open(f, encoding="utf-8").read().split("\n")]
+        lines = [x.rstrip() for x in bare(open(f, encoding="utf-8").read()).split("\n")]
         for n, x in enumerate(lines, 1):
             if x.count("; ") >= 2:
                 found["crowded"].append(f"{f}:{n}")
