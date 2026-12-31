@@ -44,7 +44,7 @@ A folder is a part of the app that a user could name. In it are what the part kn
 - \* Only `main.blood` and `package.blood` are directly in `app/`.
 - \* A file has at most 800 lines. Split it by what it is about, not by length.
 - \* What paints does not reach files, networks or the clock. It gets all it needs as values.
-- \* New lines have at most 160 bytes, and new items say `pub` or `priv`.
+- \* Lines have at most 160 bytes, unless all they hold is one text without `${`, and new items say `pub` or `priv`.
 - \* What makes code hard to read is counted: several statements on a line, long and deep functions, long conditions, many parameters, copies, and
   structs with many fields. `tools/shape.py NAME` shows where.
 - Everything is in the namespace `bloodtable` or one below it. Folders are for people: moving a file changes no caller.

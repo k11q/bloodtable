@@ -27,21 +27,7 @@ priv fn collection_call(path: Path, call: Call) -> Draft fails { Problem } {
             if method == "findOne" { find_option(mut draft.command, "limit", .Int(1), at)? }
         }
         "aggregate" => aggregate(mut draft, name, call)?
-        "countDocuments" => {
-            count_args(call, 0, 2)?
-            draft.command = named("aggregate", name)
-            let stages: Vec<mongo.Value> = [.Doc(named("$$match", .Doc(options_of(call, 0)?)))]
-            let options = options_of(call, 1)?
-            // The order matters: a limit counts what is left after the skipped ones.
-            for option in ["skip", "limit"] {
-                if take(mut options, option) is .Some(v) { whole(v, 0, at_arg(call, 1))?; stages.push(.Doc(named("$$${option}", v))) }
-            }
-            stages.push(.Doc(named("$$group", .Doc(mongo.Doc { fields: [("_id", .Int(1)), ("n", .Doc(named("$$sum", .Int(1))))] }))))
-            put(mut draft.command, "pipeline", .List(stages), at)?
-            put(mut draft.command, "cursor", .Doc(mongo.Doc {}), at)?
-            place(options, at_arg(call, 1), "", mut mongo.Doc {}, "hint collation maxTimeMS comment readConcern", mut draft.command)?
-            draft.answer = .Count
-        }
+        "countDocuments" => count_documents(mut draft, name, call)?
         "estimatedDocumentCount" => {
             draft.command = named("count", name)
             only_options(mut draft, call, 0, "maxTimeMS comment readConcern")?
@@ -61,7 +47,9 @@ priv fn collection_call(path: Path, call: Call) -> Draft fails { Problem } {
             let docs = if method == "insertMany" { docs_of(v, call.args[0].at)? } else { [mongo.Value.Doc(doc_of(v, call.args[0].at)?)].to_vec() }
             if docs.is_empty() { fail Problem { at: call.args[0].at, message: "This list has no documents." } }
             write_items(mut draft, "insert", name, docs)
-            place(options_of(call, 1)?, at_arg(call, 1), "", mut mongo.Doc {}, if method == "insertMany" { "ordered ${WRITE}" } else { WRITE }, mut draft.command)?
+            place(
+                options_of(call, 1)?, at_arg(call, 1), "", mut mongo.Doc {}, if method == "insertMany" { "ordered ${WRITE}" } else { WRITE }, mut draft.command
+            )?
         }
         "updateOne" | "updateMany" | "replaceOne" => {
             count_args(call, 2, 3)?
@@ -104,17 +92,7 @@ priv fn collection_call(path: Path, call: Call) -> Draft fails { Problem } {
             draft.command = named("drop", name)
             only_options(mut draft, call, 0, "writeConcern comment")?
         }
-        "renameCollection" => {
-            count_args(call, 1, 2)?
-            let .Text(to) = call.args[0].value else { fail Problem { at: call.args[0].at, message: "The new name in quotes is needed here." } }
-            if to == "" { fail Problem { at: call.args[0].at, message: "The new name is empty." } }
-            draft.command = mongo.Doc { fields: [("renameCollection", .Text("${path.database}.${path.collection}")), ("to", .Text("${path.database}.${to}"))] }
-            draft.database = "admin"
-            if call.args.len() == 2 {
-                if !(call.args[1].value is .Bool(_)) { fail Problem { at: call.args[1].at, message: "Whether to drop the other collection is true or false." } }
-                put(mut draft.command, "dropTarget", call.args[1].value, at)?
-            }
-        }
+        "renameCollection" => rename_collection(mut draft, path, call)?
         "stats" => {
             draft.command = named("collStats", name)
             scale(mut draft, call, "scale")?
@@ -122,6 +100,34 @@ priv fn collection_call(path: Path, call: Call) -> Draft fails { Problem } {
         _ => fail unknown_method(call)
     }
     draft
+}
+
+priv fn count_documents(mut draft: Draft, name: mongo.Value, call: Call) fails { Problem } {
+    count_args(call, 0, 2)?
+    draft.command = named("aggregate", name)
+    let stages: Vec<mongo.Value> = [.Doc(named("$$match", .Doc(options_of(call, 0)?)))]
+    let options = options_of(call, 1)?
+    // The order matters: a limit counts what is left after the skipped ones.
+    for option in ["skip", "limit"] {
+        if take(mut options, option) is .Some(v) { whole(v, 0, at_arg(call, 1))?; stages.push(.Doc(named("$$${option}", v))) }
+    }
+    stages.push(.Doc(named("$$group", .Doc(mongo.Doc { fields: [("_id", .Int(1)), ("n", .Doc(named("$$sum", .Int(1))))] }))))
+    put(mut draft.command, "pipeline", .List(stages), call.at)?
+    put(mut draft.command, "cursor", .Doc(mongo.Doc {}), call.at)?
+    place(options, at_arg(call, 1), "", mut mongo.Doc {}, "hint collation maxTimeMS comment readConcern", mut draft.command)?
+    draft.answer = .Count
+}
+
+priv fn rename_collection(mut draft: Draft, path: Path, call: Call) fails { Problem } {
+    count_args(call, 1, 2)?
+    let .Text(to) = call.args[0].value else { fail Problem { at: call.args[0].at, message: "The new name in quotes is needed here." } }
+    if to == "" { fail Problem { at: call.args[0].at, message: "The new name is empty." } }
+    draft.command = mongo.Doc { fields: [("renameCollection", .Text("${path.database}.${path.collection}")), ("to", .Text("${path.database}.${to}"))] }
+    draft.database = "admin"
+    if call.args.len() == 2 {
+        if !(call.args[1].value is .Bool(_)) { fail Problem { at: call.args[1].at, message: "Whether to drop the other collection is true or false." } }
+        put(mut draft.command, "dropTarget", call.args[1].value, call.at)?
+    }
 }
 
 priv fn unknown_method(call: Call) -> Problem {
@@ -197,15 +203,25 @@ priv fn chain(mut draft: Draft, call: Call) fails { Problem } {
         "toArray" | "pretty" => count_args(call, 0, 0)?
         "explain" => explain(mut draft, verbosity_of(call)?, call.at)?
         "count" | "size" if finds => { count_args(call, 0, 0)?; count_found(mut draft, call.at)? }
-        "allowDiskUse" if finds => { count_args(call, 0, 1)?; put(mut draft.command, "allowDiskUse", if call.args.is_empty() { .Bool(true) } else { call.args[0].value.clone() }, call.at)? }
+        "allowDiskUse" if finds => {
+            count_args(call, 0, 1)?
+            put(mut draft.command, "allowDiskUse", if call.args.is_empty() { .Bool(true) } else { call.args[0].value.clone() }, call.at)?
+        }
         "sort" | "projection" | "project" | "collation" | "min" | "max" if finds => {
             count_args(call, 1, 1)?
             doc_of(call.args[0].value, call.args[0].at)?
             find_option(mut draft.command, if call.name == "project" { "projection" } else { call.name }, call.args[0].value, call.args[0].at)?
         }
-        "limit" | "skip" | "batchSize" | "maxTimeMS" | "hint" | "comment" if finds => { count_args(call, 1, 1)?; find_option(mut draft.command, call.name, call.args[0].value, call.args[0].at)? }
+        "limit" | "skip" | "batchSize" | "maxTimeMS" | "hint" | "comment" if finds => {
+            count_args(call, 1, 1)?
+            find_option(mut draft.command, call.name, call.args[0].value, call.args[0].at)?
+        }
         "sort" | "limit" | "skip" | "project" | "projection" | "match" | "group" => fail Problem { at: call.at, message: "Write ${call.name} as a stage of the pipeline." }
-        "maxTimeMS" => { count_args(call, 1, 1)?; whole(call.args[0].value, 0, call.args[0].at)?; put(mut draft.command, "maxTimeMS", call.args[0].value, call.args[0].at)? }
+        "maxTimeMS" => {
+            count_args(call, 1, 1)?
+            whole(call.args[0].value, 0, call.args[0].at)?
+            put(mut draft.command, "maxTimeMS", call.args[0].value, call.args[0].at)?
+        }
         _ => fail unknown_method(call)
     }
 }
@@ -239,7 +255,9 @@ pub fn explain(mut draft: Draft, verbosity: mongo.Value, at: u64) fails { Proble
         .Text(t) => t.clone()
         _ => fail Problem { at, message: "explain needs a text such as \"executionStats\"." }
     }
-    if !has_word("find aggregate count distinct update delete findAndModify", draft.command.fields[0].0) { fail Problem { at, message: "explain does not work with this." } }
+    if !has_word("find aggregate count distinct update delete findAndModify", draft.command.fields[0].0) {
+        fail Problem { at, message: "explain does not work with this." }
+    }
     draft.command = mongo.Doc { fields: [("explain", .Doc(draft.command.clone())), ("verbosity", .Text(level))] }
     draft.answer = .Reply
     draft.chains = false
@@ -273,7 +291,9 @@ priv fn check_change(replaces: bool, change: Arg) fails { Problem } {
     if !replaces && d.fields.is_empty() { fail Problem { at: change.at, message: "An update needs operators, as in {$$set: {…}}." } }
     for (name, _) in d.fields {
         if replaces && name.starts_with("$$") { fail Problem { at: change.at, message: "A whole document cannot have ${name}. Use an update for that." } }
-        if !replaces && !name.starts_with("$$") { fail Problem { at: change.at, message: "An update needs operators, as in {$$set: {…}}. To replace the whole document, use a replace method." } }
+        if !replaces && !name.starts_with("$$") {
+            fail Problem { at: change.at, message: "An update needs operators, as in {$$set: {…}}. To replace the whole document, use a replace method." }
+        }
     }
 }
 
@@ -337,7 +357,9 @@ priv fn find_and_change(mut draft: Draft, name: mongo.Value, call: Call) fails {
         }
         if take(mut options, "returnNewDocument") is .Some(v) { put(mut draft.command, "new", v, at)? }
     }
-    place(options, at, "", mut mongo.Doc {}, "sort collation hint ${if deletes { "let ${COMMON}" } else { "upsert arrayFilters ${WRITE}" }}", mut draft.command)?
+    place(
+        options, at, "", mut mongo.Doc {}, "sort collation hint ${if deletes { "let ${COMMON}" } else { "upsert arrayFilters ${WRITE}" }}", mut draft.command
+    )?
 }
 
 /// `createIndex(keys, options, commitQuorum)`, or the same with a list of keys.
@@ -368,7 +390,15 @@ priv fn index_name(keys: mongo.Doc, at: u64) -> str fails { Problem } {
     let parts: Vec<str> = []
     for (field, v) in keys.fields {
         parts.push(field.clone())
-        parts.push(if v is .Text(t) { t.clone() } else if v.as_i64() is .Some(n) { "${n}" } else { fail Problem { at, message: "The order of ${field} is 1, -1 or a text such as \"text\"." } })
+        parts.push(
+            if v is .Text(t) {
+                t.clone()
+            } else if v.as_i64() is .Some(n) {
+                "${n}"
+            } else {
+                fail Problem { at, message: "The order of ${field} is 1, -1 or a text such as \"text\"." }
+            }
+        )
     }
     std.text.join(parts, "_")
 }

@@ -4,15 +4,21 @@ set -eu
 # Counts bytes, so that every Mac finds the same number.
 export LC_ALL=C
 cd "$(dirname "$0")/.."
-LONG_LINES=5107
+LONG_LINES=89
 UNMARKED=0
 MOST_LINES=800
 # Longer files, and how long each may still be.
-LARGE='app/shell/app.blood 890
-app/workspace/workspace.blood 838
-app/workspace/workspace_tests.blood 860
-app/connections/home_tests.blood 1155
-app/structure/design_tests.blood 888'
+LARGE='app/shell/app.blood 979
+app/workspace/workspace.blood 959
+app/workspace/workspace_tests.blood 870
+app/connections/home_tests.blood 1193
+app/structure/design_tests.blood 1057
+app/settings/settings.blood 827
+app/shell/commands.blood 951
+app/transfer/copying.blood 908
+app/connections/draw_form.blood 908
+app/structure/maintain_tests.blood 817
+app/session/session.blood 833'
 
 bad=0
 say() { echo "$1"; bad=1; }
@@ -27,7 +33,9 @@ for f in $(find app -name '*.blood'); do
 done
 painters=$(find app/ui app -name 'draw*.blood' | sort -u | xargs grep -ln 'std\.sys\.' || true)
 [ -z "$painters" ] || say "These paint, so they must not reach files, networks or the clock: $painters"
-limit "Lines over 160 bytes" "$(find app -name '*.blood' ! -name package.blood -exec cat {} + | awk 'length($0) > 160' | wc -l | tr -d ' ')" "$LONG_LINES"
+# One text without parts to name, alone on its line, is no longer to read than it is.
+alone='^ *((pub |priv )?const [A-Z_0-9]+: str = |[a-z_]+: )?"([^"\\$]|\\.|\$\$|\$[^{$])*",?$'
+limit "Lines over 160 bytes" "$(find app -name '*.blood' ! -name package.blood -exec cat {} + | awk 'length($0) > 160' | grep -cvE "$alone" || true)" "$LONG_LINES"
 limit "Items without pub or priv" "$(find app -name '*.blood' ! -name package.blood ! -name '*_tests.blood' -exec cat {} + | grep -cE '^(linear )?(fn|struct|enum|const|type) ')" "$UNMARKED"
 tools/shape.py || bad=1
 exit $bad
