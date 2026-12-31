@@ -9,7 +9,7 @@ UNMARKED=2041
 MOST_LINES=800
 # Longer files, and how long each may still be.
 LARGE='app/shell/app.blood 890
-app/workspace/workspace.blood 1458
+app/workspace/workspace.blood 1329
 app/workspace/workspace_tests.blood 860
 app/connections/home_tests.blood 1155
 app/structure/design_tests.blood 888'
