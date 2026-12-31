@@ -1,0 +1,120 @@
+/// Turns an answer of the app into what the terminal shows or a file gets.
+namespace bloodtable.told
+
+/// What the command ends with when it did not work.
+pub const FAILED: u8 = 1
+pub const WRONG: u8 = 2
+pub const REFUSED: u8 = 3
+pub const LATE: u8 = 4
+
+/// The codes are after the words that the app begins a refusal with.
+priv const WORDS: [(str, u8); 6] = [
+    ("denied", REFUSED), ("timeout", LATE), ("invalid_argument", WRONG), ("not_found", WRONG), ("unsupported", WRONG), ("query_failed", FAILED)
+]
+
+priv struct Sheet { columns: Vec<str>, rows: Vec<Vec<rowtext.Value>> }
+
+/// What was found, or a code and why there is nothing.
+pub fn read(body: str) -> Result<std.json.Value, (u8, str)> {
+    let v = try { std.json.Value.parse(body)? } catch { _ => return .Err((FAILED, "The answer is not from bloodtable.")) }
+    // The app says this before it looks at a call, mostly because of the token.
+    if v.get_view("error") is .Some(e) { return .Err((REFUSED, said(e, "message"))) }
+    let .Some(result) = v.get_view("result") else { return .Err((FAILED, "The answer is not from bloodtable.")) }
+    if result.get_view("structuredContent") is .Some(found) { return .Ok(found.to_owned()) }
+    let text = if result.get_view("content") is .Some(all) && all.at_view(0) is .Some(first) { said(first, "text") } else { "" }
+    for (word, code) in WORDS { if text.starts_with("${word}: ") { return .Err((code, plain(text[word.len() + 2..text.len()].clone()))) } }
+    .Err((FAILED, text))
+}
+
+/// The app also speaks of tools, which nobody has in a terminal.
+priv fn plain(move text: str) -> str {
+    let here = text.replace("Use confirm_destructive_operation.", "Do that in the app.")
+    here.replace("Use browse_table and count_rows.", "Look at them in the app.").replace("The person", "You")
+}
+
+/// The output, and what to say beside it.
+pub fn show(found: std.json.Value, wanted: bloodtable.args.Wanted, shape: bloodtable.args.Shape) -> (str, str) {
+    if wanted == .Describe && (shape == .Json || shape == .JsonLines) { return ("${found.encode()}\n", "") }
+    let main = sheet(found, match wanted { .Query => "rows", .Connections => "connections", .Databases => "databases", .Tables => "tables", _ => "columns" })
+    let out = written(main, shape)
+    if wanted == .Describe && shape == .Table {
+        for part in ["indexes", "foreign_keys"] { let more = sheet(found, part); if !more.rows.is_empty() { out = "${out}\n${written(more, shape)}" } }
+    }
+    let cut = found.get_view("is_truncated") is .Some(.Bool { value: true })
+    (out, if cut { "There are more rows. These are the first ${main.rows.len()}." } else { "" })
+}
+
+/// The list `key` of what was found. Its items are rows, objects with the same fields, or only names.
+priv fn sheet(found: std.json.Value, key: str) -> Sheet {
+    let out = Sheet { columns: [], rows: [] }
+    if key == "rows" && found.get_view("columns") is .Some(.List { items }) { out.columns = [i.as_str() ?? "" for i in items.view_of()] }
+    let .Some(.List { items }) = found.get_view(key) else { return out }
+    for item in items.view_of() {
+        match item {
+            .List { items: cells } => out.rows.push([value(c) for c in cells.view_of()])
+            .Object { keys, values } => {
+                if out.columns.is_empty() { out.columns = [k.clone() for k in keys.view_of()] }
+                out.rows.push([value(c) for c in values.view_of()])
+            }
+            _ => {
+                out.columns = [key[0..key.len() - 1].clone()]
+                out.rows.push([value(item)])
+            }
+        }
+    }
+    out
+}
+
+priv fn value(v: std.json.Value) -> rowtext.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { .. } => .Number(v.encode())
+        .Str { value } => .Text(value.clone())
+        .List { items } => .Text(std.text.join([i.as_str() ?? i.encode() for i in items.view_of()], ", "))
+        .Object { .. } => .Text(v.encode())
+    }
+}
+
+priv fn written(s: Sheet, shape: bloodtable.args.Shape) -> str {
+    let format: rowtext.Format = match shape { .Table => return table(s), .Csv => .Csv, .Tsv => .Tsv, .Json => .Json, .JsonLines => .JsonLines }
+    let text = rowtext.write(format, s.columns, s.rows, rowtext.Options { more: rowtext.More { compact: shape == .JsonLines } })
+    if text == "" || text.ends_with("\n") { text } else { "${text}\n" }
+}
+
+/// Columns that line up. shortcut: wide letters such as Chinese count as one, until somebody misses it.
+priv fn table(s: Sheet) -> str {
+    let lines: Vec<Vec<str>> = [[calm(c) for c in s.columns]]
+    for row in s.rows { lines.push([if v is .Null { "NULL" } else { calm(rowtext.plain(v)) } for v in row]) }
+    let widths = [0u64 for _ in s.columns]
+    for line in lines { for i in 0..std.num.min(line.len(), widths.len()) { widths[i] = std.num.max(widths[i], line[i].char_count()) } }
+    lines.insert(1, [std.text.repeat("-", w) for w in widths]) ?? ()
+    let out = std.text.Builder.new()
+    for n in 0..lines.len() {
+        let line = ""
+        for i in 0..std.num.min(lines[n].len(), widths.len()) {
+            let gap = std.text.repeat(" ", widths[i] - lines[n][i].char_count())
+            let right = n > 1 && s.rows[n - 2][i] is .Number(_)
+            line = "${line}${if i > 0 { "  " } else { "" }}${if right { gap } else { "" }}${lines[n][i]}${if right { "" } else { gap }}"
+        }
+        out.push_str(std.text.trim_end(line))
+        out.push_str("\n")
+    }
+    (move out).finish()
+}
+
+/// Text that cannot move the cursor, change colours or turn the direction of a line.
+priv fn calm(text: str) -> str {
+    let out = std.text.Builder.new()
+    for c in text.chars() {
+        match c {
+            10 => out.push_str("\\n")
+            9 => out.push_str("\\t")
+            _ if bloodtable.is_hidden(c) => out.push_str("\\u{${std.text.fmt_hex_u64(c.to_u64(), 2)}}")
+            _ => out.push_char(c)
+        }
+    }
+    (move out).finish()
+}
+
+priv fn said(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(t) { t.as_str() ?? "" } else { "" } }

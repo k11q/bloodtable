@@ -411,6 +411,26 @@ What it cannot do:
 
 macOS starts bloodtable for this every five minutes with `~/Library/LaunchAgents/io.github.k11q.bloodtable.clock.plist`. That file is only there as long as there is a schedule. If you delete the app, delete the file too.
 
+## Command line
+
+`bloodtable` in Terminal or in a script uses the connections of the app, so no password is in your scripts. The app does the work, and starts in the
+background if it is not open. What a connection allows other apps, Safe Mode and hidden values count here too.
+
+1. Once: `sudo ln -s /Applications/bloodtable.app/Contents/MacOS/bloodtable /usr/local/bin/bloodtable`
+2. In the app, make a token under **Connect AI Apps…** in the app menu, and call it “Command line”.
+3. `bloodtable pair`, and paste the token. It goes to your Keychain.
+
+```sh
+bloodtable connections
+bloodtable tables -c Shop
+bloodtable query -c Shop "select id, email from users" --format csv > users.csv
+cat report.sql | bloodtable query -c Shop --format json
+```
+
+In Terminal you see a table, and a file or a pipe gets CSV. There are at most 10,000 rows, and if there were more, it says so beside the output. For whole
+tables, export in the app. `bloodtable help` lists the options, and with what code it ends. The app asks you before a connection is used for the first time.
+**Run Shell Script** in Shortcuts and `do shell script` in AppleScript can use all of this.
+
 ## AI apps (MCP)
 
 bloodtable can let AI apps on this Mac use your connections, without giving them a password. It is off until you make a token under **Connect AI
@@ -1061,6 +1081,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
+| `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |
 | `packages/macshell/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |

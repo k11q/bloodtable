@@ -33,6 +33,7 @@ A folder is a part of the app that a user could name. In it are what the part kn
 | `boards` | Tiles with charts |
 | `schedule` | What runs by the clock |
 | `mcp` | Access for other programs |
+| `outside` | The `bloodtable` command in the terminal, which asks the app through `mcp` |
 
 `packages/` has what knows nothing of this app, each with a purpose of its own.
 

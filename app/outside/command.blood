@@ -1,0 +1,183 @@
+/// Runs what was asked for in the terminal. It never reaches a database itself: the app does, with all its questions and limits, as for
+/// other apps. The token for that is in the Keychain.
+namespace bloodtable.command
+
+priv const TOKEN: str = "command line"
+priv const MOST_SQL: u64 = 900_000
+/// How long the app may take to start and to listen.
+priv const START_NS: u64 = 15_000_000_000
+priv const LOOK_MS: i64 = 200
+/// A little longer than the app itself lets anybody wait.
+priv const WAIT_S: u64 = 335
+priv const HOW: str = "bloodtable FILE or ADDRESS           opens it in the app
+bloodtable connections              lists the saved connections
+bloodtable databases -c Shop        lists the databases on its server
+bloodtable tables -c Shop           lists its tables and views
+bloodtable describe orders -c Shop  shows columns, indexes and foreign keys
+bloodtable query -c Shop \"select …\" runs one statement
+
+  -c, --connection  the name or id of a saved connection
+  -f, --file        a file with the SQL. It can also come from a pipe
+  --database        another database on the same server
+  --schema          only this schema, for tables and describe
+  --format          table, csv, tsv, json or jsonl
+  --limit           how many rows at most, up to 10000
+  --timeout         seconds to wait, up to 300
+
+bloodtable pair                     lets this command use the app, with a token
+bloodtable status                   says whether that works
+bloodtable unpair                   forgets the token
+
+It ends with 0 if it worked, 1 if the database refused, 2 if the command is wrong, 3 if it is not allowed, and 4 if it took too long.
+"
+
+/// What ends the command early: its code, and why.
+@derive(Eq, Show) pub struct Stop { pub code: u8, pub why: str }
+
+priv fn wrong(move why: str) -> Stop { Stop { code: bloodtable.told.WRONG, why } }
+priv fn failed(move why: str) -> Stop { Stop { code: bloodtable.told.FAILED, why } }
+
+/// Does what was asked for, and returns the code to end with.
+pub fn run(move asked: Result<bloodtable.args.Ask, str>, home: str) -> u8
+    needs {
+        ui.desktop.CredentialHost, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random
+    } {
+    try {
+        let ask = match move asked { .Ok(a) => a, .Err(why) => fail wrong(why) }
+        match ask.wanted {
+            .Help => out(HOW)?
+            .Pair => pair()?
+            .Unpair => {
+                if (try ui.desktop.CredentialHost.delete(bloodtable.store.SERVICE, TOKEN)) is .Err(e) && e != .NotFound { fail failed("The Keychain did not remove it: ${e}") }
+                tell("The token is forgotten here. Remove it in the settings too, under AI apps.")
+            }
+            .Status => { let (port, token) = way(home)?; call(port, token, "list_connections", [], WAIT_S)?; tell("The app answers, and the token works.") }
+            _ => {
+                let (port, token) = way(home)?
+                let sql = if ask.wanted == .Query { sql_of(ask)? } else { "" }
+                let (text, note) = found(ask, sql, port, token)?
+                out(text)?
+                if note != "" { tell(note) }
+            }
+        }
+        0
+    } catch { e => { tell(e.why); e.code } }
+}
+
+/// Asks the app, and turns its answer into text for the output and something to say beside it.
+pub fn found(ask: bloodtable.args.Ask, sql: str, port: u16, token: str) -> (str, str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let shape = ask.shape ?? (if std.sys.Stdio.is_tty(1) { .Table } else { .Csv })
+    let wait = if ask.seconds > 0 { ask.seconds } else { WAIT_S }
+    let all = call(port, token, "list_connections", [], wait)?
+    if ask.wanted == .Connections { return bloodtable.told.show(all, .Connections, shape) }
+    let words = [
+        ("connection_id", id_of(all, ask.connection)?), ("database", ask.database.clone()), ("schema", ask.schema.clone())
+        ("table", ask.table.clone()), ("query", sql.clone())
+    ]
+    let given = [(name.clone(), bloodtable.mcp.text(value)) for (name, value) in words if value != ""]
+    if ask.limit > 0 { given.push(("max_rows", "${ask.limit}")) }
+    let tool = match ask.wanted { .Databases => "list_databases", .Tables => "list_tables", .Describe => "describe_table", _ => "execute_query" }
+    bloodtable.told.show(call(port, token, tool, given, wait)?, ask.wanted, shape)
+}
+
+/// The id of the connection with this name or id. A name can be there twice, and then nothing runs on either.
+priv fn id_of(all: std.json.Value, wanted: str) -> str fails { Stop } {
+    let named: Vec<str> = []
+    if all.get_view("connections") is .Some(.List { items }) {
+        for c in items.view_of() {
+            let id = if c.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let name = if c.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+            if id == wanted { return id }
+            if std.text.lower(name) == std.text.lower(wanted) { named.push(id) }
+        }
+    }
+    if named.is_empty() { fail wrong("There is no connection ${wanted}, or other apps may not use it. See: bloodtable connections") }
+    if named.len() > 1 { fail wrong("Several connections are called ${wanted}. Use the id of one. See: bloodtable connections") }
+    named[0].clone()
+}
+
+/// One request and its answer. It is never sent again, because the statement in it may have run.
+priv fn call(port: u16, token: str, tool: str, given: [(str, str)], seconds: u64) -> std.json.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let params = bloodtable.mcp.object([("name", bloodtable.mcp.text(tool)), ("arguments", bloodtable.mcp.object(given))])
+    let body = bloodtable.mcp.object([("jsonrpc", "\"2.0\""), ("id", "1"), ("method", "\"tools/call\""), ("params", params)])
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"), ("Authorization", "Bearer ${token}"), ("MCP-Protocol-Version", bloodtable.mcp.PLAIN.clone())
+    ]
+    let app = httpwire.Server { host: "127.0.0.1", port }
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    let raw = std.bytes.Bytes.new()
+    try {
+        // Without anybody to listen, the app stops the statement.
+        let a = httpwire.send_while(app, .None, .None, httpwire.Request { path: "/mcp", headers, body }) { => std.sys.Clock.now() < until }?
+        defer a.close()
+        while a.read_while(mut raw, { => std.sys.Clock.now() < until })? {}
+    } catch {
+        httpwire.Error.Stopped => fail Stop { code: bloodtable.told.LATE, why: "There was no answer after ${seconds} seconds, so it was stopped." }
+        e => fail failed("The app did not answer: ${e}")
+    }
+    match bloodtable.told.read(std.text.from_utf8_lossy(raw.view_of())) { .Ok(v) => v, .Err((code, why)) => fail Stop { code, why } }
+}
+
+/// The port of the app and the token. Starts the app if it is not there.
+priv fn way(home: str) -> (u16, str) needs { ui.desktop.CredentialHost, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Stop } {
+    let token = match try bloodtable.store.password(TOKEN) { .Ok(t) => t, .Err(e) => fail failed(e.message) }
+    let .Some(token) = token else { fail Stop { code: bloodtable.told.REFUSED, why: "This command may not use the app yet. Run: bloodtable pair" } }
+    let folder = std.path.parent(bloodtable.store.file_in(home)) ?? "."
+    let s = match try bloodtable.papers.load_settings(folder) { .Ok(s) => s.mcp, .Err(e) => fail failed(e.message) }
+    if !s.on { fail Stop { code: bloodtable.told.REFUSED, why: "Other programs may not use the app. Turn that on in its settings, under AI apps." } }
+    if is_there(s.port) { return (s.port, token) }
+    let own = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    let end = own.find(".app/Contents/MacOS/") ?? 0
+    if end == 0 { fail failed("The app is not running. Start it first.") }
+    let _ = bloodtable.update.run("/usr/bin/open", ["-g", own[0..end + 4].clone()])
+    let until = std.sys.Clock.now() + START_NS
+    while std.sys.Clock.now() < until {
+        if is_there(s.port) { return (s.port, token) }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    fail failed("The app does not answer on port ${s.port}. Another program may have that port.")
+}
+
+priv fn is_there(port: u16) -> bool needs { std.sys.Net } {
+    let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let came: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(here, .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+    match move came { .Ok(fd) => { std.sys.Net.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+/// Keeps a token that the user made in the app. It is typed or piped in, because arguments can be seen by others.
+priv fn pair() needs { ui.desktop.CredentialHost, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    let raw = try {
+        if std.sys.Stdio.is_tty(0) {
+            tell("In the app, open Settings, AI apps, Connect an app…, and make a token called “Command line”.")
+            std.sys.Tty.prompt_no_echo("Paste it here, it will not be shown: ", 200)?
+        } else { std.sys.Stdio.read_all_bytes(200)? }
+    } catch { e => fail failed("The token could not be read: ${e}") }
+    let token = std.text.trim(std.text.from_utf8_lossy(raw.view_of())).clone()
+    if !token.starts_with("bt_") || token.len() < 20 || token.contains(" ") { fail wrong("This is not a token of bloodtable.") }
+    if (try bloodtable.store.set_password(TOKEN, token)) is .Err(e) { fail failed(e.message) }
+    tell("The token is in the Keychain. Try: bloodtable status")
+}
+
+priv fn sql_of(ask: bloodtable.args.Ask) -> str needs { std.sys.Stdio, std.sys.Fs } fails { Stop } {
+    let text = if ask.sql != "" { ask.sql.clone() } else {
+        try {
+            if ask.file != "" { std.text.from_utf8_lossy(std.sys.Fs.read(ask.file)?.view_of()) }
+            else if std.sys.Stdio.is_tty(0) { "" }
+            else { std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(MOST_SQL)?.view_of()) }
+        } catch { std.sys.IoError { kind, .. } => fail wrong("The SQL could not be read: ${kind}") }
+    }
+    if std.text.trim(text) == "" { fail wrong("Say what to run, such as: bloodtable query -c Shop \"select 1\"") }
+    if text.len() > MOST_SQL { fail wrong("This SQL is too long.") }
+    text
+}
+
+/// Someone who has seen enough, such as `head`, is no failure.
+priv fn out(text: str) needs { std.sys.Stdio } fails { Stop } {
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text))) is .Err(e) { fail failed("The output could not be written: ${e}") }
+}
+
+/// Beside the output, so that it never ends up in a file.
+priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }

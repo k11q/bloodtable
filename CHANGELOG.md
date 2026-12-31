@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## 0.1.0
 
+- `bloodtable query -c Shop "select …"` in Terminal, in scripts and in Shortcuts, with the connections of the app
 - Connect to MongoDB replica sets and `mongodb+srv://`, Redis and Valkey Sentinel and Cluster, and OpenSearch
 - Backups and saved queries can run by the clock, also while the app is closed
 - Boards of tiles with filters, more kinds of charts, a grid to arrange, undo, pictures, and files for Git
