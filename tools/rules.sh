@@ -14,7 +14,7 @@ app/connections/home_tests.blood 1193
 app/structure/design_tests.blood 1057
 app/shell/commands.blood 951
 app/structure/maintain_tests.blood 816
-app/session/session.blood 833'
+app/session/session.blood 823'
 
 bad=0
 say() { echo "$1"; bad=1; }
