@@ -4,7 +4,7 @@ set -eu
 # Counts bytes, so that every Mac finds the same number.
 export LC_ALL=C
 cd "$(dirname "$0")/.."
-LONG_LINES=5148
+LONG_LINES=5117
 UNMARKED=2041
 MOST_LINES=800
 # Longer files, and how long each may still be.
