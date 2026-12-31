@@ -10,7 +10,7 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 115,
+    "long": 112,
     # Functions with something six or more steps in.
     "deep": 62,
     # Conditions with four or more parts.
@@ -36,6 +36,7 @@ STAY = {
     "Workspace.on_side": "One arm for each message.",
     "Workspace.on_tabs": "One arm for each message.",
     "grant": "One arm for each wish.",
+    "run_app": "It closes the channels and threads that it opens, in this order.",
     "logo_of": "One drawing for each database.",
     "App.has_dialog": "One long question, and each part names a dialog.",
     "App.file_commands": LISTS,
