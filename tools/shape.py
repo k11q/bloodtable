@@ -16,7 +16,7 @@ LIMITS = {
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 164,
+    "parameters": 82,
     # Blocks of four lines that are there more than once.
     "copies": 0,
 }
@@ -167,9 +167,9 @@ def functions(lines):
 
 
 def parameters(text):
-    """How many parameters the function has that begins this text."""
+    """How many parameters the function has that begins this text. All that draws gets the view and the theme, so those two are not counted."""
     m = re.match(r"(?:pub |priv )?fn [\w.]+(?:<[^(]*>)?\(", text)
-    depth, count, some = 1, 0, False
+    depth, count, some, own = 1, 0, False, ""
     for c in text[m.end():] if m else "":
         if c in "([{<":
             depth += 1
@@ -179,7 +179,8 @@ def parameters(text):
             break
         some = some or not c.isspace()
         count += c == "," and depth == 1
-    return count + some
+        own += c if depth == 1 else " "
+    return count + some - len(re.findall(r"\bmut v: ui\.View|\btheme: (?:ui\.)?Theme\b", own))
 
 
 def measure():
