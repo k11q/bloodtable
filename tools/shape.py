@@ -10,15 +10,15 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 191,
+    "long": 164,
     # Functions with something six or more steps in.
-    "deep": 118,
+    "deep": 105,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 166,
+    "parameters": 165,
     # Blocks of four lines that are there more than once.
-    "copies": 46,
+    "copies": 43,
 }
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}

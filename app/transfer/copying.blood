@@ -23,9 +23,6 @@ pub struct Load {
     pub left_out: bool = false
 }
 
-/// What runs on both sides, and what the user should know.
-pub struct CopyPlan { pub export: bloodtable.session.Export, pub feed: bloodtable.session.Feed, pub notes: Vec<str> = [] }
-
 /// The columns of `there` that can get a value.
 pub fn Load.open_columns(l: Load, dialect: sqltext.Dialect) -> Vec<u64> {
     if l.there is .Some(t) { [i for i in 0..t.columns.len() if !t.columns[i].is_computed(dialect)] } else { [] }
@@ -109,174 +106,6 @@ priv fn Load.stops(l: Load, dialect: sqltext.Dialect) -> str {
         if !fills_itself && !is_lenient { return "${l.name} needs a value for ${c.name}." }
     }
     ""
-}
-
-/// `loads` with those first that others lead to. In a circle, no order is right.
-priv fn in_turn(loads: [Load], ties: [Vec<structure.Tie>]) -> Vec<u64> {
-    let (out, left): (Vec<u64>, Vec<u64>) = ([], [i for i in 0..loads.len])
-    while !left.is_empty() {
-        let next = left[0]
-        for i in left {
-            let waits = false
-            for t in ties[i] { for j in left { waits = waits || j != i && copies_to(loads[i].from, t, loads[j].from) } }
-            if !waits { next = i; break }
-        }
-        out.push(next)
-        left = [i for i in left if i != next]
-    }
-    out
-}
-
-priv fn copies_to(from: bloodtable.session.Table, t: structure.Tie, table: bloodtable.session.Table) -> bool {
-    std.text.eq_ignore_ascii_case(t.table, table.name) && (
-        t.schema == table.schema || t.schema == "" && (from.schema == table.schema || is_usual(table.schema))
-    )
-}
-
-/// Whether all rows of the table go along.
-priv fn Load.is_whole(l: Load) -> bool { std.text.trim(l.only) == "" && std.text.trim(l.first) == "" }
-
-/// What copies `loads` from one kind of database into `schema` of another. If it is `bare`, only new tables are made. If it `empties`,
-/// the rows that are there go first.
-pub fn copy_plan(
-    loads: [Load], from: connections.Engine, to: connections.Engine, schema: str, mode: bloodtable.session.Mode, bare: bool = false, empties: bool = false
-) -> CopyPlan {
-    let (a, b) = (dialect_of(from), dialect_of(to))
-    let feed = bloodtable.session.Feed { parts: [], mode: if empties { .Add } else { mode }, foreign: a != b }
-    let notes: Vec<str> = []
-    let made: Vec<structure.Translated> = []
-    for l in loads {
-        made.push(
-            if l.found is .Some(f) {
-                structure.translate(f, a, b, schema, l.name, from == to)
-            } else {
-                structure.Translated { table: structure.Structure { name: l.name.clone() } }
-            }
-        )
-    }
-    let queries: Vec<str> = []
-    let links: Vec<str> = []
-    if b == .Sqlite { feed.before.push("pragma defer_foreign_keys = on") }
-    for i in in_turn(loads, [m.links.clone() for m in made]) {
-        let (l, m) = (loads[i].clone(), made[i].clone())
-        let .Some(found) = l.found.clone() else { continue }
-        if bare && l.there is .Some(_) { notes.push("${l.name} is there already, and stays as it is"); continue }
-        let place = bloodtable.session.Table { schema: schema.clone(), name: l.name.clone() }
-        let part = bloodtable.session.Inlet { table: bloodtable.look.table_name(place, b), columns: [] }
-        let reads: Vec<str> = []
-        let target = l.there.clone() ?? m.table.clone()
-        for c in 0..found.columns.len() {
-            let to_name = if l.there is .Some(t) { if c < l.takes.len() && l.takes[c] is .Some(at) { t.columns[at].name.clone() } else { continue } }
-                else if m.skips.contains(found.columns[c].name) { continue } else { found.columns[c].name.clone() }
-            part.columns.push(to_name)
-            reads.push(structure.read_in(found.columns[c].name, found.columns[c].kind, a, b))
-        }
-        for c in target.columns {
-            if !part.columns.contains(c.name) { continue }
-            if b == .Mssql && c.counts(b) { part.numbered = true }
-            if b == .Postgres && c.more.contains("generated always as identity") { part.words = "overriding system value" }
-        }
-        if b == .Clickhouse { part.kinds = [std.text.join([c.kind.clone() for c in target.columns if c.name == name], "") for name in part.columns] }
-        if l.there is .Some(t) {
-            let key = [c.name.clone() for c in t.columns if c.key]
-            if ![part.columns.contains(k) for k in key].contains(false) { part.key = key }
-        } else {
-            for n in m.notes { notes.push(if loads.len == 1 { n.clone() } else { "${l.name}: ${n}" }) }
-            let table = m.table.clone()
-            for t in m.links {
-                let to_place: Option<str> = .None
-                // Rows can lead to others that do not come along.
-                for o in loads {
-                    if (bare || o.is_whole()) && copies_to(l.from, t, o.from) {
-                        to_place = .Some(structure.Structure { schema: schema.clone(), name: o.name.clone() }.named(b))
-                    }
-                }
-                if b is .Clickhouse | .DuckDb { to_place = .None }
-                let .Some(other) = to_place else {
-                    notes.push("${if loads.len == 1 { "" } else { "${l.name}: " }}The foreign key to ${t.table} is left out")
-                    continue
-                }
-                let link = t.link(l.name, other, b)
-                if b == .Sqlite { table.links.push(link) } else { links.push(table.add_link(link, b)) }
-            }
-            for sql in structure.create(table, b) { feed.before.push(sql.clone()) }
-        }
-        if bare { continue }
-        // Those that lead to others come last, so they are emptied first.
-        if empties && l.there is .Some(_) {
-            let rest = std.mem.take(mut feed.clears)
-            feed.clears.push("${if b == .Clickhouse { "truncate table" } else { "delete from" }} ${part.table}")
-            for sql in rest { feed.clears.push(sql.clone()) }
-        }
-        // It does not count the numbers that come along.
-        if to == .Postgres {
-            for c in target.columns {
-                if !part.columns.contains(c.name) || !c.counts(b) { continue }
-                feed.after.push(counted_on(part.table, c.name))
-            }
-        }
-        // The new line ends a comment.
-        let only = if std.text.trim(l.only) == "" { "" } else { " where (${l.only}\n)" }
-        let rest = "${std.text.join(reads, ", ")} from ${bloodtable.look.table_name(l.from, a)}${only}"
-        let key = [sqltext.quote(c.name, a) for c in found.columns if c.key]
-        if l.wanted_rows() is .Some(_) && !key.is_empty() { rest = "${rest} order by ${std.text.join(key, ", ")}" }
-        queries.push(first_of(rest, l.wanted_rows(), a))
-        feed.parts.push(part)
-    }
-    for sql in links { feed.after.push(sql.clone()) }
-    CopyPlan { export: piped(queries), feed, notes }
-}
-
-/// What happens to rows with the same key, as it is shown before.
-priv fn bloodtable.session.Inlet.meeting(p: bloodtable.session.Inlet, mode: bloodtable.session.Mode, dialect: sqltext.Dialect) -> str {
-    if mode == .Add || p.key.is_empty() { return "" }
-    if dialect == .Mssql { return "\n/* A row whose key is there ${if mode == .New { "stays as it is" } else { "is updated instead" }}. */" }
-    rowtext.on_meeting(
-        [sqltext.quote(k, dialect) for k in p.key], [sqltext.quote(c, dialect) for c in p.columns if mode != .New && !p.key.contains(c)], dialect
-    )
-}
-
-/// The SQL of a copy to read before it runs, with an example instead of the rows.
-pub fn CopyPlan.shown(p: CopyPlan, dialect: sqltext.Dialect) -> Vec<str> {
-    let out = p.feed.before.clone()
-    for sql in p.feed.clears { out.push(sql.clone()) }
-    for part in p.feed.parts {
-        let values = std.text.join(["…" for _ in part.columns], ", ")
-        out.push("${part.head(dialect)}  (${values})${part.meeting(p.feed.mode, dialect)}")
-    }
-    for sql in p.feed.after { out.push(sql.clone()) }
-    out
-}
-
-/// How rows with these keys are found again. `None` if a key is not all here.
-pub fn rows_where(rows: bloodtable.session.Rows, picked: [u64], key: [str], dialect: sqltext.Dialect) -> Option<str> {
-    let places: Vec<u64> = []
-    for k in key {
-        let at = [i for i in 0..rows.columns.len() if rows.columns[i] == k]
-        if at.is_empty() { return .None }
-        places.push(at[0])
-    }
-    if places.is_empty() || picked.len == 0 { return .None }
-    let all: Vec<str> = []
-    for row in picked {
-        if row >= rows.rows.len() { return .None }
-        let parts: Vec<str> = []
-        for i in 0..places.len() {
-            let at = places[i]
-            let .Text(text) = rows.rows[row][at] else { return .None }
-            let kind = if at < rows.kinds.len() { rows.kinds[at] } else { bloodtable.session.Kind.Text }
-            let value = rowtext.value_sql(bloodtable.session.value_of(kind, text), dialect)
-            parts.push(if places.len() == 1 { value } else { "${sqltext.quote(key[i], dialect)} = ${value}" })
-        }
-        all.push(std.text.join(parts, " and "))
-    }
-    if places.len() == 1 { return .Some("${sqltext.quote(key[0], dialect)} in (${std.text.join(all, ", ")})") }
-    // SQLite refuses more than 1000 conditions in one chain.
-    let groups: Vec<str> = []
-    for start in 0..(all.len() + 99) / 100 {
-        groups.push("(${std.text.join(["(${all[i]})" for i in start * 100..std.num.min(start * 100 + 100, all.len())], " or ")})")
-    }
-    .Some(std.text.join(groups, " or "))
 }
 
 @derive(Eq, Show)
@@ -379,33 +208,11 @@ pub fn App.on_copying(mut app: App, move msg: CopyMsg) {
             return
         }
         .Close | .Stop => {
-            if c.step == .Run { app.stop_copying(c) }
-            else if c.step == .Read {
-                if c.problem == "" { c.problem = bloodtable.session.STOPPED; c.failed = true }
-                app.copying = .Some(c.clone())
-                for work in [c.source, c.target] { if app.place_of(work) is .Some(i) { app.works[i].stop(); app.collect(i) } }
-                app.settle_copying()
-            }
-            else if c.step != .Bring {
-                app.copying = .None
-                app.matching = .None
-                if app.is_open() { app.works[app.current].focus_tab() }
-            }
+            app.close_copying(c)
             return
         }
         .Choose(i) => {
-            let .Pick(others) = c.step else { return }
-            if i >= others.len() { return }
-            match others[i].clone() {
-                .Open(work) => { c.target = work; app.read_loads(c) }
-                .Saved(saved) => {
-                    c.step = .Open(saved.clone())
-                    app.copying = .Some(c)
-                    app.start(saved)
-                }
-                // These are only offered for a comparison of structures.
-                .Kept(_) => {}
-            }
+            app.choose_target(c, i)
             return
         }
         .Look(i) => if i < c.loads.len() { c.at = i; c.gap = 0 }
@@ -414,28 +221,8 @@ pub fn App.on_copying(mut app: App, move msg: CopyMsg) {
         .Open(choice) => c.choosing = .Some(choice)
         .CloseChoice => c.choosing = .None
         .Take(i) => {
-            let choice = c.choosing
-            c.choosing = .None
-            if c.step != .Show || !c.asked.is_empty() { return }
-            match choice {
-                .Some(.Schema) => {
-                    let all = app.copy_schemas(c)
-                    if i >= all.len() || all[i] == c.schema { return }
-                    c.schema = all[i].clone()
-                    for l in 0..c.loads.len() { app.look_there(mut c, l) }
-                }
-                .Some(.Column(at)) => {
-                    let l = c.loads[c.at].clone()
-                    let open = l.open_columns(app.copy_dialect(c))
-                    if at >= l.takes.len() || i > open.len() { return }
-                    let to: Option<u64> = if i == 0 { .None } else { .Some(open[i - 1]) }
-                    // Each column gets only one value.
-                    if to is .Some(_) { l.takes = [if t == to { .None } else { t } for t in l.takes] }
-                    l.takes[at] = to
-                    c.loads[c.at] = l
-                }
-                .None => return
-            }
+            app.take_choice(c, i)
+            return
         }
         .Clash(mode) => c.mode = mode
         .Bare(on) => if c.loads[c.at].rows == 0 { c.bare = on }
@@ -452,6 +239,63 @@ pub fn App.on_copying(mut app: App, move msg: CopyMsg) {
     app.copying = .Some(c)
 }
 
+/// Goes one step back, or closes the window.
+priv fn App.close_copying(mut app: App, move c: Copying) {
+    if c.step == .Run { app.stop_copying(c) }
+    else if c.step == .Read {
+        if c.problem == "" { c.problem = bloodtable.session.STOPPED; c.failed = true }
+        app.copying = .Some(c.clone())
+        for work in [c.source, c.target] { if app.place_of(work) is .Some(i) { app.works[i].stop(); app.collect(i) } }
+        app.settle_copying()
+    }
+    else if c.step != .Bring {
+        app.copying = .None
+        app.matching = .None
+        if app.is_open() { app.works[app.current].focus_tab() }
+    }
+}
+
+priv fn App.choose_target(mut app: App, move c: Copying, i: u64) {
+    let .Pick(others) = c.step else { return }
+    if i >= others.len() { return }
+    match others[i].clone() {
+        .Open(work) => { c.target = work; app.read_loads(c) }
+        .Saved(saved) => {
+            c.step = .Open(saved.clone())
+            app.copying = .Some(c)
+            app.start(saved)
+        }
+        // These are only offered for a comparison of structures.
+        .Kept(_) => {}
+    }
+}
+
+priv fn App.take_choice(mut app: App, move c: Copying, i: u64) {
+    let choice = c.choosing
+    c.choosing = .None
+    if c.step != .Show || !c.asked.is_empty() { return }
+    match choice {
+        .Some(.Schema) => {
+            let all = app.copy_schemas(c)
+            if i >= all.len() || all[i] == c.schema { return }
+            c.schema = all[i].clone()
+            for l in 0..c.loads.len() { app.look_there(mut c, l) }
+        }
+        .Some(.Column(at)) => {
+            let l = c.loads[c.at].clone()
+            let open = l.open_columns(app.copy_dialect(c))
+            if at >= l.takes.len() || i > open.len() { return }
+            let to: Option<u64> = if i == 0 { .None } else { .Some(open[i - 1]) }
+            // Each column gets only one value.
+            if to is .Some(_) { l.takes = [if t == to { .None } else { t } for t in l.takes] }
+            l.takes[at] = to
+            c.loads[c.at] = l
+        }
+        .None => return
+    }
+    app.copying = .Some(c)
+}
+
 /// Whether rows that are brought over are one transaction, so that Stop leaves nothing half done.
 pub fn App.can_undo_bring(app: App, c: Copying) -> bool { app.copy_dialect(c) != .Clickhouse && app.engine_at(c.target).can_stop() }
 
@@ -463,7 +307,6 @@ pub fn App.copy_schemas(app: App, c: Copying) -> Vec<str> { if app.place_of(c.ta
 priv fn App.start_copying(mut app: App, wish: CopyWish) {
     if !app.is_open() { return }
     if !can_copy(app.works[app.current].connection.engine) || !app.works[app.current].can_ask() { return }
-    let w = app.works[app.current]
     let loads = [
         Load { from: t.clone(), name: t.name.clone() }
         for t in match wish { .Tables(all) => all.clone(), .Match { tables, .. } => tables.clone(), .Rows => [] } if !t.is_view
@@ -476,22 +319,11 @@ priv fn App.start_copying(mut app: App, wish: CopyWish) {
         return
     }
     if wish == .Rows {
-        let .Some(page) = w.tab.page else { return }
-        let table = w.tables[page.table].clone()
-        let picked = [row for row in each_row(picked_rows(w.tab.grid)) if row < w.tab.rows.rows.len()]
-        let .Some(only) = rows_where(w.tab.rows, picked, table.key, w.dialect()) else {
-            app.works[app.current].warn(
-                if table.key.is_empty() {
-                    "Only rows of a table with a primary key can be copied by themselves. Copy the whole table instead."
-                } else {
-                    "These rows cannot be found again by their key. Copy the whole table instead."
-                }
-            )
-            return
-        }
-        loads = [Load { from: table.clone(), name: table.name.clone(), only, rows: picked.len() }]
+        let .Some(l) = app.load_picked() else { return }
+        loads = [l]
     }
     if loads.is_empty() { return }
+    let w = app.works[app.current]
     let own = w.connection.clone()
     let others: Vec<Other> = [.Open(o.link.work) for o in app.works if o.link.work != w.link.work && can_take(o.connection.engine, o.safety, compares)]
     for saved in app.connections {
@@ -510,6 +342,25 @@ priv fn App.start_copying(mut app: App, wish: CopyWish) {
         return
     }
     app.copying = .Some(Copying { step: .Pick(others), source: app.works[app.current].link.work, loads, compares })
+}
+
+/// The picked rows, if their key names them.
+priv fn App.load_picked(mut app: App) -> Option<Load> {
+    let w = app.works[app.current]
+    let .Some(page) = w.tab.page else { return .None }
+    let table = w.tables[page.table].clone()
+    let picked = [row for row in each_row(picked_rows(w.tab.grid)) if row < w.tab.rows.rows.len()]
+    let .Some(only) = rows_where(w.tab.rows, picked, table.key, w.dialect()) else {
+        app.works[app.current].warn(
+            if table.key.is_empty() {
+                "Only rows of a table with a primary key can be copied by themselves. Copy the whole table instead."
+            } else {
+                "These rows cannot be found again by their key. Copy the whole table instead."
+            }
+        )
+        return .None
+    }
+    .Some(Load { from: table.clone(), name: table.name.clone(), only, rows: picked.len() })
 }
 
 /// Asks both sides what the tables are made of.
@@ -734,8 +585,6 @@ pub fn Workspace.let_go_of_copy(mut w: Workspace) {
 
 /// Hands rows from one side to the other, and ends one side when the other one ends early.
 priv fn App.take_flow(mut app: App, i: u64, move c: Copying, reply: bloodtable.session.Reply) -> bool {
-    let work = app.works[i].link.work
-    let from_source = work == c.source
     match reply {
         .Batch { part, rows } => { if c.writes && !c.stopping { app.tell(c.target, .Rows { part, rows: rows.clone() }) }; return true }
         .Fed(n) => {
@@ -751,35 +600,7 @@ priv fn App.take_flow(mut app: App, i: u64, move c: Copying, reply: bloodtable.s
             c.stayed = t.skipped
         }
         .Failed(message) | .Lost(message) => {
-            let is_lost = reply is .Lost(_)
-            let name = full_name(app.works[i].connection)
-            if from_source {
-                c.reads = false
-                if c.writes && !c.stopping {
-                    app.tell(c.target, .Stop)
-                    if c.problem == "" { c.problem = if is_lost { "The connection to ${name} was lost." } else { "${name}: ${message}" } }
-                }
-            } else {
-                c.writes = false
-                c.failed = true
-                let (why, left) = split_last(message)
-                if is_lost {
-                    left = "The connection to ${name} was lost, so it is not known whether the last rows were written. Look at the table before you try again."
-                }
-                c.problem = if is_lost {
-                    left
-                } else if c.problem != "" {
-                    "${c.problem}\n${left}"
-                } else if c.stopping && why == bloodtable.session.STOPPED {
-                    message.clone()
-                } else {
-                    "${name}: ${message}"
-                }
-                if c.reads && !c.stopping {
-                    app.tell(c.source, .Stop)
-                    if app.place_of(c.source) is .Some(s) { app.works[s].stop(); app.collect(s) }
-                }
-            }
+            app.lose_side(i, mut c, message, reply is .Lost(_))
         }
         _ => return true
     }
@@ -788,6 +609,38 @@ priv fn App.take_flow(mut app: App, i: u64, move c: Copying, reply: bloodtable.s
     app.copying = .Some(c)
     app.end_copying()
     !is_lost
+}
+
+/// One side ended early, so the other one stops.
+priv fn App.lose_side(mut app: App, i: u64, mut c: Copying, message: str, is_lost: bool) {
+    let name = full_name(app.works[i].connection)
+    if app.works[i].link.work == c.source {
+        c.reads = false
+        if c.writes && !c.stopping {
+            app.tell(c.target, .Stop)
+            if c.problem == "" { c.problem = if is_lost { "The connection to ${name} was lost." } else { "${name}: ${message}" } }
+        }
+    } else {
+        c.writes = false
+        c.failed = true
+        let (why, left) = split_last(message)
+        if is_lost {
+            left = "The connection to ${name} was lost, so it is not known whether the last rows were written. Look at the table before you try again."
+        }
+        c.problem = if is_lost {
+            left
+        } else if c.problem != "" {
+            "${c.problem}\n${left}"
+        } else if c.stopping && why == bloodtable.session.STOPPED {
+            message.clone()
+        } else {
+            "${name}: ${message}"
+        }
+        if c.reads && !c.stopping {
+            app.tell(c.source, .Stop)
+            if app.place_of(c.source) is .Some(s) { app.works[s].stop(); app.collect(s) }
+        }
+    }
 }
 
 /// The last line, and what is before it.
@@ -844,26 +697,7 @@ pub fn App.settle_copying(mut app: App) {
             }
         }
         .Ask => {
-            let (.Some(s), .Some(t)) = (app.place_of(c.source), app.place_of(c.target)) else { app.copying = .None; return }
-            if app.works[t].confirm is .Some(_) { return }
-            if c.compares {
-                if app.works[t].busy { app.works[t].hold_for_copy() }
-                app.copying = .Some(Copying { step: if app.works[t].busy { .Bring } else { .Matched }, ..c })
-                return
-            }
-            let .Some(p) = c.plan.clone() else { return }
-            if !app.works[t].busy { app.copying = .Some(Copying { step: .Show, plan: .None, ..c }); return }
-            app.works[t].hold_for_copy()
-            if c.bare {
-                app.collect(t)
-                app.tell(c.target, .End)
-                app.copying = .Some(Copying { step: .Run, reads: false, writes: true, rows: 0, problem: "", failed: false, stopping: false, ..c })
-                return
-            }
-            app.works[s].calls.push(.Ask { link: app.works[s].link, request: .Export(p.export) })
-            app.works[s].hold_for_copy()
-            app.collect(s)
-            app.copying = .Some(Copying { step: .Run, reads: true, writes: true, rows: 0, problem: "", failed: false, stopping: false, ..c })
+            app.begin_copying(c)
         }
         .Bring => {
             if app.place_of(c.target) is .Some(i) && app.works[i].state == .Ready && app.works[i].comparing { return }
@@ -871,36 +705,65 @@ pub fn App.settle_copying(mut app: App) {
             app.copying = .Some(Copying { step: .Done(UNSURE), failed: true, ..c })
         }
         .Run => {
-            // A side can also be closed, or be given up.
-            for (work, is_source) in [(c.source, true), (c.target, false)] {
-                if !(if is_source { c.reads } else { c.writes }) { continue }
-                if app.place_of(work) is .Some(i) && app.works[i].state == .Ready && app.works[i].comparing { continue }
-                if app.place_of(work) is .Some(i) { app.works[i].comparing = false }
-                let why = "The connection was given up, so it is not known whether all rows were written. Look at the table before you try again."
-                if c.compares {
-                    let (other, runs) = if is_source { (c.target, c.writes) } else { (c.source, c.reads) }
-                    if is_source { c.reads = false } else { c.writes = false }
-                    if runs && !c.stopping && !c.failed { app.tell(other, .Stop); c.problem = "One of the connections was closed." }
-                    c.failed = true
-                    continue
-                }
-                if is_source {
-                    c.reads = false
-                    if c.writes && !c.stopping { app.tell(c.target, .Stop); c.problem = "The connection that the rows come from was closed." }
-                }
-                else {
-                    c.writes = false
-                    c.failed = true
-                    c.problem = why
-                    if c.reads && !c.stopping { app.tell(c.source, .Stop) }
-                }
-            }
-            if c.compares { app.go_on_matching(c); return }
-            app.copying = .Some(c)
-            app.end_copying()
+            app.watch_copying(c)
         }
         .Done(_) => {}
     }
+}
+
+/// Goes on once the user agreed.
+priv fn App.begin_copying(mut app: App, move c: Copying) {
+    let (.Some(s), .Some(t)) = (app.place_of(c.source), app.place_of(c.target)) else { app.copying = .None; return }
+    if app.works[t].confirm is .Some(_) { return }
+    if c.compares {
+        if app.works[t].busy { app.works[t].hold_for_copy() }
+        app.copying = .Some(Copying { step: if app.works[t].busy { .Bring } else { .Matched }, ..c })
+        return
+    }
+    let .Some(p) = c.plan.clone() else { return }
+    if !app.works[t].busy { app.copying = .Some(Copying { step: .Show, plan: .None, ..c }); return }
+    app.works[t].hold_for_copy()
+    if c.bare {
+        app.collect(t)
+        app.tell(c.target, .End)
+        app.copying = .Some(Copying { step: .Run, reads: false, writes: true, rows: 0, problem: "", failed: false, stopping: false, ..c })
+        return
+    }
+    app.works[s].calls.push(.Ask { link: app.works[s].link, request: .Export(p.export) })
+    app.works[s].hold_for_copy()
+    app.collect(s)
+    app.copying = .Some(Copying { step: .Run, reads: true, writes: true, rows: 0, problem: "", failed: false, stopping: false, ..c })
+}
+
+/// Ends a copy if one side is gone.
+priv fn App.watch_copying(mut app: App, move c: Copying) {
+    // A side can also be closed, or be given up.
+    for (work, is_source) in [(c.source, true), (c.target, false)] {
+        if !(if is_source { c.reads } else { c.writes }) { continue }
+        if app.place_of(work) is .Some(i) && app.works[i].state == .Ready && app.works[i].comparing { continue }
+        if app.place_of(work) is .Some(i) { app.works[i].comparing = false }
+        let why = "The connection was given up, so it is not known whether all rows were written. Look at the table before you try again."
+        if c.compares {
+            let (other, runs) = if is_source { (c.target, c.writes) } else { (c.source, c.reads) }
+            if is_source { c.reads = false } else { c.writes = false }
+            if runs && !c.stopping && !c.failed { app.tell(other, .Stop); c.problem = "One of the connections was closed." }
+            c.failed = true
+            continue
+        }
+        if is_source {
+            c.reads = false
+            if c.writes && !c.stopping { app.tell(c.target, .Stop); c.problem = "The connection that the rows come from was closed." }
+        }
+        else {
+            c.writes = false
+            c.failed = true
+            c.problem = why
+            if c.reads && !c.stopping { app.tell(c.source, .Stop) }
+        }
+    }
+    if c.compares { app.go_on_matching(c); return }
+    app.copying = .Some(c)
+    app.end_copying()
 }
 
 /// Forgets a copy whose other connection does not open.

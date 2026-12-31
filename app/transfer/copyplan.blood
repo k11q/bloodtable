@@ -1,0 +1,196 @@
+/// The SQL of a copy: what reads the rows at one side, and what makes the tables and takes the rows at the other.
+namespace bloodtable
+
+/// What runs on both sides, and what the user should know.
+pub struct CopyPlan { pub export: bloodtable.session.Export, pub feed: bloodtable.session.Feed, pub notes: Vec<str> = [] }
+
+/// `loads` with those first that others lead to. In a circle, no order is right.
+priv fn in_turn(loads: [Load], ties: [Vec<structure.Tie>]) -> Vec<u64> {
+    let (out, left): (Vec<u64>, Vec<u64>) = ([], [i for i in 0..loads.len])
+    while !left.is_empty() {
+        let next = left[0]
+        for i in left {
+            let waits = false
+            for t in ties[i] { for j in left { waits = waits || j != i && copies_to(loads[i].from, t, loads[j].from) } }
+            if !waits { next = i; break }
+        }
+        out.push(next)
+        left = [i for i in left if i != next]
+    }
+    out
+}
+
+priv fn copies_to(from: bloodtable.session.Table, t: structure.Tie, table: bloodtable.session.Table) -> bool {
+    std.text.eq_ignore_ascii_case(t.table, table.name) && (
+        t.schema == table.schema || t.schema == "" && (from.schema == table.schema || is_usual(table.schema))
+    )
+}
+
+/// Whether all rows of the table go along.
+priv fn Load.is_whole(l: Load) -> bool { std.text.trim(l.only) == "" && std.text.trim(l.first) == "" }
+
+/// What copies `loads` from one kind of database into `schema` of another. If it is `bare`, only new tables are made. If it `empties`,
+/// the rows that are there go first.
+pub fn copy_plan(
+    loads: [Load], from: connections.Engine, to: connections.Engine, schema: str, mode: bloodtable.session.Mode, bare: bool = false, empties: bool = false
+) -> CopyPlan {
+    let (a, b) = (dialect_of(from), dialect_of(to))
+    let feed = bloodtable.session.Feed { parts: [], mode: if empties { .Add } else { mode }, foreign: a != b }
+    let notes: Vec<str> = []
+    let made = translated(loads, from, to, schema)
+    let queries: Vec<str> = []
+    let come = [o.clone() for o in loads if bare || o.is_whole()]
+    let links: Vec<str> = []
+    if b == .Sqlite { feed.before.push("pragma defer_foreign_keys = on") }
+    for i in in_turn(loads, [m.links.clone() for m in made]) {
+        let (l, m) = (loads[i].clone(), made[i].clone())
+        let .Some(found) = l.found.clone() else { continue }
+        if bare && l.there is .Some(_) { notes.push("${l.name} is there already, and stays as it is"); continue }
+        let place = bloodtable.session.Table { schema: schema.clone(), name: l.name.clone() }
+        let (part, from_columns) = inlet_for(l, m, found, bloodtable.look.table_name(place, b), b)
+        let reads = [structure.read_in(found.columns[c].name, found.columns[c].kind, a, b) for c in from_columns]
+        if l.there is .None {
+            for n in m.notes { notes.push(if loads.len == 1 { n.clone() } else { "${l.name}: ${n}" }) }
+            let table = m.table.clone()
+            for t in m.links {
+                let .Some(other) = landing(come, l.from, t, schema, b) else {
+                    notes.push("${if loads.len == 1 { "" } else { "${l.name}: " }}The foreign key to ${t.table} is left out")
+                    continue
+                }
+                let link = t.link(l.name, other, b)
+                if b == .Sqlite { table.links.push(link) } else { links.push(table.add_link(link, b)) }
+            }
+            for sql in structure.create(table, b) { feed.before.push(sql.clone()) }
+        }
+        if bare { continue }
+        // Those that lead to others come last, so they are emptied first.
+        if empties && l.there is .Some(_) {
+            let rest = std.mem.take(mut feed.clears)
+            feed.clears.push("${if b == .Clickhouse { "truncate table" } else { "delete from" }} ${part.table}")
+            for sql in rest { feed.clears.push(sql.clone()) }
+        }
+        // It does not count the numbers that come along.
+        if to == .Postgres { for sql in part.count_on(l.there.clone() ?? m.table.clone(), b) { feed.after.push(sql.clone()) } }
+        queries.push(l.query(found, reads, a))
+        feed.parts.push(part)
+    }
+    for sql in links { feed.after.push(sql.clone()) }
+    CopyPlan { export: piped(queries), feed, notes }
+}
+
+/// What each table becomes in the other database.
+priv fn translated(loads: [Load], from: connections.Engine, to: connections.Engine, schema: str) -> Vec<structure.Translated> {
+    let made: Vec<structure.Translated> = []
+    for l in loads {
+        made.push(
+            if l.found is .Some(f) {
+                structure.translate(f, dialect_of(from), dialect_of(to), schema, l.name, from == to)
+            } else {
+                structure.Translated { table: structure.Structure { name: l.name.clone() } }
+            }
+        )
+    }
+    made
+}
+
+/// The columns that rows of `l` are written to, and the places of those in `found` that they come from.
+priv fn inlet_for(
+    l: Load, m: structure.Translated, found: structure.Structure, table: str, b: sqltext.Dialect
+) -> (bloodtable.session.Inlet, Vec<u64>) {
+    let part = bloodtable.session.Inlet { table: table.clone(), columns: [] }
+    let from: Vec<u64> = []
+    let target = l.there.clone() ?? m.table.clone()
+    for c in 0..found.columns.len() {
+        let to_name = if l.there is .Some(t) { if c < l.takes.len() && l.takes[c] is .Some(at) { t.columns[at].name.clone() } else { continue } }
+            else if m.skips.contains(found.columns[c].name) { continue } else { found.columns[c].name.clone() }
+        part.columns.push(to_name)
+        from.push(c)
+    }
+    for c in target.columns {
+        if !part.columns.contains(c.name) { continue }
+        if b == .Mssql && c.counts(b) { part.numbered = true }
+        if b == .Postgres && c.more.contains("generated always as identity") { part.words = "overriding system value" }
+    }
+    if b == .Clickhouse { part.kinds = [std.text.join([c.kind.clone() for c in target.columns if c.name == name], "") for name in part.columns] }
+    if l.there is .Some(t) {
+        let key = [c.name.clone() for c in t.columns if c.key]
+        if ![part.columns.contains(k) for k in key].contains(false) { part.key = key }
+    }
+    (part, from)
+}
+
+/// The table that a foreign key of `from` leads to on the other side. Rows can lead to others that do not come along.
+priv fn landing(come: [Load], from: bloodtable.session.Table, t: structure.Tie, schema: str, b: sqltext.Dialect) -> Option<str> {
+    let to_place: Option<str> = .None
+    for o in come {
+        if copies_to(from, t, o.from) { to_place = .Some(structure.Structure { schema: schema.clone(), name: o.name.clone() }.named(b)) }
+    }
+    if b is .Clickhouse | .DuckDb { .None } else { to_place }
+}
+
+/// Sets the numbers that the columns count with behind those that came along.
+priv fn bloodtable.session.Inlet.count_on(p: bloodtable.session.Inlet, target: structure.Structure, b: sqltext.Dialect) -> Vec<str> {
+    [counted_on(p.table, c.name) for c in target.columns if p.columns.contains(c.name) && c.counts(b)]
+}
+
+/// What reads the rows.
+priv fn Load.query(l: Load, found: structure.Structure, reads: Vec<str>, a: sqltext.Dialect) -> str {
+    // The new line ends a comment.
+    let only = if std.text.trim(l.only) == "" { "" } else { " where (${l.only}\n)" }
+    let rest = "${std.text.join(reads, ", ")} from ${bloodtable.look.table_name(l.from, a)}${only}"
+    let key = [sqltext.quote(c.name, a) for c in found.columns if c.key]
+    if l.wanted_rows() is .Some(_) && !key.is_empty() { rest = "${rest} order by ${std.text.join(key, ", ")}" }
+    first_of(rest, l.wanted_rows(), a)
+}
+
+/// What happens to rows with the same key, as it is shown before.
+priv fn bloodtable.session.Inlet.meeting(p: bloodtable.session.Inlet, mode: bloodtable.session.Mode, dialect: sqltext.Dialect) -> str {
+    if mode == .Add || p.key.is_empty() { return "" }
+    if dialect == .Mssql { return "\n/* A row whose key is there ${if mode == .New { "stays as it is" } else { "is updated instead" }}. */" }
+    rowtext.on_meeting(
+        [sqltext.quote(k, dialect) for k in p.key], [sqltext.quote(c, dialect) for c in p.columns if mode != .New && !p.key.contains(c)], dialect
+    )
+}
+
+/// The SQL of a copy to read before it runs, with an example instead of the rows.
+pub fn CopyPlan.shown(p: CopyPlan, dialect: sqltext.Dialect) -> Vec<str> {
+    let out = p.feed.before.clone()
+    for sql in p.feed.clears { out.push(sql.clone()) }
+    for part in p.feed.parts {
+        let values = std.text.join(["…" for _ in part.columns], ", ")
+        out.push("${part.head(dialect)}  (${values})${part.meeting(p.feed.mode, dialect)}")
+    }
+    for sql in p.feed.after { out.push(sql.clone()) }
+    out
+}
+
+/// How rows with these keys are found again. `None` if a key is not all here.
+pub fn rows_where(rows: bloodtable.session.Rows, picked: [u64], key: [str], dialect: sqltext.Dialect) -> Option<str> {
+    let places: Vec<u64> = []
+    for k in key {
+        let at = [i for i in 0..rows.columns.len() if rows.columns[i] == k]
+        if at.is_empty() { return .None }
+        places.push(at[0])
+    }
+    if places.is_empty() || picked.len == 0 { return .None }
+    let all: Vec<str> = []
+    for row in picked {
+        if row >= rows.rows.len() { return .None }
+        let parts: Vec<str> = []
+        for i in 0..places.len() {
+            let at = places[i]
+            let .Text(text) = rows.rows[row][at] else { return .None }
+            let kind = if at < rows.kinds.len() { rows.kinds[at] } else { bloodtable.session.Kind.Text }
+            let value = rowtext.value_sql(bloodtable.session.value_of(kind, text), dialect)
+            parts.push(if places.len() == 1 { value } else { "${sqltext.quote(key[i], dialect)} = ${value}" })
+        }
+        all.push(std.text.join(parts, " and "))
+    }
+    if places.len() == 1 { return .Some("${sqltext.quote(key[0], dialect)} in (${std.text.join(all, ", ")})") }
+    // SQLite refuses more than 1000 conditions in one chain.
+    let groups: Vec<str> = []
+    for start in 0..(all.len() + 99) / 100 {
+        groups.push("(${std.text.join(["(${all[i]})" for i in start * 100..std.num.min(start * 100 + 100, all.len())], " or ")})")
+    }
+    .Some(std.text.join(groups, " or "))
+}
