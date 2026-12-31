@@ -1,0 +1,337 @@
+/// The keys of Vim and Emacs in the SQL editor, and those of Vim in the rows.
+namespace bloodtable
+
+/// Whose keys the editor has.
+@derive(Copy, Eq, Show, std.Json) pub enum EditorKeys { Usual, Vim, Emacs }
+
+/// How much of a `.vimrc` is read.
+pub const VIMRC_BYTES: u64 = 262_144
+
+/// The state of these keys. All tabs of a connection share registers and searches.
+pub struct ModeKeys {
+    pub vim: codeedit.Vim = codeedit.Vim {}
+    pub emacs: codeedit.Emacs = codeedit.Emacs {}
+    /// The tab that they were used in last, with the keys that it had.
+    at: Option<(u64, EditorKeys)> = .None
+    /// Commands of the menu bar that they ask for, by name.
+    orders: Vec<str> = []
+    /// Where the caret goes after a part ran.
+    back: Option<u64> = .None
+    /// What the last key said.
+    said: str = ""
+    rows: RowKeys = RowKeys {}
+}
+
+/// `keys` is what was typed of a command so far. `from` is where selecting started, and `whole` whether that is about rows.
+priv struct RowKeys { keys: str = "", from: Option<datagrid.Cell> = .None, whole: bool = false, sought: Option<Seek> = .None }
+
+/// Not a command, but what the question before closing does with Save.
+const SAVE_AND_CLOSE: str = "Save and Close"
+
+/// How the editor of a query looks, and whose keys it has.
+fn Workspace.editor_look(w: Workspace) -> codeedit.Look {
+    let here = w.modes.at == .Some((w.tab.id, w.settings.editor_keys))
+    codeedit.Look { keys: match w.settings.editor_keys { .Usual => .Usual, .Vim => .Vim { typing: here && w.modes.vim.types() }, .Emacs => .Emacs { typing: !here || w.modes.emacs.types() } }, ..w.settings.sql_look() }
+}
+
+/// The mode, or a line that is typed, for the row below the editor.
+fn Workspace.mode_text(w: Workspace) -> str {
+    let here = w.modes.at == .Some((w.tab.id, w.settings.editor_keys))
+    match w.settings.editor_keys { .Usual => "", .Vim => if here { w.modes.vim.status() } else { "Normal" }, .Emacs => if here { w.modes.emacs.status() } else { "" } }
+}
+
+fn Workspace.types_line(w: Workspace) -> bool { w.settings.editor_keys == .Vim && w.modes.vim.has_line() || w.settings.editor_keys == .Emacs && w.modes.emacs.status().contains(":") }
+
+/// The places that a search lights up.
+fn Workspace.lit(w: Workspace) -> Vec<(u64, u64)> { if w.tab.search is .None && w.modes.at == .Some((w.tab.id, .Vim)) { w.modes.vim.found(w.tab.editor) } else { w.tab.marks() } }
+
+/// Starts anew in another tab, and after the setting changed.
+fn Workspace.follow_modes(mut w: Workspace) {
+    let now = w.settings.editor_keys
+    if w.modes.at == .Some((w.tab.id, now)) || now == .Usual && w.modes.at is .None { return }
+    w.modes.vim.leave()
+    w.modes.emacs.leave()
+    w.tab.editor.leave_vim()
+    for t in mut w.left { t.editor.leave_vim() }
+    for t in mut w.right { t.editor.leave_vim() }
+    w.modes.at = if now == .Usual { .None } else { .Some((w.tab.id, now)) }
+    w.modes.vim.comment = w.comment_mark()
+    w.modes.emacs.comment = w.comment_mark()
+}
+
+/// Gives Vim or Emacs a key.
+fn Workspace.stroke(mut w: Workspace, key: str, frame: codeedit.Frame) {
+    w.tab.fields = []
+    if w.modes.said != "" && w.tab.status == w.modes.said { w.tab.status = "" }
+    w.modes.said = ""
+    let vim = w.settings.editor_keys == .Vim
+    // Nothing came from the clipboard, as it has no text.
+    if vim && w.modes.vim.waits() && w.pasting is .None { let asks = w.modes.vim.paste(mut w.tab.editor, "", frame); w.answer(asks, frame) }
+    let asks = if vim { w.modes.vim.press(mut w.tab.editor, key, frame) } else { w.modes.emacs.press(mut w.tab.editor, key, frame) }
+    w.answer(asks, frame)
+}
+
+/// Whether the clipboard's text was for Vim or Emacs.
+fn Workspace.took_paste(mut w: Workspace, event: codeedit.Event) -> bool {
+    let .Insert(text) = event.action else { return false }
+    match w.settings.editor_keys {
+        .Vim if w.modes.vim.waits() || w.modes.vim.has_line() => { let asks = w.modes.vim.paste(mut w.tab.editor, text, event.frame); w.answer(asks, event.frame); true }
+        .Emacs if w.modes.emacs.waits() => { w.modes.emacs.paste(mut w.tab.editor, text, event.frame); true }
+        _ => false
+    }
+}
+
+/// After an action of the usual keys.
+fn Workspace.note_typed(mut w: Workspace, action: codeedit.Action, frame: codeedit.Frame) {
+    if w.settings.editor_keys != .Vim { return }
+    let asks = w.modes.vim.typed(mut w.tab.editor, action, frame)
+    w.answer(asks, frame)
+}
+
+/// Suggestions and the fields of a saved query are for writing.
+fn Workspace.begin_writing(mut w: Workspace) {
+    w.follow_modes()
+    if w.settings.editor_keys == .Vim { w.modes.vim.write(mut w.tab.editor) }
+}
+
+priv fn Workspace.say(mut w: Workspace, text: str) {
+    w.tab.failed = false
+    w.tab.status = text.clone()
+    w.modes.said = text.clone()
+}
+
+/// Does what Vim or Emacs cannot do in the text alone. What the menu bar has goes the way of that.
+priv fn Workspace.answer(mut w: Workspace, asks: [codeedit.Ask], frame: codeedit.Frame) {
+    let both = [a == .Save for a in asks].contains(true) && [a == .Close for a in asks].contains(true)
+    for ask in asks {
+        match ask {
+            .Copy(text) => w.copied = .Some(text.clone())
+            .Paste => { w.pasting = .Some(frame); w.pastes_cells = false }
+            .Say(text) => w.say(text)
+            .Save => w.modes.orders.push(if both { SAVE_AND_CLOSE.clone() } else { "Save Changes" })
+            .Close => if !both { w.modes.orders.push("Close Tab") }
+            .Run => w.modes.orders.push("Run")
+            .RunAll => w.modes.orders.push("Run All")
+            .RunPart { from, to } => {
+                w.modes.back = .Some(from)
+                w.tab.editor.select(from, to)
+                w.modes.orders.push("Run")
+            }
+            .Tab(next) => w.modes.orders.push(if next { "Next Tab" } else { "Previous Tab" })
+            .OpenTable => if w.table_at_caret() is .Some(i) { w.side.let_go(); w.pick(i) } else { w.say("There is no table with this name.") }
+            .ShowColumns => if w.table_at_caret() is .Some(i) {
+                let t = w.tables[i]
+                let columns = if w.catalog.find(t.schema, t.name) is .Some(s) { s.columns } else { [] }
+                w.say(if columns.is_empty() { "The columns of ${t.name} are not known." } else { "${t.name}: ${std.text.join(["${c.name}${if c.kind == "" { "" } else { " ${c.kind}" }}" for c in columns], ", ")}" })
+            } else { w.say("There is no table with this name.") }
+            .Flaw(next) => w.go_to_flaw(next, frame)
+            .Fold => w.on_fold(.Turn)
+            .FoldAll(fold) => w.on_fold(if fold { .All } else { .None })
+            .Format { from, to } => { w.tab.editor.select(from, to); w.format(); w.tab.editor.show(from, from, frame) }
+        }
+    }
+}
+
+/// To the next mistake that is marked, or the one before, around the end.
+priv fn Workspace.go_to_flaw(mut w: Workspace, next: bool, frame: codeedit.Frame) {
+    let all = w.tab.shown_flaws()
+    if all.is_empty() { w.say("No mistake is marked."); return }
+    let (_, at) = w.tab.editor.selection()
+    let to = if next { 0 } else { all.len() - 1 }
+    if next { for i in 0..all.len() { if all[i].start > at { to = i; break } } } else { for i in 0..all.len() { if all[i].start < at { to = i } } }
+    w.tab.editor.show(all[to].start, all[to].start, frame)
+    w.say(all[to].text)
+}
+
+/// The table whose name has the caret in it, or its schema.
+priv fn Workspace.table_at_caret(w: Workspace) -> Option<u64> {
+    let (_, at) = w.tab.editor.selection()
+    let sql = w.tab.editor.text()
+    let all = sqltext.tokens(sql, w.dialect())
+    for i in 0..all.len() {
+        // Names such as `order` can look like keywords.
+        if at < all[i].start || at >= all[i].end || all[i].kind != .Name && all[i].kind != .Keyword { continue }
+        let name = part_name(sql, all, i) ?? ""
+        if i >= 2 && is_dot(sql, all, i - 1) && part_name(sql, all, i - 2) is .Some(schema) { return w.table_named(schema, name) }
+        // The caret is on a schema, or on the short name of a table before one of its columns.
+        if is_dot(sql, all, i + 1) && part_name(sql, all, i + 2) is .Some(table) && w.table_named(name, table) is .Some(t) { return .Some(t) }
+        return w.table_named("", name)
+    }
+    .None
+}
+
+priv fn is_dot(sql: str, all: [sqltext.Token], i: u64) -> bool { i < all.len() && sql[all[i].start..all[i].end] == "." }
+
+priv fn part_name(sql: str, all: [sqltext.Token], i: u64) -> Option<str> { if i < all.len() && (all[i].kind == .Name || all[i].kind == .Keyword) { .Some(unquoted_name("${sql[all[i].start..all[i].end]}")) } else { .None } }
+
+/// Without a schema, one in the current schema goes first.
+priv fn Workspace.table_named(w: Workspace, schema: str, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..w.tables.len() {
+        let t = w.tables[i]
+        if !t.name.eq_ignore_ascii_case(name) || schema != "" && !t.schema.eq_ignore_ascii_case(schema) { continue }
+        if found is .None || t.schema == w.schema && schema == "" { found = .Some(i) }
+    }
+    found
+}
+
+/// Without its quotes.
+priv fn unquoted_name(name: str) -> str {
+    let c = name.byte(0)
+    if name.len() < 2 || c != '"' && c != '`' && c != '[' { return name.clone() }
+    let end = if c == '[' { "]" } else { name[0..1].clone() }
+    name[1..name.len() - 1].clone().replace("${end}${end}", end)
+}
+
+/// Uses the commands that Vim or Emacs asked for, as if they were picked in the menu bar.
+fn App.follow_orders(mut app: App) {
+    for name in std.mem.take(mut app.works[app.current].modes.orders) {
+        // The one before can have closed the connection.
+        if !app.is_open() { return }
+        if name == SAVE_AND_CLOSE { app.save_and_close(); continue }
+        let found = false
+        for c in app.commands() { if c.name() == name && c.enabled { found = true; app.on(c.msg.clone()); break } }
+        if !found && app.is_open() { let busy = app.works[app.current].busy; app.works[app.current].say(if name == "Save Changes" { "There is nothing to save." } else if busy { "Something is still running." } else { "${name} is not possible now." }) }
+    }
+    if app.is_open() && std.mem.replace(mut app.works[app.current].modes.back, .None) is .Some(at) { let frame = app.works[app.current].tab.frame; app.works[app.current].tab.editor.show(at, at, frame) }
+}
+
+/// Goes the way of the question before closing, when someone picks Save there. What cannot be saved stays open.
+priv fn App.save_and_close(mut app: App) {
+    let w = app.works[app.current]
+    let unsaved = std.text.trim(w.tab.editor.text()) != "" && (w.tab.is_new_query() || w.tab.is_ahead())
+    if !unsaved || w.busy { app.on(.CloseTab); return }
+    app.works[app.current].closing = .Some(Closing { tabs: [w.tab.id], from: w.tab.id, at: w.tab.id, loss: if w.tab.file is .Some(_) { .File } else { .Sql } })
+    app.on(.Closing(.Save))
+}
+
+/// Where the caret of the editor is in the window while someone writes there, so that the Mac makes characters with Option and with several
+/// keys. Emacs has Option for itself.
+fn App.writing_caret(app: App) -> Option<ui.Rect> {
+    if app.settings.editor_keys != .Vim || !app.is_open() || app.home.shown || app.has_dialog() { return .None }
+    let w = app.works[app.current]
+    if !w.tab.has_editor() || w.tab.is_large() || !w.tab.editor.is_focused() || !(w.editor_look().keys == (codeedit.Keys.Vim { typing: true })) { return .None }
+    let (side_w, _, _, _) = shares(app, 0.0, 0.0)
+    let top = EDGE + 1.0 + TITLE_H + link_height(app) + if app.works.len() > 1 { WORKS_H } else { 0.0 } + TABS_H + search_height(w)
+    // Finding it in a very long text takes too long for each key.
+    let at = if w.tab.editor.text().len() > COLOURED_BYTES { ui.Rect.new(0.0, 0.0, 2.0, 20.0) } else { codeedit.caret_place(w.tab.editor, w.tab.frame, w.settings.sql_look()) }
+    .Some(ui.Rect.new(side_w + 1.0 + at.x, top + at.y, at.w, at.h))
+}
+
+/// Takes the mappings of a `.vimrc`. Its lines are only read, and what is no mapping is left out.
+pub fn App.take_vimrc(mut app: App, text: str) {
+    let v = codeedit.Vim {}
+    let (_, skipped) = v.load(text)
+    app.vim_skipped = skipped
+    app.keep_settings(Settings { vim_lines: [l.clone() for l in codeedit.mapping_lines(text)], editor_keys: .Vim, ..app.settings.clone() })
+}
+
+/// The menu about mappings: choosing a file, forgetting them, and what was left out.
+fn App.mapping_items(app: App) -> Vec<MenuItem> {
+    let n = app.mappings()
+    let out = [MenuItem { label: "Use a .vimrc…" }, MenuItem { label: if n == 0 { "Forget mappings" } else { "Forget ${count(n, "mapping")}" }, dim: n == 0 }]
+    for i in 0..app.vim_skipped.len() { out.push(MenuItem { label: "Left out: ${first_chars(app.vim_skipped[i], 60)}", dim: true, line: i == 0 }) }
+    out
+}
+
+fn App.mappings(app: App) -> u64 { let v = codeedit.Vim {}; v.load(std.text.join(app.settings.vim_lines, "\n")).0 }
+
+fn Workspace.load_mappings(mut w: Workspace) { let _ = w.modes.vim.load(std.text.join(w.settings.vim_lines, "\n")) }
+
+/// A key in the rows. Whatever changes something goes the way of the usual keys, so nothing is written before it is saved.
+fn Workspace.row_key(mut w: Workspace, key: str, view: datagrid.Size) {
+    let r = std.mem.replace(mut w.modes.rows, RowKeys {})
+    let (rows, cols) = (w.tab.grid.layout.rows(), w.tab.grid.layout.cols())
+    if key == "<Esc>" || rows == 0 || cols == 0 { let at = w.tab.grid.cursor; if key == "<Esc>" && rows > 0 { w.tab.grid.apply(.Select(at), view) }; w.modes.rows = RowKeys { sought: r.sought }; return }
+    let keys = "${r.keys}${key}"
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < keys.len() && std.text.is_ascii_digit(keys.byte(i)) && (n > 0 || keys.byte(i) != '0') { n = std.num.min(n * 10 + (keys.byte(i) - '0').to_u64(), MOST_ROWS); i += 1 }
+    let what = keys[i..keys.len()].clone()
+    // What has to wait for another key.
+    if what == "" || what == "g" || r.from is .None && (what == "d" || what == "y" && !w.tab.grid.has_several()) { w.modes.rows = RowKeys { keys, ..r }; return }
+    r.keys = ""
+    let at = w.tab.grid.cursor
+    let times = std.num.max(n, 1)
+    let half = std.num.max((view.h / w.tab.grid.layout.row_h() / 2.0).to_u64(), 1)
+    let to: Option<datagrid.Cell> = match what {
+        "h" => .Some(datagrid.Cell { col: at.col.saturating_sub(times), ..at })
+        "l" => .Some(datagrid.Cell { col: std.num.min(at.col + times, cols - 1), ..at })
+        "j" => .Some(datagrid.Cell { row: std.num.min(at.row + times, rows - 1), ..at })
+        "k" => .Some(datagrid.Cell { row: at.row.saturating_sub(times), ..at })
+        "0" | "^" => .Some(datagrid.Cell { col: 0, ..at })
+        "$$" => .Some(datagrid.Cell { col: cols - 1, ..at })
+        "gg" => .Some(datagrid.Cell { row: std.num.min(times, rows) - 1, ..at })
+        "G" => .Some(datagrid.Cell { row: if n == 0 { rows - 1 } else { std.num.min(n, rows) - 1 }, ..at })
+        "<C-d>" => .Some(datagrid.Cell { row: std.num.min(at.row + half * times, rows - 1), ..at })
+        "<C-u>" => .Some(datagrid.Cell { row: at.row.saturating_sub(half * times), ..at })
+        _ => .None
+    }
+    if to is .Some(cell) {
+        w.tab.grid.apply(if r.from is .Some(_) { .Extend(cell) } else { .Select(cell) }, view)
+        if r.from is .Some(_) && r.whole { w.tab.grid.apply(.SelectRows, view) }
+        if w.settings.row_panel && w.inspector is .None { w.inspector = .Some("") }
+        w.modes.rows = r
+        return
+    }
+    let from = r.from
+    match what {
+        "v" | "V" => {
+            let whole = what == "V"
+            if from is .Some(_) && r.whole == whole { w.tab.grid.apply(.Select(at), view) } else {
+                if from is .None { r.from = .Some(at) }
+                if r.from is .Some(start) { w.tab.grid.apply(.Select(start), view); w.tab.grid.apply(.Extend(at), view) }
+                if whole { w.tab.grid.apply(.SelectRows, view) }
+                w.modes.rows = RowKeys { whole, ..r }
+                return
+            }
+        }
+        "y" | "yy" => {
+            if what == "yy" { w.select_down(at, times, view) }
+            w.copy_cells()
+            w.tab.grid.apply(.Select(from ?? at), view)
+        }
+        "d" | "dd" => {
+            if what == "dd" { w.select_down(at, times, view) }
+            w.delete_rows()
+            w.tab.grid.apply(.Select(at), view)
+        }
+        "i" | "a" => { w.modes.rows = RowKeys { sought: r.sought }; w.on(.Grid { action: .Open(at), view }); return }
+        "u" => for _ in 0..times { w.on_cells(.Undo) }
+        "<C-r>" => for _ in 0..times { w.on_cells(.Redo) }
+        "/" => w.on_seek(.Open, view)
+        "n" | "N" => {
+            if w.tab.seek is .None && r.sought.clone() is .Some(s) { w.tab.seek = .Some(s); w.seek_again() }
+            if w.tab.seek is .None { w.on_seek(.Open, view) } else { for _ in 0..times { w.on_seek(if what == "n" { .Next } else { .Prev }, view) } }
+        }
+        "gt" => w.modes.orders.push("Next Tab")
+        "gT" => w.modes.orders.push("Previous Tab")
+        _ => {}
+    }
+    w.modes.rows = RowKeys { sought: r.sought }
+}
+
+/// Selects whole rows from here on.
+priv fn Workspace.select_down(mut w: Workspace, at: datagrid.Cell, rows: u64, view: datagrid.Size) {
+    w.tab.grid.apply(.Select(at), view)
+    w.tab.grid.apply(.Extend(datagrid.Cell { row: std.num.min(at.row + rows, w.tab.grid.layout.rows()) - 1, ..at }), view)
+    w.tab.grid.apply(.SelectRows, view)
+}
+
+/// Whether an action in the rows was a key of Vim.
+fn Workspace.took_row_key(mut w: Workspace, action: datagrid.Action, view: datagrid.Size) -> bool {
+    if w.settings.editor_keys != .Vim || w.tab.cell is .Some(_) { return false }
+    if action is .Type(text) { w.row_key(text, view); return true }
+    if !(action is .Scroll { .. } || action is .Hover(_) || action is .Drag(_) || action is .Drop || action is .GrabThumb { .. }) { w.modes.rows = RowKeys { sought: w.modes.rows.sought.clone() } }
+    false
+}
+
+/// Keys that the rows pass on.
+priv fn row_strokes(w: Workspace, mut v: ui.View<Msg>, view: datagrid.Size) {
+    if w.settings.editor_keys != .Vim || w.tab.cell is .Some(_) { return }
+    for ch in [100u32, 117, 114] { v.on_key(.Char { ch }, ui.Mods { ctrl: true }, Msg.Work(.Grid { action: .Type("<C-${std.text.from_scalar(ch)}>"), view })) }
+    if w.modes.rows.from is .Some(_) || w.modes.rows.keys != "" { v.on_key(.Escape, ui.Mods {}, Msg.Work(.Grid { action: .Type("<Esc>"), view })) }
+}
+
+/// Keeps what was looked for, for `n`.
+fn Workspace.note_sought(mut w: Workspace, s: Seek) { if w.settings.editor_keys == .Vim { w.modes.rows.sought = .Some(Seek { with: .None, menu: false, ..s.clone() }) } }
