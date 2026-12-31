@@ -10,9 +10,9 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 209,
+    "long": 193,
     # Functions with something six or more steps in.
-    "deep": 123,
+    "deep": 120,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
@@ -23,6 +23,26 @@ LIMITS = {
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
 GIVEN = ("vim_cases",)
+# Functions that may be long or deep, and why splitting them would make them harder to follow.
+LISTS = "One entry for each command, in the order of the menu."
+STAY = {
+    "App.on": "One arm for each message.",
+    "App.on_form": "One arm for each message.",
+    "App.on_home": "One arm for each message.",
+    "Workspace.on_people": "One arm for each message.",
+    "grant": "One arm for each wish.",
+    "logo_of": "One drawing for each database.",
+    "App.has_dialog": "One long question, and each part names a dialog.",
+    "App.file_commands": LISTS,
+    "App.edit_commands": LISTS,
+    "App.view_commands": LISTS,
+    "App.navigate_commands": LISTS,
+    "App.query_commands": LISTS,
+    "data_commands": LISTS,
+    "database_commands": LISTS,
+    "Hrana.run": "The steps of one conversation with the server, where each needs what the last one left.",
+    "read_lines": "One pass over the file that remembers where it is.",
+}
 
 
 def bare(line):
@@ -95,7 +115,7 @@ def parameters(text):
 
 def measure():
     found = collections.defaultdict(list)
-    blocks, fields = collections.defaultdict(list), {}
+    blocks, fields, needed = collections.defaultdict(list), {}, set()
     files = [f for top in ("app", "packages") for f in glob.glob(top + "/**/*.blood", recursive=True)]
     for f in sorted(files):
         if f.endswith(("_tests.blood", "package.blood")) or "zz_peek" in f or any(g in f for g in GIVEN):
@@ -110,10 +130,12 @@ def measure():
                 found["conditions"].append(f"{f}:{line}")
         for name, at, body in functions(lines):
             place = f"{f}:{at + 1} {name}"
-            if len(body) > 50:
-                found["long"].append(f"{place} {len(body)}")
-            if max((len(x) - len(x.lstrip())) // 4 for x in body if x) >= 6:
-                found["deep"].append(place)
+            deep = max((len(x) - len(x.lstrip())) // 4 for x in body if x) >= 6
+            if name in STAY:
+                needed.update([name] if deep or len(body) > 50 else [])
+            else:
+                found["long"] += [f"{place} {len(body)}"] if len(body) > 50 else []
+                found["deep"] += [place] if deep else []
             if parameters(" ".join(body[:12])) >= 6:
                 found["parameters"].append(place)
         for m in re.finditer(r"(?ms)^pub struct (\w+) \{\n(.*?)^\}", "\n".join(lines)):
@@ -124,16 +146,19 @@ def measure():
         for k in range(len(kept) - 3):
             blocks["\n".join(x for _, x in kept[k:k + 4])].append(f"{f}:{kept[k][0]}")
     found["copies"] = [" ".join(v) for v in blocks.values() if len(v) > 1]
-    return found, fields
+    return found, fields, STAY.keys() - needed
 
 
 def main():
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    found, fields = measure()
+    found, fields, idle = measure()
     if len(sys.argv) > 1:
         print("\n".join(found[sys.argv[1]]))
         return 0
     bad = 0
+    for name in sorted(idle):
+        print(f"{name} is short now, or gone. Take it out of STAY in tools/shape.py.")
+        bad = 1
     now = [(k, len(found[k]), v) for k, v in LIMITS.items()] + [(f"fields of {k}", fields.get(k, 0), v) for k, v in FIELDS.items()]
     for name, count, limit in now:
         if count != limit:
