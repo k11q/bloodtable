@@ -14,7 +14,7 @@ LIMITS = {
     # Functions with something six or more steps in.
     "deep": 0,
     # Conditions with four or more parts that mix `&&` and `||`. A plain list of what must all hold reads from left to right, so it is not counted.
-    "conditions": 58,
+    "conditions": 35,
     # Functions with six or more parameters.
     "parameters": 0,
     # Blocks of four lines that are there more than once.
@@ -206,6 +206,16 @@ def parameters(text):
     return count + some - len(re.findall(r"\bmut v: ui\.View|\btheme: (?:ui\.)?Theme\b", own))
 
 
+def condition(text):
+    """The condition that begins this text. It ends before a block, or where the list or the call around it closes."""
+    depth = 0
+    for i, c in enumerate(text):
+        depth += (c in "([") - (c in ")]")
+        if depth < 0 or c == "{":
+            return text[:i]
+    return text
+
+
 def measure():
     found = collections.defaultdict(list)
     blocks, fields, needed = collections.defaultdict(list), {}, set()
@@ -217,8 +227,8 @@ def measure():
         for n, x in enumerate(lines, 1):
             if x.count("; ") >= 2:
                 found["crowded"].append(f"{f}:{n}")
-        for m in re.finditer(r"\b(?:if|while) ([^{]*)\{", "\n".join(lines)):
-            joins = re.findall(r"&&|\|\|", m.group(1))
+        for m in re.finditer(r"\b(?:if|while) ", "\n".join(lines)):
+            joins = re.findall(r"&&|\|\|", condition("\n".join(lines)[m.end():]))
             if len(joins) >= 3 and len(set(joins)) == 2:
                 line = "\n".join(lines)[:m.start()].count("\n") + 1
                 found["conditions"].append(f"{f}:{line}")
