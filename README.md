@@ -45,6 +45,7 @@ Needs Blood 0.0.25 and `brew install llvm`. `bin/app` makes `build/bloodtable.ap
 
 ```sh
 . tools/env.sh
+blood pkg fetch                                            # once
 blood build bloodtable.main -o build/bloodtable --release
 build/bloodtable                                           # or with a file or an address:
 build/bloodtable shop.db
