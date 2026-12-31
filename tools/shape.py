@@ -10,9 +10,9 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 132,
+    "long": 113,
     # Functions with something six or more steps in.
-    "deep": 79,
+    "deep": 68,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
@@ -34,6 +34,8 @@ STAY = {
     "Workspace.on_design": "One arm for each message.",
     "Workspace.on_diagram": "One arm for each message.",
     "draw_box": "One box of the diagram, where each part is placed with the same ten measures.",
+    "Workspace.on_filter": "One arm for each message.",
+    "Workspace.on_row_menu": "One arm for each action.",
     "grant": "One arm for each wish.",
     "logo_of": "One drawing for each database.",
     "App.has_dialog": "One long question, and each part names a dialog.",
