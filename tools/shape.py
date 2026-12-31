@@ -77,7 +77,6 @@ STAY = {
     "write_kind": "One arm for each kind of column.",
     "pattern_of": "One pass over the text that remembers where it is.",
     "avro_value": "One pass over the text that remembers where it is.",
-    "php": "One pass over the text that remembers where it is.",
     "Reader.read_column": "One pass over the text that remembers where it is.",
     "Reader.read_sources": "One pass over the text that remembers where it is.",
     "complete": "One pass over the text that remembers where it is.",
