@@ -1,11 +1,27 @@
 /// What the server answers, and where it goes in a connection and its tabs.
 namespace bloodtable
 
+/// What the answer to the waiting request of a tab needs to know.
+pub struct Loading {
+    /// `page` and `look` of the rows on screen, while others are loading.
+    pub before: Option<(Option<Page>, bloodtable.look.Look)> = .None
+    /// Where the grid was, while the same rows are loading again.
+    pub place: Option<(datagrid.Cell, datagrid.Point)> = .None
+    /// What was done before the rows are loaded again, to say it with them.
+    pub note: str = ""
+    /// The cell whose whole value is loading, and where to change it then, if at all.
+    pub wanted: Option<(datagrid.Cell, Option<Place>)> = .None
+    /// The result that is read again to have all of it.
+    pub fetching: Option<u64> = .None
+    /// The waiting request loads the page again after a save, and must not move the grid.
+    pub saved: bool = false
+}
+
 /// Shows the answer to the last request, in the tab that sent it.
 pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Cause(cause) { w.dial.cause = .Some(cause); return }
     if reply is .Step { step, at } { w.dial.steps.push((step.clone(), at)); return }
-    if reply is .Apart { w.apart = true; return }
+    if reply is .Apart { w.commits.apart = true; return }
     if reply is .Loaded(file) { w.loaded(file); return }
     if reply is .Things(all) { w.take_things(all); return }
     if reply is .NoThings(message) {
@@ -25,7 +41,7 @@ pub fn Workspace.receive(mut w: Workspace, move reply: bloodtable.session.Reply)
     w.take(move reply)
     // An answer that opened a tab is what the user waits for.
     if w.count() == count {
-        if w.place() != shown && !w.busy { w.tab.ended = .Some(w.tab.failed) }
+        if w.place() != shown && !w.busy { w.tab.tag.ended = .Some(w.tab.failed) }
         w.go(shown)
     }
     w.settle_reach()
@@ -62,9 +78,9 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if reply is .Counted { table, look, total, exact } {
         w.take_total(table, look, total)
         if !exact {
-            w.counting = false
+            w.request.counting = false
             // That was stopped, and not what the user waits for.
-            if w.stopping && w.busy { w.calls.push(.Stop { link: w.link, target: w.target() }) }
+            if w.request.stopping && w.busy { w.calls.push(.Stop { link: w.link, target: w.target() }) }
             return
         }
     }
@@ -72,13 +88,13 @@ priv fn Workspace.take(mut w: Workspace, move reply: bloodtable.session.Reply) {
     if w.take_news(reply) { return }
     if w.is_batching() && (reply is .Exported(_) | .Failed(_)) { w.take_job(move reply); return }
     w.busy = false
-    w.stopping = false
+    w.request.stopping = false
     if reply is .RanFile(_) { w.jobs.intake = .None }
     if w.state == .Connecting { w.take_first(reply); return }
     if w.awaits_reach() { w.take_reach(reply); return }
     if w.awaits_chore() { w.take_chore(move reply); return }
-    if w.reloading {
-        w.reloading = false
+    if w.request.reloading {
+        w.request.reloading = false
         if reply is .Tables(tables) { w.set_tables(tables) }
         w.reloaded(reply)
         return
@@ -92,7 +108,9 @@ priv fn Workspace.take_news(mut w: Workspace, reply: bloodtable.session.Reply) -
     if reply is .Lost(message) { w.lose(message); return true }
     if reply is .Moved(n) {
         w.jobs.moved = n
-        if !w.stopping { w.tab.status = if w.doing == .Some(EXPORT) { "Exporting, ${count(n, "row")} so far" } else { "Importing, ${n} so far" } }
+        if !w.request.stopping {
+            w.tab.status = if w.request.doing == .Some(EXPORT) { "Exporting, ${count(n, "row")} so far" } else { "Importing, ${n} so far" }
+        }
         return true
     }
     // The rows were taken, and are not written yet.
@@ -102,7 +120,7 @@ priv fn Workspace.take_news(mut w: Workspace, reply: bloodtable.session.Reply) -
         if w.jobs.batch.clone() is .Some(b) && b.step == .Run { b.at = at; w.jobs.batch = .Some(b) } else { w.tab.run.reached = at }
         return true
     }
-    if reply is .Timed(t) { w.timing = .Some(t); return true }
+    if reply is .Timed(t) { w.request.timing = .Some(t); return true }
     if reply is .Said(lines) { for text in lines { w.tab.run.said.push(text.clone()) }; return true }
     if reply is .Part { at, rows } {
         w.tab.add_result(at, w.reads(at), rows.clone(), "")
@@ -116,15 +134,15 @@ priv fn Workspace.take_news(mut w: Workspace, reply: bloodtable.session.Reply) -
 priv fn Workspace.take_answer(mut w: Workspace, move reply: bloodtable.session.Reply) {
     match move reply {
         .Tables(tables) => w.set_tables(tables)
-        .Databases(names) => w.databases = names
+        .Databases(names) => w.places.databases = names
         .Rows(all) => w.take_rows(all)
-        .Done(changed) => w.finish("${count(changed.to_u64(), "row")} changed${time_text(w.took, w.tab.run.now.len())}")
+        .Done(changed) => w.finish("${count(changed.to_u64(), "row")} changed${time_text(w.request.took, w.tab.run.now.len())}")
         .RanFile(statements) => w.finish("${count(statements, "statement")} run")
         .Ended { commit } => {
             w.tab.status = if commit { "Committed" } else { "Rolled back" }
             if commit { return }
             w.expire()
-            if w.tab.due is .Some(_) { w.tab.note = "Rolled back. " }
+            if w.tab.due.rows is .Some(_) { w.tab.loading.note = "Rolled back. " }
             w.load_tables()
         }
         // The values of a column name it. The rest is for a foreign key or the facts of a table.
@@ -163,15 +181,15 @@ priv fn Workspace.take_answer(mut w: Workspace, move reply: bloodtable.session.R
 
 /// Remembers for the history what ran, and how that went.
 priv fn Workspace.note_run(mut w: Workspace, reply: bloodtable.session.Reply) {
-    if w.reloading || w.tab.run.now.is_empty() || w.tab.run.explains || w.tab.fetching is .Some(_) { return }
+    if w.request.reloading || w.tab.run.now.is_empty() || w.tab.run.explains || w.tab.loading.fetching is .Some(_) { return }
     if !(reply is .Rows(_) | .Done(_) | .Failed(_) | .Lost(_)) { return }
     // What is not in the history is not safe there when the tab closes.
     if !w.settings.no_history {
         for sql in w.tab.run.written { if !queries.is_secret(sql) && !w.tab.run.did.contains(sql) { w.tab.run.did.push(sql.clone()) } }
     }
-    w.ran.push(
+    w.wants.ran.push(
         Ran {
-            ms: w.took, sql: std.text.join(w.tab.run.written, ";\n"), failed: reply is .Failed(_) | .Lost(_),
+            ms: w.request.took, sql: std.text.join(w.tab.run.written, ";\n"), failed: reply is .Failed(_) | .Lost(_),
             error: if w.connection.hides { "" } else { w.error_for_history(reply) }, rows: if w.tab.run.now.len() == 1 { rows_of(reply) } else { .None }
         }
     )
@@ -194,10 +212,10 @@ priv fn Workspace.take_first(mut w: Workspace, reply: bloodtable.session.Reply) 
 
 /// The rows of a statement that the user ran.
 priv fn Workspace.take_result(mut w: Workspace, rows: bloodtable.session.Rows) {
-    w.tab.add_result(w.tab.run.now.len() - 1, w.reads(w.tab.run.now.len() - 1), rows.clone(), time_text(w.took, w.tab.run.now.len()))
+    w.tab.add_result(w.tab.run.now.len() - 1, w.reads(w.tab.run.now.len() - 1), rows.clone(), time_text(w.request.took, w.tab.run.now.len()))
     w.tab.drop_results(w.settings.results)
-    let timing = std.mem.replace(mut w.timing, .None)
-    if w.tab.run.now.len() == 1 && timing is .Some(t) { w.tab.out.results[w.tab.out.at].spans = spans_of(t, w.took) }
+    let timing = std.mem.replace(mut w.request.timing, .None)
+    if w.tab.run.now.len() == 1 && timing is .Some(t) { w.tab.out.results[w.tab.out.at].spans = spans_of(t, w.request.took) }
     if w.tab.run.explains { let sql = w.tab.run.now[0].clone(); w.note_plan(sql) }
     w.settle_place()
     w.tab.add_said()
@@ -207,14 +225,14 @@ priv fn Workspace.take_result(mut w: Workspace, rows: bloodtable.session.Rows) {
 /// The rows of a table, or of one that is read again.
 priv fn Workspace.take_rows(mut w: Workspace, all: bloodtable.session.Rows) {
     let found = if w.data.file is .Some(_) && w.tab.page is .Some(_) { without_key(all) } else { all }
-    if w.tab.saved { w.learn_rewind(found) }
+    if w.tab.loading.saved { w.learn_rewind(found) }
     let rows = w.tab.arrange(found)
-    let same = w.tab.before is .Some((.Some(old), _)) && w.tab.page is .Some(new) && old.table == new.table && rows.columns == w.tab.rows.columns
-    w.tab.before = .None
+    let same = w.tab.loading.before is .Some((.Some(old), _)) && w.tab.page is .Some(new) && old.table == new.table && rows.columns == w.tab.rows.columns
+    w.tab.loading.before = .None
     w.tab.status = if rows.rows.is_empty() { if w.tab.page is .Some(_) && w.tab.is_filtered() { "No rows match the filter" } else { "No rows" } }
         else { count(rows.rows.len(), "row") }
-    w.tab.status = "${std.mem.replace(mut w.tab.note, "")}${w.tab.status}${time_text(w.took, 1)}"
-    if w.tab.saved && rows.columns == w.tab.rows.columns {
+    w.tab.status = "${std.mem.replace(mut w.tab.loading.note, "")}${w.tab.status}${time_text(w.request.took, 1)}"
+    if w.tab.loading.saved && rows.columns == w.tab.rows.columns {
         w.tab.rows = rows
         w.fit_rows()
     } else if same { w.show_again(rows) } else { w.tab.show(rows) }
@@ -226,7 +244,7 @@ priv fn Workspace.take_rows(mut w: Workspace, all: bloodtable.session.Rows) {
     }
     w.settle_place()
     w.tab.learn_total()
-    w.tab.saved = false
+    w.tab.loading.saved = false
     w.tab.forget()
     w.check_jump()
 }
@@ -236,7 +254,7 @@ priv fn Workspace.take_saved(mut w: Workspace) {
     w.keep_rewind()
     w.tab.edits = bloodtable.edits.Edits {}
     w.tab.forget()
-    w.tab.saved = true
+    w.tab.loading.saved = true
     if std.mem.replace(mut w.data.next_work, .None) is .Some(work) { w.rework(work); if w.busy { return } }
     else if w.data.file is .Some(_) { w.store(); if w.busy { return } }
     if w.tab.page is .Some(page) { w.browse(page, w.tab.look.clone()) }
@@ -249,18 +267,18 @@ priv fn Workspace.fail(mut w: Workspace, message: str) {
     w.import_failed(message)
     w.tab.fail(message, w.safety == .ReadOnly, if w.tab.page is .Some(p) { .Some(w.tables[p.table].clone()) } else { .None })
     if message != bloodtable.session.STOPPED { w.forget_look() }
-    w.tab.fetching = .None
+    w.tab.loading.fetching = .None
     w.keep_rows()
-    w.tab.place = .None
+    w.tab.loading.place = .None
     w.tab.repeat = .None
-    if w.tab.problem is .None && w.tab.wish.clone() is .Some((table, shows)) && shows != .Import {
+    if w.tab.problem is .None && w.tab.due.wish.clone() is .Some((table, shows)) && shows != .Import {
         w.tab.problem = .Some(Problem { title: "The structure could not be loaded", text: message.clone(), full: false, wish: .Some((table, shows)) })
     }
-    w.tab.wish = .None
-    w.tab.note = ""
+    w.tab.due.wish = .None
+    w.tab.loading.note = ""
     w.warn(message)
     // Those before the one that failed are done.
-    if w.may_have_changed() || w.altering is .Marked(_) { w.altering = .Design; w.load_tables() }
+    if w.may_have_changed() || w.request.altering is .Marked(_) { w.request.altering = .Design; w.load_tables() }
 }
 
 /// Statements without a result are done, and may have changed the tables.
