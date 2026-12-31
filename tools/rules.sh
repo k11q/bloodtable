@@ -16,7 +16,6 @@ app/structure/design_tests.blood 1057
 app/settings/settings.blood 827
 app/shell/commands.blood 951
 app/transfer/copying.blood 908
-app/connections/draw_form.blood 908
 app/structure/maintain_tests.blood 817
 app/session/session.blood 833'
 
