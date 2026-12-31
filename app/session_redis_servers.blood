@@ -1,0 +1,397 @@
+/// Finds the servers of Redis: a single one, the primary that sentinels know, or the masters of a cluster.
+namespace bloodtable.session
+
+/// A cluster spreads its keys over so many slots.
+const SLOTS: u64 = 16384
+/// How often one command may be sent on to another server.
+const MOVES: u64 = 5
+/// More servers than any real cluster has.
+const MOST_NODES: u64 = 1000
+/// How often to ask the sentinels while a new primary is chosen, and how long to wait in between.
+const PRIMARY_TRIES: u64 = 20
+const PRIMARY_WAIT_MS: i64 = 500
+const NEW_PRIMARY: str = "This server is not the primary any more, so nothing was changed."
+const MOVING: str = "The cluster is moving this key to another server right now, so nothing was changed. Try again in a moment."
+const APART: str = "These changes are about keys in different slots of the cluster, which cannot be saved together, so nothing was saved. Save one key at a time."
+const TWO_SLOTS: str = "The keys of this command are in different slots of the cluster, so it cannot run. Send one command for each key, or give keys that belong together the same part in braces, such as {user1}:name."
+
+/// How to get to the servers of a connection, and as whom.
+struct RedisWay {
+    url: str
+    /// The password of the sentinels.
+    sentinel: str
+    door: bloodtable.route.Door
+    name: str
+    /// The others are encrypted too once the first one is.
+    encrypted: bool = false
+    /// How long an answer may take, or 0 for what is usual.
+    patience_ms: u64 = 0
+}
+
+priv linear struct RedisNode { place: (str, u16), client: redis.Client }
+
+@derive(Eq, Show) struct SlotRange { from: u64, to: u64, place: (str, u16) }
+
+/// The connections to all servers that were needed so far.
+linear struct Redis {
+    priv way: RedisWay
+    nodes: Vec<RedisNode>
+    /// Which master has which slots. Empty if it is no cluster.
+    priv slots: Vec<SlotRange> = []
+    by_sentinel: bool = false
+}
+
+fn redis_open(way: RedisWay) -> Redis
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let c = redis_place(way)?
+    let .Host { host, port } = c.place else { fail redis.Error.Config("This is not the address of a server.") }
+    let places: Vec<(str, u16)> = [(host.clone(), port)]
+    for other in c.others { if connections.read_host(other, c.servers.port(.Redis)) is .Some(place) { places.push(place) } }
+    match c.servers {
+        .Sentinel => redis_primary(way, places, c.master)?
+        .Cluster => redis_cluster(way, places)?
+        _ => {
+            let client = redis_dial(way, places[0], way.door, false)?
+            let nodes = Vec.new_linear<RedisNode>()
+            nodes.push_linear(RedisNode { place: places[0].clone(), client })
+            Redis { way: way.clone(), nodes }
+        }
+    }
+}
+
+priv fn redis_place(way: RedisWay) -> connections.Connection fails { redis.Error } { try { connections.read_url(way.url)?.connection } catch { e => fail redis.Error.Config(e.message) } }
+
+fn Redis.close(move c: Redis) needs { std.sys.Net, std.sys.Poll } {
+    let Redis { nodes, .. } = move c
+    Vec.drain_with(move nodes) { move n => let RedisNode { client, .. } = move n; client.close() }
+}
+
+/// Connects to `place`, as a sentinel or as a server with data.
+priv fn redis_dial(way: RedisWay, place: (str, u16), door: bloodtable.route.Door, sentinel: bool) -> redis.Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let (config, roots) = redis_config(way, place, sentinel)?
+    let socket = try { bloodtable.route.open(door)? } catch { e => fail redis.Error.Io("${e}") }
+    match move socket {
+        .Some(fd) => redis.Client.connect_with_fd(config, move fd)?
+        .None => redis.Client.connect_with_roots(config, move roots)?
+    }
+}
+
+/// The same for one of several servers, which `way` has to lead to.
+priv fn redis_reach(way: RedisWay, place: (str, u16), sentinel: bool) -> redis.Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let .Some(door) = way.door.to(place.0, place.1) else { fail redis.Error.Config(bloodtable.route.ONE_SERVER) }
+    try { redis_dial(way, place, door, sentinel)? } catch {
+        // Which of them it was matters.
+        redis.Error.Io(m) | redis.Error.Timeout(m) if !m.contains(place.0) => fail redis.Error.Io("${place.0}:${place.1} cannot be reached: ${m}")
+        e => fail e
+    }
+}
+
+fn redis_config(way: RedisWay, place: (str, u16), sentinel: bool) -> (redis.Config, tls.TrustStore) needs { std.sys.Fs, std.sys.TlsRoots } fails { redis.Error } {
+    let given = try { connections.read_url(way.url)? } catch { e => fail redis.Error.Config(e.message) }
+    let spread = given.connection.servers != .Listed
+    let (user, password) = if sentinel { ("", way.sentinel.clone()) } else { (given.connection.user.clone(), given.password) }
+    // Whether it is encrypted depends on the host, so each one has an address of its own.
+    let one = connections.Connection { servers: .Listed, others: [], master: "", place: .Host { host: place.0.clone(), port: place.1 }, tls: if way.encrypted { .Required } else { given.connection.tls }, ..given.connection.clone() }
+    let server = bloodtable.server.server(connections.write_url(one, ""), way.door)
+    let c = try { connections.read_url(server.url)?.connection } catch { e => fail redis.Error.Config(e.message) }
+    let encrypted = c.tls == .Required
+    if encrypted && !(way.door is .Direct) { fail redis.Error.Config("Redis cannot be encrypted on this way. Set encryption to Off if the way itself is safe.") }
+    if encrypted && spread && (try std.sys.IpAddr.parse(place.0)) is .Ok(_) { fail redis.Error.Config("The servers call one of them ${place.0}, but a certificate can only be checked for a name. Let them announce names, with ${if given.connection.servers == .Cluster { "cluster-announce-hostname and cluster-preferred-endpoint-type hostname" } else { "sentinel announce-hostnames yes" }}.") }
+    let db = if sentinel || c.database == "" { 0 } else { try { std.text.parse_u64(c.database)? } catch { _ => fail redis.Error.Config("A database of Redis is a number, such as 0.") } }
+    let roots = if server.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail redis.Error.Tls("${e}") } }
+        else if encrypted { try { tls.TrustStore.system()? } catch { e => fail redis.Error.Tls("${e}") } }
+        else { tls.TrustStore.new() }
+    // Version 2 of the protocol works with every server.
+    let config = redis.Config { host: place.0.clone(), port: place.1, username: user, password, db: db.to_u32(), protocol: .Resp2, client_name: way.name.clone(), tls: if encrypted { .VerifyFull } else { .Disable } }
+    if c.connect_limit > 0 { config.connect_timeout_ms = c.connect_limit * 1000 }
+    if way.patience_ms > 0 { config.read_timeout_ms = way.patience_ms }
+    (config, roots)
+}
+
+/// `way` for the other servers, once `place` is known to be the first one.
+priv fn redis_way(way: RedisWay, place: (str, u16)) -> RedisWay needs { std.sys.Fs, std.sys.TlsRoots } fails { redis.Error } { RedisWay { encrypted: redis_config(way, place, false)?.0.tls is .VerifyFull, ..way.clone() } }
+
+// Sentinels
+
+/// Asks one sentinel after another for the primary, and connects to it once it says itself that it is one.
+priv fn redis_primary(way: RedisWay, places: [(str, u16)], master: str) -> Redis
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let last = redis.Error.Io("No sentinel can be reached.")
+    for turn in 0..PRIMARY_TRIES {
+        if turn > 0 { std.sys.Clock.sleep(std.time.millis(PRIMARY_WAIT_MS)) }
+        let named = false
+        for place in places {
+            let (found, others) = match try redis_ask_sentinel(way, place, master) {
+                .Ok(.Some(at)) => (at, redis_way(way, place)?)
+                .Ok(.None) => { last = redis.Error.Config("The sentinels do not know a primary called ${master}."); continue }
+                .Err(e) => { last = e; continue }
+            }
+            named = true
+            let tried = try redis_as_primary(others, found)
+            match move tried {
+                .Ok(client) => {
+                    let nodes = Vec.new_linear<RedisNode>()
+                    nodes.push_linear(RedisNode { place: found, client })
+                    return Redis { way: others, nodes, by_sentinel: true }
+                }
+                .Err(e) => {
+                    last = e
+                    // Waiting does not help against a wrong password or certificate.
+                    if !(last is .Io(_) || last is .Timeout(_) || last is .Closed) { fail last }
+                }
+            }
+        }
+        if !named { break }
+    }
+    fail last
+}
+
+priv fn redis_ask_sentinel(way: RedisWay, place: (str, u16), master: str) -> Option<(str, u16)>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let c = redis_reach(way, place, true)?
+    defer c.close()
+    let answer = try { c.cmd_strs(["SENTINEL", "GET-MASTER-ADDR-BY-NAME", master.clone()])? } catch {
+        redis.Error.Server(e) if e.raw.contains("unknown command") => fail redis.Error.Config("${place.0}:${place.1} is no sentinel. They usually have the port 26379.")
+        e => fail e
+    }
+    redis_named(answer)
+}
+
+/// The host and port in the answer of a sentinel.
+fn redis_named(answer: redis.Value) -> Option<(str, u16)> {
+    let .Array(pair) = answer else { return .None }
+    if pair.len() != 2 { return .None }
+    let port = std.num.parse_u64(redis_text(pair[1])) ?? 0
+    if redis_text(pair[0]) == "" || port == 0 || port > 65535 { .None } else { .Some((redis_text(pair[0]), port.to_u16())) }
+}
+
+priv fn redis_as_primary(way: RedisWay, place: (str, u16)) -> redis.Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let c = redis_reach(way, place, false)?
+    // Not every user may ask for the role. Then the sentinel has to be right.
+    let role: Result<redis.Value, redis.Error> = try c.cmd_strs(["ROLE"])
+    let why: Option<redis.Error> = match role {
+        .Ok(.Array(all)) if !all.is_empty() && redis_text(all[0]) != "master" => .Some(.Io("The sentinels call ${place.0}:${place.1} the primary, but it is none yet. Try again in a moment."))
+        .Err(.Server(_)) | .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+    if why is .Some(e) { c.close(); fail e }
+    move c
+}
+
+// Clusters
+
+/// The slot of a key. Only what is in the first braces counts, if there is something in them.
+fn redis_slot(key: [u8]) -> u64 {
+    let (from, to) = (0u64, key.len)
+    for i in 0..key.len {
+        if key[i] != '{' { continue }
+        for j in i + 1..key.len { if key[j] == '}' { if j > i + 1 { from = i + 1; to = j }; break } }
+        break
+    }
+    let crc: u32 = 0
+    for i in from..to {
+        crc = crc ^ (key[i].to_u32() << 8)
+        for _ in 0..8 { crc = if crc & 0x8000 != 0 { (crc << 1 ^ 0x1021) & 0xffff } else { crc << 1 & 0xffff } }
+    }
+    crc.to_u64() % SLOTS
+}
+
+/// The masters in the answer to `CLUSTER SLOTS`. A server without a host is the one that was asked.
+fn redis_slots(answer: redis.Value, asked: str) -> Vec<SlotRange> {
+    let out: Vec<SlotRange> = []
+    let .Array(all) = answer else { return out }
+    for one in all {
+        let .Array(parts) = one else { continue }
+        if parts.len() < 3 { continue }
+        let .Array(master) = parts[2] else { continue }
+        if master.len() < 2 { continue }
+        let (from, to, port) = (std.num.parse_u64(redis_text(parts[0])) ?? SLOTS, std.num.parse_u64(redis_text(parts[1])) ?? SLOTS, std.num.parse_u64(redis_text(master[1])) ?? 0)
+        if from > to || to >= SLOTS || port == 0 || port > 65535 { continue }
+        let host = redis_text(master[0])
+        out.push(SlotRange { from, to, place: (if host == "" || host == "?" { asked.clone() } else { host }, port.to_u16()) })
+    }
+    out.sort_by_key { s => s.from }
+    out
+}
+
+/// Where an error such as `MOVED 3999 10.0.0.1:6381` sends a command, and whether only this one belongs there.
+fn redis_redirect(e: redis.ServerError, asked: str) -> Option<((str, u16), bool)> {
+    let (addr, once) = match e.kind() { .Moved { addr, .. } => (addr.clone(), false), .Ask { addr, .. } => (addr.clone(), true), _ => return .None }
+    let colon: Option<u64> = try addr.rfind(":")
+    let .Some(at) = colon else { return .None }
+    let host = addr[0..at].clone().replace("[", "").replace("]", "")
+    let port = std.num.parse_u64(addr[at + 1..addr.len()].clone()) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    .Some(((if host == "" || host == "?" { asked.clone() } else { host }, port.to_u16()), once))
+}
+
+priv fn redis_cluster(way: RedisWay, places: [(str, u16)]) -> Redis
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let last = redis.Error.Io("No server of the cluster can be reached.")
+    for place in places {
+        let slots = match try redis_map(way, place) { .Ok(found) => found.clone(), .Err(e) => { last = e; continue } }
+        if slots.is_empty() { last = redis.Error.Io("The servers of this cluster have no slots yet."); continue }
+        return Redis { way: redis_way(way, place)?, nodes: Vec.new_linear<RedisNode>(), slots }
+    }
+    fail last
+}
+
+/// Asks the server at `place` which master has which slots.
+priv fn redis_map(way: RedisWay, place: (str, u16)) -> Vec<SlotRange>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let c = redis_reach(way, place, false)?
+    defer c.close()
+    try { redis_slots(c.cmd_strs(["CLUSTER", "SLOTS"])?, place.0) } catch {
+        redis.Error.Server(e) if e.raw.contains("cluster support disabled") => fail redis.Error.Config("${place.0}:${place.1} is no part of a cluster. Choose One server.")
+        e => fail e
+    }
+}
+
+fn Redis.is_cluster(c: Redis) -> bool { !c.slots.is_empty() }
+
+/// The masters of a cluster.
+priv fn Redis.masters(c: Redis) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = []
+    for s in c.slots { if ![p == s.place for p in out].contains(true) { out.push(s.place.clone()) } }
+    out
+}
+
+/// The place among `nodes` of the server at `place`. Connects to it if nothing has needed it yet.
+priv fn Redis.node(mut c: Redis, place: (str, u16)) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    for i in 0..c.nodes.len() { if c.nodes[i].place == place { return i } }
+    if c.nodes.len() >= MOST_NODES { fail redis.Error.Io("The cluster names too many servers.") }
+    let client = redis_reach(c.way, place, false)?
+    c.nodes.push_linear(RedisNode { place: place.clone(), client })
+    c.nodes.len() - 1
+}
+
+/// The server that has `key`.
+priv fn Redis.owner(mut c: Redis, key: [u8]) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    if !c.is_cluster() { return 0 }
+    let slot = redis_slot(key)
+    for s in c.slots { if slot >= s.from && slot <= s.to { return c.node(s.place)? } }
+    fail redis.Error.Io("No server of the cluster has the slot ${slot} now.")
+}
+
+/// Sends a command. In a cluster, the first master says which server it belongs to.
+fn Redis.cmd(mut c: Redis, args: [redis.Arg]) -> redis.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let at = if c.is_cluster() { let first = c.slots[0].place.clone(); c.node(first)? } else { 0 }
+    c.cmd_at(at, args)?
+}
+
+/// Sends a command to one server. It is only sent on after `MOVED` and `ASK`, because the server then did nothing.
+priv fn Redis.cmd_at(mut c: Redis, first: u64, args: [redis.Arg]) -> redis.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let (at, once) = (first, false)
+    for _ in 0..MOVES {
+        if once { let _ = c.nodes[at].client.cmd_strs(["ASKING"])? }
+        let result: Result<redis.Value, redis.Error> = try c.nodes[at].client.cmd(args)
+        let e = match result { .Ok(v) => return v.clone(), .Err(.Server(e)) => e.clone(), .Err(e) => fail e.clone() }
+        if c.by_sentinel && e.kind() is .ReadOnly { fail redis.Error.Io(NEW_PRIMARY) }
+        let to: Option<((str, u16), bool)> = if c.is_cluster() { redis_redirect(e, c.nodes[at].place.0) } else { .None }
+        let .Some((place, only)) = to else { fail redis.Error.Server(e) }
+        at = c.node(place)?
+        once = only
+        if !only && (try c.nodes[at].client.cmd_strs(["CLUSTER", "SLOTS"])) is .Ok(v) { let found = redis_slots(v, place.0); if !found.is_empty() { c.slots = found } }
+    }
+    fail redis.Error.Config("The servers of the cluster keep sending this command to each other, so it did not run.")
+}
+
+/// Sends commands that only read, each about one key, all at once to each server.
+fn Redis.each(mut c: Redis, jobs: [(Vec<u8>, Vec<redis.Arg>)]) -> Vec<Result<redis.Value, redis.ServerError>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let out: Vec<Result<redis.Value, redis.ServerError>> = [.Ok(.Null) for _ in 0..jobs.len]
+    let groups: Vec<Vec<u64>> = [[] for _ in 0..c.nodes.len()]
+    for i in 0..jobs.len {
+        let at = c.owner(jobs[i].0)?
+        while groups.len() <= at { groups.push([]) }
+        groups[at].push(i)
+    }
+    for at in 0..groups.len() {
+        if groups[at].is_empty() { continue }
+        let p = redis.Pipeline.new()
+        for i in groups[at] { p.cmd(jobs[i].1) }
+        let found = c.nodes[at].client.exec_pipeline(move p)?
+        for n in 0..groups[at].len() { out[groups[at][n]] = found[n].clone() }
+    }
+    if !c.is_cluster() { return out }
+    // Slots can move meanwhile.
+    for i in 0..jobs.len {
+        if out[i] is .Err(e) && redis_redirect(e, "") is .Some(_) {
+            let at = c.owner(jobs[i].0)?
+            out[i] = try { .Ok(c.cmd_at(at, jobs[i].1)?) } catch { redis.Error.Server(e) => .Err(e), e => fail e }
+        }
+    }
+    out
+}
+
+/// Messages reach every server of a cluster, so one is enough. `c` can do nothing else after this.
+fn Redis.listen(mut c: Redis, talk: Talk, to: Subscription) -> Option<Reply>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let at = c.owner([])?
+    redis_listen(mut c.nodes[at].client, talk, to)
+}
+
+/// Ends the waiting of the connections with this name, on every server.
+fn Redis.unblock(mut c: Redis, name: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let all: Vec<u64> = if c.is_cluster() { let masters = c.masters(); [c.node(place)? for place in masters] } else { [0] }
+    for at in all {
+        for line in redis_text(c.nodes[at].client.cmd_strs(["CLIENT", "LIST"])?).split("\n") {
+            if line.contains(" name=${name} ") && line.starts_with("id=") { let _ = c.nodes[at].client.cmd_strs(["CLIENT", "UNBLOCK", line[3..line.find(" ") ?? 3].clone(), "ERROR"])? }
+        }
+    }
+}
+
+/// The server that has all of these keys, if they can change together.
+fn Redis.together(mut c: Redis, keys: [Vec<u8>]) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    if !c.is_cluster() { return .Some(0) }
+    if keys.is_empty() { return .None }
+    for k in keys { if redis_slot(k) != redis_slot(keys[0]) { return .None } }
+    // A question that changes nothing shows whether the slot has moved.
+    let at = c.owner(keys[0])?
+    let _ = c.cmd_at(at, [.Str("TYPE"), .Bytes(keys[0].clone())])?
+    .Some(c.owner(keys[0])?)
+}
+
+/// At most `most` keys that fit `pattern`, from all masters. A server can name a key twice.
+fn Redis.scan(mut c: Redis, pattern: str, most: u64) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let out: Vec<Vec<u8>> = []
+    let all: Vec<u64> = if c.is_cluster() { let masters = c.masters(); [c.node(place)? for place in masters] } else { [0] }
+    // They take turns, so that a limit does not leave out those of the last ones.
+    let cursors: Vec<Option<str>> = [.Some("0") for _ in all]
+    while out.len() < most && [x is .Some(_) for x in cursors].contains(true) {
+        for i in 0..all.len() {
+            let .Some(cursor) = cursors[i].clone() else { continue }
+            let found = c.nodes[all[i]].client.cmd_strs(["SCAN", cursor, "MATCH", pattern.clone(), "COUNT", "1000"])?.into_array()?
+            let next = redis_text(found[0])
+            cursors[i] = if next == "0" { .None } else { .Some(next) }
+            for key in found[1].clone().into_array()? { out.push(key.clone().into_bytes()?) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out.truncate(most)
+    out
+}
+
+/// Why a command makes no sense in a cluster, if that is so: its answer would be about one server and look like all.
+fn redis_only_one(word: str, second: str) -> Option<str> {
+    if ["config", "acl", "function"].to_vec().contains(word) && ["set", "rewrite", "resetstat", "setuser", "deluser", "load", "save", "delete", "flush", "restore"].to_vec().contains(second) {
+        return .Some("In a cluster, ${std.text.upper(word)} ${std.text.upper(second)} only changes one server. Connect to each of them for that.")
+    }
+    match word {
+        "keys" | "scan" | "dbsize" | "randomkey" => .Some("In a cluster, ${std.text.upper(word)} only knows the keys of one server. The list of keys on the left has those of all.")
+        "flushall" | "flushdb" => .Some("In a cluster, ${std.text.upper(word)} only empties one server. Connect to each of them for that.")
+        "select" | "swapdb" | "move" => .Some("A cluster has only the database 0.")
+        _ => .None
+    }
+}

@@ -64,11 +64,58 @@ priv fn mongo_connect(url: str, door: bloodtable.route.Door, name: str) -> (mong
         else if config.tls { try { tls.TrustStore.system()? } catch { e => fail mongo.Error.Tls("${e}") } }
         else { tls.TrustStore.new() }
     let home = if config.database == "" { "test" } else { config.database.clone() }
-    let socket = try { bloodtable.route.open(door)? } catch { e => fail mongo.Error.Io("${e}") }
-    match move socket {
-        .Some(fd) => (mongo.connect_over(config, move fd, move roots)?, home)
-        .None => (mongo.connect_with_roots(config, move roots)?, home)
+    // Directly, the driver finds the server by itself.
+    if door is .Direct { return (mongo.connect_with_roots(config, move roots)?, home) }
+    if door.to("", 0) is .None {
+        if config.srv { fail mongo.Error.Config(bloodtable.route.ONE_SERVER) }
+        return (mongo_at(config, door, move roots)?, home)
     }
+    (mongo_find(config.resolved()?, door, move roots)?, home)
+}
+
+priv fn mongo_at(config: mongo.Config, door: bloodtable.route.Door, move roots: tls.TrustStore) -> mongo.Conn
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { mongo.Error } {
+    let socket = try { bloodtable.route.open(door)? } catch { e => fail mongo.Error.Io("${e}") }
+    match move socket { .Some(fd) => mongo.connect_over(config, move fd, move roots)?, .None => fail mongo.Error.Config(bloodtable.route.ONE_SERVER) }
+}
+
+/// How well a server fits what the user wants to read from: 2 for the right one, 1 if there is no better one, and 0 for never.
+fn mongo_fit(read: mongo.ReadPreference, writable: bool) -> u64 {
+    match read { .Primary => if writable { 2 } else { 0 }, .PrimaryPreferred => if writable { 2 } else { 1 }, .Secondary => if writable { 0 } else { 2 }, .SecondaryPreferred => if writable { 1 } else { 2 }, .Nearest => 2 }
+}
+
+/// Goes from one server of a replica set to the next through `door`, until one fits. The driver can only do that directly.
+priv fn mongo_find(config: mongo.Config, door: bloodtable.route.Door, move roots: tls.TrustStore) -> mongo.Conn
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { mongo.Error } {
+    let places = config.hosts.clone()
+    let given = places.len()
+    let each = std.num.max(config.connect_timeout_ms / given, 2000)
+    let (spare, seen): (Option<(str, u16)>, bool) = (.None, false)
+    let last = mongo.Error.Config("There is no host to connect to.")
+    let i: u64 = 0
+    while i < places.len() {
+        let place = places[i].clone()
+        i += 1
+        let tried = try mongo_at(mongo.Config { hosts: [place.clone()], connect_timeout_ms: each, ..config.clone() }, door.to(place.0, place.1) ?? door, roots.clone())
+        match move tried {
+            .Err(e) => last = e
+            .Ok(conn) => {
+                let fit = if config.direct { 2 } else { mongo_fit(config.read, conn.is_writable()) }
+                if fit == 2 { return move conn }
+                seen = true
+                if fit == 1 && spare is .None { spare = .Some(place) }
+                if connections.read_host(conn.primary(), 27017) is .Some(primary) && ![p == primary for p in places[0..i]].contains(true) {
+                    places = [p.clone() for p in places if p != primary]
+                    places.insert(std.num.min(i, places.len()), primary) ?? ()
+                }
+                conn.close()
+            }
+        }
+    }
+    // With only one host, the user means that one if there is no way to the primary.
+    if spare is .None && seen && given == 1 { spare = .Some(config.hosts[0].clone()) }
+    if spare is .Some(place) { return mongo_at(mongo.Config { hosts: [place.clone()], ..config.clone() }, door.to(place.0, place.1) ?? door, move roots)? }
+    fail if seen && last is .Config(_) { mongo.Error.Io("The replica set has no server now that readPreference wants.") } else { last }
 }
 
 /// Stops what `session` does, over a connection of its own. If that does not work, it goes on.
@@ -122,8 +169,10 @@ priv fn mongo_do(mut conn: mongo.Conn, mut m: MongoWork, talk: Talk, request: Re
             .Peek { path, format, how } => bloodtable.docfile.peek(path, format, how)
         }
     } catch {
-        // Through a tunnel, it is not possible to go to another server.
-        e => if e is .Server { code: 10107 | 13435, .. } && !conn.is_writable() { .Failed("This server only has a copy, which cannot be changed. The one that can is ${conn.primary()}.") } else { mongo_failure(e, true) }
+        e => if e is .Server { code: 10107 | 13435, .. } && !conn.is_writable() { .Failed("This server only has a copy, which cannot be changed. The one that can is ${conn.primary()}.") }
+            // Connecting again finds the new one. Nothing is sent twice, because the server may have done some of it.
+            else if e is .Server { code: 10107 | 13435 | 11602 | 189 | 91, message, .. } { .Lost("The replica set has another primary now, so this did not end: ${message}") }
+            else { mongo_failure(e, true) }
     }
 }
 

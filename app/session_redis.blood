@@ -11,21 +11,20 @@ const MAX_WHOLE_ENTRIES: u64 = 10000
 /// Where the connection is, and where the commands of the user belong.
 @derive(Copy) priv struct At { now: u64, own: u64 }
 
-fn redis_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+fn redis_errand(url: str, sentinel: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let name = match errand { .Serve { talk, .. } => redis_name(talk.stop), .Version | .Halt(_) => "bloodtable" }
     try {
-        let (config, roots) = redis_config(url, door, name)?
-        let own = config.db.to_u64()
-        if errand is .Serve { start, .. } && start.listen is .Some(_) { config.read_timeout_ms = PATIENCE_MS }
-        let c = redis_connect(config, move roots, door)?
+        let way = RedisWay { url: url.clone(), sentinel: sentinel.clone(), door: door.clone(), name, patience_ms: if errand is .Serve { start, .. } && start.listen is .Some(_) { PATIENCE_MS } else { 0 } }
+        let c = redis_open(way)?
         defer c.close()
         match errand {
             .Serve { talk, writable, start, .. } => {
+                let own = std.num.parse_u64(redis_place(way)?.database) ?? 0
                 let at = At { now: own, own }
                 begin(talk, start, .Sql)
                 for line in start.sql { let r = try { redis_run(mut c, mut at, line, 1)? } catch { e => redis_failure(e) }; if r is .Failed(_) || r is .Lost(_) { return start_failure(r) } }
-                if start.listen is .Some(to) { return redis_listen(mut c, talk, to) }
+                if start.listen is .Some(to) { return c.listen(talk, to)? }
                 begin(talk, start, .Tables)
                 reply(talk, if start.quiet { .Alive } else { .Tables(redis_tables(mut c, mut at)?) })
                 serve(talk) { request => (if !writable && may_change(request, .Redis) { Reply.Failed(READ_ONLY) } else { redis_answer(mut c, mut at, talk, request) }, .None) }
@@ -37,9 +36,7 @@ fn redis_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
             }
             .Halt(stop) => {
                 // Only commands that wait for something can be stopped.
-                for line in redis_text(ask(mut c, ["CLIENT", "LIST"])?).split("\n") {
-                    if line.contains(" name=${redis_name(stop)} ") && line.starts_with("id=") { let _ = ask(mut c, ["CLIENT", "UNBLOCK", line[3..line.find(" ") ?? 3].clone(), "ERROR"])? }
-                }
+                c.unblock(redis_name(stop))?
                 .None
             }
         }
@@ -49,52 +46,26 @@ fn redis_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option
 /// Without a space, which names of clients cannot have.
 priv fn redis_name(stop: Stop) -> str { "bloodtable-${stop.token}" }
 
-priv fn redis_config(url: str, door: bloodtable.route.Door, name: str) -> (redis.Config, tls.TrustStore) needs { std.sys.Fs, std.sys.TlsRoots } fails { redis.Error } {
-    let server = bloodtable.server.server(url, door)
-    let found = try { connections.read_url(server.url)? } catch { e => fail redis.Error.Config(e.message) }
-    let c = found.connection
-    let .Host { host, port } = c.place.clone() else { fail redis.Error.Config("This is not the address of a server.") }
-    let encrypted = c.tls == .Required
-    if encrypted && !(door is .Direct) { fail redis.Error.Config("Redis cannot be encrypted on this way. Set encryption to Off if the way itself is safe.") }
-    let db = if c.database == "" { 0 } else { try { std.text.parse_u64(c.database)? } catch { _ => fail redis.Error.Config("A database of Redis is a number, such as 0.") } }
-    let roots = if server.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail redis.Error.Tls("${e}") } }
-        else if encrypted { try { tls.TrustStore.system()? } catch { e => fail redis.Error.Tls("${e}") } }
-        else { tls.TrustStore.new() }
-    // Version 2 of the protocol works with every server.
-    let config = redis.Config { host, port, username: c.user.clone(), password: found.password, db: db.to_u32(), protocol: .Resp2, client_name: name.clone(), tls: if encrypted { .VerifyFull } else { .Disable } }
-    if c.connect_limit > 0 { config.connect_timeout_ms = c.connect_limit * 1000 }
-    (config, roots)
-}
-
-priv fn redis_connect(config: redis.Config, move roots: tls.TrustStore, door: bloodtable.route.Door) -> redis.Client
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { redis.Error } {
-    let socket = try { bloodtable.route.open(door)? } catch { e => fail redis.Error.Io("${e}") }
-    match move socket {
-        .Some(fd) => redis.Client.connect_with_fd(config, move fd)?
-        .None => redis.Client.connect_with_roots(config, move roots)?
-    }
-}
-
 priv fn redis_failure(e: redis.Error) -> Reply {
     match e {
         .Closed => .Lost("The server closed the connection.")
         .Io(m) | .Timeout(m) | .BufferLimit(m) => .Lost(m.clone())
         .Protocol(_) => .Lost("The server sent something that is not Redis.")
-        .Server(s) => .Failed(if s.raw.starts_with("UNBLOCKED") { STOPPED } else { s.raw.clone() })
+        .Server(s) => .Failed(if s.raw.starts_with("UNBLOCKED") { STOPPED } else if s.kind() is .CrossSlot { TWO_SLOTS } else if s.kind() is .Moved { .. } | .Ask { .. } { MOVING } else { s.raw.clone() })
         .Config(m) | .Auth(m) | .Tls(m) | .Unsupported(m) => .Failed(m.clone())
         .TypeMismatch { got, .. } => .Failed("The server gave an answer that was not expected: ${got}.")
     }
 }
 
-priv fn ask(mut c: redis.Client, words: [str]) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } { c.cmd_strs(words)? }
+priv fn ask(mut c: Redis, words: [str]) -> redis.Value needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } { c.cmd([.Str(w.clone()) for w in words])? }
 
-priv fn go(mut c: redis.Client, mut at: At, db: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
-    if at.now == db { return }
+priv fn go(mut c: Redis, mut at: At, db: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    if at.now == db || c.is_cluster() { return }
     let _ = ask(mut c, ["SELECT", "${db}"])?
     at.now = db
 }
 
-priv fn redis_answer(mut c: redis.Client, mut at: At, talk: Talk, request: Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn redis_answer(mut c: Redis, mut at: At, talk: Talk, request: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     try {
         match request {
             .Tables => {
@@ -145,14 +116,20 @@ priv fn redis_answer(mut c: redis.Client, mut at: At, talk: Talk, request: Reque
 }
 
 /// 16 is what servers have that do not say.
-priv fn redis_databases(mut c: redis.Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn redis_databases(mut c: Redis) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if c.is_cluster() { return 1 }
     let found: Option<redis.Value> = try ask(mut c, ["CONFIG", "GET", "databases"])
     if found is .Some(.Array(pair)) && pair.len() == 2 { std.num.parse_u64(redis_text(pair[1])) ?? 16 } else { 16 }
 }
 
 /// Every database that has keys, and the folders in it.
-priv fn redis_tables(mut c: redis.Client, mut at: At) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn redis_tables(mut c: Redis, mut at: At) -> Vec<Table> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
     let out: Vec<Table> = []
+    if c.is_cluster() {
+        out.push(bloodtable.keys.table(0, "*"))
+        for folder in bloodtable.keys.folders([std.text.from_utf8_lossy(k) for k in redis_keys(mut c, "*")?]) { out.push(bloodtable.keys.table(0, folder)) }
+        return out
+    }
     for line in redis_text(ask(mut c, ["INFO", "keyspace"])?).split("\n") {
         if !line.starts_with("db") { continue }
         let db = bloodtable.keys.database(line[0..line.find(":") ?? 0])
@@ -164,34 +141,23 @@ priv fn redis_tables(mut c: redis.Client, mut at: At) -> Vec<Table> needs { std.
     out
 }
 
-/// At most `MAX_KEYS`, in order. The server can name a key twice.
-priv fn redis_keys(mut c: redis.Client, pattern: str) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
-    let out: Vec<Vec<u8>> = []
-    let cursor = "0"
-    loop {
-        let found = ask(mut c, ["SCAN", cursor, "MATCH", pattern.clone(), "COUNT", "1000"])?.into_array()?
-        cursor = redis_text(found[0])
-        for key in found[1].clone().into_array()? { out.push(key.clone().into_bytes()?) }
-        if cursor == "0" || out.len() >= MAX_KEYS { break }
-    }
-    out.sort()
-    out.dedup()
-    out.truncate(MAX_KEYS)
-    out
+/// At most `MAX_KEYS`, in order.
+priv fn redis_keys(mut c: Redis, pattern: str) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    c.scan(pattern, MAX_KEYS)?
 }
 
 /// What `type` and `ttl` say about each key.
-priv fn redis_facts(mut c: redis.Client, keys: [Vec<u8>]) -> Vec<(str, i64)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
-    let p = redis.Pipeline.new()
-    for k in keys { p.cmd([.Str("TYPE"), .Bytes(k.clone())]); p.cmd([.Str("TTL"), .Bytes(k.clone())]) }
-    let found = c.exec_pipeline(move p)?
+priv fn redis_facts(mut c: Redis, keys: [Vec<u8>]) -> Vec<(str, i64)> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let jobs: Vec<(Vec<u8>, Vec<redis.Arg>)> = []
+    for k in keys { for word in ["TYPE", "TTL"] { jobs.push((k.clone(), [.Str(word.clone()), .Bytes(k.clone())])) } }
+    let found = c.each(jobs)?
     [(answer_text(found[i * 2]), std.num.parse_i64(answer_text(found[i * 2 + 1])) ?? -1) for i in 0..keys.len]
 }
 
 priv fn answer_text(r: Result<redis.Value, redis.ServerError>) -> str { match r { .Ok(v) => redis_text(v), .Err(e) => e.raw.clone() } }
 
 /// The keys that `look` finds, in its order, and whether there can be more of them.
-priv fn redis_found(mut c: redis.Client, pattern: str, look: bloodtable.look.Look) -> (Vec<Vec<u8>>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn redis_found(mut c: Redis, pattern: str, look: bloodtable.look.Look) -> (Vec<Vec<u8>>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
     let keys = redis_keys(mut c, pattern)?
     let cut = keys.len() >= MAX_KEYS
     let by_key = look.sort.is_empty() || look.sort[0].column == "key"
@@ -206,21 +172,21 @@ priv fn redis_found(mut c: redis.Client, pattern: str, look: bloodtable.look.Loo
     (keys, cut)
 }
 
-priv fn redis_page(mut c: redis.Client, pattern: str, look: bloodtable.look.Look, offset: u64, count: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn redis_page(mut c: Redis, pattern: str, look: bloodtable.look.Look, offset: u64, count: u64) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
     let (keys, _) = redis_found(mut c, pattern, look)?
     let end = std.num.min(offset + count, keys.len())
     let shown = keys[std.num.min(offset, end)..end].to_vec()
     let facts = redis_facts(mut c, shown)?
-    let p = redis.Pipeline.new()
+    let jobs: Vec<(Vec<u8>, Vec<redis.Arg>)> = []
     for i in 0..shown.len() {
         let (length, some) = readers(facts[i].0, MAX_ENTRIES, MAX_VALUE_BYTES)
         for words in [length, some] {
             let args: Vec<redis.Arg> = [.Str(words[0].clone()), .Bytes(shown[i].clone())]
             for w in words[1..words.len()] { args.push(.Str(w.clone())) }
-            p.cmd(args)
+            jobs.push((shown[i].clone(), args))
         }
     }
-    let found = c.exec_pipeline(move p)?
+    let found = c.each(jobs)?
     let rows: Vec<Vec<Cell>> = []
     for i in 0..shown.len() {
         let (kind, ttl) = facts[i].clone()
@@ -321,11 +287,12 @@ priv fn takes_over(word: str) -> bool {
     all.contains(word)
 }
 
-priv fn redis_run(mut c: redis.Client, mut at: At, line: str, limit: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn redis_run(mut c: Redis, mut at: At, line: str, limit: u64) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
     let .Some(words) = sqltext.redis_words(line) else { return .Failed("A quote is not closed, or has something right behind it.") }
     if words.is_empty() { return .Done(0) }
     let first = std.text.lower(std.text.from_utf8_lossy(words[0]))
     if takes_over(first) || first == "client" && words.len() > 1 && std.text.lower(std.text.from_utf8_lossy(words[1])) == "reply" { return .Failed("${std.text.upper(first)} is not supported here.") }
+    if c.is_cluster() && redis_only_one(first, if words.len() > 1 { std.text.lower(std.text.from_utf8_lossy(words[1])) } else { "" }) is .Some(why) { return .Failed(why) }
     go(mut c, mut at, at.own)?
     let answer = c.cmd([.Bytes(w.clone()) for w in words])?
     if first == "select" && words.len() == 2 { at.own = std.num.parse_u64(std.text.from_utf8_lossy(words[1])) ?? at.own; at.now = at.own }
@@ -343,7 +310,7 @@ priv fn value_cell(v: redis.Value) -> Cell {
 }
 
 /// Reads all of the value that `line` names, by its database and its key.
-priv fn redis_whole(mut c: redis.Client, mut at: At, line: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn redis_whole(mut c: Redis, mut at: At, line: str) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
     let words = sqltext.redis_words(line) ?? []
     go(mut c, mut at, bloodtable.keys.database(std.text.from_utf8_lossy(words[0])))?
     let key: redis.Arg = .Bytes(words[1].clone())
@@ -360,24 +327,37 @@ priv fn redis_whole(mut c: redis.Client, mut at: At, line: str) -> Reply needs {
 }
 
 /// Runs `changes` together, unless a key is not as it was.
-priv fn redis_save(mut c: redis.Client, mut at: At, changes: [Change]) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn redis_save(mut c: Redis, mut at: At, changes: [Change]) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
     // The first one says which database.
     let lines = [sqltext.redis_words(change.sql) ?? [] for change in changes]
     go(mut c, mut at, std.num.parse_u64(std.text.from_utf8_lossy(lines[0][1])) ?? 0)?
-    for change in changes { for check in change.checks { let _ = ask(mut c, ["WATCH", check.key()])? } }
+    let keys: Vec<Vec<u8>> = []
+    for words in lines[1..lines.len()] { if words.len() > 1 { keys.push(words[1].clone()) } }
+    for change in changes { for check in change.checks { keys.push(std.bytes.of_str(check.key())) } }
+    let .Some(at) = c.together(keys)? else { return .Failed(APART) }
+    redis_save_at(mut c.nodes[at].client, c.by_sentinel, changes, lines)?
+}
+
+/// The same on the server that has all of the keys. If one is moved elsewhere now, nothing is saved.
+priv fn redis_save_at(mut c: redis.Client, moves: bool, changes: [Change], lines: [Vec<Vec<u8>>]) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    for change in changes { for check in change.checks { let _ = c.cmd_strs(["WATCH", check.key()])? } }
     for change in changes {
         for check in change.checks {
             let kept = match check {
-                .Exists(key) => ask(mut c, ["EXISTS", key.clone()])? == .Int(1)
-                .Absent(key) => ask(mut c, ["EXISTS", key.clone()])? == .Int(0)
-                .Same { key, value } => redis_text(ask(mut c, ["GET", key.clone()])?) == value
+                .Exists(key) => c.cmd_strs(["EXISTS", key.clone()])? == .Int(1)
+                .Absent(key) => c.cmd_strs(["EXISTS", key.clone()])? == .Int(0)
+                .Same { key, value } => redis_text(c.cmd_strs(["GET", key.clone()])?) == value
             }
-            if !kept { let _ = ask(mut c, ["UNWATCH"])?; return .Failed(if check is .Absent(key) { "There is a key ${key} already, so nothing was saved." } else { CONFLICT }) }
+            if !kept { let _ = c.cmd_strs(["UNWATCH"])?; return .Failed(if check is .Absent(key) { "There is a key ${key} already, so nothing was saved." } else { CONFLICT }) }
         }
     }
-    let _ = ask(mut c, ["MULTI"])?
+    let _ = c.cmd_strs(["MULTI"])?
     for words in lines[1..lines.len()] {
-        if (try c.cmd([.Bytes(w.clone()) for w in words])) is .Err(e) { let _ = ask(mut c, ["DISCARD"])?; return .Failed("${redis_message(e)}\nNothing was saved.") }
+        if (try c.cmd([.Bytes(w.clone()) for w in words])) is .Err(e) {
+            let _ = c.cmd_strs(["DISCARD"])?
+            // As from any server that was the primary until now.
+            if e is .Server(s) && s.kind() is .ReadOnly && moves { fail redis.Error.Io(NEW_PRIMARY) }
+            return .Failed("${redis_message(e)}\nNothing was saved.") }
     }
     let .Array(answers) = c.cmd_raw([.Str("EXEC")])? else { return .Failed(CONFLICT) }
     // Redis goes on after an error.
