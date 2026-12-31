@@ -32,7 +32,7 @@ build/bloodtable "Shop production" report.sql              # a saved connection,
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
-own, and **Help** can reset it. **New connection** asks for the kind of database first, or takes a whole address there and fills in the form from it.
+own, and **Help** can reset it. **New connection**, above the list, asks for the kind of database first, or takes a whole address there and fills in the form from it.
 You can also paste an address into **Host**, and **Undo** takes that back. Press **Test** to try it before you save. Passwords go
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
@@ -53,7 +53,7 @@ the form uses what the other one has, so that you change a password or an
 SSH server only once. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
-**Import…** takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
+**Import…**, in the menu of **+** above the list, takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
 Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
 folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
 keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
@@ -69,7 +69,7 @@ also downloads the certificates that AWS signs its databases with, because macOS
 reads. Saved queries can go along. With a password for the file, all of it is encrypted, and only then are saved passwords in it. Without that password
 nobody can open it, also not you. When such a file would run something, the app shows it and asks.
 
-A **folder of such files** can stay linked, from the menu of **Import…**. Its connections are in the list and follow the files, but only those that are not
+A **folder of such files** can stay linked, from the same menu as the other imports. Its connections are in the list and follow the files, but only those that are not
 encrypted. You can open them or add them to your own, but not change them, and nothing in the files can run something on your Mac.
 
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
@@ -189,7 +189,7 @@ into the app instead.
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 
-The search in the settings looks through all of them, and **Reset all** gives everything its usual value again. SQL and data can have
+The search in the settings looks through all of them, and **Reset all…** at the bottom gives everything its usual value again. SQL and data can have
 their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
 choose the text that is shown for NULL, whether rows have numbers, whether selecting a row opens the panel at the side, whether a JSON value
 opens as a tree or as text, what copying whole rows gives, up to how many rows a table is counted by itself, how many results of a run
@@ -258,8 +258,8 @@ files beside `connections.json` that only you can read. SQL with a word such as 
 neither into the history nor into the file of tabs, but it does go into a query that you save.
 
 **Search All Tables**, in the Navigate menu, looks for a text in the values of the tables that you choose. It reads them one after
-another over a connection of its own, which cannot change anything, and shows the first five rows of each while it runs. Click one
-to open its table with this filter. Large tables are slow and keep the server busy, so each gets ten seconds, and
+another over a connection of its own, which cannot change anything, and shows the first five rows of each while it runs. Click one, or go to
+it with the arrows and press Return, to open its table with this filter. Large tables are slow and keep the server busy, so each gets ten seconds, and
 **Stop** keeps what was found. Tables that could not be searched are listed with the reason. Bytes and shapes are left out.
 MongoDB looks in the fields of the first 20 documents, and Elasticsearch for whole words. A DuckDB file, or a SQLite file on a server, is
 searched over the connection that you use, so other queries wait. It is not there for Redis and PGlite, nor if the SSH server
@@ -268,7 +268,7 @@ wants a new code for each connection.
 ## Look after a server
 
 **Server Activity**, in the Database menu, shows who is connected, what they run and what waits for what. It looks again
-every five seconds while you see it, over a connection of its own, and leaves nothing in the history. You can stop a
+every five seconds while you see it, over a connection of its own, and leaves nothing in the history. You can filter the list, stop a
 statement or end a session, except those of this app. SQL Server can only end sessions, and ClickHouse and MongoDB can
 only stop statements.
 
@@ -279,11 +279,11 @@ and moves when you drag its title. Tiles run one after the other over a connecti
 after 30 seconds. Only a single statement that reads can be a tile, and a connection that asks before everything asks you once first.
 
 **Live Messages…**, in the same menu, listens to channels of PostgreSQL, Redis and Valkey, and shows each message as it comes, over a
-connection of its own. The list can be paused, filtered, cleared, copied and exported, and a JSON payload is laid out to read. It keeps
+connection of its own. The list can be paused, filtered, cleared, copied and exported, a list that was cleared comes back with **Undo** until the next message, and a JSON payload is laid out to read. It keeps
 the last 10,000 messages or 16 MB, and says how many older ones it dropped. A lost connection comes back by itself, and a row
 shows where messages can be missing. You can also send a message, which follows the safety of the connection.
 
-A tab can also be a terminal. That is off until you turn on **Terminal tabs** in the settings. Then **New Terminal Tab** (⌃⌘T) opens your
+A tab can also be a terminal. That is off until you turn on **Terminal tabs** in the settings, where **File > Terminal…** leads. Then **New Terminal Tab** (⌃⌘T) opens your
 login shell, **Open in psql** in the Database menu opens the database's own client, signed in to the connection, and **Open SSH Shell** a
 shell on the SSH server that leads to the database, also while the database is down. **Run File in psql** in the Query menu runs all the text
 of a tab. The clients are `psql`, `mysql`, `mariadb`, `redis-cli`, `mongosh` and `sqlite3`. Only the last comes with macOS, and you install the
@@ -293,13 +293,14 @@ once before, and a read-only connection has no client and no SSH shell. What a p
 press a key, and pasting several lines asks first.
 
 **Users and Roles** is for PostgreSQL, MySQL and MariaDB. It creates and drops users, changes passwords, and gives and
-takes rights on databases, schemas and tables. You see the SQL before it runs, with dots for a password. PostgreSQL only
+takes rights on databases, schemas and tables. You see the SQL while you fill in the form, with dots for a password. Changes gather
+in a list at the bottom, where you review all of them before they run. PostgreSQL only
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
 **This Database…** in the Database menu makes the open database a favourite, for development, staging or production if you like. Its name in
 the menu of the title bar then says so.
 
-**Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
+**Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. Two clicks open a database. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
 CockroachDB, SQL Server and DuckDB. PostgreSQL also changes their owner and comment. You see the SQL before it runs. To drop
 one, type its name. What is in a schema only goes with it if you switch that on. The form of a PostgreSQL schema also says which roles
@@ -321,7 +322,7 @@ Queries that only differ in their values are one.
 ## AI apps (MCP)
 
 bloodtable can let AI apps on this Mac use your connections, without giving them a password. It is off until you make a token under **Connect AI
-Apps…** in the app menu. For OpenCode, copy the command there, run it in Terminal and start OpenCode again. Other apps that speak MCP over HTTP need the address
+Apps…** in the app menu, or in Settings, AI apps. The token is only shown until you press **Done**. For OpenCode, copy the command there, run it in Terminal and start OpenCode again. Other apps that speak MCP over HTTP need the address
 and the header that are shown. bloodtable has to be running, and only programs on this Mac can reach it.
 
 An app can list connections, databases, schemas and tables, look at a table, read and count its rows, and run or explain one statement at a time. What it may do is the least of these:
@@ -527,10 +528,10 @@ There PostgreSQL can take along what depends on the tables, and MySQL and MariaD
 
 **Database > Diagram** shows the tables of a schema with lines for their foreign keys. A fork is at the end that can have many rows. For one
 table and those it is linked with, right-click it and choose **Show links in a diagram**. Drag boxes to where you want them: each connection
-keeps that, and the arrow in the bar arranges them automatically again. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
+keeps that, and a button in the bar arranges them automatically again. The bar also chooses whether a table shows its columns, only its keys, or only its name. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
 see what it is linked with, double-click it for its rows, and right-click it for its structure. Hold Shift or Command to pick several tables,
 and join them in a query with the menu of a right click. **⋯** starts a new table, exports a PNG, PDF, SVG, Mermaid or Graphviz file, and says what is
-shown: views, only the names, lines from table to table instead of column to column, and tables that only link two others as lines.
+shown: views, lines from table to table instead of column to column, and tables that only link two others as lines.
 
 The diagram changes tables too. The panel at the right shows the columns and foreign keys of the picked table, and a click opens one of them. The menu
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
@@ -617,7 +618,7 @@ tables. SQL goes into one file, all or nothing, with each table after those that
 gets one file with a sheet for each table. The other formats make a file for each table in a folder. Files that are there already are only replaced after a question, and a
 table that fails does not stop the others.
 
-**Save Database as SQL…** in the File menu does the same with all tables and views, and the file also makes them again,
+**Back Up This Database…** in the File menu does the same with all tables and views, and the file also makes them again,
 with keys, indexes, checks, comments and foreign keys. You choose structure, rows or both, and whether the file first
 drops tables that are there. All of it is from one moment. Triggers, functions, types and users are not in the file: what
 a table needs of them is named before, and at the top of the file. To bring it back, open an empty database and choose
@@ -690,8 +691,8 @@ style of macOS.
 **Keys of…** in Settings, Keys, gives the commands keys like those of TablePlus, as far as they are free here, or the usual ones again. Keys
 that you changed yourself are replaced, which is asked first.
 
-**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
-like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
+**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. The **+** above the list copies the theme that
+you see, or imports a file of this app or of VS Code. Click on a colour to write another one, like `#0b1e2d`. Each change is saved at once, and the arrow takes back all since you opened it.
 A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
 name stays as it is in the app.
 
