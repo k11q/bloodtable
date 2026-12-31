@@ -1102,5 +1102,5 @@ Five parts are separate packages that you can use in your own projects:
 [datagrid](https://github.com/k11q/datagrid), [sqlite](https://github.com/k11q/sqlite), [duckdb](https://github.com/k11q/duckdb),
 [mysql](https://github.com/k11q/mysql) and [sshtunnel](https://github.com/k11q/sshtunnel).
 
-`./check.sh` runs the type checks, lint and tests that must pass before each commit. It tests
+`./check.sh` runs the type checks, lint and tests that must pass before each pull request. It tests
 with real servers in Docker when Docker is running, and with DuckDB if `DUCKDB_LIBRARY` is the path of its library.
