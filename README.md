@@ -381,6 +381,34 @@ push, look at earlier versions and take back changes. The first lines of a file 
 
 Type the keyword in the editor to insert the file. Up to 1,000 files of 1 MB are read for each folder.
 
+## Vim and Emacs keys
+
+The editor can have the keys of Vim or Emacs: **Settings > Editor > Keys in the editor**. The mode is shown below the editor. Shortcuts
+with Command are the same in every mode.
+
+| Vim, in the editor | |
+|---|---|
+| Motions, operators, text objects, counts, registers, marks, macros, `.`, visual modes with lines and blocks | As in Vim |
+| `ys`, `cs`, `ds`, and `S` on a selection | Put quotes or brackets around, change or remove them |
+| `:w`, `:q`, `:wq` | Save, close, both, with the usual questions. `:q!` asks too |
+| `:run`, `:2,5run`, `:runall` | Run, as the buttons do |
+| `:s/a/b/g`, `:%s`, `:noh`, `:12` | Replace, hide what was found, go to a line |
+| `gd`, `K` | Open the table under the cursor, or say its columns |
+| `]d`, `[d` | Go to the next marked mistake, or the one before |
+
+| Vim, in the rows | |
+|---|---|
+| `h j k l`, `gg`, `G`, `0`, `$`, `^D`, `^U`, counts | Go around |
+| `v`, `V`, `y` | Select cells or rows, and copy |
+| `i`, `dd`, `u` | Edit, mark for deletion, undo. Nothing is written before you save |
+| `/`, `n`, `N` | Find |
+
+**Mappings…** in the settings takes the `map` lines and the leader of a `.vimrc`. Nothing in the file is executed, and lines that were
+left out are listed. The commands of Vim that run programs or read files do not exist here.
+
+With Emacs keys, Option is Meta. There are the motions, the kill ring, the mark, `C-t`, `C-s` and `C-r`, and `C-x C-s` saves. Control-Space and
+Control-G belong to Emacs then, and suggestions come with Option-Escape. Characters that need Option cannot be typed in the editor.
+
 ## Sort and filter
 
 Click on the name of a column to sort by it, again to turn the order around, and a third time to stop.
