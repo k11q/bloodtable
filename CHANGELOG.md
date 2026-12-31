@@ -5,6 +5,7 @@ The newest changes are first. A release has the lines below its version.
 ## 0.1.0
 
 - A slow query says why it is slow and which index may help, and on PostgreSQL you can try that index without keeping it
+- The strip of tabs scrolls smoothly, and scrollbars of rows react to the pointer
 - Tabs look like tabs: lines are between them, and the open one goes over into what it shows. A line also sets off the side panel
 - An app to install, with updates that install after a click, links to connections, and files opened from the Finder
 - The app can lock itself while you are away, and Touch ID or the password of the Mac unlocks it
