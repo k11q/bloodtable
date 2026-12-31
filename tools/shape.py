@@ -165,6 +165,22 @@ def functions(lines):
             at = end
         at += 1
 
+# Functions that may have six or more parameters, and why fewer would not make them clearer.
+WIDGET = "A widget: all of it is on the line that draws it, and nothing of it belongs together anywhere else."
+MANY = {
+    "tool": WIDGET,
+    "dialog": WIDGET,
+    "draw_items": WIDGET,
+    "named_field": WIDGET,
+    "file_button": WIDGET,
+    "ask": WIDGET,
+    "draw_ends": WIDGET,
+    "draw_nothing": WIDGET,
+    "side_row": WIDGET,
+    "draw_sql": WIDGET,
+    "Picturing.mark": "A shape: its place, its size and its colour.",
+}
+
 
 def parameters(text):
     """How many parameters the function has that begins this text. All that draws gets the view and the theme, so those two are not counted."""
@@ -207,7 +223,10 @@ def measure():
                 found["long"] += [f"{place} {len(body)}"] if len(body) > 50 else []
                 found["deep"] += [place] if deep else []
             if parameters(" ".join(body[:12])) >= 6:
-                found["parameters"].append(place)
+                if name in MANY:
+                    needed.add(name)
+                else:
+                    found["parameters"].append(place)
         for m in re.finditer(r"(?ms)^pub struct (\w+) \{\n(.*?)^\}", "\n".join(lines)):
             if m.group(1) in FIELDS and f.startswith("app/"):
                 fields[m.group(1)] = len(re.findall(r"(?m)^    (?:pub|priv) ", m.group(2)))
@@ -221,7 +240,7 @@ def measure():
             needed.add(pair)
         elif len(v) > 1:
             found["copies"].append(" ".join(v))
-    return found, fields, (STAY.keys() | APART.keys()) - needed
+    return found, fields, (STAY.keys() | MANY.keys() | APART.keys()) - needed
 
 
 def main():
