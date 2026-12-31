@@ -2,7 +2,14 @@
 
 bloodtable has no numbered releases yet. The newest changes are first.
 
+<<<<<<< HEAD
 - A slow query says why it is slow and which index may help, and on PostgreSQL you can try that index without keeping it
+=======
+- Tabs look like tabs: lines are between them, and the open one goes over into what it shows. A line also sets off the side panel
+- The app can lock itself while you are away, and Touch ID or the password of the Mac unlocks it
+- Vim keys in the editor and in the rows, and Emacs keys in the editor, if you choose them in the settings
+- Each database has its logo, in the list of connections and wherever you choose one
+>>>>>>> tips
 - Controls are beside what they change: Run is below the editor, and filters are above their lists
 - Buttons that are only a symbol say what they do when the pointer rests on them
 - AI apps such as OpenCode can use your connections over MCP, as far as you let them

@@ -1,0 +1,300 @@
+/// Emacs keys, as far as the usual ones do not have them. The keys come as `C-f` and `M-f`, where Option is Meta.
+namespace codeedit
+
+/// How many killed texts are kept.
+const KILLS: u64 = 60
+
+/// What the last command was, as some go on with it.
+@derive(Copy, Eq) enum Before { Other, Kill, Yank { from: u64, to: u64 } }
+
+/// Finding while the text is typed. `start` is where it began.
+struct Quest { text: str = "", back: bool = false, start: u64, failed: bool = false }
+
+pub struct Emacs {
+    /// What was killed, the newest at the end, and the one that was put in last.
+    ring: Vec<str> = []
+    turn: u64 = 0
+    last: Before = .Other
+    /// The other end of the region, and whether it is shown.
+    mark: Option<u64> = .None
+    active: bool = false
+    /// After `C-x`.
+    prefix: bool = false
+    quest: Option<Quest> = .None
+    sought: str = ""
+    waits: bool = false
+    asks: Vec<Ask> = []
+    pub comment: str = "-- "
+}
+
+/// Whether the usual keys write text.
+pub fn Emacs.types(m: Emacs) -> bool { !m.prefix && m.quest is .None }
+
+pub fn Emacs.waits(m: Emacs) -> bool { m.waits }
+
+/// What to show below the editor.
+pub fn Emacs.status(m: Emacs) -> str {
+    if m.quest is .Some(q) { return "${if q.failed { "Not found" } else { "Find" }}${if q.back { " upwards" } else { "" }}: ${q.text}" }
+    if m.prefix { "⌃X" } else if m.active { "Mark" } else { "" }
+}
+
+/// Forgets what is not complete, as before another text.
+pub fn Emacs.leave(mut m: Emacs) {
+    m.mark = .None; m.active = false; m.prefix = false; m.waits = false
+    m.quest = .None
+    m.last = .Other
+}
+
+/// What a usual action means while there is a mark: going somewhere selects, and typing does not replace the region.
+pub fn Emacs.turned(mut m: Emacs, mut e: Editor, move action: Action) -> Action {
+    match action {
+        .Release | .Scroll { .. } | .Point(_) | .Focus(_) | .Copy | .Paste | .Stroke(_) | .Fold { .. } => return action
+        _ => {}
+    }
+    m.last = .Other
+    if m.quest.clone() is .Some(q) { m.end_quest(mut e, q) }
+    if !m.active { return action }
+    if action is .Move { step, select: false } { return .Move { step, select: true } }
+    m.active = false
+    if action is .Insert(_) || action is .NewLine { let (_, caret) = e.selection(); e.select(caret, caret) }
+    action
+}
+
+/// The text of the clipboard, after `Ask.Paste`.
+pub fn Emacs.paste(mut m: Emacs, mut e: Editor, text: str, frame: Frame) {
+    if !std.mem.replace(mut m.waits, false) { return }
+    let text = plain_breaks(text)
+    // Another app can have copied something since.
+    if text != "" && (m.ring.is_empty() || m.ring[m.ring.len() - 1] != text) { m.keep(text) }
+    if m.ring.is_empty() { return }
+    m.turn = m.ring.len() - 1
+    let at = e.main_caret().caret
+    e.select(at, at)
+    m.put(mut e, at, at)
+    e.reveal(frame)
+}
+
+priv fn Emacs.keep(mut m: Emacs, text: str) {
+    m.ring.push(text.clone())
+    if m.ring.len() > KILLS { let _ = try m.ring.remove(0) }
+}
+
+/// Puts the chosen kill over a part.
+priv fn Emacs.put(mut m: Emacs, mut e: Editor, lo: u64, hi: u64) {
+    let text = m.ring[m.turn].clone()
+    e.commit([Part { lo, hi, text: text.clone() }])
+    m.mark = .Some(lo)
+    m.active = false
+    m.last = .Yank { from: lo, to: lo + text.len() }
+    e.select(lo + text.len(), lo + text.len())
+}
+
+/// One key.
+pub fn Emacs.press(mut m: Emacs, mut e: Editor, key: str, frame: Frame) -> Vec<Ask> {
+    m.asks = []
+    if m.quest.clone() is .Some(q) {
+        if m.look(mut e, move q, key, frame) { e.reveal(frame); return std.mem.replace(mut m.asks, []) }
+    }
+    let last = std.mem.replace(mut m.last, .Other)
+    if std.mem.replace(mut m.prefix, false) { m.after_prefix(mut e, key, frame) } else { m.run(mut e, key, last, frame) }
+    std.mem.replace(mut m.asks, [])
+}
+
+priv fn Emacs.go(mut m: Emacs, mut e: Editor, step: Step, frame: Frame) { e.change(.Move { step, select: m.active }, frame) }
+
+priv fn Emacs.go_to(mut m: Emacs, mut e: Editor, to: u64) {
+    let (anchor, _) = e.selection()
+    e.select(if m.active { anchor } else { to }, to)
+}
+
+/// Removes a part and remembers it. Kills that follow each other are one.
+priv fn Emacs.kill(mut m: Emacs, mut e: Editor, lo: u64, hi: u64, last: Before) {
+    if lo == hi { m.last = last; return }
+    let text = e.text()[lo..hi].clone()
+    let n = m.ring.len()
+    if last is .Kill && n > 0 {
+        let backward = hi == e.main_caret().caret && lo < hi
+        m.ring[n - 1] = if backward { "${text}${m.ring[n - 1]}" } else { "${m.ring[n - 1]}${text}" }
+    } else { m.keep(text) }
+    m.asks.push(.Copy(m.ring[m.ring.len() - 1].clone()))
+    m.active = false
+    m.last = .Kill
+    e.commit([Part { lo, hi, text: "" }])
+    e.select(lo, lo)
+}
+
+priv fn Emacs.run(mut m: Emacs, mut e: Editor, key: str, last: Before, frame: Frame) {
+    let text = e.text().clone()
+    let at = e.main_caret().caret
+    let (lo, hi) = e.range()
+    match key {
+        "C-f" => m.go(mut e, .Right, frame)
+        "C-b" => m.go(mut e, .Left, frame)
+        "C-n" => m.go(mut e, .Down, frame)
+        "C-p" => m.go(mut e, .Up, frame)
+        "C-a" => m.go(mut e, .LineStart, frame)
+        "C-e" => m.go(mut e, .LineEnd, frame)
+        "C-v" => m.go(mut e, .PageDown, frame)
+        "M-v" => m.go(mut e, .PageUp, frame)
+        "M-f" => m.go(mut e, .WordRight, frame)
+        "M-b" => m.go(mut e, .WordLeft, frame)
+        "M-<" => { if !m.active { m.mark = .Some(at) }; m.go(mut e, .Start, frame) }
+        "M->" => { if !m.active { m.mark = .Some(at) }; m.go(mut e, .End, frame) }
+        "M-}" => m.go_to(mut e, if paragraph(text, at, true, 1) is .Some(w) { w.to } else { text.len() })
+        "M-{" => m.go_to(mut e, if paragraph(text, at, false, 1) is .Some(w) { w.to } else { 0 })
+        "M-m" => m.go_to(mut e, first_text(text, at))
+        "C-l" => { let rows = e.rows(frame); e.scroll.y = row_of(rows, at).to_f32() * frame.line_h - (frame.h - frame.line_h) / 2.0; e.scroll = e.clamp_scroll(e.scroll, frame) }
+        "C-d" => { m.active = false; e.change(.DeleteForward, frame) }
+        "C-h" => { m.active = false; e.change(.DeleteBack, frame) }
+        "C-j" | "C-m" => { m.active = false; e.select(at, at); e.change(.NewLine, frame) }
+        "C-o" => { m.active = false; e.commit([Part { lo: at, hi: at, text: "\n" }]); e.select(at, at) }
+        "C-k" => m.kill(mut e, at, if at_end(text, at) { std.num.min(at + 1, text.len()) } else { line_end(text, at) }, last)
+        "M-d" => m.kill(mut e, at, target(text, at, .WordRight), last)
+        "M-<BS>" => m.kill(mut e, target(text, at, .WordLeft), at, last)
+        "C-w" => if lo < hi { m.kill(mut e, lo, hi, .Other) } else if m.mark is .Some(k) { let k = std.num.min(k, text.len()); m.kill(mut e, std.num.min(k, at), std.num.max(k, at), .Other) } else { m.asks.push(.Say("There is no mark yet. ⌃Space sets one.")) }
+        "M-w" => if lo < hi { m.keep(text[lo..hi].clone()); m.asks.push(.Copy(text[lo..hi].clone())); m.active = false; e.select(at, at) }
+        "C-y" => { m.waits = true; m.asks.push(.Paste) }
+        "M-y" => if last is .Yank { from, to } { m.turn = if m.turn == 0 { m.ring.len() - 1 } else { m.turn - 1 }; m.put(mut e, from, to) }
+        "C-<Space>" => { m.mark = .Some(at); m.active = true; e.select(at, at) }
+        "C-g" | "<Esc>" => { m.active = false; e.select(at, at) }
+        "C-/" => m.undo(mut e, frame)
+        "C-x" => m.prefix = true
+        "C-s" | "C-r" => m.quest = .Some(Quest { back: key == "C-r", start: at })
+        "C-t" => {
+            // At the end of a line, the two before it change places.
+            let mid = if at_end(text, at) { before(text, at) } else { at }
+            if mid == 0 || at_start(text, mid) { return }
+            let (from, to) = (before(text, mid), after(text, mid))
+            m.change_part(mut e, from, to, "${text[mid..to]}${text[from..mid]}")
+        }
+        "M-t" => {
+            let end = target(text, at, .WordRight)
+            // Inside a word or at its end, that is the first of the two.
+            let b0 = target(text, end, .WordLeft)
+            let a0 = target(text, b0, .WordLeft)
+            let a1 = target(text, a0, .WordRight)
+            if end == b0 || a1 > b0 || a0 == a1 { return }
+            m.change_part(mut e, a0, end, "${text[b0..end]}${text[a1..b0]}${text[a0..a1]}")
+        }
+        "M-u" | "M-l" | "M-c" => {
+            let end = target(text, at, .WordRight)
+            let from = target(text, end, .WordLeft)
+            if from < at { from = at }
+            let word = text[from..end].clone()
+            if word == "" { return }
+            let one = word.next_grapheme(0)
+            m.change_part(mut e, from, end, match key { "M-u" => std.text.upper(word), "M-l" => std.text.lower(word), _ => "${std.text.upper(word[0..one].clone())}${std.text.lower(word[one..word.len()].clone())}" })
+        }
+        "M-;" => { m.active = false; let mark = m.comment.clone(); e.toggle_lines(mark, frame) }
+        _ => return
+    }
+    e.reveal(frame)
+}
+
+priv fn Emacs.undo(mut m: Emacs, mut e: Editor, frame: Frame) {
+    m.active = false
+    e.change(.Undo, frame)
+    // What comes back is not a region.
+    let (lo, _) = e.range()
+    e.select(lo, lo)
+}
+
+priv fn Emacs.change_part(mut m: Emacs, mut e: Editor, lo: u64, hi: u64, text: str) {
+    m.active = false
+    e.commit([Part { lo, hi, text: text.clone() }])
+    e.select(lo + text.len(), lo + text.len())
+}
+
+priv fn Emacs.after_prefix(mut m: Emacs, mut e: Editor, key: str, frame: Frame) {
+    let text = e.text().clone()
+    let at = e.main_caret().caret
+    match key {
+        "C-x" => if m.mark is .Some(k) { m.mark = .Some(at); m.active = true; e.select(at, std.num.min(k, text.len())) }
+        "h" => { m.mark = .Some(text.len()); m.active = true; e.select(text.len(), 0) }
+        "u" => m.undo(mut e, frame)
+        "k" => m.asks.push(.Close)
+        "C-s" => m.asks.push(.Save)
+        "C-t" => {
+            let start = line_start(text, at)
+            if start == 0 { return }
+            let (above, end) = (line_start(text, start - 1), line_end(text, at))
+            m.change_part(mut e, above, end, "${text[start..end]}\n${text[above..start - 1]}")
+            let past = std.num.min(end + 1, e.text().len())
+            e.select(past, past)
+        }
+        "C-g" | "<Esc>" => {}
+        _ => m.asks.push(.Say("⌃X ${key.replace("C-", "⌃").replace("M-", "⌥")} does nothing here"))
+    }
+    e.reveal(frame)
+}
+
+/// A key while finding. Returns false if it ends that, and is a command itself.
+priv fn Emacs.look(mut m: Emacs, mut e: Editor, move q: Quest, key: str, frame: Frame) -> bool {
+    match key {
+        "C-s" | "C-r" => {
+            q.back = key == "C-r"
+            if q.text == "" { q.text = m.sought.clone() }
+            m.seek(mut e, move q, true, frame)
+        }
+        "<BS>" | "C-h" => {
+            q.text = q.text[0..q.text.prev_grapheme(q.text.len())].clone()
+            e.select(q.start, q.start)
+            m.seek(mut e, move q, false, frame)
+        }
+        "C-g" => { e.select(q.start, q.start); m.quest = .None; m.keep_region(mut e, q.start) }
+        "<CR>" | "<Esc>" => m.end_quest(mut e, q)
+        _ => {
+            if key.starts_with("C-") || key.starts_with("M-") { m.end_quest(mut e, q); return false }
+            q.text.push(if key.len() > 1 && key.byte(0) == '<' { return true } else { key })
+            m.seek(mut e, move q, false, frame)
+        }
+    }
+    true
+}
+
+/// Finds the text from where the last place was, or with `next` after it.
+priv fn Emacs.seek(mut m: Emacs, mut e: Editor, move q: Quest, next: bool, frame: Frame) {
+    if q.text != "" {
+        let (lo, hi) = e.range()
+        // Upwards, the place itself still counts while more is typed.
+        let from = if q.back { if next { lo } else { std.num.min(lo + q.text.len(), e.text().len()) } } else if next { hi } else { lo }
+        e.select(from, from)
+        q.failed = !e.find(q.text, q.text == std.text.lower(q.text), !q.back, frame)
+        if q.failed { e.select(lo, hi) }
+    }
+    m.quest = .Some(q)
+}
+
+/// The caret stays where the text was found.
+priv fn Emacs.end_quest(mut m: Emacs, mut e: Editor, q: Quest) {
+    if q.text != "" { m.sought = q.text.clone() }
+    m.quest = .None
+    let (lo, hi) = e.range()
+    if !m.active { m.mark = .Some(q.start) }
+    m.keep_region(mut e, if lo == hi { hi } else if q.back { lo } else { hi })
+}
+
+priv fn Emacs.keep_region(mut m: Emacs, mut e: Editor, at: u64) {
+    let from = if m.active { std.num.min(m.mark ?? at, e.text().len()) } else { at }
+    e.select(from, at)
+}
+
+const EMACS_CONTROL: str = "abdefghjklmnoprstvwxy/"
+
+/// How Emacs calls a key that it has a meaning for. While `typing`, those that write are not among them.
+pub fn emacs_key(key: ui.KeyIn, mods: ui.Mods, typing: bool) -> Option<str> {
+    if mods.cmd { return .None }
+    if key is .Char { ch } {
+        let c = std.text.from_scalar(ch)
+        if mods == (ui.Mods { ctrl: true }) && EMACS_CONTROL.contains(c) { return .Some("C-${c}") }
+        // `C-_` and `C-@`.
+        if mods == (ui.Mods { ctrl: true, shift: true }) { return if ch == '-' { .Some("C-/") } else if ch == '2' { .Some("C-<Space>") } else { .None } }
+        if mods == (ui.Mods { opt: true }) && "bcdflmtuvwy;".contains(c) { return .Some("M-${c}") }
+        if mods == (ui.Mods { opt: true, shift: true }) { return if ch == ',' { .Some("M-<") } else if ch == '.' { .Some("M->") } else if ch == '[' { .Some("M-{") } else if ch == ']' { .Some("M-}") } else { .None } }
+        return .None
+    }
+    if key is .Space && mods == (ui.Mods { ctrl: true }) { return .Some("C-<Space>") }
+    if key is .Backspace && mods == (ui.Mods { opt: true }) { return .Some("M-<BS>") }
+    if mods != (ui.Mods {}) && mods != (ui.Mods { shift: true }) || typing && !(key is .Escape) { return .None }
+    match key { .Escape => .Some("<Esc>"), .Enter => .Some("<CR>"), .Backspace => .Some("<BS>"), .Space => .Some(" "), _ => .None }
+}

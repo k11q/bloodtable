@@ -100,13 +100,18 @@ the Database menu and in the list, lets go of the server and leaves everything o
 Through an SSH tunnel or a SOCKS proxy, the menu of the connection also has how much was received and sent. That is what the database gave
 and got, without what SSH adds. Each new connection starts again from zero.
 
-Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
+Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. Without
+an icon of its own, it has the logo of its database. The
 search finds all of these. Right-click a tag beside the list to rename it, give it a colour, or take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
 Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
 connections to the favourites. A **project** is for all that belongs together: choose one above the list to see only that. The menu of a connection moves
 it to a project, and the same menu above the list orders, renames and deletes them. After moving or tagging there is an **Undo**.
 Sort the list by **Own order**, and you can drag a connection between two others. A line shows where it lands, and the order is kept.
+With **Lock when you are away** in the settings, all windows are hidden after some minutes without a key or the pointer, until Touch ID or the
+password of the Mac unlocks them. **Lock Now** (⌃⌘L) does it at once. What runs goes on, and AI apps keep what you allowed them. The lock keeps
+people away from your windows. It does not encrypt anything, and other programs of your account are not kept out.
+
 Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
 the app says why and leaves it alone.
 
@@ -384,6 +389,34 @@ push, look at earlier versions and take back changes. The first lines of a file 
 ```
 
 Type the keyword in the editor to insert the file. Up to 1,000 files of 1 MB are read for each folder.
+
+## Vim and Emacs keys
+
+The editor can have the keys of Vim or Emacs: **Settings > Editor > Keys in the editor**. The mode is shown below the editor. Shortcuts
+with Command are the same in every mode.
+
+| Vim, in the editor | |
+|---|---|
+| Motions, operators, text objects, counts, registers, marks, macros, `.`, visual modes with lines and blocks | As in Vim |
+| `ys`, `cs`, `ds`, and `S` on a selection | Put quotes or brackets around, change or remove them |
+| `:w`, `:q`, `:wq` | Save, close, both, with the usual questions. `:q!` asks too |
+| `:run`, `:2,5run`, `:runall` | Run, as the buttons do |
+| `:s/a/b/g`, `:%s`, `:noh`, `:12` | Replace, hide what was found, go to a line |
+| `gd`, `K` | Open the table under the cursor, or say its columns |
+| `]d`, `[d` | Go to the next marked mistake, or the one before |
+
+| Vim, in the rows | |
+|---|---|
+| `h j k l`, `gg`, `G`, `0`, `$`, `^D`, `^U`, counts | Go around |
+| `v`, `V`, `y` | Select cells or rows, and copy |
+| `i`, `dd`, `u` | Edit, mark for deletion, undo. Nothing is written before you save |
+| `/`, `n`, `N` | Find |
+
+**Mappings…** in the settings takes the `map` lines and the leader of a `.vimrc`. Nothing in the file is executed, and lines that were
+left out are listed. The commands of Vim that run programs or read files do not exist here.
+
+With Emacs keys, Option is Meta. There are the motions, the kill ring, the mark, `C-t`, `C-s` and `C-r`, and `C-x C-s` saves. Control-Space and
+Control-G belong to Emacs then, and suggestions come with Option-Escape. Characters that need Option cannot be typed in the editor.
 
 ## Sort and filter
 
@@ -889,6 +922,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/traffic.blood` | Counts what goes through an SSH tunnel or a proxy |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/link.blood` | The steps while connecting, why it failed, and disconnecting |
+| `app/logos.blood` | The logos of the databases |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |

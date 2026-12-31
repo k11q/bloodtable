@@ -1,0 +1,436 @@
+/// The lines that are typed below the editor with Vim keys: commands after `:`, and finding after `/` and `?`.
+namespace codeedit
+
+/// Starts to type a line. With a count or a selection, `:` already has the lines that are meant.
+fn Vim.open(mut v: Vim, c: Cmd) {
+    let kind = if c.key == ":" { ":" } else { c.key.clone() }
+    let text = if kind != ":" { "" } else if v.is_visual() { "'<,'>" } else if c.count > 1 { ".,.+${c.count - 1}" } else if c.count == 1 { "." } else { "" }
+    v.line = .Some(Line { kind, text, cmd: c.clone() })
+}
+
+/// The last line of a kind that was typed.
+fn Vim.last_line(v: Vim, kind: str) -> str {
+    let i = v.lines.len()
+    while i > 0 { i -= 1; if v.lines[i].0 == kind { return v.lines[i].1.clone() } }
+    ""
+}
+
+/// A key while a line is typed.
+fn Vim.type_line(mut v: Vim, mut e: Editor, key: str, frame: Frame) -> bool {
+    let .Some(l) = v.line else { return false }
+    let text = l.text.clone()
+    let back = l.back
+    match key {
+        "<Esc>" | "<C-c>" | "<C-[>" => { v.line = .None; return true }
+        "<CR>" | "<C-j>" => {
+            let cmd = l.cmd.clone()
+            let kind = l.kind.clone()
+            v.line = .None
+            if text != "" { v.lines.push((kind.clone(), text.clone())) }
+            if kind == ":" { return v.obey(mut e, text, frame) }
+            let pattern = if text == "" { v.search.clone() } else { text }
+            if pattern == "" { return false }
+            return v.do(mut e, Cmd { arg: pattern, ..cmd }, frame)
+        }
+        "<BS>" | "<C-h>" => { if text == "" { v.line = .None; return true }; text = text[0..text.prev_grapheme(text.len())].clone() }
+        "<C-u>" => text = ""
+        "<C-w>" => text = text[0..word_back(text, text.len(), false, 1)].clone()
+        "<Up>" | "<Down>" | "<C-p>" | "<C-n>" => {
+            let old = [o.1.clone() for o in v.lines if o.0 == l.kind]
+            let up = key == "<Up>" || key == "<C-p>"
+            back = if up { std.num.min(back + 1, old.len()) } else { back.saturating_sub(1) }
+            text = if back == 0 { "" } else { old[old.len() - back].clone() }
+        }
+        "<Tab>" => {}
+        _ => { if key.len() > 1 && key.byte(0) == '<' { return true }; text.push(key) }
+    }
+    v.line = .Some(Line { kind: l.kind.clone(), text, cmd: l.cmd.clone(), back })
+    true
+}
+
+/// A pattern of Vim as one that the search understands. Case matters, unless `\c` or `any_case` says otherwise.
+fn pattern_of(text: str, any_case: bool) -> regex.PcreMatcher fails { regex.Refused } {
+    let (out, i, fold) = ("", 0u64, any_case)
+    // How much is special without a backslash: nothing with `\V`, all signs with `\v`.
+    let (plain, very) = (false, false)
+    // What comes after `\ze` has to be there, but is not part of it.
+    let ends = false
+    while i < text.len() {
+        let next = text.next_grapheme(i)
+        let c = text[i..next].clone()
+        i = next
+        let slash = c == "\\" && i < text.len()
+        if slash { next = text.next_grapheme(i); c = text[i..next].clone(); i = next }
+        if slash {
+            match c {
+                "v" => { very = true; plain = false; continue }
+                "V" => { plain = true; very = false; continue }
+                "m" | "M" => { plain = false; very = false; continue }
+                "c" => { fold = true; continue }
+                "C" => { fold = false; continue }
+                "z" if i < text.len() => {
+                    let what = text.byte(i)
+                    i += 1
+if what == 's' { out.push("\\K") } else if what == 'e' { out.push("(?="); ends = true }
+                    continue
+                }
+                _ => {}
+            }
+        }
+        // Whether the sign is one that does something.
+        let acts = match c {
+            "." | "*" | "[" | "~" => slash == plain
+            "^" => !slash && (!plain || i == 1)
+            "$" => !slash && (!plain || i == text.len())
+            "+" | "=" | "?" | "{" | "(" | ")" | "|" | "<" | ">" => slash != very
+            _ => slash
+        }
+        if !acts { out.push(if c.len() == 1 && !std.text.is_ascii_alnum(c.byte(0)) && !is_blank(c.byte(0)) && c != "\n" && c != "_" { "\\${c}" } else { c }); continue }
+        match c {
+            "<" => out.push("\\b(?=\\w)")
+            ">" => out.push("\\b(?<=\\w)")
+            "=" => out.push("?")
+            "~" => out.push("~")
+            "[" => {
+                let close = std.bytes.find_byte(text, std.num.min(i + if i < text.len() && text.byte(i) == '^' { 2 } else { 1 }, text.len()), text.len(), ']')
+                if close >= text.len() { out.push("\\["); continue }
+                out.push("[${text[i..close].clone().replace("[", "\\[").replace("\\[:", "[:")}]")
+                i = close + 1
+            }
+            "{" => {
+                let close = std.bytes.find_byte(text, i, text.len(), '}')
+                if close >= text.len() { fail regex.Refused { from: i, to: i, why: "a } is missing" } }
+                let inner = text[i..close].clone().replace("\\", "")
+                let lazy = inner.starts_with("-")
+                if lazy { inner = inner[1..inner.len()].clone() }
+                if inner == "" { out.push("*") } else { out.push("{${if inner.starts_with(",") { "0" } else { "" }}${inner}}") }
+                if lazy { out.push("?") }
+                i = close + 1
+            }
+            "a" => out.push("[A-Za-z]")
+            "l" => out.push("[a-z]")
+            "u" => out.push("[A-Z]")
+            "x" => out.push("[0-9A-Fa-f]")
+            "h" => out.push("[A-Za-z_]")
+            "s" => out.push("[ \\t]")
+            "S" => out.push("[^ \\t\\n]")
+            "." | "*" | "^" | "$" | "+" | "?" | "(" | ")" | "|" | "d" | "D" | "w" | "W" | "n" | "t" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                if c.len() == 1 && std.text.is_ascii_alnum(c.byte(0)) { out.push("\\") }
+                out.push(c)
+            }
+            _ => out.push(if std.text.is_ascii_alnum(c.byte(0)) || c.byte(0) >= 128 { c } else { "\\${c}" })
+        }
+    }
+    if ends { out.push(")") }
+    regex.compile_pcre_with(out, regex.PcreOptions { case_insensitive: fold, multi_line: true })?
+}
+
+/// At most so many places are lit.
+const LIT: u64 = 100_000
+
+/// Finds all places again if the pattern or the text has changed.
+priv fn Vim.light(mut v: Vim, e: Editor, m: regex.PcreMatcher) {
+    if v.lit_rev == .Some(e.rev()) && v.lit_for == v.search { return }
+    let hay = std.bytes.of_str(e.text())
+    let (all, at): (Vec<(u64, u64)>, u64) = ([], 0)
+    while at <= hay.len() && all.len() < LIT && m.find_at(hay, at) is .Some(s) {
+        if s.hi > s.lo { all.push((s.lo, s.hi)) }
+        at = if s.hi > s.lo { s.hi } else { after(e.text(), s.hi) + if s.hi == hay.len() { 1 } else { 0 } }
+    }
+    v.lit = all
+    v.lit_rev = .Some(e.rev())
+    v.lit_for = v.search.clone()
+}
+
+/// The places that the last search has found, as long as the text is the same.
+pub fn Vim.found(v: Vim, e: Editor) -> Vec<(u64, u64)> { if v.lit_rev == .Some(e.rev()) && !v.dark { v.lit.clone() } else { [] } }
+
+/// The `n`th place with the pattern after `at`, or before it. After the last one, it goes on with the first.
+fn Vim.search_way(mut v: Vim, e: Editor, at: u64, n: u64, upward: bool) -> Option<Way> {
+    if v.search == "" { v.asks.push(.Say("Nothing to look for yet")); return .None }
+    let .Ok(m) = try pattern_of(v.search, false) else { v.asks.push(.Say("${v.search} is no pattern")); return .None }
+    v.light(e, m)
+    v.dark = false
+    let text = e.text()
+    let hay = std.bytes.of_str(text)
+    let to = at
+    for _ in 0..n {
+        let next: Option<u64> = .None
+        if upward {
+            for p in v.lit { if p.0 < to { next = .Some(p.0) } }
+            if next is .None && !v.lit.is_empty() { next = .Some(v.lit[v.lit.len() - 1].0) }
+        } else {
+            if to < text.len() && m.find_at(hay, after(text, to)) is .Some(s) && s.lo < text.len() { next = .Some(s.lo) }
+            if next is .None && m.find_at(hay, 0) is .Some(s) { next = .Some(s.lo) }
+        }
+        let .Some(found) = next else { v.asks.push(.Say("Nothing found for ${v.search}")); return .None }
+        to = found
+    }
+    .Some(Way { to, cover: .Before })
+}
+
+/// Reads the place of a line in a command, counted from zero.
+priv fn Vim.address(mut v: Vim, e: Editor, text: str, mut i: u64) -> Option<i64> {
+    let doc = e.text()
+    let here = line_of(doc, v.at).to_i64()
+    let line: Option<i64> = .None
+    let start = i
+    if i >= text.len() { return .None }
+    let c = text.byte(i)
+    if std.text.is_ascii_digit(c) { line = .Some(number(text, mut i).to_i64() - 1) }
+    else if c == '.' { line = .Some(here); i += 1 }
+    else if c == '$' { line = .Some(line_of(doc, doc.len()).to_i64()); i += 1 }
+    else if c == '\'' && i + 1 < text.len() {
+        if e.mark(text.byte(i + 1)) is .Some(at) { line = .Some(line_of(doc, std.num.min(at, doc.len())).to_i64()) }
+        i += 2
+    } else if c == '/' || c == '?' {
+        i += 1
+        v.search = until(text, mut i, c)
+        let from = if c == '/' { line_end(doc, v.at) } else { line_start(doc, v.at) }
+        let .Some(way) = v.search_way(e, from, 1, c == '?') else { return .None }
+        line = .Some(line_of(doc, way.to).to_i64())
+    }
+    while i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') {
+        let up = text.byte(i) == '-'
+        i += 1
+        let by: i64 = if i < text.len() && std.text.is_ascii_digit(text.byte(i)) { number(text, mut i).to_i64() } else { 1 }
+        line = .Some((line ?? here) + if up { -by } else { by })
+    }
+    if line is .None && c != ',' && c != ';' && i > start { v.asks.push(.Say("There is no such line")); v.lost = true }
+    line
+}
+
+priv fn number(text: str, mut i: u64) -> u64 {
+    let n: u64 = 0
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { n = std.num.min(n * 10 + (text.byte(i) - '0').to_u64(), 1_000_000_000); i += 1 }
+    n
+}
+
+/// The text up to the next `end` without a backslash, and goes past it.
+priv fn until(text: str, mut i: u64, end: u8) -> str {
+    let (out, from) = ("", i)
+    while i < text.len() {
+        if text.byte(i) == end { out.push(text[from..i]); i += 1; return out }
+        if text.byte(i) == '\\' && i + 1 < text.len() {
+            if text.byte(i + 1) == end { out.push(text[from..i]); from = i + 1 }
+            i += 1
+        }
+        i = after(text, i)
+    }
+    out.push(text[from..i])
+    out
+}
+
+/// Whether `name` is `whole`, or the start of it with at least `least` letters.
+priv fn is_short(name: str, whole: str, least: u64) -> bool { name.len() >= least && whole.starts_with(name) }
+
+/// Does what a typed command says.
+priv fn Vim.obey(mut v: Vim, mut e: Editor, typed: str, frame: Frame) -> bool {
+    let line = typed.trim()
+    while line.starts_with(":") { line = line[1..line.len()].trim() }
+    let i: u64 = 0
+    v.lost = false
+    let doc = e.text()
+    let last = line_of(doc, doc.len()).to_i64()
+    let (lo, hi): (Option<i64>, Option<i64>) = (.None, .None)
+    if line.starts_with("%") { lo = .Some(0); hi = .Some(last); i = 1 } else {
+        hi = v.address(e, line, mut i)
+        while i < line.len() && (line.byte(i) == ',' || line.byte(i) == ';') {
+            i += 1
+            lo = .Some(hi ?? line_of(doc, v.at).to_i64())
+            hi = .Some(v.address(e, line, mut i) ?? line_of(doc, v.at).to_i64())
+        }
+    }
+    if v.lost { return false }
+    let given = hi is .Some(_)
+    let to = hi ?? line_of(doc, v.at).to_i64()
+    let from = lo ?? to
+    let (from, to) = if from > to { (to, from) } else { (from, to) }
+    while i < line.len() && is_blank(line.byte(i)) { i += 1 }
+    let start = i
+    while i < line.len() && std.text.is_ascii_alpha(line.byte(i)) { i += 1 }
+    let name = line[start..i].clone()
+    // `s` can have anything after it, also a letter of its flags.
+    if name == "" && i < line.len() { i += 1; if i < line.len() && line[start..i] == "&" && line.byte(i) == '&' { i += 1 }; name = line[start..i].clone() }
+    let rest = line[i..line.len()].trim()
+    if name == "" {
+        if !given { return line == "" }
+        v.at = first_place(doc, line_at(doc, std.num.max(std.num.min(hi ?? 0, last), 0).to_u64()))
+        return true
+    }
+    if to > last || from < 0 { v.asks.push(.Say("There are only ${last + 1} lines")); return false }
+    let (start, end) = (line_at(doc, from.to_u64()), line_end(doc, line_at(doc, to.to_u64())))
+    // Undoing goes back there.
+    if given { e.select(start, start) }
+    let force = rest == "!"
+    let bare = rest == "" || force
+    if bare && !given {
+        if is_short(name, "write", 1) || is_short(name, "update", 2) || name == "wa" { v.asks.push(.Save); return true }
+        if is_short(name, "quit", 1) || name == "close" { v.asks.push(.Close); return true }
+        if name == "wq" || is_short(name, "xit", 1) { v.asks.push(.Save); v.asks.push(.Close); return true }
+        if name == "runall" { v.asks.push(.RunAll); return true }
+        if is_short(name, "nohlsearch", 3) { v.dark = true; return true }
+        if is_short(name, "undo", 1) { return v.do(mut e, Cmd { key: "u" }, frame) }
+        if is_short(name, "redo", 3) { return v.do(mut e, Cmd { key: "<C-r>" }, frame) }
+        if name == "bn" || is_short(name, "bnext", 2) || is_short(name, "tabnext", 4) { v.asks.push(.Tab(true)); return true }
+        if is_short(name, "bprevious", 2) || is_short(name, "tabprevious", 4) { v.asks.push(.Tab(false)); return true }
+    }
+    if name == "run" && bare { v.asks.push(if given { .RunPart { from: start, to: end } } else { .Run }); return true }
+    if is_short(name, "write", 1) { v.asks.push(.Say("Only :w by itself saves")); return false }
+    if is_short(name, "substitute", 1) && (rest == "" || !std.text.is_ascii_alnum(rest.byte(0))) && rest != "" {
+        let k: u64 = 1
+        let mark = rest.byte(0)
+        let pattern = until(rest, mut k, mark)
+        let new = until(rest, mut k, mark)
+        return v.swap_all(mut e, start, end, pattern, new, rest[k..rest.len()].trim())
+    }
+    if name == "&" || name == "&&" || name == "s" { return v.swap_again(mut e, start, end, if name == "&&" { "&" } else { rest }) }
+    let picked = Picked { parts: [(start, end)], shape: .Lines, home: v.at }
+    let op = if is_short(name, "delete", 1) { "d" } else if is_short(name, "yank", 1) { "y" } else if name == ">" || name == "<" { name.clone() } else { "" }
+    if op != "" && rest.len() <= 1 {
+        v.keep(Cmd { key: ":", arg: "" })
+        let reg: u8 = if rest == "" || op == ">" || op == "<" { 0 } else { rest.byte(0) }
+        let steps: u64 = if rest == op { 2 } else { 1 }
+        let shifts = op == ">" || op == "<"
+        let ok = v.operate(mut e, Cmd { op, key: "line", reg }, picked, steps, frame)
+        if shifts { v.at = first_place(e.text(), line_at(e.text(), to.to_u64())) }
+        return ok
+    }
+    if is_short(name, "join", 1) && bare {
+        let ok = v.join_lines(mut e, Cmd { key: "J" }, start, std.num.max((to - from).to_u64() + 1, 2), !force)
+        if ok { v.at = first_place(e.text(), start) }
+        return ok
+    }
+    if is_short(name, "move", 1) || is_short(name, "copy", 2) || name == "t" {
+        let k: u64 = 0
+        let .Some(there) = v.address(e, rest, mut k) else { v.asks.push(.Say("Where to?")); return false }
+        if there > last || there < -1 { v.asks.push(.Say("There are only ${last + 1} lines")); return false }
+        return v.move_lines(mut e, start, end, there, name.byte(0) == 'm')
+    }
+    v.asks.push(.Say("There is no command :${name} here"))
+    false
+}
+
+/// Puts lines below line `there`, or above all with -1. With `away`, they go from where they are.
+priv fn Vim.move_lines(mut v: Vim, mut e: Editor, start: u64, end: u64, there: i64, away: bool) -> bool {
+    let text = e.text()
+    let body = text[start..end].clone()
+    let to: u64 = if there < 0 { 0 } else { line_end(text, line_at(text, there.to_u64())) }
+    let new = if there < 0 { Part { lo: 0, hi: 0, text: "${body}\n" } } else { Part { lo: to, hi: to, text: "\n${body}" } }
+    let own = to >= start && to <= end && there >= 0
+    if away && own { if to == end { return true }; v.asks.push(.Say("Lines cannot go into themselves")); return false }
+    let gone = if end < text.len() { Part { lo: start, hi: end + 1, text: "" } } else { Part { lo: start.saturating_sub(1), hi: end, text: "" } }
+    let (n, at) = (new.text.len(), new.lo)
+    let less = if away && at > start { gone.hi - gone.lo } else { 0 }
+    if away && at + 1 == start { return true }
+    let parts: Vec<Part> = [new]
+    if away { parts.push(gone) }
+    parts.sort_by { a, b => a.lo.cmp(b.lo) }
+    e.commit(parts)
+    v.at = first_place(e.text(), if there < 0 { n - 1 } else { at + n - less })
+    true
+}
+
+/// The last replacement again. With `&` in `flags`, those of the last one are kept.
+fn Vim.swap_again(mut v: Vim, mut e: Editor, start: u64, end: u64, flags: str) -> bool {
+    let .Some((pattern, new, old)) = v.swap else { v.asks.push(.Say("Nothing was replaced yet")); return false }
+    let keeps = flags.starts_with("&")
+    let (pattern, new) = (if keeps && v.search != "" { v.search.clone() } else { pattern.clone() }, new.clone())
+    let flags = if keeps { "${old}${flags[1..flags.len()]}" } else { flags.clone() }
+    v.swap_all(mut e, start, line_end(e.text(), end), pattern, new, flags)
+}
+
+/// Replaces what a pattern finds in some lines: the first in each, or all with the flag `g`.
+priv fn Vim.swap_all(mut v: Vim, mut e: Editor, start: u64, end: u64, pattern: str, new: str, flags: str) -> bool {
+    let pattern = if pattern == "" { v.search.clone() } else { pattern.clone() }
+    let (all, only, fold, quiet) = (false, false, false, false)
+    let (start, end) = (start, end)
+    // A number at the end means so many lines from the last one on.
+    let count = [f for f in flags.chars() if f >= '0' && f <= '9'].len()
+    if count > 0 {
+        let k = flags.len() - count
+        let n = number(flags, mut k)
+        if k < flags.len() || n == 0 { v.asks.push(.Say("${flags} is no flag")); return false }
+        start = line_start(e.text(), end)
+        for _ in 1..std.num.min(n, MOST) { if end < e.text().len() { end = line_end(e.text(), end + 1) } }
+    }
+    for f in flags[0..flags.len() - count].chars() {
+        match f {
+            'g' => all = !all
+            'n' => only = true
+            'i' => fold = true
+            'I' => fold = false
+            'e' => quiet = true
+            '&' | ' ' => {}
+            'c' => { v.asks.push(.Say("The flag c is not here. Look with / and repeat with &")); return false }
+            _ => { v.asks.push(.Say("${flags} is no flag")); return false }
+        }
+    }
+    let .Ok(m) = try pattern_of(pattern, fold) else { v.asks.push(.Say("${pattern} is no pattern")); return false }
+    v.search = pattern.clone()
+    v.swap = .Some((pattern.clone(), new.clone(), flags.clone()))
+    let text = e.text()
+    let hay = std.bytes.of_str(text)
+    let parts: Vec<Part> = []
+    let (at, past): (u64, Option<u64>) = (start, .None)
+    while at <= end {
+        let .Ok(found) = try m.try_captures_at(hay, at) else { v.asks.push(.Say("${pattern} takes too long")); return false }
+        let .Some(caps) = found else { break }
+        let .Some(whole) = caps[0] else { break }
+        if whole.lo > end { break }
+        let empty = whole.lo == whole.hi
+        if empty && (past == .Some(whole.lo) || at_end(text, whole.lo) && !at_start(text, whole.lo) && all) { at = whole.lo + 1; while at < text.len() && !text.is_char_boundary(at) { at += 1 }; continue }
+        parts.push(Part { lo: whole.lo, hi: whole.hi, text: filled(new, [if c is .Some(s) { text[s.lo..s.hi].clone() } else { "" } for c in caps]) })
+        past = .Some(whole.hi)
+        at = if !all { std.num.max(line_end(text, whole.lo) + 1, whole.hi) } else if empty { after(text, whole.hi) + if whole.hi == text.len() { 1 } else { 0 } } else { whole.hi }
+    }
+    if parts.is_empty() { if !quiet { v.asks.push(.Say("Nothing found for ${pattern}")) }; return quiet }
+    let n = parts.len()
+    if only { v.asks.push(.Say("${n} found")); return true }
+    let less: u64 = 0
+    let more: u64 = 0
+    for p in parts { more += p.text.len(); less += p.hi - p.lo }
+    let to = parts[n - 1].hi + more - less
+    // Undoing goes back there.
+    let first = line_start(text, parts[0].lo)
+    e.select(first, first)
+    e.commit(parts)
+    v.at = first_place(e.text(), to)
+    v.asks.push(.Say("${n} replaced"))
+    true
+}
+
+/// The new text for one place. `&` and `\0` are what was found, `\1` a group, and `\u \l \U \L \E` change the case.
+priv fn filled(new: str, caps: [str]) -> str {
+    let out = ""
+    // The case of the next letter, and of all that follow.
+    let (one, all): (u8, u8) = (0, 0)
+    let i: u64 = 0
+    while i < new.len() {
+        let next = after(new, i)
+        let c = new[i..next].clone()
+        i = next
+        let piece = if c == "&" { caps[0].clone() } else if c == "\\" && i < new.len() {
+            next = after(new, i)
+            let d = new[i..next].clone()
+            i = next
+            match d {
+                "n" | "r" => "\n"
+                "t" => "\t"
+                "u" | "l" => { one = d.byte(0); continue }
+                "U" | "L" => { all = d.byte(0); continue }
+                "E" | "e" => { all = 0; one = 0; continue }
+                _ => if d.len() == 1 && std.text.is_ascii_digit(d.byte(0)) { let g = (d.byte(0) - '0').to_u64(); if g < caps.len() { caps[g].clone() } else { "" } } else { d }
+            }
+        } else { c }
+        if piece == "" { continue }
+        if all == 'U' { piece = piece.upper() } else if all == 'L' { piece = piece.lower() }
+        if one != 0 {
+            let first = after(piece, 0)
+            piece = "${if one == 'u' { piece[0..first].upper() } else { piece[0..first].lower() }}${piece[first..piece.len()]}"
+            one = 0
+        }
+        out.push(piece)
+    }
+    out
+}

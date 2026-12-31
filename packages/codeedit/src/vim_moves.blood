@@ -1,0 +1,394 @@
+/// Where the motions of Vim lead, and what its text objects are. A line break counts as a place after the last character of its line,
+/// where only operators and visual mode can be.
+namespace codeedit
+
+/// Which part a motion covers for an operator: up to its end, with the character there, or whole lines.
+@derive(Copy, Eq, Show) enum Cover { Before, With, Lines }
+
+@derive(Copy, Eq, Show) struct Way { to: u64, cover: Cover }
+
+/// A column that no line has, for the end of each line.
+const FAR: u64 = 1_000_000_000
+
+fn after(text: str, at: u64) -> u64 { if at < text.len() { text.next_grapheme(at) } else { at } }
+fn before(text: str, at: u64) -> u64 { if at > 0 { text.prev_grapheme(at) } else { 0 } }
+
+fn at_end(text: str, at: u64) -> bool { at == text.len() || text.byte(at) == '\n' }
+fn at_start(text: str, at: u64) -> bool { at == 0 || text.byte(at - 1) == '\n' }
+fn in_empty(text: str, at: u64) -> bool { at_start(text, at) && at_end(text, at) }
+
+/// The nearest place that a caret can have in normal mode, which is on a character.
+fn on_text(text: str, at: u64) -> u64 { let at = std.num.min(at, text.len()); if at_end(text, at) && !at_start(text, at) { before(text, at) } else { at } }
+
+fn first_text(text: str, at: u64) -> u64 {
+    let i = line_start(text, std.num.min(at, text.len()))
+    while i < text.len() && is_blank(text.byte(i)) { i += 1 }
+    i
+}
+
+/// The same, but on a character in a line with only blanks.
+fn first_place(text: str, at: u64) -> u64 { on_text(text, first_text(text, at)) }
+
+/// Whether only blanks are before `at` in its line.
+fn is_indent(text: str, at: u64) -> bool { first_text(text, at) >= at }
+
+/// The start of line `n`, counted from zero, or of the last one.
+fn line_at(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        let end = line_end(text, at)
+        if end == text.len() { break }
+        at = end + 1
+    }
+    at
+}
+
+fn line_of(text: str, at: u64) -> u64 { std.bytes.count_byte(text[0..at], '\n') }
+
+/// The character that covers column `col` in the line of `start`, or the end of the line.
+fn at_column(text: str, start: u64, col: u64, tab: u64) -> u64 {
+    if col >= FAR { return line_end(text, start) }
+    let (at, left) = (start, 0u64)
+    while !at_end(text, at) {
+        let next = text.next_grapheme(at)
+        left += columns(text[at..next], tab)
+        if left > col { break }
+        at = next
+    }
+    at
+}
+
+/// What a character is: a blank, a sign, or part of a word. With `big`, signs are part of words.
+priv fn kind_at(text: str, at: u64, big: bool) -> u8 {
+    if at >= text.len() || is_blank(text.byte(at)) || text.byte(at) == '\n' { 0 } else if big { 1 } else if is_word(text.byte(at)) { 2 } else { 1 }
+}
+
+/// The start of the `n`th next word. With `eol`, the last step does not leave the line.
+fn word_start(text: str, at: u64, big: bool, n: u64, eol: bool) -> u64 {
+    let i = at
+    for k in 0..n {
+        let stay = eol && k + 1 == n
+        let kind = kind_at(text, i, big)
+        let last = line_end(text, i) == text.len()
+        if i == text.len() { return i }
+        let crossed = at_end(text, i)
+        i = after(text, i)
+        crossed = crossed || at_end(text, i)
+        if crossed && (last || stay) { return i }
+        while kind != 0 && kind_at(text, i, big) == kind {
+            i = after(text, i)
+            if stay && at_end(text, i) { return i }
+        }
+        while kind_at(text, i, big) == 0 && !in_empty(text, i) && i < text.len() {
+            i = after(text, i)
+            if (last || stay) && at_end(text, i) { return i }
+        }
+    }
+    i
+}
+
+/// The last character of the `n`th next word. With `here`, the one at `at` counts, even if that is its last character.
+fn word_end(text: str, at: u64, big: bool, n: u64, here: bool) -> u64 {
+    let i = at
+    for k in 0..n {
+        let kind = kind_at(text, i, big)
+        if i == text.len() { return i }
+        i = after(text, i)
+        if kind == 0 || kind_at(text, i, big) != kind {
+            if here && k == 0 && kind != 0 { i = before(text, i); continue }
+            while kind_at(text, i, big) == 0 {
+                if i == text.len() { return i }
+                i = after(text, i)
+            }
+            kind = kind_at(text, i, big)
+        }
+        while kind_at(text, i, big) == kind { i = after(text, i) }
+        i = before(text, i)
+    }
+    i
+}
+
+/// The start of the `n`th word before.
+fn word_back(text: str, at: u64, big: bool, n: u64) -> u64 {
+    let i = at
+    for _ in 0..n {
+        if i == 0 { return 0 }
+        i = before(text, i)
+        while kind_at(text, i, big) == 0 && !in_empty(text, i) {
+            if i == 0 { return 0 }
+            i = before(text, i)
+        }
+        if in_empty(text, i) { continue }
+        let kind = kind_at(text, i, big)
+        while i > 0 && kind_at(text, before(text, i), big) == kind { i = before(text, i) }
+    }
+    i
+}
+
+/// The end of the `n`th word before. It fails only if there is nothing left to go back over.
+fn end_back(text: str, at: u64, big: bool, n: u64) -> Option<u64> {
+    let i = at
+    for _ in 0..n {
+        let kind = kind_at(text, i, big)
+        if i == 0 { return .None }
+        i = before(text, i)
+        while kind != 0 && kind_at(text, i, big) == kind {
+            if i == 0 { return .Some(0) }
+            i = before(text, i)
+        }
+        while kind_at(text, i, big) == 0 && !in_empty(text, i) {
+            if i == 0 { return .Some(0) }
+            i = before(text, i)
+        }
+    }
+    .Some(i)
+}
+
+/// The empty line before or after the lines with text, `n` times. Without one, it is the first or the last line.
+fn paragraph(text: str, at: u64, down: bool, n: u64) -> Option<Way> {
+    let i = line_start(text, at)
+    for k in 0..n {
+        let skipped = false
+        loop {
+            if !in_empty(text, i) { skipped = true }
+            let end = line_end(text, i)
+            if if down { end == text.len() } else { i == 0 } {
+                if k + 1 < n { return .None }
+                if !down { return .Some(Way { to: 0, cover: .Before }) }
+                return .Some(if in_empty(text, i) { Way { to: i, cover: .Before } } else { Way { to: before(text, end), cover: .With } })
+            }
+            i = if down { end + 1 } else { line_start(text, i - 1) }
+            if skipped && in_empty(text, i) { break }
+        }
+    }
+    .Some(Way { to: i, cover: .Before })
+}
+
+/// The `n`th place with `ch` in the rest of the line. With `skip`, one right beside `at` does not count for `till`.
+fn find_in_line(text: str, at: u64, ch: str, forward: bool, till: bool, n: u64, skip: bool) -> Option<u64> {
+    let i = at
+    if till && skip {
+        if at_end(text, i) || !forward && at_start(text, i) { return .None }
+        i = if forward { after(text, i) } else { before(text, i) }
+    }
+    for k in 0..n {
+        loop {
+            if if forward { at_end(text, i) } else { at_start(text, i) } { return .None }
+            let next = if forward { after(text, i) } else { before(text, i) }
+            i = next
+            if at_end(text, i) { return .None }
+            if text.matches_at(i, ch) { break }
+        }
+    }
+    .Some(if !till { i } else if forward { before(text, i) } else { after(text, i) })
+}
+
+const OPENING: str = "([{<"
+const CLOSING: str = ")]}>"
+
+/// The bracket that belongs to the one at `at`.
+fn partner(text: str, at: u64) -> Option<u64> {
+    if at >= text.len() { return .None }
+    let c = text.byte(at)
+    let (open, close) = (std.bytes.find_byte(OPENING, 0, 3, c), std.bytes.find_byte(CLOSING, 0, 3, c))
+    if open == 3 && close == 3 { return .None }
+    if open < 3 { return unmatched(text, at + 1, c, CLOSING.byte(open), true) }
+    unmatched(text, at, OPENING.byte(close), c, false)
+}
+
+/// The next bracket after `at`, or before it, whose partner is on the other side of `at`.
+fn unmatched(text: str, at: u64, open: u8, close: u8, forward: bool) -> Option<u64> {
+    let deep: u64 = 0
+    let i = at
+    if forward {
+        while i < text.len() {
+            if text.byte(i) == open { deep += 1 } else if text.byte(i) == close { if deep == 0 { return .Some(i) }; deep -= 1 }
+            i += 1
+        }
+        return .None
+    }
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == close { deep += 1 } else if text.byte(i) == open { if deep == 0 { return .Some(i) }; deep -= 1 }
+    }
+    .None
+}
+
+/// The first bracket in the rest of the line, and its partner.
+fn percent(text: str, at: u64) -> Option<u64> {
+    let i = at
+    while !at_end(text, i) {
+        if std.bytes.find_byte(OPENING, 0, 3, text.byte(i)) < 3 || std.bytes.find_byte(CLOSING, 0, 3, text.byte(i)) < 3 { return partner(text, i) }
+        i += 1
+    }
+    .None
+}
+
+/// A text object: from where, up to where, and whether it is lines.
+@derive(Copy, Eq, Show) struct Thing { lo: u64, hi: u64, lines: bool = false }
+
+/// `key` is such as `iw` or `a(`. With `more`, something is selected up to `at` already, and it goes on from there.
+fn thing(text: str, at: u64, key: str, n: u64, more: Option<(u64, u64)>) -> Option<Thing> {
+    let whole = key.byte(0) == 'a'
+    match key.byte(1) {
+        'w' => words(text, at, whole, false, n, more)
+        'W' => words(text, at, whole, true, n, more)
+        'p' => paragraphs(text, at, whole, n, more)
+        '"' => quoted(text, at, '"', whole, more)
+        '\'' => quoted(text, at, '\'', whole, more)
+        '`' => quoted(text, at, '`', whole, more)
+        '(' | ')' | 'b' => bracketed(text, at, '(', ')', whole, n, more)
+        '[' | ']' => bracketed(text, at, '[', ']', whole, n, more)
+        '{' | '}' | 'B' => bracketed(text, at, '{', '}', whole, n, more)
+        '<' | '>' => bracketed(text, at, '<', '>', whole, n, more)
+        _ => .None
+    }
+}
+
+/// The end of the run of blanks, signs or letters at `at`, in its line. An empty line is a run too.
+priv fn run_end(text: str, at: u64, big: bool) -> u64 {
+    let (i, kind) = (at, kind_at(text, at, big))
+    while !at_end(text, i) && kind_at(text, i, big) == kind { i = after(text, i) }
+    i
+}
+
+priv fn words(text: str, at: u64, whole: bool, big: bool, n: u64, more: Option<(u64, u64)>) -> Option<Thing> {
+    let lo = at
+    let i = at
+    if more is .Some(m) {
+        lo = m.0
+        i = after(text, at)
+        if at_end(text, i) && i < text.len() { i += 1 }
+        if i >= text.len() { return .None }
+    } else {
+        while !at_start(text, lo) && kind_at(text, before(text, lo), big) == kind_at(text, at, big) { lo = before(text, lo) }
+        i = lo
+    }
+    let first = i
+    let blank_first = false
+    for k in 0..n {
+        // The next run can be in the next line.
+        if k > 0 && at_end(text, i) { if i >= text.len() { break }; i += 1 }
+        let blank = kind_at(text, i, big) == 0
+        if k == 0 { blank_first = blank }
+        i = run_end(text, i, big)
+        if whole {
+            if blank {
+                if at_end(text, i) && i < text.len() { i += 1; while !at_end(text, i) && is_blank(text.byte(i)) { i += 1 } }
+                // An empty line is like a word.
+                i = if in_empty(text, i) && i < text.len() { i + 1 } else { run_end(text, i, big) }
+            } else if k + 1 < n || !at_end(text, i) && kind_at(text, i, big) == 0 { if kind_at(text, i, big) == 0 && !at_end(text, i) { i = run_end(text, i, big) } }
+        }
+    }
+    // Without a blank after it, those before it belong to it.
+    if whole && !blank_first && more is .None && (i == first || kind_at(text, before(text, i), big) != 0) {
+        while !at_start(text, lo) && is_blank(text.byte(lo - 1)) { lo -= 1 }
+        // The indentation of a line stays.
+        if at_start(text, lo) { lo = first }
+    }
+    .Some(Thing { lo, hi: i })
+}
+
+/// Whether nothing or only blanks are in the line of `at`.
+priv fn is_white(text: str, at: u64) -> bool { at_end(text, first_text(text, at)) }
+
+/// The start of the line after those that are as white as the one at `at`. After the last line, it is past the end of the text.
+priv fn past_alike(text: str, at: u64) -> u64 {
+    let (i, kind) = (at, is_white(text, at))
+    while i <= text.len() && is_white(text, i) == kind { i = line_end(text, i) + 1 }
+    i
+}
+
+/// The next `quote` that has no backslash before it, or `end`.
+priv fn next_quote(text: str, at: u64, end: u64, quote: u8) -> u64 {
+    let i = at
+    while i < end && text.byte(i) != quote { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+    std.num.min(i, end)
+}
+
+priv fn paragraphs(text: str, at: u64, whole: bool, n: u64, more: Option<(u64, u64)>) -> Option<Thing> {
+    let lo = line_start(text, at)
+    let i = lo
+    if more is .Some(m) {
+        lo = line_start(text, m.0)
+        i = line_end(text, at) + 1
+        if i > text.len() { return .None }
+    } else {
+        while lo > 0 && is_white(text, lo - 1) == is_white(text, i) { lo = line_start(text, lo - 1) }
+        i = lo
+    }
+    let white_first = is_white(text, i)
+    let white_last = false
+    for _ in 0..n {
+        if i > text.len() { return .None }
+        let kind = is_white(text, i)
+        i = past_alike(text, i)
+        white_last = kind
+        if whole {
+            if i > text.len() { if kind { return .None }; white_last = false; break }
+            i = past_alike(text, i)
+            white_last = !kind
+        }
+    }
+    if whole && !white_first && !white_last && more is .None {
+        while lo > 0 && is_white(text, lo - 1) { lo = line_start(text, lo - 1) }
+    }
+    .Some(Thing { lo, hi: i - 1, lines: true })
+}
+
+priv fn quoted(text: str, at: u64, quote: u8, whole: bool, more: Option<(u64, u64)>) -> Option<Thing> {
+    let (end, i) = (line_end(text, at), line_start(text, at))
+    loop {
+        let open = next_quote(text, i, end, quote)
+        if open == end { return .None }
+        let close = next_quote(text, open + 1, end, quote)
+        if close == end { return .None }
+        if close >= at {
+            // What is selected inside grows to the quotes.
+            if more is .Some(m) && m == (open + 1, close) && !whole { return .Some(Thing { lo: open, hi: close + 1 }) }
+            if !whole { return .Some(Thing { lo: open + 1, hi: close }) }
+            let (lo, hi) = (open, close + 1)
+            while hi < end && is_blank(text.byte(hi)) { hi += 1 }
+            if hi == close + 1 { while !at_start(text, lo) && is_blank(text.byte(lo - 1)) { lo -= 1 } }
+            return .Some(Thing { lo, hi })
+        }
+        i = close + 1
+    }
+}
+
+priv fn bracketed(text: str, at: u64, open: u8, close: u8, whole: bool, n: u64, more: Option<(u64, u64)>) -> Option<Thing> {
+    let (from, left) = (at, n)
+    if at < text.len() && text.byte(at) == open && more is .None { from = at + 1 }
+    loop {
+        // Outside of all of them, the next one after the caret is meant.
+        let around = unmatched(text, from, open, close, false)
+        let outside = around is .None && left == n && more is .None
+        let .Some(lo) = if outside { next_open(text, at, open, n) } else { around } else { return .None }
+        if outside { left = 1 }
+        let .Some(hi) = unmatched(text, lo + 1, open, close, true) else { return .None }
+        from = lo
+        if left > 1 { left -= 1; continue }
+        let found = if whole { Thing { lo, hi: hi + 1 } } else { inner(text, lo, hi) }
+        // What is selected already grows to the next pair.
+        if more is .Some(m) && found.lo >= m.0 && found.hi <= m.1 { continue }
+        return .Some(found)
+    }
+}
+
+priv fn next_open(text: str, at: u64, open: u8, n: u64) -> Option<u64> {
+    let i = at
+    for k in 0..n {
+        i = std.bytes.find_byte(text, i, text.len(), open)
+        if i == text.len() { return .None }
+        if k + 1 < n { i += 1 }
+    }
+    .Some(i)
+}
+
+/// What is between two brackets. If they are at the ends of their lines, it is the lines between them.
+priv fn inner(text: str, open: u64, close: u64) -> Thing {
+    let (lo, hi) = (open + 1, close)
+    if at_end(text, lo) && lo < hi { lo += 1 }
+    if is_indent(text, hi) && line_start(text, hi) > lo { hi = line_start(text, hi) }
+    Thing { lo, hi: std.num.max(lo, hi) }
+}
