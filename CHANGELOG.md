@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## 0.1.0
 
+- Boards of tiles with filters, more kinds of charts, a grid to arrange, undo, pictures, and files for Git
 - A slow query says why it is slow and which index may help, and on PostgreSQL you can try that index without keeping it
 - Tabs look like tabs: lines are between them, and the open one goes over into what it shows. A line also sets off the side panel
 - An app to install, with updates that install after a click, links to connections, and files opened from the Finder
