@@ -29,6 +29,10 @@ struct Elastic {
     limit: u64 = 0
     writable: bool = false
     count: u64 = 0
+    /// OpenSearch has other requests for what came to Elasticsearch after 7.10.
+    is_open: bool = false
+    /// Whether it can sort by `_shard_doc`.
+    numbers: bool = true
     /// The table whose pages were loaded last.
     pages: Option<ElasticPages> = .None
 }
@@ -60,7 +64,7 @@ fn elastic_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Opti
                 if last is .None { elastic_forget(mut e) }
                 last
             }
-            .Version => .Some(.Tested { server: std.text.trim("Elasticsearch ${elastic_greet(mut e)?}"), ms: 0 })
+            .Version => .Some(.Tested { server: elastic_greet(mut e)?, ms: 0 })
             // The worker itself stops.
             .Halt(_) => .None
         }
@@ -96,28 +100,38 @@ fn elastic_login(user: str, password: str) -> str {
     if key == "" { "" } else if key.contains(":") { "ApiKey ${std.enc.base64_str(std.bytes.of_str(key), .Standard)}" } else { "ApiKey ${key}" }
 }
 
-/// Finds out what the server is. Returns its version, or nothing if this user may not know it.
+/// Finds out what the server is. Returns its name, and its version if this user may know it.
 priv fn elastic_greet(mut e: Elastic) -> str
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ElasticError } {
     let heard = try { elastic_send(mut e, elastic.Request { method: "GET", path: "/" })? } catch {
-        ElasticError.Said { kind: "security_exception", message } => { if message.contains("is unauthorized for") { return "" }; fail elastic_said(message) }
+        ElasticError.Said { kind: "security_exception", message } => {
+            if message.contains("is unauthorized for") { return "Elasticsearch" }
+            // OpenSearch says it in this way.
+            if message.contains("no permissions for") { e.is_open = true; e.numbers = false; return "OpenSearch" }
+            fail elastic_said(message)
+        }
         ElasticError.Lost(message) if !e.encrypted && message.contains("ended the connection") => fail elastic_said("${message}\nIt may only take encrypted connections. Choose Always for the encryption.")
         problem => fail problem
     }
     let about = (heard.value ?? .Null)
     let version = about.get("version") ?? .Null
-    if elastic_text(version, "distribution") == "opensearch" { fail elastic_said("This is OpenSearch, which this app does not know yet.") }
     let number = elastic_text(version, "number")
-    if number == "" || !about.encode().contains("You Know, for Search") { fail elastic_said("This server is not Elasticsearch.") }
-    if elastic_is_old(number) { fail elastic_said("This is Elasticsearch ${number}, and this app needs 7.12 or newer.") }
-    number
+    if elastic_text(version, "distribution") == "opensearch" {
+        if is_before(number, 2, 4) { fail elastic_said("This is OpenSearch ${number}, and this app needs 2.4 or newer.") }
+        e.is_open = true
+        e.numbers = !is_before(number, 3, 3)
+        return "OpenSearch ${number}"
+    }
+    if number == "" || !about.encode().contains("You Know, for Search") { fail elastic_said("This server is not Elasticsearch or OpenSearch.") }
+    if is_before(number, 7, 12) { fail elastic_said("This is Elasticsearch ${number}, and this app needs 7.12 or newer.") }
+    "Elasticsearch ${number}"
 }
 
-/// Before 7.12, it had nothing that keeps the pages of a table apart.
-fn elastic_is_old(version: str) -> bool {
+/// Before 7.12, and before 2.4 of OpenSearch, there was nothing that keeps the pages of a table apart.
+fn is_before(version: str, major: u64, minor: u64) -> bool {
     let parts: Vec<u64> = [std.text.parse_u64(p) ?? 0 for p in version.split(".")]
     if parts.len() < 2 { return true }
-    parts[0] < 7 || parts[0] == 7 && parts[1] < 12
+    parts[0] < major || parts[0] == major && parts[1] < minor
 }
 
 /// The text in a field of an object, or nothing.
@@ -214,6 +228,8 @@ fn elastic_reason(problem: std.json.Value) -> (str, str) {
     // What is wrong with a query is often further down.
     for _ in 0..5 { if (try cause.get("caused_by")) is .Ok(next) { cause = next } else { break } }
     let more = elastic_text(cause, "reason")
+    // The SQL of OpenSearch.
+    if more == "" { more = elastic_text(problem, "details") }
     if more != "" && !out.contains(more) { out = if out == "" { more } else { "${out}\n${more}" } }
     if out == "" { out = if kind == "" { "The server refused this without a reason." } else { kind.clone() } }
     (out, if elastic_text(first, "type") == "search_context_missing_exception" { "search_context_missing_exception" } else { kind })
@@ -248,7 +264,7 @@ priv fn elastic_answer(mut e: Elastic, talk: Talk, request: Request) -> Reply
             .EndTransaction { commit } => .Ended { commit }
             // Nothing in the window asks for these.
             .Databases => .Databases([])
-            .Explain { .. } => .Failed("Elasticsearch explains a search with \"profile\": true in its body.")
+            .Explain { .. } => .Failed("The server explains a search with \"profile\": true in its body.")
             .Alter { .. } => .Failed("Write a request to change an index.")
             .Things => .Things([])
             .Thing(_) => .Failed(NOT_SHOWN)
@@ -294,9 +310,10 @@ fn elastic_read_fields(v: std.json.Value) -> Vec<bloodtable.elasticlook.Field> {
     for i in 0..keys.len() {
         let .Object { keys: kinds, values: about } = values[i] else { continue }
         let f = bloodtable.elasticlook.Field { name: keys[i].clone(), kinds: [] }
-        let own = false
+        let own = keys[i] == "_doc_count"
         for k in 0..kinds.len() {
-            if about[k].get_view("metadata_field") is .Some(.Bool { value: true }) { own = true }
+            // OpenSearch does not say which ones are its own, but their kinds begin like that.
+            if about[k].get_view("metadata_field") is .Some(.Bool { value: true }) || kinds[k].starts_with("_") { own = true }
             // Some indexes behind an alias do not have it.
             if kinds[k] == "unmapped" { continue }
             f.kinds.push(kinds[k].clone())
