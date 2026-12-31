@@ -14,7 +14,7 @@ LIMITS = {
     # Functions with something six or more steps in.
     "deep": 0,
     # Conditions with four or more parts that mix `&&` and `||`. A plain list of what must all hold reads from left to right, so it is not counted.
-    "conditions": 58,
+    "conditions": 22,
     # Functions with six or more parameters.
     "parameters": 0,
     # Blocks of four lines that are there more than once.
