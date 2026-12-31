@@ -126,9 +126,10 @@ pub fn Vim.finish(mut v: Vim, mut e: Editor) {
     e.set_mark('^', at)
     // A line that only got its indentation stays empty.
     let start = line_start(e.text(), at)
-    if v.mode == .Insert && !e.has_several() && start < at && at_end(e.text(), at) && is_indent(e.text(), at) && (
-        text == "" && e.joined is .Some(_) || std.bytes.count_byte(text, '\n') > 0 && text.len() >= at - start
-    ) {
+    let only_indent = start < at && at_end(e.text(), at) && is_indent(e.text(), at)
+    let is_new = text == "" && e.joined is .Some(_) || std.bytes.count_byte(text, '\n') > 0 && text.len() >= at - start
+    let is_left = only_indent && is_new
+    if v.mode == .Insert && !e.has_several() && is_left {
         e.commit([Part { lo: start, hi: at, text: "" }])
         at = start
     }
@@ -317,16 +318,7 @@ pub fn Vim.do_selected(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, fra
     let text = e.text()
     let mode = v.mode
     let block = mode == .VisualBlock
-    if c.key.len() == 2 && c.op == "" && (c.key.byte(0) is 'i' | 'a') {
-        let (lo, hi) = (std.num.min(v.from, v.at), std.num.max(v.from, v.at))
-        let .Some(t) = thing(text, v.at, c.key, c.times(), if lo == hi { .None } else { .Some((lo, after(text, hi))) }) else { return false }
-        if t.lo == t.hi { return false }
-        v.from = t.lo
-        v.at = if t.lines { line_start(text, t.hi) } else { before(text, t.hi) }
-        if t.lines { v.mode = .VisualLine } else if mode == .VisualLine { v.mode = .Visual }
-        v.goal = .None
-        return true
-    }
+    if c.key.len() == 2 && c.op == "" && (c.key.byte(0) is 'i' | 'a') { return v.select_thing(e, c) }
     // What others are short for, and whether they mean whole lines.
     let (op, lines) = match c.key {
         "x" | "<Del>" => ("d", false), "X" => ("d", !block), "D" => ("d", !block), "s" => ("c", false), "S" => ("", false)
@@ -347,23 +339,16 @@ pub fn Vim.do_selected(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, fra
     match c.key {
         "<Esc>" | "<C-c>" | "<C-[>" => { v.leave_selection(mut e); v.goal = .None }
         "v" | "V" | "<C-v>" | "<C-q>" => {
-            let new: Mode = match c.key { "v" => .Visual, "V" => .VisualLine, _ => .VisualBlock }
+            let new = mode_for(c.key)
             if new == mode { v.leave_selection(mut e); v.goal = .None } else { v.mode = new }
         }
         "o" => {
-            let at = v.at
-            v.at = v.from
-            v.from = at
+            v.swap_ends()
             v.goal = .None
         }
         "O" => {
             v.goal = .None
-            if !block {
-                let at = v.at
-                v.at = v.from
-                v.from = at
-                return true
-            }
+            if !block { v.swap_ends(); return true }
             let (a, b) = (column_of(text, v.at, frame.tab), column_of(text, v.from, frame.tab))
             v.at = on_text(text, at_column(text, line_start(text, v.at), b, frame.tab))
             v.from = on_text(text, at_column(text, line_start(text, v.from), a, frame.tab))
@@ -375,32 +360,7 @@ pub fn Vim.do_selected(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, fra
             v.from = from
             v.at = at
         }
-        "I" | "A" => {
-            let picked = v.picked(e, frame)
-            let seen = v.extent(e, goal, frame)
-            let ats: Vec<u64> = if !block { [if c.key == "A" { picked.parts[0].1 } else { picked.parts[0].0 }] } else {
-                let left = column_of(text, picked.home, frame.tab)
-                [if c.key == "I" { p.0 } else { p.1 } for p in picked.parts if c.key == "A" || p.0 < p.1 || column_of(text, p.0, frame.tab) >= left]
-            }
-            if block && c.key == "A" && goal != .Some(FAR) {
-                // Shorter lines get blanks up to there.
-                let to = v.edges(e, frame).1 + 1
-                let (parts, more): (Vec<Part>, u64) = ([], 0)
-                for i in 0..ats.len() {
-                    let gap = to.saturating_sub(column_of(text, ats[i], frame.tab))
-                    if gap > 0 { parts.push(Part { lo: ats[i], hi: ats[i], text: " ".repeat(gap) }) }
-                    more += gap
-                    ats[i] += more
-                }
-                e.commit(parts)
-            }
-            v.leave_selection(mut e)
-            v.goal = .None
-            v.last = .Some(Again { cmd: c.clone(), seen: .Some(seen) })
-            if ats.is_empty() { return false }
-            v.insert_at(mut e, ats, c.times())
-            if block { v.home = .Some(picked.home) }
-        }
+        "I" | "A" => return v.insert_beside(mut e, c, goal, frame)
         "r" => {
             let picked = v.picked(e, frame)
             let seen = v.extent(e, goal, frame)
@@ -459,6 +419,56 @@ pub fn Vim.do_selected(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, fra
     true
 }
 
+/// Grows the selection to a thing in the text, such as a word or what is in brackets.
+priv fn Vim.select_thing(mut v: Vim, e: Editor, c: Cmd) -> bool {
+    let text = e.text()
+    let (lo, hi) = (std.num.min(v.from, v.at), std.num.max(v.from, v.at))
+    let .Some(t) = thing(text, v.at, c.key, c.times(), if lo == hi { .None } else { .Some((lo, after(text, hi))) }) else { return false }
+    if t.lo == t.hi { return false }
+    v.from = t.lo
+    v.at = if t.lines { line_start(text, t.hi) } else { before(text, t.hi) }
+    if t.lines { v.mode = .VisualLine } else if v.mode == .VisualLine { v.mode = .Visual }
+    v.goal = .None
+    true
+}
+
+priv fn Vim.swap_ends(mut v: Vim) {
+    let at = v.at
+    v.at = v.from
+    v.from = at
+}
+
+/// `I` and `A`: types before or after what is selected, in a block in each of its lines.
+priv fn Vim.insert_beside(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, frame: Frame) -> bool {
+    let block = v.mode == .VisualBlock
+    let text = e.text()
+    let picked = v.picked(e, frame)
+    let seen = v.extent(e, goal, frame)
+    let ats: Vec<u64> = if !block { [if c.key == "A" { picked.parts[0].1 } else { picked.parts[0].0 }] } else {
+        let left = column_of(text, picked.home, frame.tab)
+        [if c.key == "I" { p.0 } else { p.1 } for p in picked.parts if c.key == "A" || p.0 < p.1 || column_of(text, p.0, frame.tab) >= left]
+    }
+    if block && c.key == "A" && goal != .Some(FAR) {
+        // Shorter lines get blanks up to there.
+        let to = v.edges(e, frame).1 + 1
+        let (parts, more): (Vec<Part>, u64) = ([], 0)
+        for i in 0..ats.len() {
+            let gap = to.saturating_sub(column_of(text, ats[i], frame.tab))
+            if gap > 0 { parts.push(Part { lo: ats[i], hi: ats[i], text: " ".repeat(gap) }) }
+            more += gap
+            ats[i] += more
+        }
+        e.commit(parts)
+    }
+    v.leave_selection(mut e)
+    v.goal = .None
+    v.last = .Some(Again { cmd: c.clone(), seen: .Some(seen) })
+    if ats.is_empty() { return false }
+    v.insert_at(mut e, ats, c.times())
+    if block { v.home = .Some(picked.home) }
+    true
+}
+
 /// The two texts that a key puts around something. An opening bracket adds blanks inside.
 priv fn sides(key: str) -> Option<(str, str)> {
     match key {
@@ -474,11 +484,12 @@ pub fn Vim.surround(mut v: Vim, mut e: Editor, c: Cmd, picked: Picked, key: str)
     let text = e.text()
     if c.key != "S" { v.keep(c) }
     let own = picked.shape == .Lines && c.key != "line"
+    // A blank after a word stays outside.
+    let trims = c.key != "S" && !own
     let parts: Vec<Part> = []
     for p in picked.parts {
         let (lo, hi) = if c.key == "line" { (first_text(text, p.0), p.1) } else { p }
-        // A blank after a word stays outside.
-        while c.key != "S" && !own && hi > lo && is_blank(text.byte(hi - 1)) { hi -= 1 }
+        while trims && hi > lo && is_blank(text.byte(hi - 1)) { hi -= 1 }
         parts.push(Part { lo, hi: lo, text: if own { "${open.trim()}\n" } else { open.clone() } })
         parts.push(Part { lo: hi, hi, text: if own { "\n${close.trim()}" } else { close.clone() } })
     }

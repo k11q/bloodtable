@@ -176,14 +176,17 @@ pub fn Vim.leave(mut v: Vim) {
     v.playing = false
 }
 
+/// Whether the next key starts a command.
+priv fn Vim.is_idle(v: Vim) -> bool { !v.is_typing() && v.keys.is_empty() && v.line is .None }
+
 /// One key.
 pub fn Vim.press(mut v: Vim, mut e: Editor, key: str, frame: Frame) -> Vec<Ask> {
     v.asks = []
     if v.waits is .Some(_) { let _ = try v.todo.insert(0, key.clone()); return [] }
     v.settle(mut e)
     if v.rec is .Some(r) && !v.is_typing() { v.rec = .Some((r.0, "${r.1}${if key == "<" { "<lt>" } else { key }}")) }
-    if !v.is_typing() && v.keys.is_empty() && v.line is .None { e.begin_step() }
-    if v.is_typing() || v.line is .Some(_) || !v.keys.is_empty() || v.maps.is_empty() { v.todo.push(key.clone()) } else { v.held.push(key.clone()); v.unhold() }
+    if v.is_idle() { e.begin_step() }
+    if !v.is_idle() || v.maps.is_empty() { v.todo.push(key.clone()) } else { v.held.push(key.clone()); v.unhold() }
     v.go_on(mut e, frame)
 }
 
@@ -208,7 +211,7 @@ pub fn Vim.go_on(mut v: Vim, mut e: Editor, frame: Frame) -> Vec<Ask> {
         if !v.take(mut e, key, frame) || left == 0 { v.todo = []; v.playing = false }
     }
     if v.todo.is_empty() { v.playing = false }
-    if !v.is_typing() && v.keys.is_empty() && v.line is .None && v.waits is .None { e.end_step() }
+    if v.is_idle() && v.waits is .None { e.end_step() }
     v.live = v.is_typing()
     v.show(mut e, frame)
     std.mem.replace(mut v.asks, [])
@@ -309,7 +312,8 @@ priv fn Vim.take(mut v: Vim, mut e: Editor, key: str, frame: Frame) -> bool {
     let .Done(cmd) = parsed else { return false }
     let once = v.once
     let ok = v.do(mut e, cmd, frame)
-    if once && v.once && !v.is_visual() && v.line is .None && v.waits is .None {
+    let is_over = !v.is_visual() && v.line is .None && v.waits is .None
+    if once && v.once && is_over {
         v.once = false
         if !v.is_typing() { let at = if v.at_far(e) { line_end(e.text(), v.at) } else { v.at }; v.insert_at(mut e, [at], 1) }
     }
@@ -439,7 +443,8 @@ pub fn Vim.move_to(mut v: Vim, mut e: Editor, c: Cmd, goal: Option<u64>, frame: 
     let text = e.text()
     // Only visual mode can have a line break.
     let to = if !v.is_visual() { on_text(text, way.to) } else if v.goal == .Some(FAR) { line_end(text, way.to) } else { way.to }
-    if !v.is_visual() && to == v.at && way.to != v.at && (c.key is "l" | "w" | "W") { return false }
+    let stands_still = to == v.at && way.to != v.at
+    if !v.is_visual() && stands_still && (c.key is "l" | "w" | "W") { return false }
     v.at = to
     true
 }
@@ -493,15 +498,16 @@ priv fn covered(e: Editor, at: u64, way: Way, c: Cmd) -> Picked {
     let lines = Picked { parts: [(e.shown_start(lo), e.fold_end(line_end(text, hi)))], shape: .Lines, home }
     if cover == .Lines { return lines }
     let several = line_start(text, hi) > lo
-    if cover == .Before && several && at_start(text, hi) && c.force == "" {
+    let ends_at_start = several && at_start(text, hi)
+    if cover == .Before && ends_at_start && c.force == "" {
         if is_indent(text, lo) { return Picked { parts: [(line_start(text, lo), hi - 1)], shape: .Lines, home } }
         return Picked { parts: [(lo, hi - 1)], shape: .Chars, home }
     }
     let end = if cover == .With { after_in_line(text, hi) } else { hi }
     // Lines of which nothing stays go as a whole.
-    if c.op == "d" && several && c.force == "" && !(c.key.byte(0) is 'i' | 'a') && is_indent(text, lo) && is_white_after(text, end) {
-        return lines
-    }
+    let can_grow = c.op == "d" && c.force == "" && !(c.key.byte(0) is 'i' | 'a')
+    let nothing_stays = several && is_indent(text, lo) && is_white_after(text, end)
+    if can_grow && nothing_stays { return lines }
     Picked { parts: [(lo, end)], shape: .Chars, home }
 }
 
@@ -533,68 +539,11 @@ pub fn Vim.operate(mut v: Vim, mut e: Editor, c: Cmd, picked: Picked, steps: u64
     }
     match what {
         "y" => v.at = picked.home
-        "d" => {
-            v.at = lo
-            if shape != .Lines {
-                e.commit([Part { lo: p.0, hi: p.1, text: "" } for p in picked.parts])
-                v.at = if v.once { lo } else { on_text(e.text(), lo) }
-                return true
-            }
-            e.commit([if hi < text.len() { Part { lo, hi: hi + 1, text: "" } } else { Part { lo: lo.saturating_sub(1), hi, text: "" } }])
-            v.at = first_place(e.text(), std.num.min(lo, e.text().len()))
-        }
-        "c" => {
-            if shape == .Lines {
-                let from = first_text(text, lo)
-                e.commit([Part { lo: from, hi, text: "" }])
-                v.insert_at(mut e, [from], 1)
-            } else {
-                let ats: Vec<u64> = []
-                let left = column_of(text, picked.home, frame.tab)
-                let gone: u64 = 0
-                for p in picked.parts {
-                    // In a block, lines that end before it stay as they are.
-                    if p.0 < p.1 || shape == .Chars || column_of(text, p.0, frame.tab) >= left { ats.push(p.0 - gone) }
-                    gone += p.1 - p.0
-                }
-                if ats.is_empty() { ats.push(lo) }
-                e.commit([Part { lo: p.0, hi: p.1, text: "" } for p in picked.parts if p.0 < p.1])
-                v.insert_at(mut e, ats, 1)
-            }
-        }
-        ">" | "<" => {
-            if shape == .Block {
-                let left = picked.parts[0].0
-                if what == ">" { e.commit([Part { lo: p.0, hi: p.0, text: " ".repeat(frame.tab * steps) } for p in picked.parts if p.0 < p.1]) }
-                else { e.commit([Part { lo: p.0, hi: first_blanks(text, p.0, frame.tab * steps), text: "" } for p in picked.parts]) }
-                v.at = left
-                return true
-            }
-            let parts: Vec<Part> = []
-            let (start, at, last) = (line_start(text, lo), line_start(text, lo), line_end(text, std.num.max(lo, hi.saturating_sub(1))))
-            while at <= last {
-                let end = line_end(text, at)
-                if what == ">" { if at < end { parts.push(Part { lo: at, hi: at, text: " ".repeat(frame.tab * steps) }) } } else {
-                    let to = at
-                    for _ in 0..steps { to += step_left(text[to..end], frame.tab) }
-                    if to > at { parts.push(Part { lo: at, hi: to, text: "" }) }
-                }
-                at = end + 1
-            }
-            e.commit(parts)
-            v.at = first_place(e.text(), start)
-        }
+        "d" => v.delete_parts(mut e, picked)
+        "c" => v.change_parts(mut e, picked, frame)
+        ">" | "<" => v.at = shift_parts(mut e, picked, what == ">", steps, frame.tab)
         "gu" | "gU" | "g~" => {
-            e.commit(
-                [
-                    Part {
-                        lo: p.0,
-                        hi: p.1,
-                        text: match what { "gu" => text[p.0..p.1].lower(), "gU" => text[p.0..p.1].upper(), _ => other_case(text[p.0..p.1]) }
-                    }
-                    for p in picked.parts
-                ]
-            )
+            e.commit([Part { lo: p.0, hi: p.1, text: in_case(text[p.0..p.1], what) } for p in picked.parts])
             v.at = if c.key == "line" { first_place(e.text(), lo) } else { picked.home }
         }
         "gc" => {
@@ -609,12 +558,74 @@ pub fn Vim.operate(mut v: Vim, mut e: Editor, c: Cmd, picked: Picked, steps: u64
     true
 }
 
+priv fn Vim.delete_parts(mut v: Vim, mut e: Editor, picked: Picked) {
+    let text = e.text()
+    let (lo, hi) = (picked.parts[0].0, picked.parts[picked.parts.len() - 1].1)
+    v.at = lo
+    if picked.shape != .Lines {
+        e.commit([Part { lo: p.0, hi: p.1, text: "" } for p in picked.parts])
+        v.at = if v.once { lo } else { on_text(e.text(), lo) }
+        return
+    }
+    e.commit([if hi < text.len() { Part { lo, hi: hi + 1, text: "" } } else { Part { lo: lo.saturating_sub(1), hi, text: "" } }])
+    v.at = first_place(e.text(), std.num.min(lo, e.text().len()))
+}
+
+priv fn Vim.change_parts(mut v: Vim, mut e: Editor, picked: Picked, frame: Frame) {
+    let text = e.text()
+    let (lo, hi) = (picked.parts[0].0, picked.parts[picked.parts.len() - 1].1)
+    if picked.shape == .Lines {
+        let from = first_text(text, lo)
+        e.commit([Part { lo: from, hi, text: "" }])
+        v.insert_at(mut e, [from], 1)
+    } else {
+        let ats: Vec<u64> = []
+        let left = column_of(text, picked.home, frame.tab)
+        let gone: u64 = 0
+        for p in picked.parts {
+            // In a block, lines that end before it stay as they are.
+            if p.0 < p.1 || picked.shape == .Chars || column_of(text, p.0, frame.tab) >= left { ats.push(p.0 - gone) }
+            gone += p.1 - p.0
+        }
+        if ats.is_empty() { ats.push(lo) }
+        e.commit([Part { lo: p.0, hi: p.1, text: "" } for p in picked.parts if p.0 < p.1])
+        v.insert_at(mut e, ats, 1)
+    }
+}
+
+/// Moves lines or a block sideways. Returns the place for the caret.
+priv fn shift_parts(mut e: Editor, picked: Picked, right: bool, steps: u64, tab: u64) -> u64 {
+    let text = e.text()
+    let (lo, hi) = (picked.parts[0].0, picked.parts[picked.parts.len() - 1].1)
+    if picked.shape == .Block {
+        let left = picked.parts[0].0
+        if right { e.commit([Part { lo: p.0, hi: p.0, text: " ".repeat(tab * steps) } for p in picked.parts if p.0 < p.1]) }
+        else { e.commit([Part { lo: p.0, hi: first_blanks(text, p.0, tab * steps), text: "" } for p in picked.parts]) }
+        return left
+    }
+    let parts: Vec<Part> = []
+    let (start, at, last) = (line_start(text, lo), line_start(text, lo), line_end(text, std.num.max(lo, hi.saturating_sub(1))))
+    while at <= last {
+        let end = line_end(text, at)
+        if right { if at < end { parts.push(Part { lo: at, hi: at, text: " ".repeat(tab * steps) }) } } else {
+            let to = at
+            for _ in 0..steps { to += step_left(text[to..end], tab) }
+            if to > at { parts.push(Part { lo: at, hi: to, text: "" }) }
+        }
+        at = end + 1
+    }
+    e.commit(parts)
+    first_place(e.text(), start)
+}
+
 /// Up to `most` blanks from `at`.
 priv fn first_blanks(text: str, at: u64, most: u64) -> u64 {
     let i = at
     while i < text.len() && i < at + most && is_blank(text.byte(i)) { i += 1 }
     i
 }
+
+priv fn in_case(text: str, op: str) -> str { match op { "gu" => text.lower(), "gU" => text.upper(), _ => other_case(text) } }
 
 priv fn other_case(text: str) -> str {
     let out = ""
@@ -685,50 +696,12 @@ pub fn Vim.fetch(mut v: Vim, mut e: Editor, c: Cmd, frame: Frame) -> bool {
 /// Puts text beside the caret, or in the place of what is selected.
 priv fn Vim.put(mut v: Vim, mut e: Editor, c: Cmd, reg: Reg, frame: Frame) -> bool {
     if c.key == "<C-r>" { e.apply(.Insert(reg.text.clone()), frame); return true }
+    if v.is_visual() { return v.put_over(mut e, c, reg, frame) }
+    if reg.text == "" { return false }
     let n = c.times()
-    if reg.text == "" && !v.is_visual() { return false }
     let text = e.text()
     let past = c.key.byte(0) == 'g'
     let ends = c.key.ends_with("p")
-    if v.is_visual() {
-        let (picked, mode) = (v.picked(e, frame), v.mode)
-        v.goal = .None
-        let old = Reg {
-            text: if mode == .VisualLine { "${text[picked.parts[0].0..picked.parts[0].1]}\n" } else { text[picked.parts[0].0..picked.parts[0].1].clone() },
-            shape: picked.shape
-        }
-        v.leave_selection(mut e)
-        let kept = (v.clip.clone(), v.asks.clone())
-        if mode == .VisualBlock {
-            let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame)
-            if !ends { v.clip = kept.0; v.asks = kept.1 }
-            v.at = picked.home
-            return v.put_block_or(mut e, reg, n, picked.parts.len(), ends, frame)
-        }
-        // Nothing in the place of something deletes it.
-        if reg.text == "" { return v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame) }
-        if reg.shape == .Block && mode == .Visual {
-            let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame)
-            if !ends { v.clip = kept.0; v.asks = kept.1 }
-            v.at = picked.home
-            return v.put_block(mut e, reg, n, frame)
-        }
-        let (lo, hi) = picked.parts[0]
-        let body = std.text.join([bare(reg) for _ in 0..n], if reg.shape == .Lines { "\n" } else { "" })
-        let split = mode == .Visual && reg.shape == .Lines
-        e.commit([Part { lo, hi, text: if split { "\n${body}\n" } else { body.clone() } }])
-        if ends { v.store(0, old, false, true) }
-        v.at = if split {
-            first_place(e.text(), lo + 1)
-        } else if mode == .VisualLine {
-            first_place(e.text(), lo)
-        } else if has_break_in(body) {
-            lo
-        } else {
-            on_text(e.text(), before(e.text(), lo + body.len()))
-        }
-        return true
-    }
     v.keep(c)
     let at = v.at
     if reg.shape == .Block { v.at = if ends { after_in_line(text, at) } else { at }; return v.put_block(mut e, reg, n, frame) }
@@ -746,6 +719,50 @@ priv fn Vim.put(mut v: Vim, mut e: Editor, c: Cmd, reg: Reg, frame: Frame) -> bo
     e.commit([Part { lo: to, hi: to, text: body.clone() }])
     v.at = if past { to + body.len() } else if has_break_in(body) { to } else { before(e.text(), to + body.len()) }
     e.set_mark('[', to); e.set_mark(']', before(e.text(), to + body.len()))
+    true
+}
+
+/// Puts text in the place of what is selected.
+priv fn Vim.put_over(mut v: Vim, mut e: Editor, c: Cmd, reg: Reg, frame: Frame) -> bool {
+    let text = e.text()
+    let n = c.times()
+    let ends = c.key.ends_with("p")
+    let (picked, mode) = (v.picked(e, frame), v.mode)
+    v.goal = .None
+    let old = Reg {
+        text: if mode == .VisualLine { "${text[picked.parts[0].0..picked.parts[0].1]}\n" } else { text[picked.parts[0].0..picked.parts[0].1].clone() },
+        shape: picked.shape
+    }
+    v.leave_selection(mut e)
+    let kept = (v.clip.clone(), v.asks.clone())
+    if mode == .VisualBlock {
+        let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame)
+        if !ends { v.clip = kept.0; v.asks = kept.1 }
+        v.at = picked.home
+        return v.put_block_or(mut e, reg, n, picked.parts.len(), ends, frame)
+    }
+    // Nothing in the place of something deletes it.
+    if reg.text == "" { return v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame) }
+    if reg.shape == .Block && mode == .Visual {
+        let _ = v.operate(mut e, Cmd { op: "d", key: "v" }, picked, 1, frame)
+        if !ends { v.clip = kept.0; v.asks = kept.1 }
+        v.at = picked.home
+        return v.put_block(mut e, reg, n, frame)
+    }
+    let (lo, hi) = picked.parts[0]
+    let body = std.text.join([bare(reg) for _ in 0..n], if reg.shape == .Lines { "\n" } else { "" })
+    let split = mode == .Visual && reg.shape == .Lines
+    e.commit([Part { lo, hi, text: if split { "\n${body}\n" } else { body.clone() } }])
+    if ends { v.store(0, old, false, true) }
+    v.at = if split {
+        first_place(e.text(), lo + 1)
+    } else if mode == .VisualLine {
+        first_place(e.text(), lo)
+    } else if has_break_in(body) {
+        lo
+    } else {
+        on_text(e.text(), before(e.text(), lo + body.len()))
+    }
     true
 }
 
@@ -814,7 +831,7 @@ priv fn Vim.write_over(mut v: Vim, mut e: Editor, c: Cmd) -> bool {
     v.keep(c)
     // A new line starts like this one, and without the blanks that were there.
     if c.arg == "\n" { while end < text.len() && is_blank(text.byte(end)) { end += 1 } }
-    let new = if c.arg == "\n" { "\n${text[line_start(text, at)..std.num.min(first_text(text, at), at)]}" } else { c.arg.repeat(c.times()) }
+    let new = if c.arg == "\n" { "\n${blanks_before(text, at)}" } else { c.arg.repeat(c.times()) }
     e.commit([Part { lo: at, hi: end, text: new.clone() }])
     v.at = if c.arg == "\n" { first_place(e.text(), at + 1) } else { at + new.len() - c.arg.len() }
     true
@@ -835,9 +852,11 @@ pub fn Vim.join_lines(mut v: Vim, mut e: Editor, c: Cmd, at: u64, n: u64, gap: b
         end = line_end(text, next)
         if gap { while next < end && is_blank(text.byte(next)) { next += 1 } }
         to = out.len()
-        // After an empty line, a blank before that does not count.
-        if gap && next < end && text.byte(next) != ')' && out != "" && (!is_blank(out.byte(out.len() - 1)) || in_empty(text, line_start(text, next) - 1)) {
-            out.push(" ")
+        let goes_on = next < end && text.byte(next) != ')'
+        if gap && goes_on && out != "" {
+            // After an empty line, a blank before that does not count.
+            let has_blank = is_blank(out.byte(out.len() - 1)) && !in_empty(text, line_start(text, next) - 1)
+            if !has_blank { out.push(" ") }
         }
         out.push(text[next..end])
     }
