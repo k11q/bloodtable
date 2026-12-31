@@ -32,7 +32,7 @@ build/bloodtable "Shop production" report.sql              # a saved connection,
 
 Without one, the app starts with your saved connections. Double-click one or press Return to open it, and right-click it
 for everything else. **Sample database** opens a small shop to look around in. The app makes that file once, next to its
-own, and **Help** can reset it. **New connection** asks for the kind of database first, or takes a whole address there and fills in the form from it.
+own, and **Help** can reset it. **New connection**, above the list, asks for the kind of database first, or takes a whole address there and fills in the form from it.
 You can also paste an address into **Host**, and **Undo** takes that back. Press **Test** to try it before you save. Passwords go
 in your Keychain. The app can also ask every time, or take the password from an environment variable, a
 file, `~/.pgpass`, or a command such as `op read op://Work/Shop/password`. It looks there each time it
@@ -53,7 +53,7 @@ the form uses what the other one has, so that you change a password or an
 SSH server only once. If you change where a connection goes,
 its saved password is deleted, so that it cannot reach another server.
 
-**Import…** takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
+**Import…**, in the menu of **+** above the list, takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
 Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
 folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
 keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
@@ -69,7 +69,7 @@ also downloads the certificates that AWS signs its databases with, because macOS
 reads. Saved queries can go along. With a password for the file, all of it is encrypted, and only then are saved passwords in it. Without that password
 nobody can open it, also not you. When such a file would run something, the app shows it and asks.
 
-A **folder of such files** can stay linked, from the menu of **Import…**. Its connections are in the list and follow the files, but only those that are not
+A **folder of such files** can stay linked, from the same menu as the other imports. Its connections are in the list and follow the files, but only those that are not
 encrypted. You can open them or add them to your own, but not change them, and nothing in the files can run something on your Mac.
 
 Under **Advanced**, a connection can have SQL that runs right after connecting, without asking, and again each time a lost
@@ -189,7 +189,7 @@ into the app instead.
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 
-The search in the settings looks through all of them, and **Reset all** gives everything its usual value again. SQL and data can have
+The search in the settings looks through all of them, and **Reset all…** at the bottom gives everything its usual value again. SQL and data can have
 their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
 choose the text that is shown for NULL, whether rows have numbers, whether selecting a row opens the panel at the side, whether a JSON value
 opens as a tree or as text, what copying whole rows gives, up to how many rows a table is counted by itself, how many results of a run
@@ -321,7 +321,7 @@ Queries that only differ in their values are one.
 ## AI apps (MCP)
 
 bloodtable can let AI apps on this Mac use your connections, without giving them a password. It is off until you make a token under **Connect AI
-Apps…** in the app menu. For OpenCode, copy the command there, run it in Terminal and start OpenCode again. Other apps that speak MCP over HTTP need the address
+Apps…** in the app menu, or in Settings, AI apps. The token is only shown until you press **Done**. For OpenCode, copy the command there, run it in Terminal and start OpenCode again. Other apps that speak MCP over HTTP need the address
 and the header that are shown. bloodtable has to be running, and only programs on this Mac can reach it.
 
 An app can list connections, databases, schemas and tables, look at a table, read and count its rows, and run or explain one statement at a time. What it may do is the least of these:
@@ -690,8 +690,8 @@ style of macOS.
 **Keys of…** in Settings, Keys, gives the commands keys like those of TablePlus, as far as they are free here, or the usual ones again. Keys
 that you changed yourself are replaced, which is asked first.
 
-**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Copy one of the app and write colours
-like `#0b1e2d`, or import a file of this app or of VS Code. Each change is saved at once, and the arrow takes back all since you opened it.
+**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. The **+** above the list copies the theme that
+you see, or imports a file of this app or of VS Code. Click on a colour to write another one, like `#0b1e2d`. Each change is saved at once, and the arrow takes back all since you opened it.
 A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
 name stays as it is in the app.
 
