@@ -1,13 +1,13 @@
 # How bloodtable is built
 
 One program, one state, one direction: something happens and becomes a `Msg`, `App.on` changes the state, and `draw` paints it. What the state
-wants from the outside is a `Wish`, which `app/main.blood` grants, or a request to a worker in `app/session/`, which answers with a `Reply`.
+wants from the outside is a `Wish`, which `app/shell/wishes.blood` grants, or a request to a worker in `app/session/`, which answers with a `Reply`.
 
     window -> Msg -> App.on -> Workspace.on -> state -> draw
                        |            |
                      Wish        Request
                        v            v
-                  main.blood    session/ (a thread for each connection)
+      shell/wishes.blood        session/ (a thread for each connection)
 
 ## Where things are
 

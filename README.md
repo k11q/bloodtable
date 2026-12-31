@@ -1055,7 +1055,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/pull.blood` | Selected rows that are dragged to another app |
 | `app/shell/keysets.blood` | Keys like those of another app |
 | `app/shell/shortcuts.blood` | Other keys that the user chose for commands |
-| `app/main.blood` | Connects these to the window, file dialog and clipboard |
+| `app/main.blood` | Opens the windows, starts the threads, and connects both to `App` |
+| `app/shell/wishes.blood` | Files, dialogs, the Keychain and the clipboard, when `App` wants something from them |
 | `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
