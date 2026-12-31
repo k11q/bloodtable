@@ -1,0 +1,261 @@
+/// What runs by the clock, also while the app is closed: when it is due, what is known about each run, and which old files may go.
+/// The app alone writes `clock.json`, and runs alone write `clock_runs.json`, so neither can undo what the other wrote.
+namespace bloodtable.clock
+
+const VERSION: u64 = 1
+/// How often macOS starts the app to look, in minutes.
+pub const STEP: u64 = 5
+/// How many runs the list has at most.
+const RUNS: u64 = 500
+/// The most old files that can be kept, because all of them are remembered.
+pub const MOST_KEPT: u64 = 1000
+const DAY: i64 = 86_400
+const BOOK: str = "clock.json"
+const RECORD: str = "clock_runs.json"
+/// Has the lock of each schedule.
+const LOCKS: str = "clock"
+
+/// `at` is in minutes after midnight, and `minute` after the full hour. Monday is the day 0 of a week.
+@derive(Eq, Show, std.Json) pub enum When { Hourly { minute: u64 }, Daily { at: u64 }, Weekly { days: Vec<u64>, at: u64 }, Monthly { day: u64, at: u64 } }
+
+/// A query is the `id` of a saved one. A file has one database without a name.
+@derive(Eq, Show, std.Json) pub enum Work { Backup { databases: Vec<str>, content: bloodtable.dump.Content, drops: bool }, Query { id: str, format: rowtext.Format } }
+
+/// `keep` is how many runs keep their files, or 0 for all. `since` is when it was last changed, in seconds since 1970: nothing before that is due.
+/// `tells` is whether success is worth a notification too.
+@derive(Eq, Show, std.Json) pub struct Schedule { pub id: str, pub name: str, pub connection: str, pub work: Work, pub when: When, pub folder: str, pub keep: u64 = 7, pub tells: bool = false, pub paused: bool = false, pub since: u64 = 0 }
+
+pub struct Book {
+    pub schedules: Vec<Schedule> = []
+    /// Entries that this version cannot read. They are written back as they were.
+    priv unknown: Vec<std.json.Value> = []
+}
+
+/// `Cut` ended in the middle, such as when the Mac was turned off.
+@derive(Copy, Eq, Show, std.Json) pub enum State { Running, Done, Failed, Cut }
+
+/// `stem` is how the names of its files begin. With `asks`, macOS wants to ask the user about a password. `by_hand` did not wait for the clock.
+@derive(Eq, Show, std.Json) pub struct Run { pub id: str, pub schedule: str, pub name: str, pub connection: str = "", pub at: u64, pub ended: u64 = 0, pub state: State = .Running, pub folder: str = "", pub stem: str = "", pub files: Vec<str> = [], pub rows: u64 = 0, pub bytes: u64 = 0, pub error: str = "", pub notes: Vec<str> = [], pub asks: bool = false, pub by_hand: bool = false }
+
+/// A file as it was when a run wrote it.
+@derive(Eq, Show, std.Json) pub struct Written { pub name: str, pub size: u64, pub modified: i64, pub inode: u64 }
+
+/// The files of one run. It is not `whole` if some of them are missing.
+@derive(Eq, Show, std.Json) pub struct Batch { pub folder: str, pub files: Vec<Written>, pub whole: bool }
+
+/// When a schedule last ran by the clock, and the files of its runs that are still there, the oldest first.
+@derive(Eq, Show, std.Json) pub struct Mark { pub schedule: str, pub at: u64 = 0, pub batches: Vec<Batch> = [] }
+
+/// The newest run is the last.
+@derive(Eq, Show, std.Json) pub struct Record { pub version: u64 = 1, pub marks: Vec<Mark> = [], pub runs: Vec<Run> = [] }
+
+@derive(std.Json) priv struct BookFile { priv version: u64, priv schedules: Vec<std.json.Value> = [] }
+
+/// The first moment after `after` at which it runs, in seconds since 1970. `None` if there is no such time.
+pub fn When.next(w: When, after: i64, zone: bloodtable.Zone) -> Option<i64> {
+    if w is .Hourly { minute } {
+        let t = (after / 60 + 1) * 60
+        // An hour that is skipped or comes twice can be longer than others.
+        for _ in 0..240 { if (t + zone.offset(t)) / 60 % 60 == minute.to_i64() { return .Some(t) }; t += 60 }
+        return .None
+    }
+    let today = (after + zone.offset(after)) / DAY
+    // From yesterday on, because the clock can go back over midnight.
+    for day in today - 1..today + 64 {
+        let fits = match w { .Weekly { days, .. } => days.contains(((day + 3) % 7).to_u64()), .Monthly { day: wanted, .. } => is_day(day, wanted), _ => true }
+        if !fits { continue }
+        let at = match w { .Daily { at } | .Weekly { at, .. } | .Monthly { at, .. } => at, .Hourly { .. } => 0 }
+        let t = moment_of(day * DAY + at.to_i64() * 60, zone)
+        if t > after { return .Some(t) }
+    }
+    .None
+}
+
+/// When the clocks here first show `local`, or right after they skipped it.
+priv fn moment_of(local: i64, zone: bloodtable.Zone) -> i64 {
+    let (before, after) = (zone.offset(local - DAY), zone.offset(local + DAY))
+    let first = local - before
+    if zone.offset(first) == before { return first }
+    let t = local - after
+    if zone.offset(t) == after { return t }
+    while zone.offset(t) != after { t += 60 }
+    t
+}
+
+/// Whether this day since 1970 is the day `wanted` of its month, or the last one of a month without that.
+priv fn is_day(day: i64, wanted: u64) -> bool {
+    let (_, month, d) = date_of(day)
+    if d == wanted { return true }
+    let (_, next, _) = date_of(day + 1)
+    d < wanted && next != month
+}
+
+/// The year, month and day of a day since 1970.
+priv fn date_of(day: i64) -> (i64, u64, u64) {
+    let z = day + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + if month <= 2 { 1 } else { 0 }, month.to_u64(), (doy - (153 * mp + 2) / 5 + 1).to_u64())
+}
+
+/// Such as `2026-12-31 22-05-00`, which can be in the name of a file.
+pub fn stamp(at: u64, zone: bloodtable.Zone) -> str {
+    let local = at.to_i64() + zone.offset(at.to_i64())
+    let (year, month, day) = date_of(local / DAY)
+    let s = (local % DAY).to_u64()
+    "${year}-${two(month)}-${two(day)} ${two(s / 3600)}-${two(s / 60 % 60)}-${two(s % 60)}"
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `at` was the last run, or 0. One that lies ahead is from a clock that was wrong.
+pub fn Schedule.last(s: Schedule, at: u64, now: u64) -> u64 { let t = std.num.max(at, s.since); if t > now + 3600 { now } else { t } }
+
+/// When it runs next. That is over if the Mac slept or was off then.
+pub fn Schedule.next(s: Schedule, at: u64, now: u64, zone: bloodtable.Zone) -> Option<u64> { if s.paused { .None } else { .Some(s.when.next(s.last(at, now).to_i64(), zone)?.to_u64()) } }
+
+pub fn Schedule.is_due(s: Schedule, at: u64, now: u64, zone: bloodtable.Zone) -> bool { s.next(at, now, zone) is .Some(t) && t <= now }
+
+/// Why it cannot be kept like this.
+pub fn Schedule.problem(s: Schedule) -> str {
+    let (minute, days, day): (u64, u64, u64) = match s.when { .Hourly { minute } => (minute, 1, 1), .Daily { at } => (at, 1, 1), .Weekly { days, at } => (at, days.len(), 1), .Monthly { day, at } => (at, 1, day) }
+    if std.text.trim(s.name) == "" { "Type a name." }
+    else if minute % STEP != 0 { "Runs begin every ${STEP} minutes, so the minutes have to end with 0 or 5." }
+    else if days == 0 { "Choose at least one day." }
+    else if day == 0 || day > 31 { "Type a day from 1 to 31." }
+    else if s.keep > MOST_KEPT { "Type a number up to ${MOST_KEPT}, or 0 to keep all." }
+    else if s.work is .Backup { databases, .. } && databases.is_empty() { "Choose at least one database." }
+    else if s.folder == "" { "Choose a folder." }
+    else { "" }
+}
+
+pub fn Book.get(b: Book, id: str) -> Option<Schedule> { for s in b.schedules { if s.id == id { return .Some(s.clone()) } }; .None }
+
+pub fn Book.put(mut b: Book, s: Schedule) {
+    for i in 0..b.schedules.len() { if b.schedules[i].id == s.id { b.schedules[i] = s.clone(); return } }
+    b.schedules.push(s.clone())
+}
+
+/// Whether nothing is left that could run, as far as this version knows.
+pub fn Book.is_empty(b: Book) -> bool { b.schedules.is_empty() && b.unknown.is_empty() }
+
+pub fn load(folder: str) -> Book needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let text = bloodtable.papers.read(folder, BOOK)?
+    let out = Book {}
+    if text == "" { return out }
+    let file = try { std.json.decode<BookFile>(text)? } catch { _ => fail bloodtable.papers.unusable(folder, BOOK) }
+    if file.version > VERSION { fail bloodtable.papers.unusable(folder, BOOK) }
+    for entry in file.schedules { if (try std.json.decode<Schedule>(entry.encode())) is .Ok(s) { out.schedules.push(s) } else { out.unknown.push(entry.clone()) } }
+    out
+}
+
+pub fn save(folder: str, b: Book) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let all: Vec<std.json.Value> = []
+    for s in b.schedules { if (try std.json.Value.parse(std.json.encode(s))) is .Ok(value) { all.push(value) } }
+    for value in b.unknown { all.push(value.clone()) }
+    bloodtable.papers.write(folder, BOOK, std.json.encode_pretty(BookFile { version: VERSION, schedules: all }))?
+}
+
+pub fn load_record(folder: str) -> Record needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let text = bloodtable.papers.read(folder, RECORD)?
+    if text == "" { return Record {} }
+    let r = try { std.json.decode<Record>(text)? } catch { _ => fail bloodtable.papers.unusable(folder, RECORD) }
+    if r.version > VERSION { fail bloodtable.papers.unusable(folder, RECORD) }
+    r
+}
+
+/// Changes what is known about runs. Another run waits meanwhile.
+pub fn change_record(folder: str, change: |mut Record| -> ()) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let lock = hold(folder, "runs", true)?
+    let done = try { let r = load_record(folder)?; change(mut r); bloodtable.papers.write(folder, RECORD, std.json.encode(r))? }
+    let_go(move lock)
+    done?
+}
+
+pub fn let_go(move lock: std.os.Fd) needs { std.sys.Fs } { let _ = (try std.sys.Fs.close(move lock)) is .Ok(_) }
+
+
+/// Takes the lock called `name`, which also ends with this program, however that ends. Without `waits`, it fails if another program has it.
+pub fn hold(folder: str, name: str, waits: bool) -> std.os.Fd needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let path = "${folder}/${LOCKS}/${name}.lock"
+    try {
+        std.sys.Fs.make_dir_all("${folder}/${LOCKS}")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600u32)?
+        let held = try std.sys.Fs.lock(fd, if waits { .Exclusive } else { .ExclusiveNonBlocking })
+        if held is .Err(e) { std.sys.Fs.close(move fd)?; fail e }
+        move fd
+    } catch { e => fail bloodtable.store.Error { message: if e.kind == .WouldBlock { BUSY } else { "Could not lock ${path}" } } }
+}
+
+pub const BUSY: str = "It is running already."
+
+pub fn Record.mark(r: Record, schedule: str) -> Mark { for m in r.marks { if m.schedule == schedule { return m.clone() } }; Mark { schedule: schedule.clone() } }
+
+pub fn Record.put_mark(mut r: Record, m: Mark) {
+    r.marks = [old.clone() for old in r.marks if old.schedule != m.schedule]
+    r.marks.push(m.clone())
+}
+
+/// Adds a run, or replaces the one with its `id`.
+pub fn Record.put_run(mut r: Record, run: Run) {
+    for i in 0..r.runs.len() { if r.runs[i].id == run.id { r.runs[i] = run.clone(); return } }
+    r.runs.push(run.clone())
+    r.runs = [r.runs[i].clone() for i in r.runs.len().saturating_sub(RUNS)..r.runs.len()]
+}
+
+pub fn Record.last_run(r: Record, schedule: str) -> Option<Run> {
+    let out: Option<Run> = .None
+    for run in r.runs { if run.schedule == schedule { out = .Some(run.clone()) } }
+    out
+}
+
+/// What the file is now. `None` if it is gone, or a link.
+pub fn look(folder: str, name: str) -> Option<Written> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat("${folder}/${name}")
+    let s = found?
+    if s.kind != .File { return .None }
+    .Some(Written { name: name.clone(), size: s.len, modified: s.modified.ns, inode: s.inode })
+}
+
+/// Whether `path` is a folder, and no link leads there.
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    found is .Some(s) && s.kind == .Dir && (std.sys.Fs.resolve(path) ?? "") == path
+}
+
+/// Deletes files older than those of the `keep` newest whole runs. Only a file that is still exactly what a run wrote goes, and only in a folder
+/// that is still the same one. Returns the batches that are still known, and the names of files that were left alone.
+pub fn prune(batches: [Batch], keep: u64) -> (Vec<Batch>, Vec<str>) needs { std.sys.Fs } {
+    let first = batches.len
+    let whole: u64 = 0
+    while first > 0 && (keep == 0 || whole < keep) { first -= 1; if batches[first].whole { whole += 1 } }
+    let (kept, left): (Vec<Batch>, Vec<str>) = ([], [])
+    for i in 0..batches.len {
+        let b = batches[i]
+        if i >= first { kept.push(b.clone()); continue }
+        let stays: Vec<Written> = []
+        let here = is_folder(b.folder)
+        for f in b.files {
+            if f.name.contains("/") { continue }
+            // A disk that is not there now can come back.
+            if !here { stays.push(f.clone()); continue }
+            let now = look(b.folder, f.name)
+            if now == .Some(f.clone()) { if (try std.sys.Fs.remove("${b.folder}/${f.name}")) is .Err(_) { stays.push(f.clone()) } }
+            else if now is .Some(_) { left.push(f.name.clone()) }
+        }
+        if !stays.is_empty() { kept.push(Batch { files: stays, ..b.clone() }) }
+    }
+    (kept, left)
+}
+
+/// Removes what a run that was cut off had written so far. Such a file has the name that it was to get, with a dot before it.
+pub fn sweep(folder: str, stem: str) needs { std.sys.Fs } {
+    if stem == "" { return }
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".${stem}") && e.name.contains(".blood-tmp-") && look(folder, e.name) is .Some(_) { let _ = (try std.sys.Fs.remove("${folder}/${e.name}")) is .Ok(_) }
+    }
+}
