@@ -121,6 +121,7 @@ else
 fi
 # With a command, runs that instead: ./check.sh sh -c "..."
 if [ "${1:-}" = sh ]; then "$@"; exit; fi
+packaging/install_test.sh
 blood check
 blood lint
 blood test "$@"
