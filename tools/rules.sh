@@ -8,14 +8,11 @@ LONG_LINES=89
 UNMARKED=0
 MOST_LINES=800
 # Longer files, and how long each may still be.
-LARGE='app/shell/app.blood 979
-app/workspace/workspace.blood 959
+LARGE='app/shell/app.blood 827
 app/workspace/workspace_tests.blood 870
 app/connections/home_tests.blood 1193
 app/structure/design_tests.blood 1057
-app/settings/settings.blood 827
 app/shell/commands.blood 951
-app/connections/draw_form.blood 908
 app/structure/maintain_tests.blood 817
 app/session/session.blood 833'
 

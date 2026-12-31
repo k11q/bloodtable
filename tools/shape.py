@@ -10,25 +10,28 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 99,
+    "long": 20,
     # Functions with something six or more steps in.
-    "deep": 56,
+    "deep": 0,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 165,
+    "parameters": 164,
     # Blocks of four lines that are there more than once.
-    "copies": 37,
+    "copies": 36,
 }
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
 GIVEN = ("vim_cases",)
 # Functions that may be long or deep, and why splitting them would make them harder to follow.
 LISTS = "One entry for each command, in the order of the menu."
+SETTINGS = "One line for each setting."
 STAY = {
     "App.on": "One arm for each message.",
     "App.on_form": "One arm for each message.",
     "App.on_home": "One arm for each message.",
+    "App.on_lists": "One arm for each message.",
+    "Workspace.on": "One arm for each message.",
     "Workspace.on_people": "One arm for each message.",
     "Workspace.on_chore": "One arm for each message.",
     "Workspace.on_design": "One arm for each message.",
@@ -47,7 +50,10 @@ STAY = {
     "sqlite_serve": "The life of one open file, which closes at the end however that comes.",
     "mongo_import": "One transaction, which ends where it began, with a count of what is in already.",
     "helper": "A program in Python, line by line.",
+    "Workspace.on_side": "One arm for each message.",
+    "Workspace.on_tabs": "One arm for each message.",
     "grant": "One arm for each wish.",
+    "run_app": "It closes the channels and threads that it opens, in this order.",
     "logo_of": "One drawing for each database.",
     "App.has_dialog": "One long question, and each part names a dialog.",
     "App.file_commands": LISTS,
@@ -57,6 +63,11 @@ STAY = {
     "App.query_commands": LISTS,
     "data_commands": LISTS,
     "database_commands": LISTS,
+    "draw_over": "One line for each menu and dialog, in the order in which they lie over each other.",
+    "focus_id": "One line for each field of the window.",
+    "Setting.label": SETTINGS,
+    "Setting.chosen": SETTINGS,
+    "Setting.pick": SETTINGS,
     "Hrana.run": "The steps of one conversation with the server, where each needs what the last one left.",
     "read_lines": "One pass over the file that remembers where it is.",
 }
