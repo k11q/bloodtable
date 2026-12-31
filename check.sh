@@ -146,6 +146,7 @@ packaging/install_test.sh
 packaging/keychain_test.sh
 packaging/sign_test.sh
 tools/rules.sh
+python3 tools/flow_test.py
 blood check
 blood lint
 blood build bloodtable.main -o build/bloodtable
