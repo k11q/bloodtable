@@ -100,7 +100,8 @@ the Database menu and in the list, lets go of the server and leaves everything o
 Through an SSH tunnel or a SOCKS proxy, the menu of the connection also has how much was received and sent. That is what the database gave
 and got, without what SSH adds. Each new connection starts again from zero.
 
-Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. The
+Under **General**, a connection can have a colour, an icon, an environment, tags, and a group such as `Client A/Internal`. Without
+an icon of its own, it has the logo of its database. The
 search finds all of these. Right-click a tag beside the list to rename it, give it a colour, or take it off all connections. Groups are inside each other in the list, with their number of connections. The menu of a connection moves it to
 a group, sets its tags or renames it, and the menu of a group renames, moves or removes the group. Click with Command or
 Shift to select several connections, and with Command to choose several tags at the left. You can also drag connections and groups to another group, and
@@ -884,6 +885,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/traffic.blood` | Counts what goes through an SSH tunnel or a proxy |
 | `app/lines.blood` | Gives each connection its own worker |
 | `app/link.blood` | The steps while connecting, why it failed, and disconnecting |
+| `app/logos.blood` | The logos of the databases |
 | `app/home.blood`, `app/form.blood` | The list of connections, and the form for one |
 | `app/sample.blood` | Makes the sample database |
 | `app/store.blood` | The file with the connections, and their passwords in the Keychain |
