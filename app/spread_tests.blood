@@ -168,6 +168,9 @@ test "the primary is asked again after a failover, and the sentinels never hear 
             assert !(h.starts_with("s") && h.contains("data")) && !(!h.starts_with("s") && h.contains("guard"))
         }
         assert [h.clone() for h in heard if h.starts_with("s2 ") && h.contains("guard")].len() > 0 && [h.clone() for h in heard if h.starts_with("new ") && h.contains("data")].len() > 0
+        // The app does not ask for the password of the data if the sentinels refuse theirs.
+        let _ = played(false, [("s1 AUTH", ["-WRONGPASS invalid username-password pair\r\n"]), ("s2 AUTH", ["-WRONGPASS invalid username-password pair\r\n"])]) { route => all = ask(redis_at(SENTINELS, route), []) ?? [] }?
+        assert all.len() == 1 && all[0] is .Failed(why) && why.contains("password of the sentinels")
         // A name that no sentinel knows is no reason to wait.
         let _ = played(false, [("s1 SENTINEL", ["*-1\r\n"]), ("s2 SENTINEL", ["*-1\r\n"])]) { route => all = ask(redis_at(SENTINELS, route), []) ?? [] }?
         assert all.len() == 1 && all[0] is .Failed(why) && why.contains("called main")
@@ -269,25 +272,44 @@ test "a real cluster shows the keys of all its servers" {
     }
 }
 
-test "real sentinels lead to the new primary after a failover" {
+priv fn check_sentinels(way: Way)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error, bloodtable.store.Error } {
+    let target = redis_at("redis-sentinel://:test@${way.host}:1,${way.host}:27121,${way.host}:27122/2?sentinelMasterId=mymaster&sslmode=disable", way.route)
+    assert at_last(target, .Run(["set before 1"]))? is .Rows(_)
+    let first = at_last(target, .Run(["config get port"]))?
+    // The sentinels themselves are servers that take commands.
+    let told = ask(.Redis(bloodtable.session.Address { url: "redis://:guard@${way.host}:27121/?sslmode=disable", route: to(way.route, 27121) }), [.Run(["sentinel failover mymaster"])])?
+    let second = other_than(first, target, .Run(["config get port"]))?
+    if second == first || !(second is .Rows(_)) { std.r#test.fail_msg("${told} ${first} ${second}") }
+    assert at_last(target, .Run(["set after 1"]))? is .Rows(_)
+    let wrong = ask(.Redis(bloodtable.session.Address { url: "redis-sentinel://:test@${way.host}:27121/?sentinelMasterId=mymaster&sslmode=disable", route: way.route.clone(), spread: true, sentinel: "wrong" }), [])?
+    if !(wrong[0] is .Failed(why) && why.contains("password of the sentinels")) { std.r#test.fail_msg("${wrong}") }
+}
+
+test "real sentinels lead to the new primary after a failover, directly" {
     provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let home = dir.join("home")?
-        provide { std.sys.Env.Fixed(with_home(home)?) } {
-            for way in ways("BLOODTABLE_TEST_SPREAD", "BLOODTABLE_TEST_SSH_SPREAD", home)? {
-                let target = redis_at("redis-sentinel://:test@${way.host}:1,${way.host}:27121,${way.host}:27122/2?sentinelMasterId=mymaster&sslmode=disable", way.route)
-                assert at_last(target, .Run(["set before 1"]))? is .Rows(_)
-                let first = at_last(target, .Run(["config get port"]))?
-                // The sentinels themselves are servers that take commands.
-                let told = ask(.Redis(bloodtable.session.Address { url: "redis://:guard@${way.host}:27121/?sslmode=disable", route: to(way.route, 27121) }), [.Run(["sentinel failover mymaster"])])?
-                let second = other_than(first, target, .Run(["config get port"]))?
-                if second == first || !(second is .Rows(_)) { std.r#test.fail_msg("${told} ${first} ${second}") }
-                assert at_last(target, .Run(["set after 1"]))? is .Rows(_)
-                let wrong = ask(.Redis(bloodtable.session.Address { url: "redis-sentinel://:test@${way.host}:27121/?sentinelMasterId=mymaster&sslmode=disable", route: way.route.clone(), spread: true, sentinel: "wrong" }), [])?
-                assert wrong[0] is .Failed(_)
-            }
-        }
+        provide { std.sys.Env.Fixed(with_home(home)?) } { for way in ways("BLOODTABLE_TEST_SPREAD", "BLOODTABLE_TEST_SSH_SPREAD", home)? { if way.route is .Direct { check_sentinels(way)? } } }
+    }
+}
+
+test "real sentinels lead to the new primary after a failover, through SSH" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        provide { std.sys.Env.Fixed(with_home(home)?) } { for way in ways("BLOODTABLE_TEST_SPREAD", "BLOODTABLE_TEST_SSH_SPREAD", home)? { if way.route is .Ssh { .. } { check_sentinels(way)? } } }
+    }
+}
+
+test "real sentinels lead to the new primary after a failover, through a proxy" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        provide { std.sys.Env.Fixed(with_home(home)?) } { for way in ways("BLOODTABLE_TEST_SPREAD", "BLOODTABLE_TEST_SSH_SPREAD", home)? { if way.route is .Socks { .. } { check_sentinels(way)? } } }
     }
 }
 
@@ -306,24 +328,43 @@ priv fn with_home(home: str) -> std.sys.EnvMap needs { std.sys.Env } fails { std
     std.sys.EnvMap.from(out)?
 }
 
-test "a real replica set takes a write after its primary has changed" {
+priv fn check_replicas(way: Way)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error, bloodtable.store.Error } {
+    let both = replica_set(way.route, "${way.host}:27132,${way.host}:27131", "")
+    assert !(at_last(both, .Run(["db.x.insertOne({a: 1})"]))? is .Failed(_))
+    // It hangs up on some versions, and says yes on others.
+    let _ = ask(both, [.Run(["db.adminCommand({replSetStepDown: 3, secondaryCatchUpPeriodSecs: 2, force: true})"])])?
+    let next = at_last(both, .Run(["db.x.insertOne({a: 2})"]))?
+    if next is .Failed(_) || next is .Lost(_) { std.r#test.fail_msg("${next}") }
+    // One name is enough to find the others, and a copy is read only if that is wanted.
+    assert !(at_last(replica_set(way.route, "${way.host}:27132", ""), .Run(["db.x.insertOne({a: 3})"]))? is .Failed(_) | .Lost(_))
+    let copy = at_last(replica_set(way.route, "${way.host}:27131,${way.host}:27132", "&readPreference=secondary"), .Run(["db.x.insertOne({a: 4})"]))?
+    assert copy is .Failed(why) && why.contains("copy")
+}
+
+test "a real replica set takes a write after its primary has changed, directly" {
     provide { bloodtable.session.Machine } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let home = dir.join("home")?
-        provide { std.sys.Env.Fixed(with_home(home)?) } {
-            for way in ways("BLOODTABLE_TEST_REPLICAS", "BLOODTABLE_TEST_SSH_REPLICAS", home)? {
-                let both = replica_set(way.route, "${way.host}:27132,${way.host}:27131", "")
-                assert !(at_last(both, .Run(["db.x.insertOne({a: 1})"]))? is .Failed(_))
-                // It hangs up on some versions, and says yes on others.
-                let _ = ask(both, [.Run(["db.adminCommand({replSetStepDown: 20, force: true})"])])?
-                let next = at_last(both, .Run(["db.x.insertOne({a: 2})"]))?
-                if next is .Failed(_) || next is .Lost(_) { std.r#test.fail_msg("${next}") }
-                // One name is enough to find the others, and a copy is read only if that is wanted.
-                assert !(at_last(replica_set(way.route, "${way.host}:27132", ""), .Run(["db.x.insertOne({a: 3})"]))? is .Failed(_) | .Lost(_))
-                let copy = at_last(replica_set(way.route, "${way.host}:27131,${way.host}:27132", "&readPreference=secondary"), .Run(["db.x.insertOne({a: 4})"]))?
-                assert copy is .Failed(why) && why.contains("copy")
-            }
-        }
+        provide { std.sys.Env.Fixed(with_home(home)?) } { for way in ways("BLOODTABLE_TEST_REPLICAS", "BLOODTABLE_TEST_SSH_REPLICAS", home)? { if way.route is .Direct { check_replicas(way)? } } }
+    }
+}
+
+test "a real replica set takes a write after its primary has changed, through SSH" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        provide { std.sys.Env.Fixed(with_home(home)?) } { for way in ways("BLOODTABLE_TEST_REPLICAS", "BLOODTABLE_TEST_SSH_REPLICAS", home)? { if way.route is .Ssh { .. } { check_replicas(way)? } } }
+    }
+}
+
+test "a real replica set takes a write after its primary has changed, through a proxy" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        provide { std.sys.Env.Fixed(with_home(home)?) } { for way in ways("BLOODTABLE_TEST_REPLICAS", "BLOODTABLE_TEST_SSH_REPLICAS", home)? { if way.route is .Socks { .. } { check_replicas(way)? } } }
     }
 }
