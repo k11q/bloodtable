@@ -16,7 +16,7 @@ LIMITS = {
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 57,
+    "parameters": 0,
     # Blocks of four lines that are there more than once.
     "copies": 0,
 }
@@ -167,6 +167,7 @@ def functions(lines):
 
 # Functions that may have six or more parameters, and why fewer would not make them clearer.
 WIDGET = "A widget: all of it is on the line that draws it, and nothing of it belongs together anywhere else."
+CELL = "A cell of the structure is named by its section, its row and its column, as in all functions beside it."
 MANY = {
     "tool": WIDGET,
     "dialog": WIDGET,
@@ -178,6 +179,12 @@ MANY = {
     "draw_nothing": WIDGET,
     "side_row": WIDGET,
     "draw_sql": WIDGET,
+    "choices": WIDGET,
+    "draw_picks": WIDGET,
+    "view": WIDGET,
+    "Structure.set": CELL,
+    "Structure.before": CELL,
+    "Structure.differs": CELL,
     "Picturing.mark": "A shape: its place, its size and its colour.",
     "handle": "The windows, the workers, the programs, the message, the commands and the links are separate things, and four of them change.",
     "count_rows": "Four are the fields of one request, which as a whole would bring a case that never happens.",
@@ -186,7 +193,8 @@ MANY = {
 
 def parameters(text):
     """How many parameters the function has that begins this text. All that draws gets the view and the theme, so those two are not counted.
-    A comma between the lines of a closure, as in `|str, str|`, separates what the closure gets."""
+    A comma between the lines of a closure, as in `|str, str|`, separates what the closure gets, and `->` closes nothing."""
+    text = re.sub(r",\s*\)", ")", text.replace("->", " "))
     m = re.match(r"(?:pub |priv )?fn [\w.]+(?:<[^(]*>)?\(", text)
     depth, count, some, own, inside = 1, 0, False, "", False
     for c in text[m.end():] if m else "":
