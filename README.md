@@ -134,7 +134,7 @@ connections to the favourites. A **project** is for all that belongs together: c
 it to a project, and the same menu above the list orders, renames and deletes them. After moving or tagging there is an **Undo**.
 Sort the list by **Own order**, and you can drag a connection between two others. A line shows where it lands, and the order is kept.
 With **Lock when you are away** in the settings, all windows are hidden after some minutes without a key or the pointer, until Touch ID or the
-password of the Mac unlocks them. **Lock Now** (⌃⌘L) does it at once. What runs goes on, and AI apps keep what you allowed them. The lock keeps
+password of the Mac unlocks them. **Lock Now** (⌃⌘L) does it at once. It stays locked if you quit the app and open it again. What runs goes on, and AI apps keep what you allowed them. The lock keeps
 people away from your windows. It does not encrypt anything, and other programs of your account are not kept out.
 
 Removing a connection also removes its password, saved queries and history, and says how many. If the file with the connections cannot be read,
