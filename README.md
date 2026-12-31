@@ -152,7 +152,7 @@ into the app instead.
 | Option-Up and Down | Move the selected lines up or down |
 | Option-Command-R | Hide the results, or show them again |
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
-| Command-S | Save changed rows, a changed structure, or the `.sql` file or the saved query of the tab. Marked tables come after those |
+| Command-S | Save changed rows, a changed structure, the `.sql` file or the saved query of the tab, or name a new query. Marked tables come after those |
 | Shift-Command-S | Save the SQL of the tab as a `.sql` file, and stay with that file |
 | Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
 | Option-Command-I | Show the whole row beside the grid |
@@ -225,28 +225,28 @@ transactions, statements and imports that still run, and SQL that it does not ke
 
 If you run several queries, each has its own result, named after the comment above it or its table. Pin
 a result to keep it when you run something else, or right-click on it for more. A long result shows its first
-rows, and a click on **more exist** at the bottom runs the query again for all of them.
+rows, and **Load all** at the bottom runs the query again for all of them.
 
 **Compare with…** in the menu of a result shows what is different between it and another one, also a pinned one or one of another
 tab: rows that only one of them has, and those with other values. Choose the columns that name a row, or compare whole rows.
 
-If a query fails, what the server said takes the place of the rows. **Show in Editor** selects the part it
+If a query fails, what the server said takes the place of the rows. **Show in the editor**, or **Failed at line …** beside Run, selects the part it
 is about, if the server says that, and **Copy** takes the message and the statement. If Read-only refused it, **Change Safe Mode…** is
-there too. A table whose rows did not come has **Try Again** and **Edit Filter**. Nothing runs a second time by itself.
+there too. A table whose rows did not come has **Try again** and **Edit filter**. Nothing runs a second time by itself.
 
 A `.sql` file has a • before its name while it has unsaved changes. If another app changed or deleted the file, saving asks first.
 When you come back to the window, a changed file loads again if you wrote nothing in the meantime.
 The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
 makes another one.
 
-The sidebar shows the tables or your **saved queries**. A click on a query shows its SQL below the list, and Return or a double
-click opens it. Its menu also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
+The sidebar shows the tables or your **saved queries**. A click on a query opens it without running it, in a tab that the next
+click takes over. A double click keeps that tab, and so does writing or running something there. The **+** beside the filter starts a query, saves the one in the editor or links a folder. The menu of a query also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
 to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: drag them there, or choose **Move to folder…** in the menu of a table.
 The partitions of a PostgreSQL table are folded below it. **View > List of Tables** can leave them out.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
 A query moves to another connection with **Move to connection…** in the menu of its tab. It does not run there by itself.
 The **history** lists what you ran by day, with the error or the number of rows of each run. Its menu shows only failed runs, those of
-some days or those of all connections, and pauses the history or clears it, or only what is listed. **Show all of it…** in the menu of a run
+some days or those of all connections, and pauses the history or clears it, or only what is listed. A line above the list says what is left out. **Show all of it…** in the menu of a run
 has its whole SQL. A saved query keeps its last 20 texts: **Earlier versions…** in its menu shows them beside what it is now, and goes back to one.
 **Revert To…** in the menu File does the same for the text in the open tab: undo brings the other text back, and only saving changes the saved query. A tab that was never saved has no earlier texts, but what it ran is in the history.
 
@@ -297,7 +297,7 @@ takes rights on databases, schemas and tables. You see the SQL before it runs, w
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
 **This Database…** in the Database menu makes the open database a favourite, for development, staging or production if you like. Its name in
-the menu of the toolbar then says so.
+the menu of the title bar then says so.
 
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
@@ -386,10 +386,10 @@ Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. For a column with JSON, a condition
 can be about a field inside it, such as `address.city`. Combine conditions, or
-press **SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
+press **Write as SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
 Safe Mode, and suggests columns and words while you type: Tab takes one. **Turn off** keeps the filter for later.
 
-The triangle beside a condition uses only that one, and its menu duplicates and moves it. The menu of the bar saves a filter under a
+With two or more, **Match** above them says whether all or any must be true. The menu of a condition uses only that one, duplicates it or moves it. The menu of the bar clears all of them, and saves a filter under a
 name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
 Escape first takes such changes back.
 
@@ -436,7 +436,7 @@ other columns, text that was JSON and is not any more is kept only with **Keep a
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
 time now or a new UUID, random or by time (v7). **Custom…** below the values of an enum takes any other text.
 
-**Restore Previous Values…** in the Data menu puts back what the last save of a table replaced, also deleted rows. It shows
+**Restore Previous Values…** in the Data menu, and in the menu above the rows, puts back what the last save of a table replaced, also deleted rows. It shows
 all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
 
 ## Look at whole values
@@ -508,19 +508,19 @@ panel (⌥⌘I), also for a function, sequence, type or trigger of PostgreSQL.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
-tables selected, this is for all of them. The **+** below the list makes a table, which starts with a number and a name for each row, a view, or
+tables selected, this is for all of them. The **+** above the list makes a table, which starts with a number and a name for each row, a view, or
 what else the database can have. The **⋯** beside it loads the list again, and hides schemas that you do not need. **Find** still looks in those.
 
-The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. The clock below the list shows only the tables
+The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. **Only recent ones** in the **⋯** above the list shows only the tables
 that you opened last, and their menu removes one of those or clears them all.
 
-The **⋯** below the list also chooses what it shows: the comments of tables, about how many rows they have, and the tables of the server itself, which cannot be changed here.
+The **⋯** above the list also chooses what it shows: the comments of tables, about how many rows they have, and the tables of the server itself, which cannot be changed here.
 The rows are what the server last estimated, so nothing is counted. SQLite has no comments and estimates, and MongoDB, Redis and Elasticsearch have none of the three.
 
 **All tables and sizes** there lists every table with its rows, size and comment. A click on a title sorts, typing a name goes to it, and Return opens it. It is there for PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse and DuckDB.
 
 **Drop** and **Remove all rows** only mark a table in the list, in red or in amber, and the same command takes the mark off. Nothing happens
-until you save: **Save** below the list, or Command-S if the tab has no changes of its own, shows all the SQL and asks, also where changes run at once.
+until you save: **Review and save…** below the list, or Command-S if the tab has no changes of its own, shows all the SQL and asks, also where changes run at once.
 There PostgreSQL can take along what depends on the tables, and MySQL and MariaDB can ignore foreign keys. Marks are gone when the connection closes, so it asks first.
 
 ## Diagram
