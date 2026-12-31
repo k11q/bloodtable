@@ -304,11 +304,51 @@ only stop statements.
 
 Above the list are the numbers that each server knows about itself, such as connections, statements in a second, cache hits and the size
 of the database. **Slow queries** has what runs for more than a second, and for Redis its log of slow commands. A right click copies rows
-as CSV, JSON or Markdown. **Tiles** shows saved queries as a number or a chart. Each tile has its size, its name and how often it runs,
-and moves when you drag its title. Tiles run one after the other over a connection that may only read, only while you see them, and stop
-after 30 seconds. Only a single statement that reads can be a tile, and a connection that asks before everything asks you once first.
+as CSV, JSON or Markdown.
 
-**Live Messages…**, in the same menu, listens to channels of PostgreSQL, Redis and Valkey, and shows each message as it comes, over a
+### Boards
+
+**Tiles**, in the same tab, shows saved queries as a board: numbers, bars, stacked bars, lines, areas, rings, heat maps, funnels and tables.
+What fits is guessed from the columns, and the menu of a tile changes it. A number compares itself with the row of the day before, or with
+the next column. SQLite files have a board too, under **Board** in the Database menu.
+
+Drag the title of a tile to move it, and its corner to change its size. With the keyboard, the arrows go from tile to tile, with ⌥ they
+move the tile and with ⇧ they change its size. Return opens its menu, Delete removes it, and ⌘Z takes back any change of the board.
+
+A name such as `:country` in the queries is a filter above the tiles. It goes into each query that has this name, as a value and never as
+SQL, and the other tiles say that they are not filtered by it. Two names such as `:placed_from` and `:placed_to` are one range of days,
+such as `last 30 days` or `2026-12-01 to 2026-12-31`. A filter that is empty is NULL, and the end of a range is the day after its last:
+
+```sql
+select placed_at::date as day, count(*) from orders
+where (:country is null or country = :country)
+  and (:placed_from is null or placed_at >= :placed_from) and (:placed_to is null or placed_at < :placed_to)
+group by 1
+```
+
+Tiles run one after the other over a connection that may only read, only while you see them, and stop after 30 seconds. Only a single
+statement that reads can be a tile, and a connection that asks before everything asks you once first. A tile says when its rows are from,
+and keeps them if it cannot refresh.
+
+The **…** menu exports the board as PNG, PDF or SVG, and saves it as a `.board` file, which is text for Git:
+
+```
+board "Shop"
+
+filter placed days "last 30 days"
+
+tile "Orders per day"
+  show line
+  size 2 x 1
+  every 300
+  sql
+    select day, orders from orders_per_day where day >= :placed_from and day < :placed_to
+```
+
+**Open File…**, dropping it on the window and a linked folder open such a file. You see all of it first, and nothing runs before you add it. A file
+with a statement that does not only read, or with what looks like a password, is refused, with the line that is wrong.
+
+**Live Messages…**, in the Database menu, listens to channels of PostgreSQL, Redis and Valkey, and shows each message as it comes, over a
 connection of its own. The list can be paused, filtered, cleared, copied and exported, a list that was cleared comes back with **Undo** until the next message, and a JSON payload is laid out to read. It keeps
 the last 10,000 messages or 16 MB, and says how many older ones it dropped. A lost connection comes back by itself, and a row
 shows where messages can be missing. You can also send a message, which follows the safety of the connection.
@@ -989,6 +1029,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/chart.blood` | A chart of the loaded rows |
+| `app/tiles.blood`, `app/tilelook.blood`, `app/boardfilters.blood`, `app/boardfile.blood` | Boards: when tiles run, what they show, their filters and their files |
+| `app/shapes.blood` | Pictures as shapes, which the window paints and a file gets as SVG |
 | `app/elements.blood` | The elements of a list in a cell |
 | `app/showas.blood` | Columns that show their values in another form |
 | `app/library.blood`, `app/duck.blood` | Downloads and checks the library of DuckDB, and the offer to do that |

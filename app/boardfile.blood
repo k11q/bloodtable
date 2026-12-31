@@ -1,0 +1,270 @@
+/// A board as a text file, to keep in Git and to give to others.
+///
+/// Each line says one thing, and what belongs to a tile stands two spaces further in. The SQL is as it is, four spaces in:
+///
+///     board "Shop"
+///
+///     filter country text "Norway"
+///
+///     tile "Orders"
+///       show line
+///       size 2 x 1
+///       every 300
+///       sql
+///         select day, count(*) from orders group by day
+namespace bloodtable
+
+const BOARD_FILTERS: u64 = 40
+const BOARD_NAME: u64 = 200
+const BOARD_VALUE: u64 = 1000
+const BOARD_SQL: u64 = 100_000
+/// Not more often than this, and at least once in a day.
+const LEAST_EVERY: u64 = 10
+const MOST_EVERY: u64 = 86400
+const LOOK_WORDS: [(TileLook, str); 10] = [(.Fitting, "fitting"), (.Number, "number"), (.Bars, "bars"), (.Stacked, "stacked"), (.Line, "line"), (.Area, "area"), (.Ring, "ring"), (.Heat, "heat"), (.Funnel, "funnel"), (.Table, "table")]
+const KIND_WORDS: [(BoardKind, str); 5] = [(.Text, "text"), (.Number, "number"), (.Date, "date"), (.Bool, "bool"), (.Days, "days")]
+
+/// What a file has. Each tile has its own SQL.
+@derive(Eq, Show) pub struct BoardFile { pub name: str = "", pub filters: Vec<BoardFilter> = [], pub tiles: Vec<Tile> = [] }
+
+/// A file that waits for the user. With a `problem` nothing can be taken from it.
+pub struct BoardReview { pub file: str, pub found: BoardFile, pub problem: str, pub text: codeedit.Editor }
+
+pub enum BoardShare { Open, File, Png, Pdf, Svg }
+pub const BOARD_SHARES: [(BoardShare, str); 5] = [(.Open, "Open a file…"), (.File, "Save as a file for Git…"), (.Png, "Export as PNG…"), (.Pdf, "Export as PDF…"), (.Svg, "Export as SVG…")]
+
+pub fn is_board_path(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".board") }
+
+pub fn BoardFile.text(b: BoardFile) -> str {
+    let out = "# A board of bloodtable. Its queries only read, and none runs before you agree.\nboard ${in_quotes(b.name)}\n"
+    if !b.filters.is_empty() { out.push("\n") }
+    for f in b.filters { for (kind, word) in KIND_WORDS { if kind == f.kind { out.push("filter ${f.name} ${word} ${in_quotes(f.text)}\n") } } }
+    for t in b.tiles {
+        out.push("\ntile ${in_quotes(t.name)}\n")
+        for (look, word) in LOOK_WORDS { if look == t.look { out.push("  show ${word}\n") } }
+        out.push("  size ${t.w} x ${t.h}\n")
+        if t.every > 0 { out.push("  every ${t.every}\n") }
+        out.push("  sql\n")
+        for line in tidy_sql(t.sql).split("\n") { if std.text.trim(line) != "" { out.push("    ${line}") }; out.push("\n") }
+    }
+    out
+}
+
+/// Without empty lines around it, and with one kind of line break.
+priv fn tidy_sql(sql: str) -> str {
+    let lines = [l.clone() for l in sql.replace("\r\n", "\n").split("\n")]
+    let (from, end) = (0u64, lines.len())
+    while from < end && std.text.trim(lines[from]) == "" { from += 1 }
+    while end > from && std.text.trim(lines[end - 1]) == "" { end -= 1 }
+    std.text.join([lines[i].clone() for i in from..end], "\n")
+}
+
+priv fn in_quotes(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The text between the quotes that `text` is in, if that is all.
+priv fn unquoted(text: str) -> Option<str> {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return .None }
+    let (out, escaped) = ("", false)
+    for c in text[1..text.len() - 1].chars() {
+        if escaped { if c != '"' && c != '\\' { return .None }; out.push_scalar(c); escaped = false }
+        else if c == '\\' { escaped = true }
+        else if c == '"' { return .None }
+        else { out.push_scalar(c) }
+    }
+    if escaped { .None } else { .Some(out) }
+}
+
+/// Whether it has signs that nobody can see, or that let a text look like another one.
+priv fn has_hidden_signs(text: str) -> bool {
+    for c in text.chars() { if c < 32 && c != 9 && c != 10 || c >= 127 && c < 160 || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x2069 || c == 0xfeff { return true } }
+    false
+}
+
+/// Whether there is an address with a password in it, such as `postgres://ann:secret@db`.
+fn has_login(text: str) -> bool {
+    let parts = [p.clone() for p in text.split("://")]
+    for i in 1..parts.len() {
+        let place = ""
+        for c in parts[i].chars() { if c <= 32 || c == '/' || c == '\'' || c == '"' { break }; place.push_scalar(c) }
+        let at = place.find("@") ?? 0
+        if place[0..at].contains(":") { return true }
+    }
+    false
+}
+
+/// Why this must not be in a file that others get, or nothing.
+priv fn unfit(text: str) -> str {
+    if has_hidden_signs(text) { "has signs that cannot be seen" }
+    else if queries.is_secret(text) || has_login(text) { "may have a password in it" } else { "" }
+}
+
+priv struct BadLine { line: u64, why: str }
+
+/// Reads a file that anybody can have written, or says in which line it is wrong. Nothing in it runs.
+pub fn read_board(text: str, d: sqltext.Dialect) -> (BoardFile, str) {
+    let out = BoardFile {}
+    let problem = try { read_lines(text, d, mut out)?; "" } catch { BadLine { line, why } => "Line ${line}: ${why}" }
+    (if problem == "" { out } else { BoardFile {} }, problem)
+}
+
+priv fn read_lines(text: str, d: sqltext.Dialect, mut out: BoardFile) fails { BadLine } {
+    let lines = [l.clone() for l in text.replace("\r\n", "\n").split("\n")]
+    let (at, named) = (0u64, false)
+    // What the tile has already, and where it began.
+    let (told, start): (Vec<str>, u64) = ([], 0)
+    while at < lines.len() {
+        let line = lines[at].clone()
+        at += 1
+        if has_hidden_signs(line) { fail BadLine { line: at, why: "There are signs that cannot be seen." } }
+        let plain = std.text.trim(line)
+        if plain == "" || plain.starts_with("#") { continue }
+        if line.contains("\t") { fail BadLine { line: at, why: "Use spaces instead of tabs." } }
+        let deep = line.len() - std.text.trim_start(line).len()
+        let word = plain[0..plain.find(" ") ?? plain.len()].clone()
+        let rest = std.text.trim(plain[word.len()..plain.len()]).clone()
+        if deep == 0 {
+            if start > 0 && !told.contains("sql") { fail BadLine { line: start, why: "This tile has no sql." } }
+            start = 0
+            if !named && word != "board" { fail BadLine { line: at, why: "A file begins with board \"Name\"." } }
+            match word {
+                "board" => {
+                    if named { fail BadLine { line: at, why: "There can be only one board in a file." } }
+                    named = true
+                    out.name = text_at(rest, at, BOARD_NAME)?
+                }
+                "filter" => {
+                    if out.filters.len() >= BOARD_FILTERS { fail BadLine { line: at, why: "There can be at most ${BOARD_FILTERS} filters." } }
+                    let f = filter_at(rest, at)?
+                    if [o.name == f.name && (o.kind == .Days) == (f.kind == .Days) for o in out.filters].contains(true) { fail BadLine { line: at, why: "The filter ${f.name} is there twice." } }
+                    out.filters.push(f)
+                }
+                "tile" => {
+                    if out.tiles.len() >= MOST_TILES { fail BadLine { line: at, why: "There can be at most ${MOST_TILES} tiles." } }
+                    out.tiles.push(Tile { id: out.tiles.len() + 1, name: text_at(rest, at, BOARD_NAME)? })
+                    told = []
+                    start = at
+                }
+                _ => fail BadLine { line: at, why: "“${shortened(word, 40)}” is not known here. Expected filter or tile." }
+            }
+            continue
+        }
+        if start == 0 { fail BadLine { line: at, why: "Only what belongs to a tile stands further in." } }
+        if deep != 2 { fail BadLine { line: at, why: "Expected two spaces before this, or four in the SQL." } }
+        if told.contains("sql") { fail BadLine { line: at, why: "The sql comes last in a tile." } }
+        if told.contains(word) { fail BadLine { line: at, why: "The tile has “${shortened(word, 40)}” twice." } }
+        let i = out.tiles.len() - 1
+        match word {
+            "show" => {
+                let looks = [look for (look, name) in LOOK_WORDS if name == rest]
+                if looks.is_empty() { fail BadLine { line: at, why: "“${shortened(rest, 40)}” is no way to show it. Expected one of ${std.text.join([name.clone() for (_, name) in LOOK_WORDS], ", ")}." } }
+                out.tiles[i].look = looks[0]
+            }
+            "size" => {
+                let sizes = [std.num.parse_u64(std.text.trim(p)) ?? 0 for p in rest.split("x")]
+                if sizes.len() != 2 || [n < 1 || n > TILE_MOST for n in sizes].contains(true) { fail BadLine { line: at, why: "Expected a size from 1 x 1 to ${TILE_MOST} x ${TILE_MOST}." } }
+                out.tiles[i].w = sizes[0]
+                out.tiles[i].h = sizes[1]
+            }
+            "every" => {
+                let every = std.num.parse_u64(rest) ?? 0
+                if every < LEAST_EVERY || every > MOST_EVERY { fail BadLine { line: at, why: "Expected seconds from ${LEAST_EVERY} to ${MOST_EVERY}." } }
+                out.tiles[i].every = every
+            }
+            "sql" => {
+                if rest != "" { fail BadLine { line: at, why: "The SQL begins in the next line, with four spaces before it." } }
+                let first = at
+                let sql: Vec<str> = []
+                while at < lines.len() && (lines[at].starts_with("    ") || std.text.trim(lines[at]) == "") {
+                    sql.push(if lines[at].len() > 4 { lines[at][4..lines[at].len()].clone() } else { "" })
+                    at += 1
+                }
+                let all = tidy_sql(std.text.join(sql, "\n"))
+                if all.len() > BOARD_SQL { fail BadLine { line: first, why: "This SQL is too long." } }
+                for k in 0..sql.len() { if has_hidden_signs(sql[k]) { fail BadLine { line: first + k + 1, why: "There are signs that cannot be seen." } } }
+                if unfit(all) != "" { fail BadLine { line: first, why: "This SQL ${unfit(all)}." } }
+                let (runs, why) = tile_statement(all, d)
+                if !runs { fail BadLine { line: first, why: "This SQL ${why}" } }
+                out.tiles[i].sql = all
+            }
+            _ => fail BadLine { line: at, why: "“${shortened(word, 40)}” is not known in a tile. Expected show, size, every or sql." }
+        }
+        told.push(word)
+    }
+    if !named { fail BadLine { line: 1, why: "A file begins with board \"Name\"." } }
+    if start > 0 && !told.contains("sql") { fail BadLine { line: start, why: "This tile has no sql." } }
+}
+
+priv fn text_at(text: str, line: u64, most: u64) -> str fails { BadLine } {
+    let .Some(out) = unquoted(text) else { fail BadLine { line, why: "Expected a text in quotes. A quote in it is written \\\", and a backslash \\\\." } }
+    if out.len() > most { fail BadLine { line, why: "This text is too long." } }
+    if unfit(out) != "" { fail BadLine { line, why: "This text ${unfit(out)}." } }
+    out
+}
+
+/// Such as `country text "Norway"`.
+priv fn filter_at(text: str, line: u64) -> BoardFilter fails { BadLine } {
+    let name = text[0..text.find(" ") ?? text.len()].clone()
+    let rest = std.text.trim(text[name.len()..text.len()]).clone()
+    let kind = rest[0..rest.find(" ") ?? rest.len()].clone()
+    let kinds = [k for (k, word) in KIND_WORDS if word == kind]
+    for c in name.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { fail BadLine { line, why: "A filter has the name of a value in the SQL, without the colon." } } }
+    if name == "" || name.len() > BOARD_NAME || kinds.is_empty() { fail BadLine { line, why: "Expected such as: filter country text \"Norway\". It can be ${std.text.join([word.clone() for (_, word) in KIND_WORDS], ", ")}." } }
+    let f = BoardFilter { name, kind: kinds[0], text: text_at(std.text.trim(rest[kind.len()..rest.len()]), line, BOARD_VALUE)? }
+    // Whether a range is one does not depend on the day.
+    if f.problem(.Some(20000)) != "" || f.kind == .Bool && f.text != "" && f.text != "true" && f.text != "false" { fail BadLine { line, why: "This value does not fit “${kind}”." } }
+    f
+}
+
+/// The board as a file, or with `false` why it cannot be one.
+pub fn Workspace.board_file(w: Workspace) -> (bool, str) {
+    let out = BoardFile { name: w.connection.title(), filters: w.filters_shown() }
+    for t in w.tiles {
+        let name = w.tile_name(t)
+        let .Some(sql) = w.tile_text(t) else { return (false, "The saved query of “${name}” is gone. Remove this tile first.") }
+        if unfit(sql) != "" { return (false, "The query of “${name}” ${unfit(sql)}, so the board cannot be saved as a file.") }
+        out.tiles.push(Tile { name, sql, ..t.clone() })
+    }
+    let text = out.text()
+    // What this app writes, it can also read.
+    let (_, problem) = read_board(text, w.dialect())
+    if problem == "" { (true, text) } else { (false, "The board cannot be saved as a file. ${problem}") }
+}
+
+/// Offers what is in a file. Nothing of it runs or is kept before the user says so.
+fn Workspace.offer_board(mut w: Workspace, file: str, text: str) {
+    let (found, problem) = read_board(text, w.dialect())
+    w.board.review = .Some(BoardReview { file: file.clone(), found, problem, text: codeedit.Editor.new(text) })
+}
+
+/// Takes the file that waits, with `replaces` instead of what is there.
+fn Workspace.take_board(mut w: Workspace, replaces: bool) {
+    let .Some(r) = std.mem.replace(mut w.board.review, .None) else { return }
+    if r.problem != "" { return }
+    if !w.shows_tiles() { w.on(.Watch(.Open)); w.on(.Watch(.Show(.Tiles))) }
+    if replaces { w.tiles = []; w.board_filters = [] }
+    if w.tiles.len() + r.found.tiles.len() > MOST_TILES { w.warn("A board has room for ${MOST_TILES} tiles."); return }
+    for t in r.found.tiles { w.add_tile(t.clone()) }
+    for f in r.found.filters { if ![o.name == f.name && (o.kind == .Days) == (f.kind == .Days) for o in w.board_filters].contains(true) { w.board_filters.push(f.clone()) } }
+}
+
+/// Reads a file of a board and offers it. It opens in the tab with the tiles.
+pub fn App.open_board(mut app: App, path: str) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let file = read_sql(path)?
+    app.home.shown = false
+    let i = app.current
+    if !app.works[i].has_board() { app.works[i].warn("${app.works[i].connection.title()} cannot have a board."); return }
+    app.works[i].offer_board(file.name(), file.text())
+    app.collect(i)
+}
+
+fn Workspace.share_board(mut w: Workspace, how: BoardShare) {
+    let name = w.connection.title().replace("/", "-")
+    match how {
+        .Open => {}
+        .File => { let (can, text) = w.board_file(); if can { w.file_wish = .Some(.Text { name: "${name}.board", text }) } else { w.warn(text) } }
+        // On white, like diagrams, because most of them are printed or pasted into a document.
+        .Png => w.file_wish = .Some(.Text { name: "${name}.png", text: board_svg(w, theme(true)), side: 3200 })
+        .Pdf => w.file_wish = .Some(.Text { name: "${name}.pdf", text: board_svg(w, theme(true)) })
+        .Svg => w.file_wish = .Some(.Text { name: "${name}.svg", text: board_svg(w, theme(true)) })
+    }
+}

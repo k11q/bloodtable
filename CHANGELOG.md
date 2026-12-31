@@ -6,6 +6,7 @@ The newest changes are first. A release has the lines below its version.
 
 - Connect to MongoDB replica sets and `mongodb+srv://`, Redis and Valkey Sentinel and Cluster, and OpenSearch
 - Backups and saved queries can run by the clock, also while the app is closed
+- Boards of tiles with filters, more kinds of charts, a grid to arrange, undo, pictures, and files for Git
 - A slow query says why it is slow and which index may help, and on PostgreSQL you can try that index without keeping it
 - Every state has a symbol and a word: Safe Mode, the connection, an open transaction, how a query or an export ended. A tab whose query ended while you were elsewhere is marked
 - The strip of tabs scrolls smoothly, and scrollbars of rows react to the pointer
