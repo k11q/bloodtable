@@ -2,7 +2,7 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server, MongoDB and Elasticsearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server, MongoDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse and Elasticsearch (see below).
 
@@ -80,7 +80,7 @@ SQL Server, Redis and PGlite. MySQL and TiDB only stop queries. The settings hav
 with it under **Attached databases**, so that SQL uses the tables of all of them, such as `old.orders`.
 
 PostgreSQL and MongoDB can have **Other hosts** under **Network**. If a PostgreSQL server does not answer, the next one is tried, and a connection that may
-change data prefers the server that takes changes. They only work without a tunnel or a proxy.
+change data prefers the server that takes changes. For PostgreSQL that only works without a tunnel or a proxy. See [Several servers](#several-servers) for the rest.
 
 With SSH, **Socket there** leads to a socket on the server, such as `/run/postgresql/.s.PGSQL.5432`, instead of a host and port.
 
@@ -734,6 +734,29 @@ you see, or imports a file of this app or of VS Code. Click on a colour to write
 A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
 name stays as it is in the app.
 
+## Several servers
+
+| | Paste an address such as | What the app does |
+| --- | --- | --- |
+| MongoDB replica set | `mongodb://db-1,db-2:27018/shop` | Finds the primary. It reads from a copy only if the options say so, with `readPreference` |
+| MongoDB by DNS name, such as Atlas | `mongodb+srv://me@cluster0.example.mongodb.net/shop` | Asks the DNS for the servers and options. Always encrypted, unless you choose **Encryption: Off** |
+| Redis and Valkey Sentinel | `redis-sentinel://host-1,host-2/0?sentinelMasterId=mymaster` | Asks the sentinels for the primary, and checks that it is one. The sentinels can have a password of their own |
+| Redis and Valkey Cluster | `redis-cluster://host-1:7000,host-2:7000` | Finds all masters, lists the keys of all of them, and sends each command to the server that has its key |
+
+`rediss-sentinel` and `rediss-cluster` stand for the same with encryption. When another server becomes the primary, the app connects again and
+finds it. A command that may have run is not sent again, so look before you repeat a change.
+
+All of them work directly, and through SSH and SOCKS proxies, which then lead to every server. They do not work through a socket, a command or
+an SSH server that leads to a socket, because there is only one server at the end of those. Also:
+
+- The names behind `mongodb+srv://` are looked up on this Mac, also with SSH or a proxy.
+- Redis and Valkey can only be encrypted without SSH and without a proxy.
+- An encrypted server needs a name, because its certificate is checked against that. If a cluster or a sentinel tells IP addresses, set
+  `cluster-preferred-endpoint-type hostname` or `sentinel announce-hostnames yes` there.
+- In a cluster, a command with keys in different slots is refused, and so are `keys`, `scan`, `dbsize`, `flushall` and others that only
+  know one server. Sessions and numbers of the server are there when you connect to one server alone.
+- `redis-cli` cannot be opened for Sentinel, and neither it nor `mongosh` for a cluster or a DNS name through SSH.
+
 ## Limits
 
 - Tables show up to 10,000 rows at a time, and queries their first 10,000, or up to 100,000 as you choose in the settings. Without
@@ -757,7 +780,7 @@ name stays as it is in the app.
   and `user:2`, get a table of their own. Names, times and strings can be changed there, and everything else with
   commands, one on each line. Up to 50,000 keys of a table are read, and 100 entries of a value until **Load all**.
   If the server refuses one of the commands of a save while it runs them, the others stay.
-  Not there yet: files, `subscribe`, `multi`, Sentinel and Cluster.
+  Not there yet: files, `subscribe` and `multi`. In a cluster, keys in different slots cannot be changed together.
 - ClickHouse: use the port for HTTP, 8123, or 8443 if it is encrypted. Its keys can repeat, so a row is only changed if
   exactly one has all of the loaded values. Values that ClickHouse would turn into others, such as 300 in a `UInt8`, are
   refused, also in files. Nothing can be undone: if a save or a file fails in the middle, what came before stays, and the app says so.
@@ -775,9 +798,8 @@ name stays as it is in the app.
   save writes nothing if someone else changed the same fields, or anything in a document that is deleted or edited as JSON. Several
   changes need a replica set to be saved all or none; the app says so if the server is none. JSON files keep all types (Extended
   JSON), CSV files do not: an empty value is no field there. Up to 10000 documents of a file are added all or none. If the user is not in the database of the connection,
-  write `authSource=admin` into the options. Addresses with `mongodb+srv://` or several hosts do not work: use one host, and the app
-  finds the primary by itself, but not through SSH or a proxy.
-- Elasticsearch: version 7.12 or later, and not OpenSearch. Log in with a user and password, or with an API key. Indexes, aliases and data
+  write `authSource=admin` into the options. See [Several servers](#several-servers) for replica sets and `mongodb+srv://`.
+- Elasticsearch 7.12 or later, and OpenSearch 2.4 or later. Log in with a user and password, or with an API key. Indexes, aliases and data
   streams are lists of documents. Pages, counts and exports of an index see it as it was at one moment. Requests are written as in Kibana,
   `GET /products/_search` with JSON in the lines below it, several after another; SQL runs too, if the server has it. What was found and
   what was counted become rows, and everything else is shown as JSON. **Stop** only ends requests of this app. A connection that may not
@@ -887,6 +909,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/moving.blood` | Moves a query to another connection |
 | `app/rewind.blood` | Puts back what the last save of a table replaced |
 | `app/passwords.blood` | Finds passwords that the app does not keep |
+| `app/session_redis_servers.blood` | Finds the servers of Redis: one, the primary that sentinels know, or a cluster |
 | `app/route.blood` | Goes to a server directly, or by SSH, a socket, a proxy or a command |
 | `app/commands.blood` | Runs commands that lead to a server or print a password |
 | `app/look.blood`, `app/lookinside.blood` | Which rows of a table to show, and the SQL for that |
