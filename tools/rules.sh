@@ -4,7 +4,7 @@ set -eu
 # Counts bytes, so that every Mac finds the same number.
 export LC_ALL=C
 cd "$(dirname "$0")/.."
-LONG_LINES=443
+LONG_LINES=442
 UNMARKED=0
 MOST_LINES=800
 # Longer files, and how long each may still be.
@@ -15,7 +15,7 @@ app/connections/home_tests.blood 1193
 app/structure/design_tests.blood 1057
 app/settings/settings.blood 827
 app/shell/commands.blood 951
-app/transfer/copying.blood 909
+app/transfer/copying.blood 908
 app/connections/draw_form.blood 908
 app/structure/maintain_tests.blood 817
 app/session/session.blood 833'
