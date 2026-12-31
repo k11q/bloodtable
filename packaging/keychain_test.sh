@@ -2,6 +2,7 @@
 # Tests what another version of the app can do with saved passwords, with a Keychain of its own in another home folder. `check.sh` runs it.
 set -eu
 cd "$(dirname "$0")/.."
+. tools/env.sh
 t=$(cd "$(mktemp -d)" && pwd -P)
 trap 'security delete-keychain "$t/Library/Keychains/test.keychain-db" 2>/dev/null || true; rm -rf "$t"' EXIT
 export HOME="$t"
