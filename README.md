@@ -886,7 +886,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/opened.blood` | Files and links from the Finder and other apps |
 | `app/update.blood`, `app/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
 | `app/keychain.blood` | Removes passwords that another version saved |
-| `bin/app`, `packaging` | The app bundle, the installer, the Homebrew formula and what a release says |
+| `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
 | `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
 | `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
