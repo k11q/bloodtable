@@ -158,7 +158,7 @@ def functions(lines):
             while end < len(lines):
                 depth += lines[end].count("{") - lines[end].count("}")
                 opened = opened or "{" in lines[end]
-                if opened and depth == 0 and (end + 1 == len(lines) or not lines[end + 1].startswith((" ", "}"))):
+                if opened and depth == 0 and (end + 1 == len(lines) or not lines[end + 1].startswith((" ", "}", ")"))):
                     break
                 end += 1
             yield m.group(1), at, lines[at:end + 1]
