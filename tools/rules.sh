@@ -29,4 +29,5 @@ painters=$(find app/ui app -name 'draw*.blood' | sort -u | xargs grep -ln 'std\.
 [ -z "$painters" ] || say "These paint, so they must not reach files, networks or the clock: $painters"
 limit "Lines over 160 bytes" "$(find app -name '*.blood' ! -name package.blood -exec cat {} + | awk 'length($0) > 160' | wc -l | tr -d ' ')" "$LONG_LINES"
 limit "Items without pub or priv" "$(find app -name '*.blood' ! -name package.blood ! -name '*_tests.blood' -exec cat {} + | grep -cE '^(linear )?(fn|struct|enum|const|type) ')" "$UNMARKED"
+tools/shape.py || bad=1
 exit $bad

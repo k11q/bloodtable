@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Counts what makes code hard to read. The limits are what is left, and may only become smaller.
+
+tools/shape.py          compares with the limits
+tools/shape.py NAME     lists the places of one of them, such as `tools/shape.py conditions`
+"""
+import collections, glob, os, re, sys
+
+LIMITS = {
+    # Lines with three or more statements.
+    "crowded": 453,
+    # Functions of more than 50 lines.
+    "long": 99,
+    # Functions with something six or more steps in.
+    "deep": 24,
+    # Conditions with four or more parts.
+    "conditions": 398,
+    # Functions with six or more parameters.
+    "parameters": 166,
+    # Blocks of four lines that are there more than once.
+    "copies": 28,
+}
+# How many fields the largest structs may have.
+FIELDS = {"App": 81, "Workspace": 82, "Tab": 61, "Settings": 79}
+GIVEN = ("vim_cases",)
+
+
+def bare(line):
+    """The line without comments and without what is in quotes, so that only code is counted."""
+    out, i, quoted, inside = [], 0, False, []
+    while i < len(line):
+        c = line[i]
+        if quoted:
+            if c == "\\":
+                i += 1
+            elif line.startswith("${", i):
+                inside.append(0)
+                quoted = False
+                i += 1
+            elif c == '"':
+                quoted = False
+                out.append('"')
+        elif c == "'" and re.match(r"'(\\.[^']*|[^\\'])'", line[i:]):
+            i += len(re.match(r"'(\\.[^']*|[^\\'])'", line[i:]).group(0)) - 1
+            out.append("0")
+        elif line.startswith("//", i):
+            break
+        elif c == '"':
+            quoted = True
+            out.append('"')
+        elif inside and c == "}" and inside[-1] == 0:
+            inside.pop()
+            quoted = True
+        else:
+            if inside:
+                inside[-1] += {"{": 1, "}": -1}.get(c, 0)
+            out.append(c)
+        i += 1
+    return "".join(out).rstrip()
+
+
+def functions(lines):
+    """Each function: its name, its first line, and its lines."""
+    at = 0
+    while at < len(lines):
+        m = re.match(r"(?:pub |priv )?fn ([\w.]+)", lines[at])
+        if m:
+            depth, end, opened = 0, at, False
+            while end < len(lines):
+                depth += lines[end].count("{") - lines[end].count("}")
+                opened = opened or "{" in lines[end]
+                if opened and depth == 0 and (end + 1 == len(lines) or not lines[end + 1].startswith((" ", "}"))):
+                    break
+                end += 1
+            yield m.group(1), at, lines[at:end + 1]
+            at = end
+        at += 1
+
+
+def parameters(text):
+    """How many parameters the function has that begins this text."""
+    m = re.match(r"(?:pub |priv )?fn [\w.]+(?:<[^(]*>)?\(", text)
+    depth, count, some = 1, 0, False
+    for c in text[m.end():] if m else "":
+        if c in "([{<":
+            depth += 1
+        elif c in ")]}>":
+            depth -= 1
+        if depth == 0:
+            break
+        some = some or not c.isspace()
+        count += c == "," and depth == 1
+    return count + some
+
+
+def measure():
+    found = collections.defaultdict(list)
+    blocks, fields = collections.defaultdict(list), {}
+    files = [f for top in ("app", "packages") for f in glob.glob(top + "/**/*.blood", recursive=True)]
+    for f in sorted(files):
+        if f.endswith(("_tests.blood", "package.blood")) or "zz_peek" in f or any(g in f for g in GIVEN):
+            continue
+        lines = [bare(x) for x in open(f, encoding="utf-8").read().split("\n")]
+        for n, x in enumerate(lines, 1):
+            if x.count("; ") >= 2:
+                found["crowded"].append(f"{f}:{n}")
+        for m in re.finditer(r"\b(?:if|while) ([^{]*)\{", "\n".join(lines)):
+            if len(re.findall(r"&&|\|\|", m.group(1))) >= 3:
+                line = "\n".join(lines)[:m.start()].count("\n") + 1
+                found["conditions"].append(f"{f}:{line}")
+        for name, at, body in functions(lines):
+            place = f"{f}:{at + 1} {name}"
+            if len(body) > 50:
+                found["long"].append(f"{place} {len(body)}")
+            if max((len(x) - len(x.lstrip())) // 4 for x in body if x) >= 6:
+                found["deep"].append(place)
+            if parameters(" ".join(body[:12])) >= 6:
+                found["parameters"].append(place)
+        for m in re.finditer(r"(?ms)^pub struct (\w+) \{\n(.*?)^\}", "\n".join(lines)):
+            if m.group(1) in FIELDS and f.startswith("app/"):
+                fields[m.group(1)] = len(re.findall(r"(?m)^    (?:pub|priv) ", m.group(2)))
+        kept = [(n, x.strip()) for n, x in enumerate(open(f, encoding="utf-8"), 1)]
+        kept = [(n, x) for n, x in kept if len(x) > 12 and not x.startswith("//")]
+        for k in range(len(kept) - 3):
+            blocks["\n".join(x for _, x in kept[k:k + 4])].append(f"{f}:{kept[k][0]}")
+    found["copies"] = [" ".join(v) for v in blocks.values() if len(v) > 1]
+    return found, fields
+
+
+def main():
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    found, fields = measure()
+    if len(sys.argv) > 1:
+        print("\n".join(found[sys.argv[1]]))
+        return 0
+    bad = 0
+    now = [(k, len(found[k]), v) for k, v in LIMITS.items()] + [(f"fields of {k}", fields.get(k, 0), v) for k, v in FIELDS.items()]
+    for name, count, limit in now:
+        if count != limit:
+            print(f"{name}: {count}, and tools/shape.py says {limit}. " + ("Mend the new ones." if count > limit else "Write the smaller number there."))
+            bad = 1
+    return bad
+
+
+sys.exit(main())
