@@ -16,7 +16,7 @@ LIMITS = {
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
-    "parameters": 78,
+    "parameters": 77,
     # Blocks of four lines that are there more than once.
     "copies": 0,
 }
