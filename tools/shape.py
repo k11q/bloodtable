@@ -179,6 +179,8 @@ MANY = {
     "side_row": WIDGET,
     "draw_sql": WIDGET,
     "Picturing.mark": "A shape: its place, its size and its colour.",
+    "handle": "The windows, the workers, the programs, the message, the commands and the links are separate things, and four of them change.",
+    "count_rows": "Four are the fields of one request, which as a whole would bring a case that never happens.",
 }
 
 
