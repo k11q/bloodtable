@@ -41,7 +41,15 @@ git push -u origin HEAD
 gh pr create --title "The menu of a right click opens once" --body-file build/pr.md
 ```
 
-Tick the criteria in the issue that are proven now (`gh issue edit 12 --body-file …`), and then run `tools/flow.py pr 34`. GitHub does not look again by itself
+Tick the criteria in the issue that are proven now, and then run `tools/flow.py pr 34`. Older versions of `gh` fail at `gh issue edit` and `gh pr edit`
+with a message about "Projects (classic)", and change nothing. This always works:
+
+```sh
+gh api -X PATCH "repos/{owner}/{repo}/issues/12" -F body=@build/issue.md --jq .html_url
+gh api -X PATCH "repos/{owner}/{repo}/pulls/34" -F body=@build/pr.md --jq .html_url
+```
+
+GitHub does not look again by itself
 when only the issue changed: `gh run rerun` the "Pull request" run, or edit the text of the pull request.
 
 ## 4. Merge
