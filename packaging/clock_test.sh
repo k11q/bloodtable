@@ -7,7 +7,7 @@ program=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 . tools/env.sh
 t=$(cd "$(mktemp -d)" && pwd -P)
 label=io.github.k11q.bloodtable.test-$$
-trap 'launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true; HOME="$t" security delete-keychain "$t/Library/Keychains/test.keychain-db" 2>/dev/null || true; rm -rf "$t"' EXIT
+trap 'launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true; hdiutil detach -force "$t/disk" >/dev/null 2>&1 || true; HOME="$t" security delete-keychain "$t/Library/Keychains/test.keychain-db" 2>/dev/null || true; rm -rf "$t"' EXIT
 trap 'exit 130' INT TERM
 app=$t/Applications/bloodtable.app
 mkdir -p "$app/Contents/MacOS" "$t/out" "$t/away"
@@ -29,7 +29,7 @@ queries = [("read", "select * from orders order by id;"), ("write", "delete from
 def due(id, work, connection="lite", **more): return dict({"id": id, "name": id, "connection": connection, "work": work, "when": {"Daily": {"at": 0}}, "folder": t + "/out", "keep": 2, "since": 1}, **more)
 def query(id, format="Csv"): return {"Query": {"id": id, "format": format}}
 def backup(names): return {"Backup": {"databases": names, "content": "Both", "drops": False}}
-all = [due("rows", query("read")), due("json", query("read", "Json")), due("excel", query("read", "Excel")), due("copy", backup([""])), due("change", query("write")), due("several", query("two")), due("asks", query("read"), "ask"), due("keys", query("read"), "keys"), due("nowhere", query("read"), folder=t + "/none"), due("paused", query("read"), paused=True)]
+all = [due("rows", query("read")), due("json", query("read", "Json")), due("excel", query("read", "Excel")), due("copy", backup([""])), due("change", query("write")), due("several", query("two")), due("asks", query("read"), "ask"), due("keys", query("read"), "keys"), due("nowhere", query("read"), folder=t + "/none"), due("paused", query("read"), paused=True), due("full", query("read"), folder=t + "/disk", keep=1, paused=True)]
 if url:
     u = urllib.parse.urlparse(url)
     open(t + "/pw", "w").write(u.password)
@@ -86,9 +86,21 @@ echo mine > "$t/out/rows 2000-01-01 00-00-00.csv"
 for _ in 1 2 3; do sleep 1; run rows; done
 [ "$(ls "$t"/out/rows\ 2*.csv | wc -l | tr -d ' ')" = 3 ] && [ -f "$t/out/rows 2000-01-01 00-00-00.csv" ] || fail "the wrong files were deleted"
 
+# A full disk fails, and what was there stays.
+hdiutil create -quiet -size 4m -fs HFS+ -volname clock "$t/disk.dmg"
+mkdir "$t/disk"; hdiutil attach -quiet -nobrowse -mountpoint "$t/disk" "$t/disk.dmg"
+run full; [ "$(last full state)" = Done ] || fail "the small disk did not work"
+kept=$(ls "$t/disk" | grep full)
+
 # Of two at once, one runs. One that is killed leaves nothing behind, and says so the next time.
 sqlite3 "$t/shop.sqlite" "with recursive n(i) as (select 3 union all select i + 1 from n where i < 3000000) insert into orders select i, 'long' from n"
-sleep 1; count=$(grep -o '"schedule":"rows"' "$data/clock_runs.json" | wc -l)
+sleep 1; run full
+[ "$(last full state)" = Failed ] && [ "$(ls -A "$t/disk" | grep -e full -e tmp)" = "$kept" ] || { ls -A "$t/disk"; fail "a full disk lost the old file or left something"; }
+# As the button in the app starts it.
+rm -f "$t"/out/json*; HOME="$t" /bin/sh -c '"$0" --scheduled "$1" >/dev/null 2>&1 &' "$program" json
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do [ "$(last json state)" = Done ] && ls "$t"/out/json* >/dev/null 2>&1 && break; sleep 1; done
+ls "$t"/out/json* >/dev/null 2>&1 || fail "the button started nothing"
+count=$(grep -o '"schedule":"rows"' "$data/clock_runs.json" | wc -l)
 run rows & one=$!; run rows & two=$!; wait $one; wait $two
 [ "$(grep -o '"schedule":"rows"' "$data/clock_runs.json" | wc -l)" -eq $((count + 1)) ] || fail "two ran at once"
 HOME="$t" "$program" --scheduled copy & one=$!

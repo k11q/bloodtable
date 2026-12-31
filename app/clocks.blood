@@ -1,0 +1,227 @@
+/// The window with everything that runs by the clock. `clock_run.blood` runs it, also while the app is closed.
+namespace bloodtable
+
+const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+/// So many seconds after its time, a run should have begun, even if the Mac was busy.
+const CLOCK_PATIENCE: u64 = 900
+/// After so many seconds, a run that did not say how it ended was cut off.
+const CLOCK_LOST: u64 = 10_800
+const NOT_INSTALLED: str = "macOS can only start bloodtable by the clock from the Applications folder. Move the app there, and open it again."
+
+@derive(Copy, Eq, Show) pub enum WhenKind { Hour, Day, Week, Month }
+const WHEN_KINDS: [WhenKind; 4] = [.Hour, .Day, .Week, .Month]
+/// What a query can be written as.
+const CLOCK_FORMATS: [rowtext.Format; 3] = [.Csv, .Json, .Excel]
+
+/// `schedules` and `record` are as they are on disk, and `stamp` tells whether they still are. `trouble` is why nothing runs at all.
+pub struct Clocks {
+    pub schedules: Vec<bloodtable.clock.Schedule> = []
+    pub record: bloodtable.clock.Record = bloodtable.clock.Record {}
+    pub trouble: str = ""
+    pub stamp: str = ""
+    /// This app made sure that macOS starts it.
+    pub followed: bool = false
+    pub shown: bool = false
+    /// The list of runs, and not of schedules.
+    pub past: bool = false
+    pub form: Option<ClockForm> = .None
+    /// What came of the last thing that was done here.
+    pub said: str = ""
+    pub failed: bool = false
+}
+
+/// What is typed stays as it is until it is saved. `title` says what runs, and with `sure` it is about to be deleted.
+@derive(Eq, Show) pub struct ClockForm { pub schedule: bloodtable.clock.Schedule, pub title: str, pub kind: WhenKind = .Day, pub days: Vec<u64> = [0, 1, 2, 3, 4], pub time: str = "22:00", pub minute: str = "0", pub day: str = "1", pub keep: str = "7", pub sure: bool = false, pub problem: str = "" }
+
+pub enum ClockMsg {
+    Open
+    Close
+    Past(bool)
+    /// A new one for the shown connection.
+    New(bloodtable.clock.Work)
+    Change(str)
+    Pause(str)
+    RunNow(str)
+    /// Lets macOS ask about the password, and runs it.
+    Allow(str)
+    /// Copies the error of the run with this `id`.
+    CopyError(str)
+    Name(str)
+    Kind(WhenKind)
+    /// Adds a day of the week, or takes it away.
+    Day(u64)
+    Time(str)
+    Minute(str)
+    DayOfMonth(str)
+    Keep(str)
+    Format(rowtext.Format)
+    Tells
+    ChooseFolder
+    /// Asks first.
+    Delete
+    Save
+}
+
+/// What `main` does with files and macOS.
+@derive(Eq, Show) pub enum ClockWish { Look, Keep(bloodtable.clock.Schedule), Remove(str), ChooseFolder, Run(str), Allow(str) }
+
+/// Minutes after midnight, from a text such as `22:05`.
+pub fn read_time(text: str) -> Option<u64> {
+    let parts = std.text.trim(text).replace(".", ":").split(":")
+    if parts.len() != 2 || parts[1].len() != 2 { return .None }
+    let (hour, minute) = (whole_number(parts[0]) ?? 99, whole_number(parts[1]) ?? 99)
+    if hour > 23 || minute > 59 { .None } else { .Some(hour * 60 + minute) }
+}
+
+priv fn whole_number(text: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(std.text.trim(text)); n }
+
+pub fn day_time(minutes: u64) -> str { "${bloodtable.clock.two(minutes / 60)}:${bloodtable.clock.two(minutes % 60)}" }
+
+pub fn when_text(w: bloodtable.clock.When) -> str {
+    match w {
+        .Hourly { minute } => if minute == 0 { "Every full hour" } else { "Every hour at :${bloodtable.clock.two(minute)}" }
+        .Daily { at } => "Every day at ${day_time(at)}"
+        .Weekly { days, at } => "${if days == [0, 1, 2, 3, 4] { "Monday to Friday" } else { std.text.join([DAYS[d].clone() for d in 0..7 if days.contains(d)], ", ") }} at ${day_time(at)}"
+        .Monthly { day, at } => "Day ${day} of each month at ${day_time(at)}"
+    }
+}
+
+fn ClockForm.of(s: bloodtable.clock.Schedule, title: str) -> ClockForm {
+    let f = ClockForm { schedule: s.clone(), title: title.clone(), keep: "${s.keep}" }
+    match s.when {
+        .Hourly { minute } => { f.kind = .Hour; f.minute = "${minute}" }
+        .Daily { at } => { f.kind = .Day; f.time = day_time(at) }
+        .Weekly { days, at } => { f.kind = .Week; f.days = days.clone(); f.time = day_time(at) }
+        .Monthly { day, at } => { f.kind = .Month; f.day = "${day}"; f.time = day_time(at) }
+    }
+    f
+}
+
+/// The schedule as it is typed, or what is wrong with it.
+pub fn ClockForm.read(f: ClockForm) -> std.Result<bloodtable.clock.Schedule, str> {
+    let at = if f.kind == .Hour { 0 } else { read_time(f.time) ?? return .Err("Type a time such as 22:00.") }
+    let minute = whole_number(f.minute) ?? 99
+    if f.kind == .Hour && minute > 59 { return .Err("Type the minutes after the full hour, from 0 to 55.") }
+    let days = f.days.clone()
+    days.sort()
+    let when: bloodtable.clock.When = match f.kind { .Hour => .Hourly { minute }, .Day => .Daily { at }, .Week => .Weekly { days, at }, .Month => .Monthly { day: whole_number(f.day) ?? 0, at } }
+    let keep = whole_number(f.keep) ?? return .Err("Type how many runs keep their files, or 0 to keep all.")
+    let s = bloodtable.clock.Schedule { name: std.text.trim(f.schedule.name).clone(), when, keep, ..f.schedule.clone() }
+    let wrong = s.problem()
+    if wrong == "" { .Ok(s) } else { .Err(wrong) }
+}
+
+fn App.on_clock(mut app: App, move msg: ClockMsg) {
+    let c = app.clocks.clone()
+    c.said = ""
+    c.failed = false
+    match move msg {
+        .Open => { c.shown = true; c.form = .None; c.past = false; app.wishes.push(.Clock(.Look)) }
+        .Close => if c.form is .Some(_) { c.form = .None } else { c.shown = false }
+        .Past(on) => c.past = on
+        .New(work) => {
+            c.shown = true
+            c.past = false
+            c.form = .None
+            match app.new_clock(work) { .Ok(f) => {
+                c.form = .Some(f)
+                // The window with the choice of databases did its part.
+                let k = app.current
+                if app.works[k].backup is .Some(b) && b.step == .Choose { app.works[k].backup = .None }
+            }, .Err(why) => { c.said = why; c.failed = true } }
+            app.wishes.push(.Clock(.Look))
+        }
+        .Change(id) => for s in app.clocks.schedules { if s.id == id { c.form = .Some(ClockForm.of(s, app.clock_work(s))) } }
+        .Pause(id) => for s in app.clocks.schedules { if s.id == id { app.wishes.push(.Clock(.Keep(bloodtable.clock.Schedule { paused: !s.paused, ..s.clone() }))) } }
+        .RunNow(id) => app.wishes.push(.Clock(.Run(id)))
+        .Allow(id) => app.wishes.push(.Clock(.Allow(id)))
+        .CopyError(id) => for r in app.clocks.record.runs { if r.id == id { app.copied = .Some(r.error.clone()); c.said = "The error is copied." } }
+        other => if c.form.clone() is .Some(f) {
+            f.problem = ""
+            let sure = std.mem.replace(mut f.sure, false)
+            match move other {
+                .Name(text) => f.schedule.name = text
+                .Kind(kind) => f.kind = kind
+                .Day(day) => if f.days.contains(day) { f.days = [d for d in f.days if d != day] } else { f.days.push(day) }
+                .Time(text) => f.time = text
+                .Minute(text) => f.minute = text
+                .DayOfMonth(text) => f.day = text
+                .Keep(text) => f.keep = text
+                .Format(format) => if f.schedule.work.clone() is .Query { id, .. } { f.schedule.work = .Query { id, format } }
+                .Tells => f.schedule.tells = !f.schedule.tells
+                .ChooseFolder => app.wishes.push(.Clock(.ChooseFolder))
+                .Delete => if sure { app.wishes.push(.Clock(.Remove(f.schedule.id.clone()))) } else { f.sure = true }
+                .Save => match f.read() { .Ok(s) => app.wishes.push(.Clock(.Keep(s))), .Err(why) => f.problem = why }
+                _ => {}
+            }
+            c.form = .Some(f)
+        }
+    }
+    app.clocks = c
+    app.see_clock()
+}
+
+/// What is on screen was seen.
+fn App.see_clock(mut app: App) { if app.clocks.shown && app.missed_clock() { app.keep_settings(Settings { clock_seen: app.now, ..app.settings.clone() }) } }
+
+/// The form for something new, or why there is none.
+priv fn App.new_clock(app: App, work: bloodtable.clock.Work) -> std.Result<ClockForm, str> {
+    if !app.is_open() { return .Err("Open a connection first.") }
+    if app.updates.place is .Elsewhere { return .Err(NOT_INSTALLED) }
+    let id = app.works[app.current].connection.id.clone()
+    if id == "" { return .Err("Save this connection first. A run by the clock looks it up there.") }
+    let c = match clock_connection(id, app.connections) { .Ok(c) => c, .Err(why) => return .Err(why) }
+    let why = clock_refusal(c, work, app.papers.queries)
+    if why != "" { return .Err(why) }
+    let s = bloodtable.clock.Schedule { id: "", name: "", connection: id, work: work.clone(), when: .Daily { at: 22 * 60 }, folder: "" }
+    let title = app.clock_work(s)
+    s.name = match work { .Query { .. } => title.clone(), .Backup { databases, .. } => "Backup of ${if databases.len() == 1 && databases[0] != "" { databases[0].clone() } else { c.title() }}" }
+    .Ok(ClockForm.of(s, title))
+}
+
+/// What it runs, in a few words.
+fn App.clock_work(app: App, s: bloodtable.clock.Schedule) -> str {
+    match s.work {
+        .Backup { databases, .. } => if databases == [""] { "The whole file" } else { std.text.join(databases, ", ") }
+        .Query { id, .. } => { for q in app.papers.queries { if q.id == id { return q.name.clone() } }; "A saved query that is gone" }
+    }
+}
+
+/// Takes over what is on disk.
+fn App.take_clock(mut app: App, schedules: Vec<bloodtable.clock.Schedule>, move record: bloodtable.clock.Record, stamp: str) {
+    for i in 0..record.runs.len() {
+        let r = record.runs[i].clone()
+        if r.state == .Running && r.at + CLOCK_LOST < app.now { record.runs[i] = bloodtable.clock.Run { state: .Cut, ended: r.at, error: CUT_OFF, ..r } }
+    }
+    app.clocks.schedules = schedules.clone()
+    app.clocks.record = record
+    app.clocks.stamp = stamp.clone()
+    app.see_clock()
+}
+
+/// Whether a run did not work, and the user did not see it yet.
+pub fn App.missed_clock(app: App) -> bool { [(r.state == .Failed || r.state == .Cut) && r.ended > app.settings.clock_seen for r in app.clocks.record.runs].contains(true) }
+
+/// When something was or will be, such as `today 22:00`.
+priv fn App.moment_text(app: App, at: u64) -> str {
+    let (day, today) = (app.local(at) / 86_400, app.local(app.now) / 86_400)
+    "${if day == today + 1 { "tomorrow" } else { std.text.lower(day_title(day, today)) }} ${app.clock_of(at)}"
+}
+
+/// What came of a run, without its error.
+pub fn App.run_text(app: App, r: bloodtable.clock.Run) -> str {
+    match r.state {
+        .Running => "Runs since ${app.clock_of(r.at)}"
+        .Done => "${count(r.rows, "row")}, ${size_text(r.bytes)}, ${app.moment_text(r.at)}"
+        .Failed => "Failed ${app.moment_text(r.at)}"
+        .Cut => "Cut off, began ${app.moment_text(r.at)}"
+    }
+}
+
+/// When it runs next, or why it does not.
+pub fn App.next_text(app: App, s: bloodtable.clock.Schedule) -> str {
+    if s.paused { return "Paused" }
+    let .Some(at) = s.next(app.clocks.record.mark(s.id).at, app.now, app.zone) else { return "Never" }
+    let busy = [r.state == .Running for r in app.clocks.record.runs].contains(true)
+    if at + CLOCK_PATIENCE < app.now && !busy { "Late, macOS did not start it yet" } else if at <= app.now { "Next in a few minutes" } else { "Next ${app.moment_text(at)}" }
+}

@@ -127,4 +127,6 @@ packaging/keychain_test.sh
 packaging/sign_test.sh
 blood check
 blood lint
+blood build bloodtable.main -o build/bloodtable
+BLOODTABLE_TEST_POSTGRES= packaging/clock_test.sh build/bloodtable
 blood test "$@"

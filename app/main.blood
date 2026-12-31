@@ -88,6 +88,7 @@ pub fn main() -> u8 {
             app.read_folders()
             app.read_sources()
             app.wishes.push(.ReadThemes)
+            app.wishes.push(.Clock(.Look))
             let programs = bloodtable.programs.Programs.new("${std.path.parent(file) ?? "."}/terminals")
             ended = run_window(move app, mut board, mut programs, Links { orders, answers, meters, halts, folders, folded, ports, news, said, file })
             (move programs).leave()
@@ -514,6 +515,7 @@ priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.d
             .LinkFolder => if choose_folder("Choose a folder with SQL files")? is .Some(path) { app.link_folder(std.sys.Fs.resolve(path) ?? path) }
             .FolderJob(job) => { let _ = links.folders.send(job.clone()) }
             .ShowFile(path) => show_file(path)?
+            .Clock(wish) => app.do_clock(folder, wish)?
             .TrashFile(path) => { if !macshell.trash(path) { fail bloodtable.store.Error { message: "Could not move ${path} to the Trash." } }; app.after_files() }
             .LookForTool => app.tool = .Some(look_for_tool(try { std.sys.Process.self_path()? } catch { e => fail bloodtable.store.Error { message: "Could not find this app: ${e}" } }, TOOL_PATH))
             .ReadThemes => app.take_themes(bloodtable.themes.load(themes))
@@ -572,7 +574,8 @@ priv fn grant(mut app: App, wish: Wish, links: Links) needs { macshell.Sys, ui.d
         }
     } catch {
         // Where the user is looking.
-        e => if app.styling.clone() is .Some(d) { d.problem = e.message.clone(); app.styling = .Some(d) }
+        e => if app.clocks.shown { if app.clocks.form.clone() is .Some(f) { f.problem = e.message.clone(); app.clocks.form = .Some(f) } else { app.clocks.said = e.message.clone(); app.clocks.failed = true } }
+            else if app.styling.clone() is .Some(d) { d.problem = e.message.clone(); app.styling = .Some(d) }
             else if app.form is .Some(_) { app.show_trial(.Failed(e.message)) }
             else if app.saving.clone() is .Some(s) { s.problem = e.message.clone(); app.saving = .Some(s) }
             else if app.linked.head.clone() is .Some(h) { h.problem = e.message.clone(); app.linked.head = .Some(h) }
@@ -607,6 +610,75 @@ priv fn typed_secrets(d: connections.Draft, c: connections.Connection) -> connec
         ssh: if d.route_from != "" || d.ssh_password == "" && d.keeps_ssh_password() { saved.ssh } else { d.ssh_password.clone() }
         token: if d.login_from != "" || d.keeps_token() { saved.token } else { "" }
     }
+}
+
+/// Keeps schedules, and makes sure that macOS starts this app for them.
+priv fn App.do_clock(mut app: App, folder: str, wish: ClockWish) needs { macshell.Sys, ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bloodtable.store.Error } {
+    match wish {
+        .Look => {
+            app.look_at_clock(folder)?
+            if !app.clocks.followed && !app.clocks.schedules.is_empty() { app.clocks.followed = true; app.follow_clock(true)? }
+        }
+        .ChooseFolder => if choose_folder("Choose a folder for the files")? is .Some(path) && app.clocks.form.clone() is .Some(f) { f.schedule.folder = std.sys.Fs.resolve(path) ?? path; app.clocks.form = .Some(f) }
+        .Keep(s) => {
+            let book = bloodtable.clock.load(folder)?
+            let old = book.get(s.id)
+            let new = s.clone()
+            if app.clocks.form is .Some(_) {
+                if !bloodtable.clock.is_folder(s.folder) { fail bloodtable.store.Error { message: "The folder ${s.folder} is not there." } }
+                // macOS asks about some folders the first time, and now the user is there to answer.
+                let probe = "${s.folder}/.bloodtable-${new_id()?}"
+                try { std.sys.Fs.write_atomic(probe, "")?; std.sys.Fs.remove(probe)? } catch { _ => fail bloodtable.store.Error { message: "Could not write into ${s.folder}." } }
+                macshell.ask_to_tell()
+            }
+            if new.id == "" { new.id = new_id()? }
+            // What was due before, under other times or while it was paused, is not made up.
+            if old is .None || old is .Some(o) && (o.when != s.when || o.paused != s.paused) { new.since = app.now }
+            book.put(new)
+            bloodtable.clock.save(folder, book)?
+            app.clocks.form = .None
+            app.look_at_clock(folder)?
+            app.follow_clock(true)?
+        }
+        .Remove(id) => {
+            let book = bloodtable.clock.load(folder)?
+            book.schedules = [s.clone() for s in book.schedules if s.id != id]
+            bloodtable.clock.save(folder, book)?
+            app.clocks.form = .None
+            app.look_at_clock(folder)?
+            if book.is_empty() { app.follow_clock(false)? }
+        }
+        // The shell lets go of it, so it goes on without this app.
+        .Run(id) => {
+            let program = std.sys.Process.self_path() ?? ""
+            if bloodtable.update.run("/bin/sh", ["-c", "\"$0\" ${SCHEDULED} \"$1\" >/dev/null 2>&1 &", program, id.clone()]) is .None { fail bloodtable.store.Error { message: "Could not start the run." } }
+        }
+        .Allow(id) => for s in app.clocks.schedules.clone() {
+            if s.id != id { continue }
+            match clock_connection(s.connection, app.connections) { .Ok(c) => { let _ = saved_secrets(c)? }, .Err(why) => fail bloodtable.store.Error { message: why } }
+            app.do_clock(folder, .Run(id.clone()))?
+        }
+    }
+}
+
+/// Reads what is on disk, if it changed.
+priv fn App.look_at_clock(mut app: App, folder: str) needs { std.sys.Fs } fails { bloodtable.store.Error } {
+    let stamp = bloodtable.clock.stamp_of(folder)
+    if stamp == app.clocks.stamp { return }
+    app.take_clock(bloodtable.clock.load(folder)?.schedules, bloodtable.clock.load_record(folder)?, stamp)
+}
+
+priv fn App.follow_clock(mut app: App, wanted: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloodtable.store.Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    app.clocks.trouble = ""
+    if app.updates.place is .Elsewhere {
+        // Perhaps this is only a second copy, and the one that macOS starts is still there.
+        if wanted && !bloodtable.agent.is_there(home, bloodtable.agent.LABEL) { app.clocks.trouble = "Nothing runs now. ${NOT_INSTALLED}" }
+        return
+    }
+    let program = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    let done = match try bloodtable.agent.follow(home, bloodtable.agent.LABEL, program, wanted) { .Ok(x) => x, .Err(e) => { if wanted { app.clocks.trouble = e.message.clone() }; fail e } }
+    app.clocks.said = match done { .Repaired => "macOS starts bloodtable from where it is now.", .Others => "Another copy of bloodtable is the one that macOS starts for this.", _ => "" }
 }
 
 priv fn sample_at(path: str) -> connections.Connection needs { std.sys.Env, std.sys.Fs } { connections.Connection { name: "Sample shop", ..with_full_path(connections.at_file(path)) } }
