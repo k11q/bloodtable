@@ -726,7 +726,7 @@ name stays as it is in the app.
   A change that someone else makes in the moment between the check and the save is not noticed. Columns of the sorting
   key, and lists, are changed with a query, and so are tables. Bytes that are not text cannot be exported; use `hex`.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
-  that you trust with **Encryption: Off**. You log in with a user and password, not with Windows or Microsoft Entra. A save refuses
+  that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
   What `print` writes is not shown.
 - MongoDB: a collection has a column for each field of the documents on the page. **No field** is something else than NULL, but a
