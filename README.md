@@ -1051,7 +1051,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/connections/foreign.blood`, `app/connections/importing.blood` | Finds the connections of other apps, and lets you choose from them |
 | `app/*/draw_*.blood` | Painting, beside what it paints |
 | `app/session/` | Database work, on its own thread |
-| `app/shell/menubar.blood`, `app/shell/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
+| `app/shell/commands.blood`, `app/shell/menubar.blood`, `app/shell/draw_keys.blood` | Every command with its key, for the window, the menu bar and the list of keys |
 | `app/rows/pull.blood` | Selected rows that are dragged to another app |
 | `app/shell/keysets.blood` | Keys like those of another app |
 | `app/shell/shortcuts.blood` | Other keys that the user chose for commands |

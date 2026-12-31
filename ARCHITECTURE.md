@@ -48,7 +48,7 @@ A folder is a part of the app that a user could name. In it are what the part kn
 - `priv fn` is seen in its namespace, but `priv fn Type.name` only in its own file.
 - A state with several fields that belong together is a struct of its own inside the larger one.
 - What a kind of server can do is asked once, not compared with `engine ==` where it is needed.
-- Commands and their keys are only in the table of `shell/menubar.blood`. Symbols and words for states are only in `ui/signs.blood`.
+- Commands and their keys are only in the table of `shell/commands.blood`. Symbols and words for states are only in `ui/signs.blood`.
 - Structure and behaviour never change in the same commit.
 
 ## Where does new code go?
