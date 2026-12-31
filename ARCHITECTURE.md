@@ -60,3 +60,11 @@ A folder is a part of the app that a user could name. In it are what the part kn
 2. Two parts need it: with the one that knows what it means. Only what means nothing in particular goes to `ui` or a package.
 3. It speaks with a server: `session`, as a request with a reply.
 4. It is a new part: a new folder, and a line above.
+
+## A new kind of database
+
+1. `packages/connections` and `packages/sqltext` get its name, its address and how its SQL is written. The compiler then shows each place that has to decide.
+2. A file in `session/` connects and answers requests. It ends with `_ => usual(talk, request, …)`, which has an answer for all that the database cannot do.
+   `run_start` and `serve` do the rest, and `guarded` keeps a read-only connection read-only if the server has no such sessions.
+3. `connections/abilities.blood` says what the app offers there. Compare with `engine ==` only for SQL and words that no other database has.
+4. Its tests need a real server, so they have `@tag("local")`.

@@ -95,8 +95,8 @@ priv fn sqlite_serve(move db: Lite, errand: Errand) -> Option<Reply>
     try {
         match errand {
             .Serve { talk, writable, manual, start } => {
-                begin(talk, start, .Sql)
-                for sql in start.sql { if (try sqlite_run(mut db, sql, 1)) is .Err(e) { return start_failure(sqlite_failure(e)) } }
+                let bad = run_start(talk, start) { sql => try { sqlite_run(mut db, sql, 1)? } catch { e => sqlite_failure(e) } }
+                if bad is .Some(_) { return bad }
                 begin(talk, start, .Tables)
                 reply(talk, .Tables(sqlite_tables(mut db)?))
                 reply(talk, .Catalog(sqlite_catalog(mut db)))
@@ -105,11 +105,7 @@ priv fn sqlite_serve(move db: Lite, errand: Errand) -> Option<Reply>
                     let .Some(request) = db.next(talk) else { return .None }
                     let lost = answer_one(talk, request) { request =>
                         // A libSQL server cannot refuse changes itself.
-                        let r = if db is .Hrana(_) && !writable && may_change(request, .Sqlite) {
-                            Reply.Failed(READ_ONLY)
-                        } else {
-                            sqlite_answer(mut db, talk, manual, request)
-                        }
+                        let r = guarded(writable || !(db is .Hrana(_)), request, .Sqlite) { sqlite_answer(mut db, talk, manual, request) }
                         if request is .Tables || r == .Alive {
                             let now = try { sqlite_version_of(mut db)? } catch { e => return (sqlite_failure(e), Transaction.None) }
                             if request is .Tables { seen = now } else if now != seen { r = .Stale }
@@ -170,22 +166,13 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
                 let found = sqlite_texts(mut db, "explain query plan ${sql}", "")?
                 sqlite_plan(mut db, plans.sqlite([(row[0].clone(), row[1].clone(), row[3].clone()) for row in found]), sql)
             }
-            .Run(statements) | .RunFully(statements) | .RunTogether(statements) | .RunSome { statements, .. } => {
-                let last = Reply.Done(0)
-                for i in 0..statements.len() {
-                    send_part(talk, i, last)
-                    last = sqlite_run(mut db, statements[i], request.most(), talk.cut)?
-                }
-                last
+            .Run(statements) | .RunFully(statements) | .RunTogether(statements) | .RunSome { statements, .. } => run_each(talk, statements) { _, sql =>
+                try { sqlite_run(mut db, sql, request.most(), talk.cut)? } catch { e => sqlite_failure(e) }
             }
             .Save(changes) => sqlite_save(mut db, changes)?
-            .Write { path, text, rows } => bloodtable.files.write(path, text, rows)
-            .Put(p) => bloodtable.files.put(talk, p)
             .Export(e) => sqlite_export(mut db, talk, e)?
             .Dump(d) | .Lacks(d) => sqlite_dump(mut db, talk, d, request is .Dump(_))?
-            .Peek { path, format, how } => bloodtable.files.peek(path, format, how, .Sqlite)
             .Import(i) => sqlite_import(mut db, talk, i)
-            .Flow(_) => .Failed(NO_COPY)
             .Load(d) => try { .Loaded(bloodtable.datafile.load(d.path, d.place, d.how)?) } catch { e => .Failed(e.message) }
             .Rework(r) => try {
                 let (file, changed) = bloodtable.datafile.rework(r)?
@@ -196,10 +183,7 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
             .Figures(f) => try { .Figured(bloodtable.datafile.figures(f)?) } catch { e => .Failed(e.message) }
             .Restore(r) => try { bloodtable.datafile.restore(r)?; .Reworked { file: .None, changed: 0 } } catch { e => .Failed(e.message) }
             .Store(s) => try { .Stored(bloodtable.datafile.store(s)?) } catch { e => .Failed(e.message) }
-            .Databases => .Databases([])
             .Ping => { db.ping()?; .Alive }
-            .Sessions | .Vitals { .. } | .EndSession { .. } => .Failed(ALONE)
-            .Roles | .Grants(_) | .ChangeRole { .. } => .Failed(NO_ROLES)
             .Structure(table) => sqlite_structure(mut db, table)?
             .Alter { statements, kind } => if kind is .Match { .. } && unlike(kind, sqlite_all_shapes(mut db)?) {
                 .Failed(CHANGED)
@@ -208,10 +192,8 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
             } else {
                 sqlite_alter(mut db, statements, kind)?
             }
-            .Things => .Things([])
             .Thing(thing) => sqlite_thing(mut db, thing)?
             .Shapes { .. } => sqlite_compare(mut db)?
-            .Try(_) => .Failed(NO_TRY)
             .Whole(sql) => {
                 let found = db.read(Query { sql: sql.clone(), most: .Some(1), cut: .Some(MAX_BYTES + 1) })?
                 if found.rows.is_empty() {
@@ -224,7 +206,7 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
                     whole(found.rows[0][0].text)
                 }
             }
-            .EndTransaction { commit } => .Ended { commit }
+            _ => usual(talk, request, .Sqlite)
         }
     } catch { e => sqlite_failure(e) }
 }
