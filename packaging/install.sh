@@ -27,7 +27,8 @@ main() {
     elif [ -w /Applications ]; then folder=/Applications
     else folder=$HOME/Applications; fi
     app=$folder/bloodtable.app
-    if [ -L "$app" ]; then stop "$app is a link to another place, for example of Homebrew. Update it there, or remove the link."; fi
+    if [ -z "${BLOODTABLE_TO:-}" ] && [ -d /opt/homebrew/Caskroom/bloodtable ]; then stop "Homebrew installed the one that you have. Update it with: brew upgrade bloodtable"; fi
+    if [ -L "$app" ]; then stop "$app is a link to another place. Update it there, or remove the link."; fi
     if [ -e "$app" ] && [ "$(id_of "$app")" != "$ID" ]; then stop "$app is another app."; fi
     if ps -axo comm= | grep -Fxq "$app/Contents/MacOS/bloodtable"; then stop "Quit bloodtable first, then try again."; fi
 

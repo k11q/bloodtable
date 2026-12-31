@@ -29,7 +29,7 @@ such a copy the first time: open **System Settings**, **Privacy & Security**, an
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
 **Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app checks the download, asks about unsaved
-work, and starts again with your passwords still in place. After an update with the line above or with Homebrew, macOS asks once for each saved password.
+work, and starts again with your passwords still in place. After an update with the line above, macOS asks once for each saved password.
 Choose **Always Allow**.
 
 The app also opens database, SQL, CSV, TSV, JSON and Excel files from the Finder, with **Open With**. **Copy link without password**, in the menu of a
