@@ -14,9 +14,34 @@ data is not noticed.
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
 servers that matter.
 
-## Run
+## Install
 
-Needs macOS 15 or later on Apple silicon, Blood 0.0.25 and `brew install llvm`.
+Needs macOS 15 or later on Apple silicon. This installs the newest release, and can also update it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/k11q/bloodtable/main/packaging/install.sh | sh
+```
+
+It checks the download, puts the app into `/Applications`, or `~/Applications` if you may not write there, and never asks for your Mac's password.
+
+You can also download the zip from the [releases](https://github.com/k11q/bloodtable/releases). The app has no certificate from Apple, so macOS blocks
+such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
+
+Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
+**Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
+work, and starts again. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
+Choose **Always Allow**.
+
+The app only installs an update that is signed with a key that is not on GitHub, so whoever takes over the GitHub account cannot send you one. If that key is ever
+lost, no update can be signed any more, and everybody has to install the app once by hand. The line above, a download from the releases and Homebrew do not check that
+signature: they trust GitHub and the encrypted connection to it.
+
+The app also opens database, SQL, CSV, TSV, JSON and Excel files from the Finder, with **Open With**. **Copy link without password**, in the menu of a
+connection, makes a `bloodtable://` link for a colleague. Such a link, or an address like `postgres://` that another app hands over, only fills in the form. Nothing connects before you press a button there.
+
+## Build
+
+Needs Blood 0.0.25 and `brew install llvm`. `bin/app` makes `build/bloodtable.app`. For the program alone:
 
 ```sh
 . tools/env.sh
@@ -796,8 +821,8 @@ name stays as it is in the app.
   temporary tables do not exist there. A table cannot be built again while a view uses it, or while any view is broken: drop the view first.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
-- When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS allows
-  this only for an app in a bundle, so not when you start `build/bloodtable` from a terminal.
+- When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS asks
+  you the first time, and allows this only for the installed app, not for `build/bloodtable`.
 
 ## Secure connections
 
@@ -900,6 +925,10 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/compare.blood`, `app/session_compare.blood` | Compares the structure of two databases, and makes one like the other |
 | `app/intake.blood`, `app/filling.blood` | The window for imports, and how rows meet those that are there |
 | `app/drop.blood` | Files that are dropped on the window |
+| `app/opened.blood` | Files and links from the Finder and other apps |
+| `app/update.blood`, `app/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
+| `app/keychain.blood` | Removes passwords that another version saved |
+| `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
 | `app/rowleads.blood` | Rows of other tables, opened in the row as JSON |
 | `app/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/databases.blood` | The lists of databases and schemas, and the SQL to change them |
