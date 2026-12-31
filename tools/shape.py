@@ -18,7 +18,7 @@ LIMITS = {
     # Functions with six or more parameters.
     "parameters": 164,
     # Blocks of four lines that are there more than once.
-    "copies": 36,
+    "copies": 0,
 }
 # How many fields the largest structs may have.
 FIELDS = {"App": 82, "Workspace": 82, "Tab": 61, "Settings": 79}
@@ -92,6 +92,24 @@ STAY = {
     "layers_of": "The steps share the order that they change.",
 }
 
+
+# Files with the same four lines somewhere, where one piece of code for both would be harder to follow.
+DRIVERS = "Each driver has its own errors and effects. Stage 8 looks at them again."
+APART = {
+    "app/connections/kerberos.blood packages/httpwire/src/wire.blood": "The helper for Kerberos passes on bytes between two sides, and shares no code with a client.",
+    "app/documents/documents.blood app/documents/sources.blood": "Two kinds of documents. What they share is in `Edits.with_fields`.",
+    "app/main.blood app/schedule/clock_run.blood": "Each opens its own channels, and closes them where they were opened.",
+    "app/rows/edits.blood app/rows/edits.blood": "The first lines of the same work for two kinds of SQL.",
+    "app/session/clickhouse.blood app/session/elastic.blood": DRIVERS,
+    "app/session/compare.blood app/session/dump.blood": DRIVERS,
+    "app/session/duckdb.blood app/session/sqlite.blood": DRIVERS,
+    "app/session/elastic_query.blood app/session/mongo.blood": DRIVERS,
+    "app/workspace/workspace.blood packages/connections/src/model.blood": "One arm for each database.",
+    "packages/connections/src/draft.blood packages/connections/src/model.blood": "What is typed in the form, and what is kept.",
+    "packages/elastic/src/tokens.blood packages/mongosh/src/statements.blood": "Two packages that know nothing of each other.",
+    "packages/httpwire/src/wire.blood packages/httpwire/src/wire.blood": "The stream is moved out and must be put back, which only the same function can do.",
+    "packages/sqltext/src/elastic.blood packages/sqltext/src/mongo.blood": "One arm for each kind of token.",
+}
 
 def bare(text):
     """The text without comments and without what is in quotes, so that only code is counted. A text in quotes may go over several lines."""
@@ -196,8 +214,13 @@ def measure():
         kept = [(n, x) for n, x in kept if len(x) > 12 and not x.startswith("//")]
         for k in range(len(kept) - 3):
             blocks["\n".join(x for _, x in kept[k:k + 4])].append(f"{f}:{kept[k][0]}")
-    found["copies"] = [" ".join(v) for v in blocks.values() if len(v) > 1]
-    return found, fields, STAY.keys() - needed
+    for v in blocks.values():
+        pair = " ".join(x.split(":")[0] for x in v)
+        if pair in APART:
+            needed.add(pair)
+        elif len(v) > 1:
+            found["copies"].append(" ".join(v))
+    return found, fields, (STAY.keys() | APART.keys()) - needed
 
 
 def main():
@@ -208,7 +231,7 @@ def main():
         return 0
     bad = 0
     for name in sorted(idle):
-        print(f"{name} is short now, or gone. Take it out of STAY in tools/shape.py.")
+        print(f"{name} needs no exception any more. Take it out of tools/shape.py.")
         bad = 1
     now = [(k, len(found[k]), v) for k, v in LIMITS.items()] + [(f"fields of {k}", fields.get(k, 0), v) for k, v in FIELDS.items()]
     for name, count, limit in now:
