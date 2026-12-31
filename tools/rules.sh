@@ -12,7 +12,7 @@ LARGE='app/shell/app.blood 714
 app/workspace/workspace_tests.blood 870
 app/connections/home_tests.blood 1193
 app/structure/design_tests.blood 1057
-app/shell/commands.blood 951
+app/shell/commands.blood 944
 app/structure/maintain_tests.blood 815
 app/session/session.blood 823'
 
