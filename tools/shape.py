@@ -10,9 +10,9 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 143,
+    "long": 138,
     # Functions with something six or more steps in.
-    "deep": 95,
+    "deep": 93,
     # Conditions with four or more parts.
     "conditions": 153,
     # Functions with six or more parameters.
