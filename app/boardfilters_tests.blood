@@ -1,0 +1,137 @@
+/// Filters for a whole board.
+namespace bloodtable.boardfilters_tests
+
+priv fn board(all: [str]) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection { id: "shop", engine: .Postgres, place: .Host { host: "db", port: 5432 }, user: "me", ..connections.at_file("") })
+    w.clock = "2026-12-31 15:00:00"
+    w.tiles = [bloodtable.Tile { id: i + 1, sql: all[i].clone() } for i in 0..all.len]
+    w
+}
+
+const HOSTILE: [str; 10] = ["'", "''", "\\", "\\'; drop table o; --", "'); delete from o; --", "$$; drop table o; $$", "*/ drop table o /*", "\n; drop table o", ":country", "’ or 1=1"]
+
+/// Puts hostile names into a table, and finds each of them again with the filter of a tile over a connection that only reads.
+fn finds_each(target: bloodtable.session.Target, engine: connections.Engine)
+    needs { std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let w = board(["select count(*) as n, min(country) as c from board_o where (:country is null or country = :country) and placed >= :placed_from and placed < :placed_to"])
+    w.connection.engine = engine
+    let fill: Vec<str> = ["drop table if exists board_o", "create table board_o(country text, placed date)"]
+    for text in HOSTILE { fill.push("insert into board_o values (${sqltext.literal(text, w.dialect())}, '2026-12-31')") }
+    fill.push("insert into board_o values ('late', '2027-01-01')")
+    let reads: Vec<bloodtable.session.Request> = []
+    say(mut w, .Set { name: "placed", text: "this month" })
+    for text in HOSTILE { say(mut w, .Set { name: "country", text: text.clone() }); reads.push(.RunSome { statements: [runs(w, 0)], rows: 10 }) }
+    say(mut w, .Set { name: "country", text: "" })
+    reads.push(.RunSome { statements: [runs(w, 0)], rows: 10 })
+    reads.push(.RunSome { statements: ["insert into board_o values ('x', '2026-12-31')"], rows: 10 })
+    let _ = try { bloodtable.session_tests.ask(.Open { target: target.clone(), writable: true }, [.Run(fill)])? } catch { sqlite.Error { message, .. } => { std.r#test.fail_msg(message); return } }
+    let replies = try { bloodtable.session_tests.ask(.Open { target: target.clone(), writable: false }, move reads)? } catch { sqlite.Error { message, .. } => { std.r#test.fail_msg(message); return } }
+    let found = [bloodtable.session_tests.plain(r) for r in replies if r is .Rows(_) | .Failed(_)]
+    if found.len() != HOSTILE.len() + 2 { std.r#test.fail_msg("${found}"); return }
+    for i in 0..HOSTILE.len() { if !(found[i] is .Rows(r) && r.rows[0] == [.Text("1"), .Text(HOSTILE[i].clone())]) { std.r#test.fail_msg("${HOSTILE[i]}: ${found[i]}"); return } }
+    assert found[HOSTILE.len()] is .Rows(all) && all.rows[0][0] == .Text("${HOSTILE.len()}") && found[HOSTILE.len() + 1] is .Failed(_)
+}
+
+test "filters find hostile values in SQLite and PostgreSQL" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("board.sqlite")?
+        bloodtable.session.sqlite_create(path)?
+        finds_each(.Sqlite(path), .Sqlite)
+        if std.sys.Env.var("BLOODTABLE_TEST_POSTGRES") is .Some(url) { finds_each(.Postgres(bloodtable.session.Address { url }), .Postgres) }
+    }
+}
+
+priv fn say(mut w: bloodtable.Workspace, move msg: bloodtable.BoardFilterMsg) { w.on(.Tiles(.Filter(move msg))) }
+priv fn runs(w: bloodtable.Workspace, i: u64) -> str { w.tile_sql(w.tiles[i]).1 }
+
+priv fn day(text: str) -> i64 { bloodtable.day_of(text) ?? 0 }
+
+test "ranges of days end before the day after" {
+    let today = day("2026-12-31")
+    for (text, from, end) in [
+        ("today", "2026-12-31", "2027-01-01"), ("Yesterday", "2026-12-30", "2026-12-31"), ("last 7 days", "2026-12-25", "2027-01-01"), ("this month", "2026-12-01", "2027-01-01")
+        ("last month", "2026-11-01", "2026-12-01"), ("this year", "2026-01-01", "2027-01-01"), (" 2024-02-28 to 2024-02-29 ", "2024-02-28", "2024-03-01"), ("2026-05-05", "2026-05-05", "2026-05-06")
+    ] {
+        if bloodtable.day_range(text, today) != .Some((day(from), day(end))) { std.r#test.fail_msg(text); return }
+    }
+    for text in ["", "to", "2026-02-30", "2026-01-02 to 2026-01-01", "2026-01-01 to 2026-01-02 to 2026-01-03", "last 0 days", "last 99999999999999999999 days", "last days", "last -3 days", "'; drop table t; --"] {
+        if bloodtable.day_range(text, today) is .Some(_) { std.r#test.fail_msg(text); return }
+    }
+    for text in bloodtable.DAY_RANGES { assert text == "" || bloodtable.day_range(text, today) is .Some(_) }
+}
+
+test "the names in the queries are the filters" {
+    let w = board(["select count(*) from o where (:country is null or country = :country) and placed >= :placed_from and placed < :placed_to", "select 1", "select * from o where country = :country and placed >= :placed_from limit :most"])
+    assert [(f.name.clone(), f.kind) for f in w.filters_shown()] == [("country", bloodtable.BoardKind.Text), ("placed", .Days), ("most", .Number)]
+    // Empty ones filter nothing.
+    assert runs(w, 0) == "select count(*) from o where (null is null or country = null) and placed >= null and placed < null"
+    assert w.tile_sql(w.tiles[2]) == (false, "Type a number for “most” above.")
+    say(mut w, .Set { name: "most", text: "5" })
+    say(mut w, .Set { name: "country", text: "Côte d'Ivoire" })
+    say(mut w, .Set { name: "placed", text: "last 7 days" })
+    assert runs(w, 0) == "select count(*) from o where ('Côte d''Ivoire' is null or country = 'Côte d''Ivoire') and placed >= '2026-12-25' and placed < '2027-01-01'"
+    assert runs(w, 2) == "select * from o where country = 'Côte d''Ivoire' and placed >= '2026-12-25' limit 5"
+    assert w.unknown_filters(w.tiles[1], w.filters_shown()) == ["country", "placed", "most"] && w.unknown_filters(w.tiles[0], w.filters_shown()) == ["most"]
+    // The same words mean other days tomorrow.
+    w.clock = "2027-01-01 00:00:01"
+    assert runs(w, 0).contains("placed < '2027-01-02'")
+    say(mut w, .Set { name: "most", text: "5; drop table o" })
+    assert w.tile_sql(w.tiles[2]) == (false, "“most” is not a number.")
+    // Only one end is no range.
+    let w = board(["select * from o where a > :day_from"])
+    assert w.filters_shown() == [bloodtable.BoardFilter { name: "day_from" }]
+}
+
+test "a value stays a value" {
+    let hostile = ["'", "''", "\\", "\\'; drop table o; --", "'); delete from o; --", "$$; drop table o; $$", "*/ drop table o /*", "\n; drop table o", ":country", "?", "\u{0}", "’ or 1=1"]
+    for (engine, other) in [(connections.Engine.Postgres, false), (.Mysql, true), (.Mssql, true), (.Sqlite, true), (.Clickhouse, true)] {
+        let w = board(["select * from o where country = :country and 1 = 1"])
+        w.connection.engine = engine
+        for text in hostile {
+            say(mut w, .Set { name: "country", text: text.clone() })
+            let (can, sql) = w.tile_sql(w.tiles[0])
+            let d = w.dialect()
+            let all = sqltext.statements(sql, d)
+            // Between what was there before is one value and nothing else. MySQL gets a backslash as hexadecimal digits.
+            let tokens = [t.kind for t in sqltext.tokens(sql, d)]
+            let plain = [t.kind for t in sqltext.tokens("select * from o where country = ${sqltext.literal("\\", d)} and 1 = 1", d)]
+            let quoted = [t.kind for t in sqltext.tokens("select * from o where country = 'x' and 1 = 1", d)]
+            if !can || all.len() != 1 || tokens != plain && tokens != quoted { std.r#test.fail_msg("${d}: ${sql}"); return }
+        }
+        assert other || w.dialect() == .Postgres
+    }
+}
+
+priv fn ran(w: bloodtable.Workspace) -> u64 { [true for call in w.calls if call is .Ask { request: .RunSome { .. }, .. }].len() }
+
+test "tiles wait until a filter is typed, and typing is one step to undo" {
+    let w = board(["select :a", "select 2"])
+    w.on(.Watch(.Open))
+    w.on(.Watch(.Show(.Tiles)))
+    w.receive_tiles(.Alive)
+    w.receive_tiles(.Failed("x"))
+    w.receive_tiles(.Failed("x"))
+    w.calls = []
+    for text in ["1", "12", "123"] { say(mut w, .Type { name: "a", text: text.clone() }) }
+    assert ran(w) == 0
+    w.beat(true)
+    assert ran(w) == 0
+    w.beat(true)
+    // Only the tile that knows it runs again.
+    assert ran(w) == 1
+    w.receive_tiles(.Failed("x"))
+    assert ran(w) == 1
+    say(mut w, .Type { name: "a", text: "4" })
+    say(mut w, .Apply)
+    assert ran(w) == 2 && runs(w, 0) == "select '4'"
+    w.on(.Tiles(.Undo))
+    assert w.board_filters[0].text == "123"
+    w.on(.Tiles(.Undo))
+    assert w.board_filters.is_empty() || w.board_filters[0].text == ""
+    w.on(.Tiles(.Redo))
+    assert w.board_filters[0].text == "123"
+    say(mut w, .Clear)
+    assert w.filters_shown()[0].text == "" && w.keeps
+}

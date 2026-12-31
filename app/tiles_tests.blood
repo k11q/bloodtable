@@ -47,7 +47,7 @@ test "tiles run one after the other, over a connection that only reads" {
 }
 
 test "only one statement that reads can be a tile" {
-    for (sql, part) in [("delete from t", "does not only read"), ("select 1; select 2", "several"), ("select :id", "asks for values"), ("begin", "does not only read"), ("set role x", "does not only read"), ("-- nothing", "empty"), ("with x as (delete from t returning 1) select * from x", "does not only read")] {
+    for (sql, part) in [("delete from t", "does not only read"), ("select 1; select 2", "several"), ("begin", "does not only read"), ("set role x", "does not only read"), ("-- nothing", "empty"), ("with x as (delete from t returning 1) select * from x", "does not only read")] {
         let w = board([sql.clone()])
         let (can, text) = w.tile_sql(w.tiles[0])
         if can || !text.contains(part) { std.r#test.fail_msg("${sql}: ${text}"); return }
@@ -180,13 +180,13 @@ test "tiles are arranged, named and kept" {
     act(mut w, 2, .Later)
     assert [t.query.clone() for t in w.tiles] == ["q1", "q0", "q2"]
     let ids = [t.id for t in w.tiles]
-    w.on(.Tiles(.Over { id: ids[0], to: .Some(ids[2]) }))
+    w.on(.Tiles(.Drag(bloodtable.TileDrag { id: ids[0], to: .Some(ids[2]) })))
     w.on(.Tiles(.Drop))
     assert [t.query.clone() for t in w.tiles] == ["q0", "q2", "q1"]
-    w.on(.Tiles(.Over { id: ids[0], to: .None }))
+    w.on(.Tiles(.Drag(bloodtable.TileDrag { id: ids[0] })))
     w.on(.Tiles(.Drop))
     assert w.tiles[2].id == ids[0] && w.board.drag is .None
-    act(mut w, 0, .Size(.Widest))
+    act(mut w, 0, .Wide(4))
     act(mut w, 0, .Look(.Area))
     act(mut w, 0, .Rename)
     assert w.board.naming == .Some((w.tiles[0].id, "Query q0")) && w.focus == .Some(.TileName)
@@ -201,27 +201,75 @@ test "tiles are arranged, named and kept" {
     let again = board([])
     again.set_out(desk)
     assert again.tiles == w.tiles
+    // A file of before, when tiles had a size with a name.
+    let old: Option<bloodtable.Tile> = try std.json.decode<bloodtable.Tile>("{\"id\":3,\"query\":\"q\",\"size\":\"Large\",\"look\":\"Bars\"}")
+    assert old is .Some(t) && t.look == .Bars && t.w == 2
 }
 
-test "what a tile shows fits its rows" {
-    let single = rows(["name", "total"], [["all", "128"]])
-    assert bloodtable.tile_face(single, .Fitting) is .Number { text, label } && text == "128" && label == "total"
-    let days = rows(["day", "orders"], [["2026-01-01", "3"], ["2026-01-02", "5"]])
-    assert bloodtable.tile_face(days, .Fitting) is .Chart(c) && c.kind == .Line
-    assert bloodtable.tile_face(days, .Bars) is .Chart(c) && c.kind == .Bar
-    assert bloodtable.tile_face(days, .Number) is .Number { text, .. } && text == "3"
-    assert bloodtable.tile_face(rows(["n"], [["3"], ["9"]]), .Fitting) is .Chart(c) && c.series[0].points.len() == 2
-    assert bloodtable.tile_face(rows(["a", "b"], [["x", "y"], ["z", "w"]]), .Fitting) is .Note(_)
-    assert bloodtable.tile_face(rows(["n"], []), .Number) == .Note("No rows.")
+test "each change of the board can be undone, and done again" {
+    let w = board(["select 1", "select 2", "select 3"])
+    let start = w.tiles.clone()
+    let ids = [t.id for t in start]
+    w.on(.Tiles(.Move { id: ids[2], to: 0 }))
+    w.on(.Tiles(.Grow { id: ids[2], w: 1, h: 2 }))
+    w.on(.Tiles(.Grow { id: ids[2], w: 9, h: 9 }))
+    assert w.tiles[0].w == 4 && w.tiles[0].h == 4
+    w.on(.Tiles(.Grow { id: ids[2], w: -9, h: -9 }))
+    assert w.tiles[0].w == 1 && w.tiles[0].h == 1
+    w.on(.Tiles(.Remove(ids[0])))
+    assert w.tiles.len() == 2 && w.board.chosen == .Some(ids[1])
+    let end = w.tiles.clone()
+    // What changes nothing is no step.
+    w.on(.Tiles(.Move { id: ids[2], to: 0 }))
+    w.on(.Tiles(.Drag(bloodtable.TileDrag { id: ids[1], size: .Some((2, 1)) })))
+    w.on(.Tiles(.Drop))
+    for _ in 0..5 { w.on(.Tiles(.Undo)) }
+    assert w.tiles == start
+    for _ in 0..9 { w.on(.Tiles(.Redo)) }
+    assert w.tiles == end
+    w.on(.Tiles(.Undo))
+    w.on(.Tiles(.Drag(bloodtable.TileDrag { id: ids[1], size: .Some((3, 2)) })))
+    w.on(.Tiles(.Drop))
+    assert w.tiles[2].w == 3 && w.tiles[2].h == 2 && w.board.after.is_empty() && w.keeps
 }
 
-test "tiles fill lines, and fewer fit in a narrow window" {
-    let sizes: [bloodtable.TileSize; 4] = [.Small, .Medium, .Medium, .Widest]
-    assert [r.line for r in bloodtable.tile_rects(sizes, 1000.0)] == [0, 0, 1, 2]
-    assert [r.line for r in bloodtable.tile_rects(sizes, 600.0)] == [0, 1, 2, 3]
-    let rects = bloodtable.tile_rects(sizes, 1000.0)
-    for r in rects { assert r.x + r.w <= 1000.0 }
-    assert bloodtable.tile_at(rects, rects[1].x + 5.0, rects[1].y + 5.0) == .Some(1) && bloodtable.tile_at(rects, 2.0, 2.0) is .None
+priv fn asks(app: bloodtable.App) -> u64 { [true for call in app.calls if call is .Ask { request: .RunSome { .. }, .. }].len() }
+
+test "nothing runs while the app is locked or shows the connections" {
+    let w = board(["select 1", "select 2"])
+    w.receive_tiles(.Alive)
+    let app = bloodtable.app_tests.showing(w)
+    app.papers.queries = w.saved.clone()
+    app.works[0].calls = []
+    app.calls = []
+    app.locked = true
+    app.receive(bloodtable.session.Answer { link: app.works[0].tile_link(), reply: one("7") })
+    for _ in 0..9 { app.on(.Beat) }
+    assert app.works[0].board.view(app.works[0].tiles[0].id) is .Some(v) && v.rows is .Some(_)
+    assert asks(app) == 0
+    app.locked = false
+    app.home.shown = true
+    app.on(.Beat)
+    assert asks(app) == 0
+    app.home.shown = false
+    app.on(.Beat)
+    assert asks(app) == 1
+}
+
+test "tiles take the next free place in their order" {
+    let sizes: Vec<(u64, u64)> = [(1, 2), (2, 1), (1, 1), (3, 1), (4, 1)]
+    let r = bloodtable.tile_rects(sizes, 1000.0)
+    assert [one.y for one in r] == [12.0, 12.0, 12.0, 224.0, 436.0] && r[0].h == 412.0 && r[3].x == r[1].x && r[4].x == 12.0
+    assert bloodtable.board_height(bloodtable.tile_rects(sizes, 400.0)) == 12.0 + 6.0 * 212.0
+    for room in [1000.0f64, 760.0, 600.0, 400.0, 10.0] {
+        let r = bloodtable.tile_rects(sizes, room)
+        for i in 0..r.len() {
+            assert r[i].w >= 0.0 && (room < 24.0 || r[i].x + r[i].w <= room)
+            for k in 0..i { assert r[i].x >= r[k].x + r[k].w || r[k].x >= r[i].x + r[i].w || r[i].y >= r[k].y + r[k].h || r[k].y >= r[i].y + r[i].h }
+        }
+    }
+    assert bloodtable.tile_at(r, r[1].x + 5.0, r[1].y + 5.0) == .Some(1) && bloodtable.tile_at(r, 2.0, 2.0) is .None
+    assert bloodtable.tile_beside(r, 0, .Right) == 1 && bloodtable.tile_beside(r, 0, .Left) == 0 && bloodtable.tile_beside(r, 1, .Down) == 3 && bloodtable.tile_beside(r, 3, .Up) == 1 && bloodtable.tile_beside(r, 4, .Down) == 4
 }
 
 test "hidden columns stay hidden in tiles" {
@@ -238,7 +286,7 @@ test "hidden columns stay hidden in tiles" {
     assert w.board.view(w.tiles[0].id) is .Some(v) && v.rows is .Some(r) && r.rows[0][0] != .Text("ann@example.com")
 }
 
-test "tiles are painted, and their menu and drag work" {
+test "tiles are painted, dragged, stretched and reached with the keyboard" {
     let w = board(["select 1", "select 2"])
     w.receive_tiles(.Alive)
     w.receive_tiles(.Rows(rows(["day", "orders"], [["2026-01-01", "3"], ["2026-01-02", "5"]])))
@@ -247,24 +295,52 @@ test "tiles are painted, and their menu and drag work" {
     app.papers.queries = w.saved.clone()
     let (first, second) = (w.tiles[0].id, w.tiles[1].id)
     let scene = bloodtable.draw_tests.open(app, 1200.0, 800.0)
-    let line = bloodtable.panel().child("body").child("main").child("tiles").child("line0")
-    let (from, to) = (line.child("tile${first}").child("head").child("name"), line.child("tile${second}").child("head").child("name"))
-    assert scene.rect_of(line.child("tile${second}").child("body").child("number")) is .Some(_) && scene.rect_of(line.child("tile${first}").child("body").child("chart")) is .Some(_)
-    let .Some(a) = scene.rect_of(from) else { assert false; return }
-    let .Some(b) = scene.rect_of(to) else { assert false; return }
-    bloodtable.draw_tests.send(mut scene, mut app, .Down { x: a.x + 10.0, y: a.y + 5.0 })
-    bloodtable.draw_tests.send(mut scene, mut app, .Move { x: a.x + 40.0, y: a.y + 5.0 })
-    bloodtable.draw_tests.send(mut scene, mut app, .Move { x: b.x + 10.0, y: b.y + 5.0 })
-    assert app.works[0].board.drag == .Some((first, .Some(second)))
-    bloodtable.draw_tests.send(mut scene, mut app, .Up { x: b.x + 10.0, y: b.y + 5.0 })
-    assert app.works[0].tiles[0].id == second
-    bloodtable.draw_tests.click(mut scene, mut app, line.child("tile${second}").child("head").child("options"))
-    assert app.works[0].board.menu == .Some(.Options(second)) && app.has_dialog()
+    let body = bloodtable.focus_id(.Grid)
+    let .Some(all) = scene.rect_of(body) else { assert false; return }
+    let r = bloodtable.tile_rects([(2, 1), (2, 1)], all.w.to_f64())
+    let (ax, ay, bx) = (all.x + r[0].x.to_f32(), all.y + r[0].y.to_f32(), all.x + r[1].x.to_f32())
+    bloodtable.draw_tests.send(mut scene, mut app, .Down { x: ax + 20.0, y: ay + 15.0 })
+    bloodtable.draw_tests.send(mut scene, mut app, .Move { x: ax + 60.0, y: ay + 15.0 })
+    bloodtable.draw_tests.send(mut scene, mut app, .Move { x: bx + 20.0, y: ay + 15.0 })
+    assert app.works[0].board.drag == .Some(bloodtable.TileDrag { id: first, to: .Some(second) })
+    bloodtable.draw_tests.send(mut scene, mut app, .Up { x: bx + 20.0, y: ay + 15.0 })
+    assert app.works[0].tiles[0].id == second && app.works[0].board.drag is .None
+    // The corner of the first tile, to twice its height and half its width.
+    let (cx, cy) = (ax + r[0].w.to_f32() - 5.0, ay + r[0].h.to_f32() - 5.0)
+    bloodtable.draw_tests.send(mut scene, mut app, .Down { x: cx, y: cy })
+    bloodtable.draw_tests.send(mut scene, mut app, .Move { x: ax + 200.0, y: cy + 200.0 })
+    bloodtable.draw_tests.send(mut scene, mut app, .Up { x: ax + 200.0, y: cy + 200.0 })
+    assert app.works[0].tiles[0].w == 1 && app.works[0].tiles[0].h == 2
+    // The board has the keyboard after a click on it.
+    let press = [(ui.KeyIn.Right, ui.Mods {}), (.Left, ui.Mods { opt: true }), (.Down, ui.Mods { shift: true })]
+    for (key, mods) in press { bloodtable.draw_tests.send(mut scene, mut app, .Key { key, mods }) }
+    assert app.works[0].tiles[0].id == first && app.works[0].tiles[0].h == 2 && app.works[0].board.chosen == .Some(first)
+    app.on(.Work(.Tiles(.Undo)))
+    app.on(.Work(.Tiles(.Undo)))
+    assert app.works[0].tiles[0].id == second && app.works[0].tiles[1].h == 1
+    bloodtable.draw_tests.click(mut scene, mut app, body.child("options").index(second).child("button"))
+    app.on(.Work(.Tiles(.Menu(.Some(.Options(second))))))
+    assert app.has_dialog()
     app.on(.Work(.Tiles(.Do(.Rename))))
     let scene = bloodtable.draw_tests.open(app, 1200.0, 800.0)
     assert scene.rect_of(bloodtable.focus_id(.TileName)) is .Some(_)
     app.on(.Work(.Tiles(.DropName)))
     for (w, h) in [(700.0f32, 400.0f32), (300.0, 120.0), (60.0, 10.0)] { let _ = bloodtable.draw_tests.open(app, w, h) }
+}
+
+test "a SQLite file has a board without sessions, and DuckDB has none" {
+    let w = bloodtable.workspace_tests.opened_at(connections.at_file("/x/a.sqlite"))
+    w.tiles = [bloodtable.Tile { id: 1, sql: "select 1" }]
+    w.calls = []
+    w.on(.Watch(.Open))
+    assert w.tab.watch is .Some(x) && x.face == .Tiles && w.calls.len() == 1 && w.calls[0] is .Start { link, job: .Open { writable, .. } } && link == w.tile_link() && !writable
+    w.receive_tiles(.Alive)
+    assert ran(w) == ["select 1"]
+    for _ in 0..20 { w.beat(true) }
+    assert !w.aside.open
+    let w = bloodtable.workspace_tests.opened_at(connections.at_file("/x/a.duckdb"))
+    w.connection.engine = .DuckDb
+    assert !w.has_board()
 }
 
 test "an empty board leads to the first tile" {
