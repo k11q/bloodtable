@@ -24,11 +24,11 @@ pub fn Engine.info(e: Engine) -> Info {
         .DuckDb => Info { label: "DuckDB", schemes: ["duckdb"], port: .None }
         .Cockroach => Info { label: "CockroachDB", schemes: ["cockroachdb", "cockroach"], port: .Some(26257) }
         .Pglite => Info { label: "PGlite", schemes: ["pglite"], port: .Some(5432) }
-        .Redis => Info { label: "Redis or Valkey", schemes: ["redis", "rediss", "valkey"], port: .Some(6379) }
+        .Redis => Info { label: "Redis or Valkey", schemes: ["redis", "rediss", "valkey", "redis-sentinel", "rediss-sentinel", "redis+sentinel", "rediss+sentinel", "redis-cluster", "rediss-cluster", "redis+cluster", "rediss+cluster"], port: .Some(6379) }
         .Clickhouse => Info { label: "ClickHouse", schemes: ["clickhouse"], port: .Some(8123) }
         .Mssql => Info { label: "SQL Server", schemes: ["sqlserver", "mssql"], port: .Some(1433) }
-        .Mongo => Info { label: "MongoDB", schemes: ["mongodb"], port: .Some(27017) }
-        .Elastic => Info { label: "Elasticsearch", schemes: ["elasticsearch", "elastic"], port: .Some(9200) }
+        .Mongo => Info { label: "MongoDB", schemes: ["mongodb", "mongodb+srv"], port: .Some(27017) }
+        .Elastic => Info { label: "Elasticsearch or OpenSearch", schemes: ["elasticsearch", "elastic", "opensearch"], port: .Some(9200) }
         .Libsql => Info { label: "libSQL / Turso", schemes: ["libsql", "https", "http"], port: .Some(443) }
         .Tidb => Info { label: "TiDB", schemes: ["tidb"], port: .Some(4000) }
     }
@@ -75,6 +75,27 @@ pub fn Engine.is_default(e: Engine, port: u16) -> bool { e.info().port == .Some(
     File(str)
     Host { host: str, port: u16 }
 }
+
+/// What the host and the other hosts of a connection are.
+@derive(Copy, Eq, Show, std.Json) pub enum Servers {
+    /// The servers themselves.
+    Listed
+    /// A name whose records in the DNS tell the servers of MongoDB.
+    Srv
+    /// The sentinels of Redis, which know the primary called `master`.
+    Sentinel
+    /// Some servers of a cluster of Redis, which know the others.
+    Cluster
+}
+
+/// The port that is usual for these.
+pub fn Servers.port(s: Servers, engine: Engine) -> u16 { if s == .Sentinel { 26379 } else { engine.info().port ?? 0 } }
+
+/// Whether this way can lead to other hosts than the one that it was made for.
+pub fn Route.leads_on(r: Route) -> bool { match r { .Direct | .Socks(_) => true, .Ssh(ssh) => ssh.socket == "", .Socket(_) | .Command(_) => false } }
+
+/// Whether it takes more than one server on the way or at its end.
+pub fn Connection.is_spread(c: Connection) -> bool { c.servers != .Listed || c.engine == .Mongo && c.route.leads_on() }
 
 /// How to get to a server.
 @derive(Eq, Show, std.Json) pub enum Route {
@@ -157,7 +178,7 @@ pub fn Engine.can_limit(e: Engine) -> bool { match e { .Pglite | .Redis | .Mssql
 /// Whether its long values are cut to a size that can be chosen.
 pub fn Engine.can_cut(e: Engine) -> bool { match e { .Redis | .Mongo | .Elastic => false, _ => true } }
 
-/// Whether it can be on several servers: a replica set, or some that take over.
+/// Whether it can be on several servers that are just listed: a replica set, or some that take over.
 pub fn Engine.has_others(e: Engine) -> bool { e == .Postgres || e == .Cockroach || e == .Mongo }
 
 /// Whether every change can wait for a commit. MySQL commits some by itself.
@@ -166,7 +187,7 @@ pub fn Engine.can_wait(e: Engine) -> bool { e.is_file() || e == .Libsql || e.spe
 @derive(Copy, Eq, Show, std.Json) pub enum Environment { None, Local, Development, Staging, Production }
 
 /// Whether both lead to the same database, as the same user.
-pub fn Connection.is_same_place(a: Connection, b: Connection) -> bool { a.engine == b.engine && a.place == b.place && a.route == b.route && a.copied == b.copied && a.database == b.database && a.user == b.user }
+pub fn Connection.is_same_place(a: Connection, b: Connection) -> bool { a.engine == b.engine && a.place == b.place && a.servers == b.servers && a.master == b.master && a.route == b.route && a.copied == b.copied && a.database == b.database && a.user == b.user }
 
 /// Empty for no environment.
 pub fn Environment.label(e: Environment) -> str {
@@ -187,6 +208,9 @@ pub struct Connection {
     pub place: Place
     /// More servers with the same data, such as `db-2:5433`. The next one is tried if one does not answer.
     pub others: Vec<str> = []
+    pub servers: Servers = .Listed
+    /// What the sentinels call the primary.
+    pub master: str = ""
     pub route: Route = .Direct
     /// For a SQLite file on a server: read a copy of it on this Mac, which cannot be changed.
     pub copied: bool = false
@@ -263,7 +287,7 @@ pub fn Connection.title(c: Connection) -> str {
 pub fn Connection.summary(c: Connection) -> str {
     let place = match c.place {
         .File(path) => path.clone()
-        .Host { host, port } => if c.engine.is_default(port) { host.clone() } else { "${host}:${port}" }
+        .Host { host, port } => if port == c.servers.port(c.engine) { host.clone() } else { "${host}:${port}" }
     }
     let route = match c.route { .Direct => "", .Socket(path) => " · ${path}", .Socks(proxy) => " through ${proxy.host}", .Command(command) => " through ${(words(command) ?? [""])[0]}", .Ssh(ssh) => " through ${if ssh.jumps == "" { "" } else { "${ssh.jumps}, " }}${ssh.host}${if ssh.socket == "" { "" } else { " · ${ssh.socket}" }}" }
     "${c.engine.info().label} · ${place}${if c.others.is_empty() { "" } else { " and ${c.others.len()} more" }}${route}"
@@ -275,9 +299,9 @@ pub fn Connection.is_away(c: Connection) -> bool { !c.engine.is_file() || c.rout
 /// Whether the way to the server has its own password.
 pub fn Route.has_password(r: Route) -> bool { match r { .Ssh(_) => true, .Socks(proxy) => proxy.user != "", .Direct | .Socket(_) | .Command(_) => false } }
 
-/// The passwords of a connection. They are never part of it. `token` is only for Microsoft. `ssh` is also for a proxy. The one of `remember` was typed,
+/// The passwords of a connection. They are never part of it. `token` is only for Microsoft. `ssh` is also for a proxy. `sentinel` is for the sentinels of Redis. The one of `remember` was typed,
 /// and is saved once it worked.
-@derive(Eq, Show) pub struct Secrets { pub password: str = "", pub ssh: str = "", pub token: str = "", pub code: Option<Code> = .None, pub remember: Option<Part> = .None }
+@derive(Eq, Show) pub struct Secrets { pub password: str = "", pub ssh: str = "", pub sentinel: str = "", pub token: str = "", pub code: Option<Code> = .None, pub remember: Option<Part> = .None }
 
 /// The answer to a question of the SSH server at place `hop` on the way. It is good only once.
 @derive(Eq, Show) pub struct Code { pub hop: u64, pub text: str }
@@ -288,13 +312,16 @@ pub fn same_ssh_login(old: Connection, new: Connection) -> bool {
     old.route is .Ssh(a) && new.route is .Ssh(b) && a.host == b.host && a.port == b.port && a.user == b.user && a.jumps == b.jumps && a.by_password == b.by_password && a.key_file == b.key_file
 }
 
+/// Whether the password for the sentinels that was saved for `old` may be sent for `new`.
+pub fn same_sentinels(old: Connection, new: Connection) -> bool { old.servers == .Sentinel && new.servers == .Sentinel && old.place == new.place && old.others == new.others && old.route == new.route && old.route_from == new.route_from && old.tls == new.tls && old.ca_file == new.ca_file }
+
 /// Whether a login to Microsoft for `old` may be used for `new`.
 pub fn same_token(old: Connection, new: Connection) -> bool { new.password is .Entra(_) && old.password == new.password && same_login(old, new) }
 
 /// Whether a password saved for `old` may be sent for `new`. Otherwise an edited connection could
 /// give it to another server.
 pub fn same_login(old: Connection, new: Connection) -> bool {
-    old.engine == new.engine && old.place == new.place && old.others == new.others && old.route == new.route && old.user == new.user && old.login_from == new.login_from && old.route_from == new.route_from && old.tls == new.tls && old.ca_file == new.ca_file
+    old.engine == new.engine && old.place == new.place && old.others == new.others && old.servers == new.servers && old.master == new.master && old.route == new.route && old.user == new.user && old.login_from == new.login_from && old.route_from == new.route_from && old.tls == new.tls && old.ca_file == new.ca_file
 }
 
 /// What runs or is read on this Mac to connect, and what runs right after, each with a name for it.

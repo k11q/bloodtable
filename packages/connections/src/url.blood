@@ -8,7 +8,7 @@ namespace connections
 pub fn Found.label(f: Found) -> str {
     let place = match f.connection.place {
         .File(path) => path.clone()
-        .Host { host, port } => if f.connection.engine.is_default(port) { host.clone() } else { "${host}:${port}" }
+        .Host { host, port } => if port == f.connection.servers.port(f.connection.engine) { host.clone() } else { "${host}:${port}" }
     }
     "${f.connection.engine.info().label} at ${place}"
 }
@@ -23,7 +23,6 @@ pub fn read_url(text: str, usual: Option<Engine> = .None) -> Found fails { BadUr
     if url.starts_with("jdbc:") { url = url["jdbc:".len()..url.len()].clone() }
     let mark = url.find(":") ?? 0
     let scheme = std.text.lower(url[0..mark])
-    if scheme == "mongodb+srv" { fail BadUrl { message: NO_SRV } }
     let engine = Engine.Sqlite
     let known = false
     for e in engines() { if e.info().schemes.contains(scheme) { engine = e; known = true } }
@@ -65,7 +64,8 @@ priv fn is_elastic(url: str) -> bool {
     [host.ends_with(end) for end in [":9200", ":9243", ".elastic.co", ".elastic.cloud", ".elastic-cloud.com", ".found.io"]].contains(true)
 }
 
-const NO_SRV: str = "Addresses with mongodb+srv:// do not work yet. Paste the longer one that starts with mongodb://."
+/// What the start of an address says about its hosts.
+priv fn servers_in(scheme: str) -> Servers { if scheme.ends_with("+srv") { .Srv } else if scheme.ends_with("sentinel") { .Sentinel } else if scheme.ends_with("cluster") { .Cluster } else { .Listed } }
 
 priv fn is_path(text: str) -> bool { text.starts_with("/") || text.starts_with("~/") }
 
@@ -90,8 +90,11 @@ priv fn read_server(url: str, engine: Engine) -> Found fails { BadUrl } {
     let scheme = std.text.lower(url[0..url.find(":") ?? 0])
     // Each host can have a port, which is no valid address any more.
     let hosts = hosts_in(url).split(",")
+    let servers = servers_in(scheme)
+    if servers == .Srv && (hosts.len() > 1 || hosts[0].contains(":")) { fail BadUrl { message: "An address with mongodb+srv:// has only one name, without a port." } }
     if hosts.len() > 1 {
-        if !engine.has_others() { fail BadUrl { message: "${engine.info().label} cannot have several hosts. Use one of them." } }
+        if engine == .Redis && servers == .Listed { fail BadUrl { message: "Start an address with several hosts with redis-cluster://, or with redis-sentinel:// if they are sentinels." } }
+        if servers == .Listed && !engine.has_others() { fail BadUrl { message: "${engine.info().label} cannot have several hosts. Use one of them." } }
         for i in 1..hosts.len() { if read_host(hosts[i], 1) is .None { fail BadUrl { message: "“${hosts[i]}” in the address is no host, and no host:port." } } }
         let out = read_server(url.replace("${std.text.join(hosts, ",")}", hosts[0]), engine)?
         out.connection.others = hosts[1..hosts.len()].to_vec()
@@ -105,12 +108,19 @@ priv fn read_server(url: str, engine: Engine) -> Found fails { BadUrl } {
         connection: Connection {
             id: ""
             engine
-            place: .Host { host: decode(host)?, port: parsed.port ?? (if scheme == "http" { 80u16 } else if scheme == "https" { 443 } else { engine.info().port ?? 0 }) }
+            place: .Host { host: decode(host)?, port: parsed.port ?? (if scheme == "http" { 80u16 } else if scheme == "https" { 443 } else { servers.port(engine) }) }
+            servers
             database: decode(if parsed.path.len() > 1 { parsed.path[1..parsed.path.len()].clone() } else { "" })?
             user: decode(parsed.userinfo[0..colon].clone())?
-            tls: if scheme == "rediss" || scheme == "https" { .Required } else if scheme == "http" { .Off } else { .Automatic }
+            tls: if scheme.starts_with("rediss") || scheme == "https" { .Required } else if scheme == "http" { .Off } else { .Automatic }
         }
         password: if colon < parsed.userinfo.len() { decode(parsed.userinfo[colon + 1..parsed.userinfo.len()].clone())? } else { "" }
+    }
+    // Python writes `/name/0`.
+    if servers == .Sentinel {
+        let all = out.connection.database.split("/")
+        let number: Option<u64> = try std.text.parse_u64(all[0])
+        if all.len() > 1 || number is .None { out.connection.master = all[0].clone(); out.connection.database = if all.len() > 1 { all[1].clone() } else { "" } }
     }
     if engine == .Libsql && out.connection.database != "" { fail BadUrl { message: "An address of libSQL ends after the name of the server and its port." } }
     if engine == .Elastic && out.connection.database != "" { fail BadUrl { message: "An address of Elasticsearch ends after the name of the server and its port. A path behind it is not supported." } }
@@ -129,6 +139,7 @@ priv fn read_option(mut out: Found, option: str) fails { BadUrl } {
     if out.connection.engine == .Mongo && out.read_mongo_option(std.text.lower(option[0..equals]), value) { return }
     if out.connection.engine == .Libsql && option[0..equals] == "authToken" { out.password = value; return }
     if out.connection.engine == .Libsql && option[0..equals] == "tls" { out.connection.tls = if value == "0" { .Off } else { .Required }; return }
+    if out.connection.servers == .Sentinel && option[0..equals] == "sentinelMasterId" { out.connection.master = value; return }
     match option[0..equals] {
         // JDBC writes the login this way.
         "user" => out.connection.user = value
@@ -172,14 +183,14 @@ pub fn read_host(text: str, usual: u16) -> Option<(str, u16)> {
     if host == "" || text.ends_with(":") || parsed.port == .Some(0) { .None } else { .Some((host.to_owned(), parsed.port ?? usual)) }
 }
 
-/// The address of `c` for a driver, which knows only the databases that others copy. For PostgreSQL, that is without the other
-/// servers.
-pub fn driver_url(c: Connection, password: str) -> str { write_url(Connection { engine: c.engine.speaks(), others: if c.engine == .Mongo && c.route == .Direct { c.others.clone() } else { [] }, ..c.clone() }, password) }
+/// The address of `c` for a driver, which knows only the databases that others copy. It has the other servers only where the
+/// driver, or this app, goes to them by itself.
+pub fn driver_url(c: Connection, password: str) -> str { write_url(Connection { engine: c.engine.speaks(), others: if c.is_spread() { c.others.clone() } else { [] }, ..c.clone() }, password) }
 
 /// The address of `c`, with `password` unless it is empty. `read_url` reads it back.
 pub fn write_url(c: Connection, password: str) -> str {
     let .Host { host, port } = c.place.clone() else { return if c.place is .File(path) { path.clone() } else { "" } }
-    let out = "${c.engine.info().schemes[0]}://"
+    let out = "${c.engine.info().schemes[0]}${match c.servers { .Listed => "", .Srv => "+srv", .Sentinel => "-sentinel", .Cluster => "-cluster" }}://"
     std.url.encode_component(mut out, c.user)
     if password != "" {
         out.push(":")
@@ -187,8 +198,8 @@ pub fn write_url(c: Connection, password: str) -> str {
     }
     if c.user != "" || password != "" { out.push("@") }
     if host.contains(":") { out.push("[${host}]") } else { std.url.encode_component(mut out, host) }
-    if !c.engine.is_default(port) { out.push(":${port}") }
-    if c.route == .Direct { for other in c.others { out.push(",${other}") } }
+    if c.servers != .Srv && port != c.servers.port(c.engine) { out.push(":${port}") }
+    if c.route.leads_on() { for other in c.others { out.push(",${other}") } }
     if c.database != "" {
         out.push("/")
         std.url.encode_component(mut out, c.database)
@@ -200,6 +211,11 @@ pub fn write_url(c: Connection, password: str) -> str {
         let file = if mongo { "tlsCAFile=" } else { "sslrootcert=" }
         std.url.encode_component(mut file, c.ca_file)
         options.push(file)
+    }
+    if c.servers == .Sentinel && c.master != "" {
+        let name = "sentinelMasterId="
+        std.url.encode_component(mut name, c.master)
+        options.push(name)
     }
     if c.connect_limit > 0 { options.push(if mongo { "connectTimeoutMS=${c.connect_limit}000" } else { "connect_timeout=${c.connect_limit}" }) }
     if c.options != "" { options.push(c.options.clone()) }
