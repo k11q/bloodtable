@@ -10,7 +10,7 @@ LIMITS = {
     # Lines with three or more statements.
     "crowded": 1,
     # Functions of more than 50 lines.
-    "long": 20,
+    "long": 0,
     # Functions with something six or more steps in.
     "deep": 0,
     # Conditions with four or more parts.
@@ -70,6 +70,26 @@ STAY = {
     "Setting.pick": SETTINGS,
     "Hrana.run": "The steps of one conversation with the server, where each needs what the last one left.",
     "read_lines": "One pass over the file that remembers where it is.",
+    "Editor.change": "One arm for each action of the editor.",
+    "Emacs.run": "One arm for each action of the editor.",
+    "Vim.do": "One arm for each key of Vim.",
+    "Vim.do_selected": "One arm for each key of Vim.",
+    "Vim.way": "One arm for each key of Vim.",
+    "collection_call": "One arm for each command.",
+    "holds": "One arm for each kind of column.",
+    "write_kind": "One arm for each kind of column.",
+    "pattern_of": "One pass over the text that remembers where it is.",
+    "avro_value": "One pass over the text that remembers where it is.",
+    "php": "One pass over the text that remembers where it is.",
+    "Reader.read_column": "One pass over the text that remembers where it is.",
+    "Reader.read_sources": "One pass over the text that remembers where it is.",
+    "complete": "One pass over the text that remembers where it is.",
+    "read_server": "One pass over the text that remembers where it is.",
+    "paint_text": "Each step needs the measures of those before it.",
+    "Vim.obey": "Each step needs what the command before it left.",
+    "Work.waste": "Each sum needs most of the others.",
+    "layered": "The steps share the order that they change.",
+    "layers_of": "The steps share the order that they change.",
 }
 
 
