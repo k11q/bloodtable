@@ -980,6 +980,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 
 ## Code
 
+[`ARCHITECTURE.md`](ARCHITECTURE.md) says how the parts work together, what the rules are, and where new code goes.
+
 | Path | Contents |
 |---|---|
 | `app/shell/app.blood` | What the window shows and how it reacts, without any input or output |
