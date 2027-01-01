@@ -30,7 +30,7 @@ You can also download the zip from the [releases](https://github.com/k11q/bloodt
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
-**Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
+**Update** in the bar at the top or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
 work, and starts again with the connections that were open. **Updates** in Settings, General, can also download it beforehand, so that only the restart is
 left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
@@ -288,8 +288,9 @@ When you come back to the window, a changed file loads again if you wrote nothin
 The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
 makes another one.
 
-The sidebar shows the tables or your **saved queries**. A click on a query opens it without running it, in a tab that the next
-click takes over. A double click keeps that tab, and so does writing or running something there. The **+** beside the filter starts a query, saves the one in the editor or links a folder. The menu of a query also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
+The sidebar shows the tables, your **saved queries** or what ran. The database above the filter is the one they are about, and a click on it changes
+it. The menu beside the filter of the tables makes, imports, exports and backs up. A click on a query opens it without running it, in a tab that the next
+click takes over. A double click keeps that tab, and so does writing or running something there. The menu beside the filter starts a query, saves the one in the editor or links a folder. The menu of a query also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
 to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: drag them there, or choose **Move to folder…** in the menu of a table.
 The partitions of a PostgreSQL table are folded below it. **View > List of Tables** can leave them out.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
@@ -408,7 +409,7 @@ in a list at the bottom, where you review all of them before they run. PostgreSQ
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
 **This Database…** in the Database menu makes the open database a favourite, for development, staging or production if you like. Its name in
-the menu of the title bar then says so.
+the menu of the connection in the bar at the top then says so.
 
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. Two clicks open a database. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,
@@ -706,7 +707,7 @@ panel (⌥⌘I), also for a function, sequence, type or trigger of PostgreSQL.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
-tables selected, this is for all of them. The **+** above the list makes a table, which starts with a number and a name for each row, a view, or
+tables selected, this is for all of them. The menu beside the filter makes a table, which starts with a number and a name for each row, a view, or
 what else the database can have. The **⋯** beside it loads the list again, and hides schemas that you do not need. **Find** still looks in those.
 
 The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. **Only recent ones** in the **⋯** above the list shows only the tables
