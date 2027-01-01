@@ -11,6 +11,7 @@ The newest changes are first. A release has the lines below its version.
 - The bar at the top says which connection is open, how it is and what Safe Mode does. Beside it are New query, the search, the diagram, the activity of the server, the terminal and the panel of the row
 - Rows start right below the tabs. How they are shown, Add row, the pages, Filter and Columns are in one bar below them, and what is not saved has its own bar above that
 - Each filter is a line with its own Apply, and green if the rows follow it. Apply All uses all that are ticked. ⌘F shows the filters, and ⇧⌘F finds text in the loaded rows
+- The panel of a row has each value below its name and type, with a menu of what fits, such as a calendar. **Linked rows** in it lists what the row belongs to, and what belongs to the row. Space shows the panel
 
 ## 0.1.1
 
