@@ -17,5 +17,8 @@ to do with bloodtable. Their colours were changed where they could not be read.
 - The rabbit for Trino, the eye for Cassandra, the sea monster for ScyllaDB and the plates for DynamoDB were drawn for this app
 - PGlite is from [its repository](https://github.com/electric-sql/pglite), Apache License 2.0
 
+Oracle does not publish the protocol of its database. `packages/oracle` was written after reading
+[python-oracledb](https://github.com/oracle/python-oracledb), Copyright Oracle and its affiliates, Apache License 2.0.
+
 The drivers for [MySQL](https://github.com/k11q/mysql), [SQL Server](https://github.com/k11q/tds), [MongoDB](https://github.com/k11q/mongo)
 and [SSH](https://github.com/k11q/sshtunnel), and the [grid](https://github.com/k11q/datagrid), are packages of their own that everyone can use.

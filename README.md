@@ -1183,6 +1183,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/socks/` | Connects through a SOCKS5 proxy |
 | `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
+| `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back. The app does not use it yet |
 | `packages/macshell/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
