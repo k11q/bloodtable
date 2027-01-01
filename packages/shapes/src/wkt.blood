@@ -1,0 +1,194 @@
+/// Shapes as text: WKT and EWKT, and the tuples of ClickHouse.
+namespace shapes
+
+priv struct Words { text: str, at: u64 = 0, parts: Parts = Parts {} }
+
+priv fn Words.peek(mut w: Words) -> u8 {
+    while w.at < w.text.len() && std.text.is_ascii_space(w.text.byte(w.at)) { w.at += 1 }
+    if w.at < w.text.len() { w.text.byte(w.at) } else { 0 }
+}
+
+priv fn Words.has(mut w: Words, c: u8) -> bool { if w.peek() == c { w.at += 1; true } else { false } }
+
+priv fn Words.need(mut w: Words, c: u8) fails { Problem } { if !w.has(c) { fail Problem.Broken } }
+
+priv fn Words.word(mut w: Words) -> str {
+    let _ = w.peek()
+    let from = w.at
+    while w.at < w.text.len() && std.text.is_ascii_alpha(w.text.byte(w.at)) { w.at += 1 }
+    std.text.upper(w.text[from..w.at])
+}
+
+priv fn Words.number(mut w: Words) -> f64 fails { Problem } {
+    let _ = w.peek()
+    let from = w.at
+    while w.at < w.text.len() && (w.text.byte(w.at) is '-' | '+' | '.' | 'e' | 'E' || std.text.is_ascii_digit(w.text.byte(w.at))) { w.at += 1 }
+    number(w.text[from..w.at]) ?? fail Problem.Broken
+}
+
+/// Goes to the next one of a list in brackets, and says whether there is one. `first` is true before the list.
+priv fn Words.next(mut w: Words, mut first: bool, open: u8, close: u8) -> bool fails { Problem } {
+    if first {
+        first = false
+        w.need(open)?
+        return !w.has(close)
+    }
+    if w.has(',') { return true }
+    w.need(close)?
+    false
+}
+
+/// Two numbers, and up to two more that a map has no use for.
+priv fn Words.point(mut w: Words) -> Point fails { Problem } {
+    let (x, y) = (w.number()?, w.number()?)
+    for _ in 0..2 { if !(w.peek() is ',' | ')') { let _ = w.number()? } }
+    w.parts.point(x, y)?
+}
+
+priv fn Words.is_empty(mut w: Words) -> bool fails { Problem } {
+    if w.peek() == '(' { return false }
+    if w.word() != "EMPTY" { fail Problem.Broken }
+    true
+}
+
+priv fn Words.points(mut w: Words) -> Vec<Point> fails { Problem } {
+    let out: Vec<Point> = []
+    if w.is_empty()? { return out }
+    let first = true
+    while w.next(mut first, '(', ')')? { out.push(w.point()?) }
+    out
+}
+
+priv fn Words.rings(mut w: Words) -> Vec<Vec<Point>> fails { Problem } {
+    let out: Vec<Vec<Point>> = []
+    if w.is_empty()? { return out }
+    let first = true
+    while w.next(mut first, '(', ')')? { out.push(w.points()?) }
+    out
+}
+
+/// What can stand first. Longer ones come before those that they begin with.
+priv const WKT_KINDS: [str; 16] = [
+    "POINT", "LINESTRING", "POLYGON", "TRIANGLE", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "POLYHEDRALSURFACE", "TIN", "GEOMETRYCOLLECTION",
+    "CIRCULARSTRING", "COMPOUNDCURVE", "CURVEPOLYGON", "MULTICURVE", "MULTISURFACE", "LINEARRING"
+]
+
+/// The kind without the letters for height and measure, which can be a word of their own or not.
+priv fn wkt_kind(word: str) -> str {
+    for k in WKT_KINDS { for end in ["", "Z", "M", "ZM"] { if word == "${k}${end}" { return k.clone() } } }
+    ""
+}
+
+priv fn Words.tagged(mut w: Words, depth: u64) fails { Problem } {
+    if depth > MAX_DEPTH { fail Problem.TooLarge }
+    let kind = wkt_kind(w.word())
+    if kind == "" { fail if depth == 0 { Problem.Unknown } else { Problem.Broken } }
+    let before = w.at
+    if !(w.word() is "Z" | "M" | "ZM") { w.at = before }
+    if w.is_empty_ahead() { let _ = w.word(); return }
+    let first = true
+    match kind {
+        "POINT" => {
+            let p = w.points()?
+            if p.len() != 1 { fail Problem.Broken }
+            w.parts.line(p)
+        }
+        "LINESTRING" | "LINEARRING" => { let p = w.points()?; w.parts.line(p) }
+        "POLYGON" | "TRIANGLE" => { let r = w.rings()?; w.parts.area(r) }
+        // Each can have brackets of its own, or not.
+        "MULTIPOINT" => while w.next(mut first, '(', ')')? {
+            let p = if w.peek() == '(' || w.is_empty_ahead() { w.points()? } else { [w.point()?].to_vec() }
+            w.parts.line(p)
+        }
+        "MULTILINESTRING" => while w.next(mut first, '(', ')')? { let p = w.points()?; w.parts.line(p) }
+        "MULTIPOLYGON" | "POLYHEDRALSURFACE" | "TIN" => while w.next(mut first, '(', ')')? { let r = w.rings()?; w.parts.area(r) }
+        "GEOMETRYCOLLECTION" => while w.next(mut first, '(', ')')? { w.tagged(depth + 1)? }
+        _ => fail Problem.Curved
+    }
+}
+
+priv fn Words.is_empty_ahead(mut w: Words) -> bool {
+    let _ = w.peek()
+    let before = w.at
+    let found = w.word() == "EMPTY"
+    w.at = before
+    found
+}
+
+priv fn read_wkt(text: str) -> Shape fails { Problem } {
+    let w = Words { text: text.clone() }
+    let system: Option<u32> = .None
+    if std.text.upper(text[0..std.num.min(text.len(), 5)]) == "SRID=" {
+        w.at = 5
+        let from = w.at
+        while w.at < text.len() && std.text.is_ascii_digit(text.byte(w.at)) { w.at += 1 }
+        let n: Option<u64> = try std.num.parse_u64(text[from..w.at])
+        let id = n ?? fail Problem.Broken
+        if id > 999_999 { fail Problem.Broken }
+        system = .Some(id.to_u32())
+        w.need(';')?
+    }
+    w.tagged(0)?
+    if w.peek() != 0 { fail Problem.Broken }
+    w.parts.shape(system)?
+}
+
+priv fn is_likely_wkt(t: str) -> bool {
+    let w = Words { text: t[0..t.floor_char_boundary(std.num.min(t.len(), 60))].clone() }
+    if std.text.upper(t[0..t.floor_char_boundary(std.num.min(t.len(), 5))]) == "SRID=" {
+        w.at = 5
+        while w.peek() != 0 && !w.has(';') { w.at += 1 }
+    }
+    if wkt_kind(w.word()) == "" { return false }
+    if w.peek() == '(' { return true }
+    let next = w.word()
+    next == "EMPTY" || next is "Z" | "M" | "ZM" && (w.peek() == '(' || w.word() == "EMPTY")
+}
+
+/// A point is `(1,2)`, and each bracket around it is one more list: a ring or a line, an area with its holes, and several areas.
+priv fn read_tuples(text: str) -> Shape fails { Problem } {
+    let w = Words { text: text.clone() }
+    let level: u64 = 0
+    while w.has('[') { level += 1 }
+    w.at = 0
+    let first = true
+    match level {
+        0 => { let p = w.tuple()?; w.parts.line([p]) }
+        1 => { let r = w.ring()?; w.parts.area([r]) }
+        2 => { let r = w.ring_list()?; w.parts.area(r) }
+        3 => while w.next(mut first, '[', ']')? { let r = w.ring_list()?; w.parts.area(r) }
+        _ => fail Problem.Unknown
+    }
+    if w.peek() != 0 { fail Problem.Broken }
+    w.parts.shape(.None)?
+}
+
+priv fn Words.tuple(mut w: Words) -> Point fails { Problem } {
+    w.need('(')?
+    let x = w.number()?
+    w.need(',')?
+    let y = w.number()?
+    w.need(')')?
+    w.parts.point(x, y)?
+}
+
+priv fn Words.ring(mut w: Words) -> Vec<Point> fails { Problem } {
+    let out: Vec<Point> = []
+    let first = true
+    while w.next(mut first, '[', ']')? { out.push(w.tuple()?) }
+    out
+}
+
+priv fn Words.ring_list(mut w: Words) -> Vec<Vec<Point>> fails { Problem } {
+    let out: Vec<Vec<Point>> = []
+    let first = true
+    while w.next(mut first, '[', ']')? { out.push(w.ring()?) }
+    out
+}
+
+priv fn is_likely_tuple(t: str) -> bool {
+    let w = Words { text: t[0..t.floor_char_boundary(std.num.min(t.len(), 80))].clone() }
+    let level: u64 = 0
+    while w.has('[') { level += 1 }
+    level <= 3 && (try w.tuple()) is .Ok(_)
+}
