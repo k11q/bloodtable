@@ -4,6 +4,8 @@ The newest changes are first. A release has the lines below its version.
 
 ## 0.1.0
 
+- Links to a saved connection, a table with its filter, a query or a page of the settings. The app shows what a link wants, and waits for you
+- A link to a server that is saved already says so, and a file with exported connections opens from the Finder
 - Debug functions and procedures of PostgreSQL line by line, with breakpoints, variables and calls
 - **Services** in the app's menu gives the selected SQL to other apps
 - A map of the points, lines and areas in the rows, without asking any server for it
