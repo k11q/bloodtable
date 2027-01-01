@@ -1,0 +1,71 @@
+/// Conditions for CQL, which has only a few, and where no value turns into another type by itself.
+namespace bloodtable.look
+
+/// The comparisons that CQL has. They can all be combined, but never with `or`.
+priv fn cql_compares() -> Vec<Compare> { [.Equals, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList] }
+
+/// Why the rows cannot be read like this, if they cannot.
+pub fn refusal(look: Look, dialect: sqltext.Dialect) -> Option<str> {
+    if dialect != .Cql { return .None }
+    if !look.sort.is_empty() {
+        return .Some("CQL can only sort inside one partition, not a whole table. Write a statement: … where KEY = … order by …")
+    }
+    let on = [c.clone() for c in look.conditions if c.on]
+    if look.off || look.sql is .Some(_) { return .None }
+    for c in on {
+        if !cql_compares().contains(c.compare) {
+            return .Some("CQL has no condition \"${c.compare.label()}\". It only compares with values, and never with NULL.")
+        }
+        if c.path != "" { return .Some("CQL cannot look inside a value.") }
+    }
+    if look.any && on.len() > 1 { .Some("CQL has no \"or\". Use \"is one of\", or ask for one after the other.") } else { .None }
+}
+
+/// Whether every server has to read all of its part of the table to find these rows.
+pub fn reads_all(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dialect) -> bool {
+    if dialect != .Cql || !look.is_filtered() { return false }
+    if look.sql is .Some(_) { return sqltext.cql_reads_all(cql_all(table, look)) }
+    !finds_partition(table, look) && !uses_index(table, look)
+}
+
+priv fn cql_same(look: Look, column: str) -> bool { [c.column == column && (c.compare is .Equals | .InList) for c in look.conditions if c.on].contains(true) }
+
+/// Whether it says in which partitions the rows are, so that only those are read.
+priv fn finds_partition(table: bloodtable.session.Table, look: Look) -> bool {
+    table.types.parts > 0 && ![cql_same(look, name) for name in table.key[0..std.num.min(table.types.parts, table.key.len())]].contains(false)
+}
+
+priv fn uses_index(table: bloodtable.session.Table, look: Look) -> bool {
+    [c.compare == .Equals && table.types.indexed.contains(c.column) for c in look.conditions if c.on].contains(true)
+}
+
+priv fn cql_condition(whole: str, c: Condition, kind: str) -> str {
+    let value = cql.literal(kind, c.value)
+    match c.compare {
+        .Greater => "${whole} > ${value}"
+        .Less => "${whole} < ${value}"
+        .AtLeast => "${whole} >= ${value}"
+        .AtMost => "${whole} <= ${value}"
+        .Between => "${whole} >= ${value} and ${whole} <= ${cql.literal(kind, c.second)}"
+        .InList => "${whole} in (${std.text.join([cql.literal(kind, v) for v in split_list(c.value)], ", ")})"
+        // The others never come here, because of `refusal`.
+        _ => "${whole} = ${value}"
+    }
+}
+
+/// The statement that finds the rows, in the order of the cluster.
+priv fn cql_all(table: bloodtable.session.Table, look: Look, what: str = "*") -> str {
+    "select ${what} from ${table_name(table, .Cql)}${cql_where(look, table)}"
+}
+
+priv fn cql_where(look: Look, table: bloodtable.session.Table) -> str {
+    if !look.is_filtered() { return "" }
+    // It takes no brackets around a condition.
+    if look.sql is .Some(sql) { return " where ${sql}" }
+    let on = [c.clone() for c in look.conditions if c.on]
+    let parts = [cql_condition(sqltext.quote(c.column, .Cql), c, kind_in(table, c.column)) for c in on]
+    // Without this, the server finds rows only by the partition or by one index. If that is not so after all, it refuses and reads nothing.
+    let only_keys = on.len() == table.types.parts && finds_partition(table, look)
+    let plain = only_keys || on.len() == 1 && uses_index(table, look)
+    " where ${std.text.join(parts, " and ")}${if plain { "" } else { " allow filtering" }}"
+}

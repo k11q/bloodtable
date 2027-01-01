@@ -1,0 +1,220 @@
+/// One connection to one server. Nothing is ever sent twice, and no other server is asked, whatever this one says.
+namespace cql
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The address or the login cannot be used, and nothing was sent.
+    Config(str)
+    Tls(str)
+    /// The connection cannot be used any more.
+    Lost(str)
+    /// The server does not take this user.
+    Refused(str)
+    /// The connection can still be used.
+    Said { code: u64, message: str }
+    /// `going` said so. An answer can still come, so the connection cannot be used any more.
+    Stopped
+    /// The answer is larger than `MOST`. It was not read, so the connection cannot be used any more.
+    Large
+}
+
+/// Whether the statement may have run, or can still run.
+pub fn Error.is_unsure(e: Error) -> bool {
+    match e {
+        .Config(_) | .Tls(_) | .Refused(_) => false
+        .Lost(_) | .Stopped | .Large => true
+        // From 0x2000 on, the server refused the statement. Below that are timeouts, and servers that are overloaded or missing.
+        .Said { code, .. } => code < 0x2000
+    }
+}
+
+/// Who connects: how the program is called, and the user and the password if there are any.
+@derive(Eq, Show) pub struct Client { pub name: str, pub login: Option<Login> = .None }
+
+@derive(Eq, Show) pub struct Login { pub user: str, pub password: str }
+
+pub linear struct Conn { priv wire: httpwire.Wire, priv raw: std.bytes.Bytes, priv stream: u16 }
+
+@derive(Eq, Show) pub struct Column { pub name: str, pub kind: Type }
+
+/// Which rows of the answer to send: up to `size`, after those before `state`.
+@derive(Eq, Show) pub struct Page { pub size: u32, pub state: Option<Vec<u8>> = .None }
+
+/// What a statement gave. Without `columns`, it has no rows. `state` is where the next page begins, and can be there although there are no more rows.
+pub struct Answer {
+    pub columns: Vec<Column> = []
+    pub state: Option<Vec<u8>> = .None
+    /// The one that `use` chose.
+    pub keyspace: Option<str> = .None
+    pub warnings: Vec<str> = []
+    priv body: std.bytes.Bytes
+    priv at: u64 = 0
+    priv left: u64 = 0
+}
+
+priv struct Heard { op: u8, body: std.bytes.Bytes, at: u64, warnings: Vec<str> }
+
+/// The most of one answer.
+pub const MOST: u64 = 64_000_000
+/// How long sending one statement may take.
+priv const SEND_NS: u64 = 60_000_000_000
+priv const CUT: str = "The server closed the connection."
+priv const STRANGE: str = "The server sent something that is not from Cassandra."
+priv const LATE: str = "The server did not answer in time."
+/// Most of the replicas in the data center of the server must answer, so that what was saved is read again.
+priv const LOCAL_QUORUM: u16 = 6
+
+priv const ERROR: u8 = 0x00
+priv const STARTUP: u8 = 0x01
+priv const READY: u8 = 0x02
+priv const AUTHENTICATE: u8 = 0x03
+priv const QUERY: u8 = 0x07
+priv const RESULT: u8 = 0x08
+priv const AUTH_CHALLENGE: u8 = 0x0e
+priv const AUTH_RESPONSE: u8 = 0x0f
+priv const AUTH_SUCCESS: u8 = 0x10
+
+/// Connects and logs in. Uses `socket` if there is one, which must lead to `server`. With `roots`, the server must prove with TLS that it is `server.host`
+/// before anything is sent.
+pub fn Conn.open(
+    server: httpwire.Server, move socket: Option<std.os.Fd>, move roots: Option<tls.TrustStore>, client: Client, going: || -> bool
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = std.sys.Clock.now() + server.timeout_ms * 1000000
+    let wire = try { httpwire.connect(server, move socket, move roots)? } catch { e => fail wrong(e) }
+    let c = Conn { wire, raw: std.bytes.Bytes.new(), stream: 0 }
+    errdefer c.close()
+    let late = false
+    try { c.greet(client) { => late = std.sys.Clock.now() > until; !late && going() }? } catch { e => fail if late { Error.Lost(LATE) } else { e } }
+    c
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } { let Conn { wire, .. } = move c; wire.close() }
+
+priv fn wrong(e: httpwire.Error) -> Error {
+    match e { .Config(m) => .Config(m.clone()), .Tls(m) => .Tls(m.clone()), .Io(m) | .Protocol(m) => .Lost(m.clone()), .Stopped => .Stopped }
+}
+
+priv fn Conn.greet(mut c: Conn, client: Client, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(2)
+    for part in ["CQL_VERSION", "3.0.0", "DRIVER_NAME"] { push_text(mut body, part) }
+    push_text(mut body, client.name)
+    let heard = c.ask(STARTUP, body) { => going() }?
+    if heard.op == READY { return }
+    if heard.op != AUTHENTICATE { fail Error.Lost(STRANGE) }
+    let .Some(l) = client.login else { fail Error.Refused("The server wants a user and a password.") }
+    // It separates the two.
+    if l.user.contains("\0") || l.password.contains("\0") { fail Error.Config("The user or the password has a character that cannot be sent.") }
+    let token = "\0${l.user}\0${l.password}"
+    let answer = std.bytes.Bytes.new()
+    answer.push_u32_be(token.len().to_u32())
+    answer.push_str(token)
+    let heard = c.ask(AUTH_RESPONSE, answer) { => going() }?
+    if heard.op == AUTH_CHALLENGE { fail Error.Refused("The server wants another way to log in than a user and a password.") }
+    if heard.op != AUTH_SUCCESS { fail Error.Lost(STRANGE) }
+}
+
+/// Runs one statement, once. If it fails, `Error.is_unsure` says whether that is certain.
+pub fn Conn.query(mut c: Conn, sql: str, page: Page, going: || -> bool) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(sql.len().to_u32())
+    body.push_str(sql)
+    body.push_u16_be(LOCAL_QUORUM)
+    body.push_byte(if page.state is .Some(_) { 0x0c } else { 0x04 })
+    body.push_u32_be(page.size)
+    if page.state is .Some(state) { body.push_u32_be(state.len().to_u32()); body.push_bytes(state) }
+    let heard = c.ask(QUERY, body) { => going() }?
+    if heard.op != RESULT { fail Error.Lost(STRANGE) }
+    try { answer_of(move heard)? } catch { Bad {} => fail Error.Lost(STRANGE) }
+}
+
+/// Sends one message and returns what the server says to it.
+priv fn Conn.ask(mut c: Conn, op: u8, body: std.bytes.Bytes, going: || -> bool) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if body.len() > MOST { fail Error.Said { code: 0x2000, message: "The statement is larger than 64 MB." } }
+    c.stream = if c.stream == 32767 { 1 } else { c.stream + 1 }
+    let message = std.bytes.Bytes.with_capacity(body.len() + 9)
+    message.push_byte(0x04)
+    message.push_byte(0)
+    message.push_u16_be(c.stream)
+    message.push_byte(op)
+    message.push_u32_be(body.len().to_u32())
+    message.push_bytes(body.view_of())
+    try { c.wire.send(message, std.sys.Clock.now() + SEND_NS)? } catch { e => fail wrong(e) }
+    c.raw.clear()
+    let wanted: u64 = 9
+    while c.raw.len() < wanted {
+        let some = try { c.wire.receive(mut c.raw, { => going() })? } catch { e => fail wrong(e) }
+        if !some { fail Error.Lost(CUT) }
+        // So that a server of another kind is not waited for.
+        if c.raw.byte(0) & 0x80 == 0 || c.raw.byte(0) & 0x7f > 6 { fail Error.Lost(STRANGE) }
+        if c.raw.len() >= 9 {
+            let at: u64 = 5
+            let size = number(c.raw.view_of(), mut at, 4) ?? 0
+            if size > MOST { fail Error.Large }
+            wanted = 9 + size
+        }
+    }
+    try { c.heard(wanted)? } catch { Bad {} => fail Error.Lost(STRANGE), e => fail e }
+}
+
+/// Reads the message that came.
+priv fn Conn.heard(mut c: Conn, size: u64) -> Heard fails { Error, Bad } {
+    let b = c.raw.view_of()
+    let (flags, op, at) = (b[1], b[4], 9u64)
+    let older = b[0] != 0x84
+    // Nothing else was asked for, so nothing else can come.
+    if b.len != size || flags & 1 != 0 { fail Bad {} }
+    if older && op != ERROR { fail Bad {} }
+    let stream: u64 = 2
+    if !older && number(b, mut stream, 2)? != c.stream.to_u64() { fail Bad {} }
+    if flags & 2 != 0 { let _ = take(b, mut at, 16)? }
+    let warnings: Vec<str> = []
+    if flags & 8 != 0 { for _ in 0..number(b, mut at, 2)? { warnings.push(text(b, mut at)?) } }
+    if flags & 4 != 0 { for _ in 0..number(b, mut at, 2)? { let _ = text(b, mut at)?; let _ = field(b, mut at)? } }
+    if op == ERROR {
+        let code = number(b, mut at, 4)?
+        let message = text(b, mut at)?
+        if older { fail Error.Lost("The server does not speak version 4 of the protocol: ${message}") }
+        fail if code == 0x0100 { Error.Refused(message) } else { Error.Said { code, message } }
+    }
+    Heard { op, body: std.mem.replace(mut c.raw, std.bytes.Bytes.new()), at, warnings }
+}
+
+priv fn answer_of(move h: Heard) -> Answer fails { Bad } {
+    let Heard { body, at, warnings, .. } = move h
+    let out = Answer { body, warnings }
+    let b = out.body.view_of()
+    let kind = number(b, mut at, 4)?
+    if kind == 3 { let name = text(b, mut at)?; out.keyspace = .Some(name) }
+    if kind != 2 { return if kind >= 1 && kind <= 5 && kind != 4 { out } else { fail Bad {} } }
+    let (flags, count) = (number(b, mut at, 4)?, count_of(b, mut at)?)
+    let state: Option<Vec<u8>> = if flags & 2 != 0 { let s = field(b, mut at)? ?? fail Bad {}; .Some(s.to_vec()) } else { .None }
+    // Without a description, the values could not be read.
+    if flags & 4 != 0 || count == 0 { fail Bad {} }
+    if flags & 1 != 0 { for _ in 0..2 { let _ = text(b, mut at)? } }
+    let columns: Vec<Column> = []
+    for _ in 0..count {
+        if flags & 1 == 0 { for _ in 0..2 { let _ = text(b, mut at)? } }
+        let name = text(b, mut at)?
+        columns.push(Column { name, kind: type_at(b, mut at)? })
+    }
+    let left = count_of(b, mut at)?
+    out.state = state
+    out.columns = columns
+    out.left = left
+    out.at = at
+    out
+}
+
+/// The next row, with one value for each column, or `None` after the last.
+pub fn Answer.next(mut a: Answer) -> Option<Vec<Option<Vec<u8>>>> fails { Error } {
+    if a.left == 0 { return .None }
+    a.left -= 1
+    let (at, row): (u64, Vec<Option<Vec<u8>>>) = (a.at, [])
+    for _ in 0..a.columns.len() {
+        let value = try { field(a.body.view_of(), mut at)? } catch { Bad {} => fail Error.Lost(STRANGE) }
+        row.push(if value is .Some(v) { .Some(v.to_vec()) } else { .None })
+    }
+    a.at = at
+    .Some(row)
+}

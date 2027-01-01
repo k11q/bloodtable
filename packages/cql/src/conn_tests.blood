@@ -1,0 +1,188 @@
+/// Tests against a made-up server, which can also lie, break off and say nothing.
+namespace cql
+
+/// What the server hears: each message as its code and its body.
+priv struct Played { out: str, heard: Vec<(u8, Vec<u8>)> }
+
+/// What the server does next. `Say` answers with a code and a body in hex, and `Raw` with these bytes, where `SS` is the number of the message.
+@derive(Eq, Show) priv enum Act { Say(u8, str), Raw(str), Half(str), Quiet, Leave }
+
+priv fn hex_text(s: str) -> str { "${short_hex(s.len())}${std.enc.hex_str(std.bytes.of_str(s))}" }
+
+priv fn short_hex(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_u16_be(n.to_u16()); std.enc.hex_str(b.view_of()) }
+
+priv fn int_hex(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_u32_be(n.to_u32()); std.enc.hex_str(b.view_of()) }
+
+priv fn ready() -> Act { .Say(READY, "") }
+
+/// An answer with one column of whole numbers. `state` is in hex.
+priv fn page(values: [u64], state: str = "") -> Act {
+    let out = "00000002${int_hex(if state == "" { 1 } else { 3 })}00000001"
+    if state != "" { out.push("${int_hex(state.len() / 2)}${state}") }
+    out.push("${hex_text("ks")}${hex_text("t")}${hex_text("a")}0009${int_hex(values.len)}")
+    for v in values { out.push("00000004${int_hex(v)}") }
+    .Say(RESULT, out)
+}
+
+priv fn problem(code: u64, message: str) -> Act { .Say(ERROR, "${int_hex(code)}${hex_text(message)}") }
+
+priv fn serve(listener: std.os.Fd, acts: [Act]) -> Vec<(u8, Vec<u8>)> needs { std.sys.Net } {
+    let heard: Vec<(u8, Vec<u8>)> = []
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return heard }
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    for i in 0..acts.len + 1 {
+        loop {
+            let b = got.view_of()
+            let at: u64 = 5
+            if b.len >= 9 { let size = number(b, mut at, 4) ?? 0; if b.len >= 9 + size { break } }
+            if !((try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0) { return heard }
+        }
+        let b = got.view_of()
+        let (at, stream) = (5u64, std.enc.hex_str(b[2..4]))
+        let size = number(b, mut at, 4) ?? 0
+        heard.push((b[4], b[9..9 + size].to_vec()))
+        got.consume(9 + size)
+        if i == acts.len { continue }
+        let out = match acts[i] {
+            .Say(op, body) => "8400${stream}${std.enc.hex_str([op])}${int_hex(body.len() / 2)}${body}"
+            .Raw(all) | .Half(all) => all.replace("SS", stream)
+            .Quiet => continue
+            .Leave => return heard
+        }
+        let bytes: Vec<u8> = std.enc.hex_decode_vec(out) ?? []
+        // In two parts, so that nothing depends on what comes together.
+        let half = bytes.len() / 2
+        let _ = (try std.sys.Net.send(fd, bytes[0..half])) is .Ok(_)
+        let _ = (try std.sys.Net.send(fd, bytes[half..bytes.len()])) is .Ok(_)
+        if acts[i] is .Half(_) { return heard }
+    }
+    heard
+}
+
+/// Lets a client log in and run `statements`, each with all of its pages.
+priv fn play(acts: [Act], statements: [str] = [], login: Option<Login> = .None, patience_ms: u64 = 5000) -> Played
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { serve(listener, acts) }
+        let out = try { talk(port, statements, login, std.sys.Clock.now() + patience_ms * 1000000)? } catch { e => "${e} ${e.is_unsure()}" }
+        Played { out, heard: playing.join_ok() }
+    }
+}
+
+priv fn talk(port: u16, statements: [str], login: Option<Login>, until: u64) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let c = Conn.open(httpwire.Server { host: "127.0.0.1", port }, .None, .None, Client { name: "me", login: login.clone() }) { => std.sys.Clock.now() < until }?
+    defer c.close()
+    let out = ""
+    for sql in statements {
+        let state: Option<Vec<u8>> = .None
+        loop {
+            let a = c.query(sql, Page { size: 2, state }) { => std.sys.Clock.now() < until }?
+            if a.keyspace is .Some(name) { out.push("use ${name};") }
+            for w in a.warnings { out.push("warns ${w};") }
+            while a.next()? is .Some(row) {
+                for i in 0..row.len() { out.push(if row[i] is .Some(raw) { "${told(a.columns[i].kind, raw, 100).text} " } else { "null " }) }
+            }
+            state = a.state.clone()
+            if state is .None { break }
+            out.push("| ")
+        }
+    }
+    out
+}
+
+/// How long the statement at the start of `body` is.
+priv fn size_of(body: [u8]) -> u64 { let at: u64 = 0; number(body, mut at, 4) ?? 0 }
+
+priv fn asked(p: Played) -> Vec<str> {
+    let out: Vec<str> = []
+    for (op, body) in p.heard { if op == QUERY { out.push(std.text.from_utf8_lossy(body[4..4 + size_of(body)])) } }
+    out
+}
+
+test "a statement is sent once, and its pages are fetched with what the server gave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play([ready(), page([7, 8], "aabb"), page([], "cc"), page([9])], ["select a from t"])?
+        assert p.out == "7 8 | | 9 "
+        assert asked(p) == ["select a from t", "select a from t", "select a from t"]
+        // The size of a page is 2, and the third asks for what comes after `cc`.
+        assert std.enc.hex_str(p.heard[1].1).ends_with("00060400000002")
+        assert std.enc.hex_str(p.heard[3].1).ends_with("00060c0000000200000001cc")
+        assert std.text.from_utf8_lossy(p.heard[0].1).contains("CQL_VERSION")
+    }
+}
+
+test "the user and the password are sent once the server asks for them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (asks, ann) = (Act.Say(AUTHENTICATE, hex_text("PasswordAuthenticator")), Option.Some(Login { user: "ann", password: "test" }))
+        let p = play([asks.clone(), .Say(AUTH_SUCCESS, "ffffffff"), page([1])], ["select 1"], ann)?
+        assert p.out == "1 "
+        assert p.heard[1].1 == std.bytes.of_str("\0\0\0\t\0ann\0test")
+        // A server that wants nobody does not get it.
+        assert play([ready(), page([1])], ["select 1"], ann)?.heard.len() == 2
+        assert play([asks.clone()], ["select 1"])?.out == "${Error.Refused("The server wants a user and a password.")} false"
+        assert play([asks.clone(), problem(0x0100, "Bad credentials")], [], ann)?.out == "${Error.Refused("Bad credentials")} false"
+        let other = play([asks.clone(), .Say(AUTH_CHALLENGE, "00000001aa")], [], ann)?
+        assert other.out.contains("another way") && other.heard.len() == 2
+        let odd = play([asks], [], .Some(Login { user: "ann\0eve", password: "test" }))?
+        assert odd.out.contains("cannot be sent") && odd.heard.len() == 1
+    }
+}
+
+test "a statement is never repeated, and the error says whether it may have run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Unavailable, overloaded, a timeout while writing, and a condition that is not decided.
+        for code in [0x1000u64, 0x1001, 0x1100, 0x1700, 0x0000] {
+            let p = play([ready(), problem(code, "no")], ["insert"])?
+            assert p.out == "${Error.Said { code, message: "no" }} true" && asked(p) == ["insert"]
+        }
+        for code in [0x2000u64, 0x2100, 0x2200, 0x2400] {
+            assert play([ready(), problem(code, "no")], ["insert"])?.out == "${Error.Said { code, message: "no" }} false"
+        }
+        for act in [Act.Leave, .Half("8400SS08000000ff0000"), .Half("84")] {
+            let p = play([ready(), act.clone()], ["insert"])?
+            assert p.out == "${Error.Lost(CUT)} true" && asked(p) == ["insert"]
+        }
+        // The connection is still good after an error that is an answer.
+        let p = play([ready(), .Say(RESULT, "00000003${hex_text("ks")}"), .Raw("8408SS080000000c0001${hex_text("slow")}00000001")], ["use ks", "insert"])?
+        assert p.out == "use ks;warns slow;"
+    }
+}
+
+test "waiting can be stopped, and connecting ends by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play([ready(), .Quiet], ["insert"], .None, 300)?
+        assert p.out == "${Error.Stopped} true" && asked(p) == ["insert"]
+        assert play([.Quiet], [], .None, 300)?.out.starts_with("${Error.Stopped}")
+    }
+}
+
+test "what a hostile server sends is refused before it costs anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let strange = "${Error.Lost(STRANGE)} true"
+        let head = "${hex_text("ks")}${hex_text("t")}"
+        for body in [
+            // No such kind of answer, no columns, a column too many, and a negative number of them.
+            "00000009", "00000002000000010000000000000001", "000000020000000100000002${head}${hex_text("a")}000900000000", "0000000200000001ffffffff${head}"
+            // Two billion columns, and a paging state that is not there.
+            "00000002000000017fffffff${head}", "0000000200000003000000017fffffff", "000000020000000300000001ffffffff"
+            // More rows than bytes, and a value longer than the answer.
+            "000000020000000100000001${head}${hex_text("a")}00097fffffff", "000000020000000100000001${head}${hex_text("a")}0009000000017fffffff", ""
+        ] { assert play([ready(), .Say(RESULT, body.clone())], ["select"])?.out == strange }
+        // Lists in lists, without an end.
+        let deep = ""
+        for _ in 0..5000 { deep.push("0020") }
+        assert play([ready(), .Say(RESULT, "000000020000000100000001${head}${hex_text("a")}${deep}")], ["select"])?.out == strange
+        assert play([ready(), .Raw("8400SS087fffffff")], ["select"])?.out == "${Error.Large} true"
+        // The answer to another message, a compressed one, one of the client, and another protocol.
+        for raw in ["84000077080000000400000001", "8401SS080000000400000001", "0400SS080000000400000001", "485454502f312e3120343030"] {
+            assert play([ready(), .Raw(raw.clone())], ["select"])?.out == strange
+        }
+        let old = play([.Raw("83000000000000000a0000000a0004${std.enc.hex_str(std.bytes.of_str("only"))}")])?
+        assert old.out.contains("version 4 of the protocol: only")
+    }
+}

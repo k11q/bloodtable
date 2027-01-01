@@ -1,0 +1,190 @@
+/// Turns the text of a value back into CQL, so that nothing in it can become part of the statement.
+namespace cql
+
+/// `text` as a value of the type that CQL calls `kind`. What is no such value becomes a text in quotes, which the server then refuses.
+pub fn literal(kind: str, text: str) -> str {
+    let name = base(kind)
+    let plain = std.text.trim(text)
+    let fits = match name {
+        "ascii" | "text" | "varchar" | "time" | "inet" => false
+        "tinyint" | "smallint" | "int" | "bigint" | "counter" | "varint" => is_whole(plain)
+        "decimal" => is_number(plain)
+        "float" | "double" => is_number(plain) || plain is "NaN" | "Infinity" | "-Infinity"
+        "boolean" => plain is "true" | "false"
+        "uuid" | "timeuuid" => is_uuid(plain)
+        "blob" => is_hex(plain)
+        "duration" => is_duration(plain)
+        "date" => is_whole(plain)
+        "timestamp" => {
+            let .Some(ms) = millis(plain) else { return quoted(text) }
+            // Servers do not agree with each other on dates long ago, but on the number they do.
+            return if ms >= 0 && moment(ms).contains(":") { quoted(moment(ms)) } else { "${ms}" }
+        }
+        _ => is_nested(plain)
+    }
+    if fits { plain.clone() } else { quoted(text) }
+}
+
+/// The type without what is around and in it, such as `map`.
+pub fn base(kind: str) -> str {
+    let name = std.text.trim(kind).clone()
+    while name.starts_with("frozen<") && name.ends_with(">") { name = name[7..name.len() - 1].clone() }
+    name[0..name.find("<") ?? name.len()].clone()
+}
+
+/// Where the digits from `at` on end.
+priv fn digits_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn sign_end(s: str, at: u64) -> u64 { if at < s.len() && s.byte(at) == '-' { at + 1 } else { at } }
+
+priv fn is_whole(s: str) -> bool { let from = sign_end(s, 0); from < s.len() && digits_end(s, from) == s.len() }
+
+/// Such as `-1.5E+10`.
+priv fn is_number(s: str) -> bool {
+    let from = sign_end(s, 0)
+    let at = digits_end(s, from)
+    if at == from { return false }
+    if at < s.len() && s.byte(at) == '.' {
+        let point = at
+        at = digits_end(s, point + 1)
+        if at == point + 1 { return false }
+    }
+    if at == s.len() { return true }
+    if !(s.byte(at) is 'e' | 'E') { return false }
+    at += 1
+    if at < s.len() && (s.byte(at) is '-' | '+') { at += 1 }
+    at < s.len() && digits_end(s, at) == s.len()
+}
+
+priv fn is_hex(s: str) -> bool { s.starts_with("0x") && s.len() % 2 == 0 && all_hex(s[2..s.len()]) }
+
+priv fn all_hex(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if std.enc.hex_nibble(c) is .None { return false } }
+    true
+}
+
+priv fn is_uuid(s: str) -> bool {
+    let parts = s.split("-")
+    if parts.len() != 5 { return false }
+    for (part, size) in [(0u64, 8u64), (1, 4), (2, 4), (3, 4), (4, 12)] { if parts[part].len() != size || !all_hex(parts[part]) { return false } }
+    true
+}
+
+/// Such as `1y2mo3d`.
+priv fn is_duration(s: str) -> bool {
+    let at = sign_end(s, 0)
+    if at == s.len() { return false }
+    while at < s.len() {
+        let end = digits_end(s, at)
+        let stop = end
+        while stop < s.len() && std.text.is_ascii_alpha(s.byte(stop)) { stop += 1 }
+        if end == at || !(std.text.lower(s[end..stop]) is "y" | "mo" | "w" | "d" | "h" | "m" | "s" | "ms" | "us" | "ns") { return false }
+        at = stop
+    }
+    true
+}
+
+/// The milliseconds since 1970 of a date, maybe with a time. Without a zone it is UTC, as all that this package writes.
+pub fn millis(text: str) -> Option<i64> {
+    if is_whole(text) { return try std.num.parse_i64(text) }
+    if text.len() < 10 || !text.is_char_boundary(10) { return .None }
+    let date: Option<std.time.Date> = try std.time.parse_date(text[0..10])
+    let out = std.time.days_from_civil(date?) * DAY_MS
+    if text.len() == 10 { return .Some(out) }
+    if !(text.byte(10) is ' ' | 'T') { return .None }
+    let at: u64 = 11
+    let hour = two(text, mut at, 23)?
+    if at == text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    let minute = two(text, mut at, 59)?
+    let rest: i64 = 0
+    if at < text.len() && text.byte(at) == ':' {
+        at += 1
+        rest = two(text, mut at, 59)? * 1000
+        if at < text.len() && text.byte(at) == '.' {
+            let end = digits_end(text, at + 1)
+            let size = end - at - 1
+            // More would be lost.
+            if size == 0 || size > 3 { return .None }
+            let part = text[at + 1..end].clone()
+            while part.len() < 3 { part.push("0") }
+            rest += std.num.parse_i64(part) ?? 0
+            at = end
+        }
+    }
+    out += (hour * 60 + minute) * 60000 + rest
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    if at == text.len() || text[at..text.len()] is "Z" | "z" { return .Some(out) }
+    let way: i64 = match text.byte(at) { '+' => 1, '-' => -1, _ => return .None }
+    at += 1
+    let hours = two(text, mut at, 18)?
+    if at < text.len() && text.byte(at) == ':' { at += 1 }
+    let minutes = if at == text.len() { 0 } else { two(text, mut at, 59)? }
+    if at == text.len() { .Some(out - way * (hours * 60 + minutes) * 60000) } else { .None }
+}
+
+priv fn two(s: str, mut at: u64, most: i64) -> Option<i64> {
+    if digits_end(s, at) < at + 2 { return .None }
+    at += 2
+    let n: Option<i64> = try std.num.parse_i64(s[at - 2..at])
+    if n? <= most { n } else { .None }
+}
+
+/// Whether this is one list, set, map, tuple, vector or value of a type made with `create type`, and nothing else.
+priv fn is_nested(s: str) -> bool {
+    let at: u64 = 0
+    s != "" && (s.byte(0) is '[' | '{' | '(') && term(s, mut at, 0) && at == s.len()
+}
+
+priv fn gap(s: str, mut at: u64) { while at < s.len() && (s.byte(at) is ' ' | '\n' | '\t') { at += 1 } }
+
+/// Goes over one value. Comments are none.
+priv fn term(s: str, mut at: u64, depth: u64) -> bool {
+    gap(s, mut at)
+    if at == s.len() || depth > DEPTH { return false }
+    let from = at
+    let c = s.byte(at)
+    let close: u8 = match c { '[' => ']', '{' => '}', '(' => ')', _ => 0 }
+    if close == 0 {
+        if c is '\'' | '"' {
+            at += 1
+            while at < s.len() {
+                if s.byte(at) == c { if at + 1 < s.len() && s.byte(at + 1) == c { at += 1 } else { at += 1; return true } }
+                at += 1
+            }
+            return false
+        }
+        while at < s.len() && is_wordy(s.byte(at)) { at += 1 }
+        return is_word(s[from..at])
+    }
+    at += 1
+    gap(s, mut at)
+    if at < s.len() && s.byte(at) == close { at += 1; return c != '(' }
+    loop {
+        if !term(s, mut at, depth + 1) { return false }
+        gap(s, mut at)
+        if c == '{' && at < s.len() && s.byte(at) == ':' {
+            at += 1
+            if !term(s, mut at, depth + 1) { return false }
+            gap(s, mut at)
+        }
+        if at == s.len() { return false }
+        at += 1
+        if s.byte(at - 1) == close { return true }
+        if s.byte(at - 1) != ',' { return false }
+    }
+}
+
+priv fn is_wordy(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || (c is '_' | '-' | '+' | '.') }
+
+/// A value without quotes, or the name of a field.
+priv fn is_word(s: str) -> bool {
+    if s == "-Infinity" || is_number(s) || is_hex(s) || is_uuid(s) || is_duration(s) { return true }
+    if s == "" || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for c in std.bytes.of_str(s) { if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_') { return false } }
+    true
+}

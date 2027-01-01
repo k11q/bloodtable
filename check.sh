@@ -29,7 +29,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -97,6 +97,18 @@ if docker info >/dev/null 2>&1; then
     wait_for "$trino" logged "$trino" 'SERVER STARTED'
     export BLOODTABLE_TEST_TRINO="trino://ann@$(docker port "$trino" 8080/tcp)"
     export BLOODTABLE_TEST_TRINO_TLS="trino://ann:s3cret@localhost:$(docker port "$trino" 8443/tcp | cut -d : -f 2)"
+
+    # One port for both, with TLS and without. With less memory, Linux ends it while it starts.
+    cassandra=$(docker run -d --rm -m 1800m -p 127.0.0.1::9042 -v "$PWD/app/testdata:/testdata:ro" --entrypoint bash cassandra:5.0 /testdata/cassandra.sh)
+    wait_for "$cassandra" logged "$cassandra" 'Created default superuser'
+    export BLOODTABLE_TEST_CASSANDRA="cassandra://cassandra:cassandra@localhost:$(docker port "$cassandra" 9042/tcp | cut -d : -f 2)"
+
+    # Everyone can come in, and at 9142 only with TLS.
+    scylla=$(docker run -d --rm -m 1500m -p 127.0.0.1::9042 -p 127.0.0.1::9142 -v "$PWD/app/testdata:/testdata:ro" \
+        --entrypoint bash scylladb/scylla:2026.4.2 /testdata/scylla.sh)
+    wait_for "$scylla" logged "$scylla" 'serving'
+    export BLOODTABLE_TEST_SCYLLA="scylla://localhost:$(docker port "$scylla" 9042/tcp | cut -d : -f 2)"
+    export BLOODTABLE_TEST_SCYLLA_TLS="scylla://localhost:$(docker port "$scylla" 9142/tcp | cut -d : -f 2)"
 
     # Servers that belong together tell their addresses, so these have the same ports on this Mac as in the container.
     spread=$(docker run -d --rm -m 300m -p 127.0.0.1:27101-27103:27101-27103 -p 127.0.0.1:27111-27112:27111-27112 -p 127.0.0.1:27121-27122:27121-27122 -v "$PWD/app/testdata:/testdata:ro" --entrypoint sh redis:8-alpine /testdata/redis.sh)

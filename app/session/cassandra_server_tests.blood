@@ -1,0 +1,297 @@
+/// Tests against a real Cassandra and a real ScyllaDB. `check.sh` starts them; without them these are skipped.
+namespace bloodtable.cassandra_server_tests
+
+priv const BOTH: [str; 2] = ["BLOODTABLE_TEST_CASSANDRA", "BLOODTABLE_TEST_SCYLLA"]
+priv const ID: str = "50554d6e-29bb-11e5-b345-feff819cdc9f"
+
+/// The address of each server that is there.
+priv fn urls() -> Vec<str> needs { std.r#test.Asserts, std.sys.Env } {
+    let all = [std.sys.Env.var(name) ?? "" for name in BOTH if (std.sys.Env.var(name) ?? "") != ""]
+    if all.is_empty() { std.r#test.skip("no test server") }
+    all
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Cql(bloodtable.session.Address { url: url.clone() }) }
+
+/// The tables, and the replies to `requests`.
+priv fn ask(url: str, requests: Vec<bloodtable.session.Request>, writable: bool = true) -> (Vec<bloodtable.session.Table>, Vec<bloodtable.session.Reply>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all = [r.clone() for r in bloodtable.session_tests.ask(.Open { target: target(url), writable }, [r.clone() for r in requests])? if r != .Apart]
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    (if all[0] is .Tables(tables) { tables.clone() } else { [] }, [all[i].clone() for i in 1..all.len()])
+}
+
+/// Makes the keyspace `name` with what these statements make in it, and returns its tables.
+priv fn made(url: str, name: str, statements: [str]) -> Vec<bloodtable.session.Table>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all: Vec<str> = [
+        "drop keyspace if exists ${name}", "create keyspace ${name} with replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}"
+        "use ${name}"
+    ]
+    for sql in statements { all.push(sql.clone()) }
+    let (_, replies) = ask(url, [.Run(all)])?
+    if replies[replies.len() - 1] != .Done(-1) { std.r#test.fail_msg("${replies}") }
+    ask("${url}/${name.replace("\"", "")}", [], false)?.0
+}
+
+priv fn firsts(r: bloodtable.session.Reply) -> Vec<str> {
+    match r {
+        .Rows(rows) => [if r[0] is .Text(text) { text.clone() } else { "${r[0]}" } for r in rows.rows]
+        _ => ["${r}"]
+    }
+}
+
+priv fn named(all: [bloodtable.session.Table], name: str) -> bloodtable.session.Table {
+    for t in all { if t.name == name { return t.clone() } }
+    bloodtable.session.Table { name: "missing" }
+}
+
+priv fn rows_of(r: bloodtable.session.Reply) -> bloodtable.session.Rows {
+    if r is .Rows(rows) { rows.clone() } else { bloodtable.session.Rows { columns: ["${r}"] } }
+}
+
+priv fn browse(t: bloodtable.session.Table, offset: u64 = 0, conditions: [bloodtable.look.Condition] = []) -> bloodtable.session.Request {
+    .Browse { table: t.clone(), look: bloodtable.look.Look { conditions: conditions.to_vec() }, offset, rows: 300 }
+}
+
+@tag("local") test "Cassandra and ScyllaDB say what they are, or why not" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let name = if url.starts_with("scylla") { "ScyllaDB 2026." } else { "Cassandra 5.0." }
+            assert bloodtable.session_tests.ask(.Test(target(url)), [])?[0] is .Tested { server, .. } && server.starts_with(name)
+            let secure = if url.starts_with("scylla") { std.sys.Env.var("BLOODTABLE_TEST_SCYLLA_TLS") ?? "" } else { url.clone() }
+            let trusted = "${secure}?sslmode=require&sslrootcert=app/testdata/ca.pem"
+            assert bloodtable.session_tests.ask(.Test(target(trusted)), [])?[0] is .Tested { server, .. } && server.starts_with(name)
+            // This Mac does not know who made the certificate, and the name can be wrong.
+            for wrong in ["${secure}?sslmode=require", trusted.replace("localhost", "127.0.0.1")] {
+                assert bloodtable.session_tests.ask(.Test(target(wrong)), [])?[0] is .Failed(m) && m.contains("encrypted connection failed")
+            }
+            if url.starts_with("scylla") { continue }
+            for (login, why) in [("cassandra:wrong@", "Authentication failed"), ("", "wants a user and a password")] {
+                let other = url.replace("cassandra:cassandra@", login)
+                assert bloodtable.session_tests.ask(.Test(target(other)), [])?[0] is .Failed(m) && m.contains(why)
+            }
+        }
+    }
+}
+
+@tag("local") test "keyspaces, tables, views and types are listed, with what makes them" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let all = made(url, "\"My_data\"", [
+                "create type \"Place\" (street text, \"No\" int)"
+                "create table \"Its_x\" (b int, a text, \"I'\"\"d\" int, one int static, \"N\" text, at frozen<\"Place\">, primary key ((a, b), \"I'\"\"d\"))
+                    with clustering order by (\"I'\"\"d\" desc)"
+                "create index n_idx on \"Its_x\" (\"N\")", "create table plain (k int primary key, v int)"
+                "create materialized view seen as select * from plain where v is not null and k is not null primary key (v, k)"
+            ])?
+            assert [t.name.clone() for t in all] == ["Its_x", "plain", "seen"] && all[2].is_view
+            let t = all[0].clone()
+            assert t.key == ["a", "b", "I'\"d"] && t.types.parts == 2 && t.types.indexed == ["N"] && t.types.shared == ["one"]
+            let place = bloodtable.session.Thing { kind: .Type, schema: "My_data", name: "Place" }
+            let (every, r) = ask(url, [.Databases, .Structure(t.clone()), .Structure(all[2].clone()), .Things, .Thing(place.clone())])?
+            assert r[0] is .Databases(names) && names.contains("My_data") && !names.contains("system")
+            assert [x.is_system for x in every if x.schema == "system_schema"].contains(true)
+            assert r[1] is .Structure { found, sql } && sql.starts_with("CREATE TABLE \"My_data\".") && sql.contains("CREATE INDEX")
+                && [c.name.clone() for c in found.columns] == ["a", "b", "I'\"d", "one", "N", "at"] && found.columns[2].more == "clustering desc"
+                && [(i.name.clone(), i.columns.clone()) for i in found.indexes] == [("n_idx", "N")]
+            assert r[2] is .Structure { sql, .. } && sql.contains("CREATE MATERIALIZED VIEW")
+            assert r[3] is .Things(things) && things.contains(place) && r[4] is .Thing(d) && d.sql.contains("CREATE TYPE") && d.sql.contains("\"No\"")
+        }
+    }
+}
+
+/// A column of every type, with two values as the app shows them. The last is NULL where that is allowed.
+priv const KINDS: [(str, str, str); 30] = [
+    ("ascii", "a'b", "$$$$"), ("bigint", "-9223372036854775808", "9223372036854775807"), ("boolean", "true", "false")
+    ("date", "2024-02-29", "0001-01-01"), ("date", "9999-12-31", "1969-12-31")
+    ("decimal", "1.50", "-0.000000000000000000000000000000000000000001"), ("decimal", "123456789012345678901234567890.123", "0"), ("double", "0.1", "-1.5e300")
+    ("double", "NaN", "-Infinity"), ("float", "0.1", "3.4028235e38"), ("duration", "1y2mo3d4h5m6s7ms8us9ns", "-14d"), ("inet", "127.0.0.1", "2001:db8::1")
+    ("int", "-2147483648", "0"), ("smallint", "-32768", "1"), ("tinyint", "-128", "1"), ("text", "é\n\\ \"'; -- $$$$", " ")
+    ("time", "23:59:59.123456789", "00:00:00"), ("timestamp", "2024-02-29 13:14:15.123Z", "1969-12-31 23:59:59.999Z"), ("timeuuid", ID, ID)
+    ("uuid", "00000000-0000-4000-8000-000000000001", ID), ("varint", "-123456789012345678901234567890123456789012345678901234567890", "0")
+    ("list<text>", "['a''b', 'a''b', '']", "['x']"), ("set<int>", "{1, 2}", "{-1}"), ("map<text, int>", "{'a': 1, 'it''s': 2}", "{'': 0}")
+    ("tuple<int, text>", "(1, 'x')", "(null, 'y')"), ("frozen<place>", "{street: 'a''b', \"No\": 5}", "{street: null, \"No\": null}")
+    ("frozen<list<frozen<map<text, frozen<list<int>>>>>>", "[{'a': [1, 2]}, {'b': []}]", "[{}]")
+    ("map<timestamp, duration>", "{'2024-01-01 00:00:00Z': 1d}", "{'2024-01-02 00:00:00Z': 2s}")
+    ("vector<float, 3>", "[0.1, -2.0, 3.5]", "[0.0, 0.0, 0.0]"), ("set<blob>", "{0x, 0xff}", "{0x00}")
+]
+
+@tag("local") test "every type comes back as it was written, and a condition on its old value holds" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let columns = std.text.join(["c${i} ${KINDS[i].0}" for i in 0..KINDS.len], ", ")
+            let t = made(url, "kinds", ["create type place (street text, \"No\" int)", "create table t (id int primary key, raw blob, ${columns})"])?[0].clone()
+            let at = "${url}/kinds"
+            let empty = rows_of(ask(at, [browse(t)])?.1[0])
+            // As the app adds a row: each cell has its text.
+            let e = bloodtable.edits.Edits { added: 1 }
+            for col in 0..empty.columns.len() {
+                let name = empty.columns[col].clone()
+                if name == "id" { e.set(empty, 0, col, .Some("1")) }
+                else if name == "raw" { e.put(bloodtable.edits.Edit { row: 0, col, value: .Some("00ff"), is_bytes: true }, false) }
+                else { e.set(empty, 0, col, .Some("${KINDS[std.num.parse_u64(name[1..name.len()]) ?? 0].1}")) }
+            }
+            let (_, r) = ask(at, [.Save(e.changes(t, empty, .Cql)), browse(t)])?
+            if r[0] != .Saved { std.r#test.fail_msg("${r[0]}") }
+            let rows = rows_of(r[1])
+            // All of them change, each only if it is as it was loaded. Then they become NULL in the same way.
+            let wrong: Vec<str> = []
+            let (next, none) = (bloodtable.edits.Edits {}, bloodtable.edits.Edits {})
+            for col in 0..rows.columns.len() {
+                let name = rows.columns[col].clone()
+                if name == "id" || name == "raw" { continue }
+                let (kind, first, second) = KINDS[std.num.parse_u64(name[1..name.len()]) ?? 0]
+                if rows.rows[0][col] != .Text("${first}") { wrong.push("${kind}: ${rows.rows[0][col]}") }
+                next.set(rows, 0, col, .Some("${second}"))
+            }
+            let (_, r) = ask(at, [.Save(next.changes(t, rows, .Cql)), browse(t)])?
+            if r[0] != .Saved { std.r#test.fail_msg("${r[0]}") }
+            let after = rows_of(r[1])
+            for col in 0..after.columns.len() {
+                let name = after.columns[col].clone()
+                if name == "raw" { assert after.rows[0][col] == .Blob { start: [0, 255], size: 2 } }
+                if name == "id" || name == "raw" { continue }
+                let (kind, _, second) = KINDS[std.num.parse_u64(name[1..name.len()]) ?? 0]
+                if after.rows[0][col] != .Text("${second}") { wrong.push("${kind}: ${after.rows[0][col]}") }
+                none.set(after, 0, col, .None)
+            }
+            if !wrong.is_empty() { std.r#test.fail_msg("${url} ${wrong}") }
+            let gone = bloodtable.edits.Edits { deleted: [0] }
+            // Deleting compares all values at once.
+            let (_, r) = ask(at, [.Save(gone.changes(t, rows, .Cql)), .Save(none.changes(t, after, .Cql)), browse(t)])?
+            assert r[0] is .Failed(m) && m.contains("changed or deleted") && r[1] == .Saved
+            let blank = rows_of(r[2])
+            assert [true for cell in blank.rows[0] if cell == .Null].len() == KINDS.len
+            let (_, r) = ask(at, [.Save(gone.changes(t, blank, .Cql)), browse(t)])?
+            assert r[0] == .Saved && rows_of(r[1]).rows.is_empty()
+        }
+    }
+}
+
+priv fn when(column: str, value: str) -> bloodtable.look.Condition { bloodtable.look.Condition { column: column.clone(), value: value.clone() } }
+
+@tag("local") test "a page follows the one before, and a filter says what it reads" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let t = made(url, "pages", ["create table t (a int, id int, n int, name text, primary key (a, id))", "create index on t (name)"])?[0].clone()
+            let fill: Vec<str> = []
+            for part in 0..4 {
+                let rows = ["insert into t (a, id, n, name) values (${part}, ${i}, ${i % 10}, 'n${i}')" for i in 0..200]
+                fill.push("begin unlogged batch ${std.text.join(rows, " ")} apply batch")
+            }
+            let (_, r) = ask("${url}/pages", [
+                .Run(fill), browse(t), browse(t, 300), browse(t, 600), browse(t, 0), browse(t, 600), browse(t, 0, [when("n", "5")])
+                browse(t, 0, [when("a", "1"), when("n", "5")]), browse(t, 0, [when("name", "n7")]), .Run(["select * from t where n = 5"])
+                .Count { table: t.clone(), look: bloodtable.look.Look {}, exact: true }
+            ])?
+            let pages = [rows_of(r[i]) for i in 1..6]
+            assert [p.rows.len() for p in pages] == [300, 300, 200, 300, 200] && pages[0].more && !pages[2].more
+            assert pages[3] == pages[0] && pages[4] == pages[2]
+            let seen: Vec<str> = []
+            for p in 0..3 { for row in pages[p].rows { seen.push("${row}") } }
+            seen.sort()
+            seen.dedup()
+            assert seen.len() == 800
+            assert [rows_of(r[i]).rows.len() for i in 6..9] == [80, 20, 4]
+            // Without the words that the app asks about, the server itself refuses it.
+            assert r[9] is .Failed(m) && m.contains("ALLOW FILTERING") && r[10] is .Counted { total: .Some(.Exact(800)), .. }
+        }
+    }
+}
+
+@tag("local") test "nobody's change is overwritten" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let t = made(url, "edits", [
+                "create table t (id int primary key, a text, b text)", "insert into t (id, a) values (1, 'x')", "insert into t (id) values (2)"
+            ])?[0].clone()
+            let at = "${url}/edits"
+            let rows = rows_of(ask(at, [browse(t)])?.1[0])
+            let (one, two) = if rows.rows[0][0] == .Text("1") { (0u64, 1u64) } else { (1u64, 0u64) }
+            let (change, fill, add) = (bloodtable.edits.Edits {}, bloodtable.edits.Edits {}, bloodtable.edits.Edits { added: 1 })
+            change.set(rows, one, 1, .Some("mine"))
+            fill.set(rows, one, 2, .Some("mine"))
+            add.set(rows, 2, 0, .Some("2"))
+            add.set(rows, 2, 1, .Some("mine"))
+            let (_, r) = ask(at, [
+                .Run(["update t set a = 'other' where id = 1"]), .Save(change.changes(t, rows, .Cql)), .Save(add.changes(t, rows, .Cql)), browse(t)
+                .Run(["delete from t where id = 1"]), .Save(fill.changes(t, rows, .Cql))
+                .Save(bloodtable.edits.Edits { deleted: [one] }.changes(t, rows, .Cql))
+                .Save(bloodtable.edits.Edits { deleted: [two] }.changes(t, rows, .Cql)), .Run(["select id from t"])
+            ])?
+            for i in [1u64, 2, 5, 6] { assert r[i] is .Failed(m) && m.contains("Nothing was saved") }
+            let now = rows_of(r[3])
+            assert now.rows[one][1] == .Text("other") && now.rows[two][1] == .Null
+            // The row that is gone did not come back.
+            assert r[7] == .Saved && firsts(r[8]) == []
+        }
+    }
+}
+
+@tag("local") test "counters, static columns, batches and read-only connections" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let all = made(url, "odd", [
+                "create table c (id int primary key, n counter)", "update c set n = n + 5 where id = 1"
+                "create table s (a int, b int, one int static, primary key (a, b))"
+                "begin batch insert into s (a, b, one) values (1, 1, 7); insert into s (a, b) values (1, 2); apply batch"
+            ])?
+            let (c, s) = (named(all, "c"), named(all, "s"))
+            let at = "${url}/odd"
+            let (_, r) = ask(at, [browse(c), browse(s), .Run(["insert into s (a, b) values (1, 1) if not exists"])])?
+            let rows = rows_of(r[0])
+            assert rows.rows == [[.Text("1"), .Text("5")]] && bloodtable.edits.nameless(c, rows, 0, .Cql) is .Some(_)
+            assert [row[2].clone() for row in rows_of(r[1]).rows] == [.Text("7"), .Text("7")]
+            assert r[2] is .Rows(found) && found.columns[0] == "[applied]" && found.rows[0][0] == .Text("false")
+            let (_, r) = ask(at, [.Run(["truncate s"]), .Run(["-- a\rtruncate s"]), .Run(["select count(*) from s"])], false)?
+            assert r[0] is .Failed(m) && m.contains("read-only") && r[1] is .Failed(_) && firsts(r[2]) == ["2"]
+        }
+    }
+}
+
+@tag("local") test "a table of Cassandra and ScyllaDB goes to a file" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.json")?
+        for url in urls() {
+            let _ = made(url, "files", [
+                "create table t (id int primary key, tags set<text>, d decimal)", "insert into t (id, tags, d) values (1, {'a', 'b'}, 1.50)"
+            ])?
+            let (_, r) = ask("${url}/files", [.Export(bloodtable.session.Export { table: "t", sql: "select * from t", path: path.clone(), format: .Json })])?
+            assert r[0] == .Exported(1)
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains("1.50") && text.contains("{'a', 'b'}")
+        }
+    }
+}
+
+@tag("local") test "tables are emptied and dropped from their menu, and a long value is loaded as a whole" {
+    provide { bloodtable.session.Machine } {
+        for url in urls() {
+            let long = "é".repeat(100000)
+            let all = made(url, "chores", [
+                "create table a (id int primary key, v text)", "create table b (id int primary key)", "insert into a (id, v) values (1, '${long}')"
+            ])?
+            let a = named(all, "a")
+            let whole = bloodtable.look.value_sql(a, "v", [when("id", "1")], .Cql)
+            let (_, r) = ask("${url}/chores", [
+                browse(a), .Whole(whole), .Alter { statements: bloodtable.empty_all([a.clone()], false, .Cql) }, browse(a)
+                .Alter { statements: bloodtable.drop_all(all, false, .Cql) }, .Tables
+            ])?
+            assert rows_of(r[0]).rows[0][1] is .Partial(_) && r[1] is .Whole(.Some(v)) && "${v}".contains(long)
+            assert r[2] == .Altered && rows_of(r[3]).rows.is_empty() && r[4] == .Altered && r[5] == .Tables([])
+        }
+    }
+}

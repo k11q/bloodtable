@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, libSQL, Turso, Microsoft SQL Server, MongoDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, MongoDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
-written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse and Elasticsearch (see below).
+written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, Elasticsearch and Trino cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -735,7 +735,7 @@ The diagram changes tables too. The panel at the right shows the columns and for
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
 tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
 
-Redis, MongoDB, Elasticsearch and ClickHouse have no foreign keys, so they have no diagram.
+Redis, MongoDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -956,6 +956,18 @@ an SSH server that leads to a socket, because there is only one server at the en
   never sent twice, also if the connection breaks, and the app then says that it is not known what happened. `use` and `set session` stay until
   you disconnect; transactions, `prepare`, `set role`, `set path` and `set session authorization` are refused. Log in with a name, or with a name and a password: there is
   no Kerberos, OAuth or JWT, and no certificate of your own. Bytes inside a list or a row are shown as `0x…`. Answers over 32 MB for one page are refused.
+- Cassandra and ScyllaDB: the port is the one for CQL, 9042, and a keyspace is optional. The app talks only to the server that you name, and with TLS to every
+  other computer unless you choose **Encryption: Off**. Keyspaces, tables, views and types are listed, and rows can be filtered, changed and exported as CSV, JSON and so on.
+  - Filters have only the comparisons of CQL: no "contains", no NULL, no "or". If a filter or a count has to read the whole table on all servers, the app says so and asks
+    first. Pages follow one after the other, without a last page or a jump to a later number, and rows cannot be sorted: CQL only sorts inside one partition.
+  - A change names the row by its whole primary key and has the condition that its values are as they were loaded. A new row is refused if its key is there
+    already. Each change is on its own: if one fails, those before it stay, and the app says how many. Such a condition costs the servers more than a plain
+    write. Programs that write without conditions at the same moment can still win. If a row has nothing but NULL beside its key, the app cannot tell
+    it from a deleted one. Static columns, counters, the key itself and values of which only the start is loaded are not changed here.
+  - A statement is never sent twice, also after a timeout or if the connection breaks, and the app then says that it is not known whether it ran.
+    The protocol cannot stop a statement, so **Stop** and the time limit close the connection, and the server may still finish it. `use` comes along to the next connection.
+  - There is no import, backup, export as SQL, plan, list of activity, search in all tables, or form for tables, views and types: write a statement. Log in with a user
+    and a password or without; there are no certificates of your own. Statements read and write with the consistency `LOCAL_QUORUM`, and that cannot be changed.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
@@ -1148,6 +1160,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
 | `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |
+| `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
 | `packages/macshell/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |

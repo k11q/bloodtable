@@ -1,0 +1,85 @@
+/// What is different in CQL, the language of Cassandra and ScyllaDB.
+namespace sqltext
+
+/// The token at `at`, if the other rules would take it for another one.
+priv fn cql_next(sql: str, at: u64) -> Option<(Kind, u64)> {
+    let (c, after) = (sql.byte(at), peek(sql, at + 1))
+    // A single carriage return ends these too. Otherwise what comes after it would run without being seen.
+    if c == after && (c is '-' | '/') { return .Some((.Comment, run(sql, at, { b => b != '\n' && b != '\r' }))) }
+    if c == '$' {
+        if after != '$' { return .Some((.Symbol, at + 1)) }
+        let end = sql.find_from("$$$$", at + 2) ?? return .Some((.Text, sql.len()))
+        return .Some((.Text, end + 2))
+    }
+    if c == '`' { return .Some((.Symbol, at + 1)) }
+    if is_digit(c) || !is_name(c) { return .None }
+    // A dollar sign is no part of a name.
+    let end = run(sql, at, { b => is_name(b) })
+    .Some((if is_keyword(sql[at..end]) { .Keyword } else { .Name }, end))
+}
+
+/// A batch has semicolons in it, and is one statement up to its `apply batch`.
+priv fn cql_statements(sql: str, tokens: [Token]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let open: Option<Span> = .None
+    let (batch, last) = (false, "")
+    for t in tokens {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        let word = std.text.lower(sql[t.start..t.end])
+        if word == ";" && !batch {
+            if open is .Some(span) { out.push(span) }
+            open = .None
+            continue
+        }
+        if open is .Some(span) { open = .Some(Span { end: t.end, ..span }) } else { batch = word == "begin"; open = .Some(Span { start: t.start, end: t.end }) }
+        if last == "apply" && word == "batch" { batch = false }
+        last = word
+    }
+    if open is .Some(span) { out.push(span) }
+    out
+}
+
+/// Says `Changes` for everything that is not known to only read, because no setting of these servers refuses changes.
+priv fn cql_effect(words: [Word]) -> Effect {
+    if words.is_empty() { return .Reads }
+    match words[0].text {
+        "select" | "describe" | "desc" | "use" | "list" => .Reads
+        "drop" | "truncate" => .Destroys
+        "create" if words.len() > 1 && words[1].text == "or" => .Destroys
+        "alter" if has(words, "drop") || has(words, "type") => .Destroys
+        "delete" if !has(words, "where") => .Destroys
+        _ => .Changes
+    }
+}
+
+/// Whether a query makes every server of the cluster read all of a table, as far as its text shows. Other queries read page by page.
+pub fn cql_reads_all(sql: str) -> bool {
+    let parts = [std.text.lower(sql[t.start..t.end]) for t in tokens(sql, .Cql) if !(t.kind is .Space | .Comment)]
+    if parts.is_empty() || parts[0] != "select" { return false }
+    let (whole, sums, listed) = (true, false, true)
+    for i in 1..parts.len() {
+        if parts[i] == "filtering" && parts[i - 1] == "allow" { return true }
+        if parts[i] == "from" { listed = false }
+        if parts[i] == "where" { whole = false }
+        // A range of tokens can be all of them.
+        if parts[i] == "token" && !listed { whole = true }
+        if parts[i] == "(" && listed && is_name(parts[i - 1].byte(0)) && !is_each(parts[i - 1]) { sums = true }
+    }
+    whole && sums
+}
+
+/// Whether a function gives a value for each row. Any other could go over all rows, such as `count` or one that a user made.
+priv fn is_each(name: str) -> bool {
+    name.starts_with("to") || name.contains("blob") || (name is "writetime" | "maxwritetime" | "ttl" | "cast" | "as" | "select" | "distinct" | "json")
+}
+
+/// Words that cannot be names in CQL, and are in none of the other lists.
+priv fn is_cql_word(word: str) -> bool {
+    // A name begins with a letter.
+    if word.starts_with("_") { return true }
+    match std.text.ascii_lower_str(word) {
+        "allow" | "apply" | "authorize" | "batch" | "columnfamily" | "entries" | "execute" | "infinity" | "keyspace" | "mbean" | "mbeans" | "modify" | "nan"
+        | "norecursive" | "select_masked" | "token" | "unlogged" | "unmask" | "unset" => true
+        _ => false
+    }
+}
