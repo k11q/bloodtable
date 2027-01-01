@@ -1,0 +1,483 @@
+/// Runs a function of PostgreSQL line by line, from its tab. Two connections of their own do it: one runs the function in a transaction, and
+/// the other one steps. Only an end that this side saw coming is kept. All others end both of them, which undoes everything.
+namespace bloodtable
+
+/// Added to the number of a workspace, for the connection that runs the function, the one that steps, and one that only ends the first.
+priv const DEBUG_RUNS: u64 = 1 << 41
+priv const DEBUG_STEPS: u64 = 1 << 42
+priv const DEBUG_ENDS: u64 = 1 << 43
+/// So many rows of a result are shown.
+priv const DEBUG_ROWS: u64 = 100
+
+/// The runs that may still be on a server, also of tabs that are closed, and how many there were.
+pub struct DebugRuns { pub open: Vec<DebugRun> = [], pub made: u64 = 0 }
+
+/// What the connections of a run do.
+pub struct DebugRun {
+    pub attempt: u64
+    /// It is there once all is ready. From then on there is the connection that steps.
+    pub runner: Option<bloodtable.session.Runner> = .None
+    /// The function was called.
+    pub called: bool = false
+    /// The one that steps has nothing to do, so it can end the other one.
+    pub free: bool = false
+    /// The changes are on their way to be kept.
+    pub keeping: bool = false
+    /// The function is being ended, by a third connection if it is `away`.
+    pub ending: bool = false
+    pub away: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum DebugStage { Starting, Standing, Going, Keeping, Ending, Over }
+
+/// What a tab shows of its run.
+pub struct Debug {
+    pub attempt: u64
+    /// The statement that calls the function.
+    pub sql: str
+    pub stage: DebugStage = .Starting
+    pub stand: Option<bloodtable.session.Stand> = .None
+    /// The function that is shown by its number, or 0 for the one of the tab. Its text is only to be read.
+    pub shown: u64 = 0
+    pub text: codeedit.Editor
+    /// The user looked around since the last stop.
+    pub moved: bool = false
+    pub said: Vec<str> = []
+    pub result: Vec<str> = []
+    /// How it ended, and whether that is good. `fix` is a statement that helps.
+    pub outcome: str = ""
+    pub good: bool = false
+    pub fix: str = ""
+}
+
+@derive(Eq) pub enum DebugMsg {
+    /// Opens the form with the arguments.
+    Open
+    Step(bloodtable.session.DebugWay)
+    Stop
+    /// Runs it again with the same arguments.
+    Again
+    Close
+    /// Looks at the call at this place.
+    Call(u64)
+    /// Reads the text, or sets a breakpoint.
+    Read(codeedit.Event)
+    CopyFix
+}
+
+/// The line of a definition where the body begins, counted from 0. The server counts lines from there.
+pub fn body_line(sql: str) -> u64 {
+    let lines = sql.split("\n")
+    for i in 0..lines.len() { if lines[i].starts_with("AS $$") { return i } }
+    0
+}
+
+/// The line in the shown text, counted from 1 like the numbers beside it.
+pub fn ThingTab.line_of(x: ThingTab, at: bloodtable.session.Mark) -> u64 {
+    if x.debug is .Some(d) && d.shown == 0 && x.is_own(at.routine) { body_line(x.start) + at.line } else { at.line }
+}
+
+/// Whether the function with this number is the one of the tab, which has the lowest call.
+priv fn ThingTab.is_own(x: ThingTab, routine: u64) -> bool {
+    x.debug is .Some(d) && d.stand is .Some(s) && !s.calls.is_empty() && s.calls[s.calls.len() - 1].at.routine == routine
+}
+
+/// The lines beside which a click sets a breakpoint, and the one where the function stands.
+pub fn ThingTab.stops(x: ThingTab) -> codeedit.Stops {
+    let own = body_line(x.start)
+    let (shown, first): (u64, u64) = if x.debug is .Some(d) && d.shown != 0 { (d.shown, 0) } else { (0, own) }
+    let at: Option<u64> = .None
+    let follow = false
+    if x.debug is .Some(d) && d.stage == .Standing && d.stand is .Some(s) { at = .Some(x.line_of(s.calls[s.level].at).saturating_sub(1)); follow = !d.moved }
+    codeedit.Stops { first, lines: [first + m.line - 1 for m in x.marks if m.routine == shown], at, follow }
+}
+
+/// Sets a breakpoint beside this line of the shown text, or takes it away.
+pub fn ThingTab.mark(mut x: ThingTab, line: u64) {
+    let stops = x.stops()
+    if line < stops.first { return }
+    let m = bloodtable.session.Mark { routine: if x.debug is .Some(d) { d.shown } else { 0 }, line: line - stops.first + 1 }
+    if x.marks.contains(m) { x.marks = [other for other in x.marks if other != m] } else { x.marks.push(m) }
+}
+
+/// Whether there can be a debugger for it at all.
+pub fn Workspace.has_debugger(w: Workspace, x: ThingTab) -> bool {
+    w.connection.engine == .Postgres && (x.thing.kind is .Function | .Procedure) && x.found is .Some(_)
+}
+
+/// Why it cannot run line by line, or nothing.
+pub fn Workspace.debug_problem(w: Workspace, x: ThingTab) -> str {
+    let .Some(found) = x.found else { return "It is not loaded yet." }
+    if w.safety == .ReadOnly { return "This connection is read-only, and debugging really runs the function." }
+    if w.state != .Ready { return "There is no connection." }
+    if w.dial.coded { return "The SSH server would want another code for a second connection, so nothing can be debugged here." }
+    if found.inner { return "Only a trigger can call this function, so the debugger cannot start it. Debug one that changes the table, and step into it." }
+    if !found.about.is_empty() && found.about[0] != "plpgsql" { return "Only functions in PL/pgSQL can be debugged, and this one is in ${found.about[0]}." }
+    if !x.is_saved() { return "Save or discard your changes first, because the server runs what is saved." }
+    ""
+}
+
+pub fn Workspace.on_debug(mut w: Workspace, move msg: DebugMsg) {
+    let .Thing(x) = w.tab.purpose.clone() else { return }
+    if msg is .Open {
+        let why = w.debug_problem(x)
+        if why != "" { w.warn(why); return }
+        if x.debug is .Some(d) && d.stage != .Over { return }
+        x.call = if x.found is .Some(found) { .Some(Call { debugs: true, ..Call.new(found) }) } else { .None }
+        w.tab.purpose = .Thing(x)
+        w.wants.focus = .Some(.CallValue)
+        return
+    }
+    let .Some(d) = x.debug.clone() else {
+        if msg is .Read(event) && event.action is .Mark(line) { x.mark(line); w.tab.purpose = .Thing(x) }
+        return
+    }
+    match move msg {
+        .Open => {}
+        .Step(way) => if d.stage == .Standing { w.step_debug(mut x, move d, way); return }
+        .Stop => if d.stage is .Starting | .Standing | .Going { w.end_debug(d.attempt, STOPPED_DEBUG); return }
+        .Again => if d.stage == .Over { w.ask_debug(d.sql); return }
+        .Close => if d.stage == .Over { x.debug = .None }
+        .Call(level) => if d.stage == .Standing && w.debug_run(d.attempt) is .Some(run) && run.runner is .Some(runner) {
+            w.calls.push(.Ask { link: w.debug_link(DEBUG_STEPS, d.attempt), request: .Debug(.Frame { runner: runner.clone(), level }) })
+        }
+        .CopyFix => w.clip.copied = .Some(d.fix.clone())
+        .Read(event) => if event.action is .Mark(line) { x.mark(line) } else {
+            if x.stops().at is .Some(line) && !d.moved { d.text.go_to_line(line, event.frame) }
+            d.moved = true
+            if w.may_read(event, d.text.selected()) { d.text.apply(event.action, event.frame) }
+            x.debug = .Some(d)
+        }
+    }
+    w.tab.purpose = .Thing(x)
+}
+
+priv const NOT_SURE: str = "It is not sure that its session on the server is gone. Nothing of it is kept, and the server ends it by itself."
+priv const STOPPED_DEBUG: str = "Stopped, and everything it did is undone."
+/// PostgreSQL does not run a strict function at all if an argument is NULL.
+priv const UNSEEN_END: str = "It ended before it stopped at a line, so nothing was kept. PostgreSQL does not even begin a strict function if an argument is NULL."
+
+priv fn Workspace.step_debug(mut w: Workspace, mut x: ThingTab, move d: Debug, way: bloodtable.session.DebugWay) {
+    let .Some(i) = w.debug_place(d.attempt) else { return }
+    let .Some(runner) = w.jobs.debug.open[i].runner.clone() else { return }
+    // Those of the tab only have their number while it runs.
+    let marks = [bloodtable.session.Mark { routine: if m.routine == 0 { runner.routine } else { m.routine }, line: m.line } for m in x.marks]
+    w.jobs.debug.open[i].free = false
+    w.calls.push(.Ask { link: w.debug_link(DEBUG_STEPS, d.attempt), request: .Debug(.Step { runner, way, marks }) })
+    d.stage = .Going
+    x.debug = .Some(move d)
+    w.tab.purpose = .Thing(x.clone())
+}
+
+/// Starts it, or asks first where Safe Mode does that for changes.
+pub fn Workspace.ask_debug(mut w: Workspace, sql: str) {
+    let .Thing(x) = w.tab.purpose.clone() else { return }
+    let why = w.debug_problem(x)
+    if why != "" { w.warn(why); return }
+    if w.safety == .Off { w.start_debug(sql); return }
+    w.confirm = .Some(
+        Confirm {
+            request: .Run([sql.clone()]), status: "", statements: [sql.clone()], destroys: false, title: "Run ${thing_name(x.thing)} in the debugger?",
+            sql: codeedit.Editor.new(sql), debugs: true
+        }
+    )
+}
+
+pub fn Workspace.start_debug(mut w: Workspace, sql: str) {
+    let .Thing(x) = w.tab.purpose.clone() else { return }
+    let why = w.debug_problem(x)
+    if why != "" { w.warn(why); return }
+    let .Some(found) = x.found.clone() else { return }
+    if x.debug is .Some(d) && d.stage != .Over { return }
+    w.jobs.debug.made += 1
+    let attempt = w.jobs.debug.made
+    w.jobs.debug.open.push(DebugRun { attempt })
+    x.debug = .Some(Debug { attempt, sql: sql.clone(), text: codeedit.Editor.new(x.start) })
+    x.call = .None
+    w.open_debug_line(DEBUG_RUNS, attempt)
+    w.calls.push(.Ask { link: w.debug_link(DEBUG_RUNS, attempt), request: .Debug(.Ready { thing: x.thing.clone(), was: found }) })
+    w.tab.purpose = .Thing(x)
+    w.tab.tag.preview = false
+    w.wants.focus = .Some(.Editor)
+    w.tab.failed = false
+    w.tab.status = ""
+}
+
+priv fn Workspace.debug_link(w: Workspace, part: u64, attempt: u64) -> bloodtable.session.Link {
+    bloodtable.session.Link { work: w.link.work + part, attempt }
+}
+
+/// Whether this is one of the connections of a run.
+pub fn Workspace.debugs_over(w: Workspace, link: bloodtable.session.Link) -> bool {
+    [w.debug_link(part, link.attempt) == link for part in [DEBUG_RUNS, DEBUG_STEPS, DEBUG_ENDS]].contains(true)
+}
+
+/// Without a limit on time, because standing takes as long as the user needs.
+priv fn Workspace.open_debug_line(mut w: Workspace, part: u64, attempt: u64) {
+    w.calls.push(
+        .Start {
+            link: w.debug_link(part, attempt),
+            job: .Open { target: w.target(), writable: true, start: bloodtable.session.Start { quiet: true, limit: 0, ..w.start() } }
+        }
+    )
+}
+
+priv fn Workspace.debug_place(w: Workspace, attempt: u64) -> Option<u64> {
+    for i in 0..w.jobs.debug.open.len() { if w.jobs.debug.open[i].attempt == attempt { return .Some(i) } }
+    .None
+}
+
+priv fn Workspace.debug_run(w: Workspace, attempt: u64) -> Option<DebugRun> {
+    if w.debug_place(attempt) is .Some(i) { .Some(w.jobs.debug.open[i].clone()) } else { .None }
+}
+
+pub fn Workspace.is_debugging(w: Workspace) -> bool { !w.jobs.debug.open.is_empty() }
+
+/// Whether an answer can come at any moment, and not only once the user steps.
+pub fn Workspace.waits_for_debug(w: Workspace) -> bool { [!r.free || r.ending for r in w.jobs.debug.open].contains(true) }
+
+/// Changes what the tab of this run shows, if it is still open.
+@inline
+priv fn Workspace.show_debug(mut w: Workspace, attempt: u64, f: |mut ThingTab, mut Debug| -> ()) {
+    let shown = w.place()
+    for i in 0..w.count() {
+        w.go(i)
+        let .Thing(x) = w.tab.purpose.clone() else { continue }
+        let .Some(d) = x.debug.clone() else { continue }
+        if d.attempt != attempt { continue }
+        f(mut x, mut d)
+        x.debug = .Some(move d)
+        w.tab.purpose = .Thing(move x)
+    }
+    w.go(shown)
+}
+
+/// What came over one of these connections.
+pub fn Workspace.receive_debug(mut w: Workspace, link: bloodtable.session.Link, move reply: bloodtable.session.Reply) {
+    let .Some(run) = w.debug_run(link.attempt) else { return }
+    // These would need the user, who is asked when the connection is opened from the list.
+    if reply is .New(_) { reply = .Lost("The way to the server is not trusted any more. Open this connection again from the list.") }
+    if reply is .AsksCode { host, .. } { reply = .Lost("The SSH server ${host} wants a code for each connection.") }
+    if link == w.debug_link(DEBUG_RUNS, link.attempt) { w.hear_runner(run, reply) }
+    else if link == w.debug_link(DEBUG_STEPS, link.attempt) { w.hear_stepper(run, reply) }
+    else { w.hear_ender(run, reply) }
+}
+
+/// The connection that runs the function.
+priv fn Workspace.hear_runner(mut w: Workspace, run: DebugRun, reply: bloodtable.session.Reply) {
+    let attempt = run.attempt
+    if reply is .Said(lines) { w.show_debug(attempt) { mut _, mut d => for line in lines { d.said.push(line.clone()) } }; return }
+    // It only says now that it was ended.
+    if run.ending { return }
+    match reply {
+        .Debugged(.Ready(runner)) => {
+            if w.debug_place(attempt) is .Some(i) { w.jobs.debug.open[i].runner = .Some(runner.clone()) }
+            w.open_debug_line(DEBUG_STEPS, attempt)
+        }
+        .Debugged(.Lacks { why, sql }) => {
+            w.show_debug(attempt) { mut _, mut d => d.fix = sql.clone() }
+            w.close_debug(run, why, false)
+        }
+        .Debugged(.Kept) => w.close_debug(run, "Finished, and everything it did is kept.", true)
+        .Rows(_) | .Done(_) => w.take_debug_result(run, reply)
+        .Failed(why) => w.close_debug(run, if run.called { "Failed, and everything it did is undone. ${debug_error(why)}" } else { why.clone() }, false)
+        .Lost(why) if run.keeping => w.close_debug(
+            run, "The connection was lost at the very end, so look whether what it did is there before you run it again. ${why}", false
+        )
+        .Lost(why) => w.end_debug(attempt, "The connection was lost, and nothing is kept. ${why}")
+        _ => {}
+    }
+}
+
+priv fn debug_error(why: str) -> str {
+    if !why.contains("invalid transaction termination") { return why.clone() }
+    "${why}\nIt commits or rolls back by itself. That does not work in the debugger, where everything is in one transaction that Stop can undo."
+}
+
+/// The function came to its end. That is kept only if it was let go from a line where it stood.
+priv fn Workspace.take_debug_result(mut w: Workspace, run: DebugRun, reply: bloodtable.session.Reply) {
+    let seen = false
+    let all = debug_result(reply)
+    w.show_debug(run.attempt) { mut _, mut d =>
+        d.result = all.clone()
+        seen = d.stage == .Going && d.stand is .Some(_)
+        if seen { d.stage = .Keeping }
+    }
+    if !seen { w.end_debug(run.attempt, UNSEEN_END); return }
+    if w.debug_place(run.attempt) is .Some(i) { w.jobs.debug.open[i].keeping = true }
+    w.calls.push(.Ask { link: w.debug_link(DEBUG_RUNS, run.attempt), request: .Debug(.Keep) })
+}
+
+/// The result as lines of text.
+priv fn debug_result(reply: bloodtable.session.Reply) -> Vec<str> {
+    let .Rows(r) = reply else { return [] }
+    let out: Vec<str> = []
+    for row in r.rows {
+        if out.len() == DEBUG_ROWS { out.push("… and more"); break }
+        let cells = ["${r.columns[i]} = ${debug_cell(row[i])}" for i in 0..row.len()]
+        out.push(std.text.join(cells, ", ").replace("\n", " "))
+    }
+    out
+}
+
+priv fn debug_cell(c: bloodtable.session.Cell) -> str {
+    match c { .Text(text) | .Partial(text) => text.clone(), .Blob { size, .. } => "${size} bytes", _ => "NULL" }
+}
+
+/// The connection that steps.
+priv fn Workspace.hear_stepper(mut w: Workspace, run: DebugRun, reply: bloodtable.session.Reply) {
+    let attempt = run.attempt
+    let .Some(i) = w.debug_place(attempt) else { return }
+    match reply {
+        .Debugged(.Gone) => w.drop_debug(run)
+        // The function may still be there, and another connection can try.
+        .Failed(_) | .Lost(_) if run.ending => if !run.away { w.end_away(i) }
+        _ if run.ending => {}
+        .Alive => if run.runner is .Some(runner) && !run.called {
+            w.jobs.debug.open[i].called = true
+            w.calls.push(.Ask { link: w.debug_link(DEBUG_STEPS, attempt), request: .Debug(.Attach(runner.clone())) })
+            let sql = ""
+            w.show_debug(attempt) { mut _, mut d => sql = d.sql.clone() }
+            w.calls.push(.Ask { link: w.debug_link(DEBUG_RUNS, attempt), request: .Debug(.Call(sql)) })
+        }
+        .Debugged(.At(stand)) => {
+            w.jobs.debug.open[i].free = true
+            w.show_debug(attempt) { mut x, mut d => d.stand_at(x.start, stand) }
+        }
+        .Failed(why) => { w.jobs.debug.open[i].free = true; w.end_debug(attempt, "Ended, and everything it did is undone. ${why}") }
+        .Lost(why) => {
+            w.jobs.debug.open[i].free = false
+            w.end_debug(attempt, "The connection was lost, and nothing is kept. ${why}")
+        }
+        _ => {}
+    }
+}
+
+priv fn Debug.stand_at(mut d: Debug, own: str, s: bloodtable.session.Stand) {
+    let routine = s.calls[s.level].at.routine
+    let shown = if routine == s.calls[s.calls.len() - 1].at.routine { 0 } else { routine }
+    if shown != d.shown { d.text = codeedit.Editor.new(if shown == 0 { own } else { s.source }); d.shown = shown }
+    d.stand = .Some(s.clone())
+    d.stage = .Standing
+    d.moved = false
+}
+
+/// The connection that only ends the function.
+priv fn Workspace.hear_ender(mut w: Workspace, run: DebugRun, reply: bloodtable.session.Reply) {
+    match reply {
+        .Debugged(.Gone) => w.drop_debug(run)
+        .Failed(why) | .Lost(why) => {
+            w.show_debug(run.attempt) { mut _, mut d =>
+                d.good = false
+                d.outcome = "${d.outcome}\n${NOT_SURE} ${why}"
+            }
+            w.drop_debug(run)
+        }
+        _ => {}
+    }
+}
+
+/// Ends the function wherever it is, and says `why` once its session is gone.
+priv fn Workspace.end_debug(mut w: Workspace, attempt: u64, why: str) {
+    let .Some(i) = w.debug_place(attempt) else { return }
+    let run = w.jobs.debug.open[i].clone()
+    if run.ending || run.keeping { return }
+    w.show_debug(attempt) { mut _, mut d => d.stage = .Ending; d.outcome = why.clone() }
+    w.jobs.debug.open[i].ending = true
+    if !run.called { w.drop_debug(run); return }
+    if run.free && run.runner is .Some(runner) {
+        w.calls.push(.Ask { link: w.debug_link(DEBUG_STEPS, attempt), request: .Debug(.Quit(runner.clone())) })
+    } else {
+        w.end_away(i)
+    }
+}
+
+priv fn Workspace.end_away(mut w: Workspace, i: u64) {
+    let run = w.jobs.debug.open[i].clone()
+    let .Some(runner) = run.runner else { return }
+    w.jobs.debug.open[i].away = true
+    w.open_debug_line(DEBUG_ENDS, run.attempt)
+    w.calls.push(.Ask { link: w.debug_link(DEBUG_ENDS, run.attempt), request: .Debug(.Quit(runner.clone())) })
+}
+
+/// The function has answered, so its connection can leave by itself. The one that steps waits for that, and never gets an answer.
+priv fn Workspace.close_debug(mut w: Workspace, run: DebugRun, text: str, good: bool) {
+    w.calls.push(.End(w.debug_link(DEBUG_RUNS, run.attempt)))
+    if run.runner is .Some(_) { w.calls.push(.Cut(w.debug_link(DEBUG_STEPS, run.attempt))) }
+    w.forget_debug(run.attempt, text, good)
+}
+
+/// Lets go of all its connections, because its session is gone or was never there.
+priv fn Workspace.drop_debug(mut w: Workspace, run: DebugRun) {
+    w.calls.push(.Cut(w.debug_link(DEBUG_RUNS, run.attempt)))
+    if run.runner is .Some(_) { w.calls.push(.Cut(w.debug_link(DEBUG_STEPS, run.attempt))) }
+    if run.away { w.calls.push(.Cut(w.debug_link(DEBUG_ENDS, run.attempt))) }
+    w.forget_debug(run.attempt, "", false)
+}
+
+priv fn Workspace.forget_debug(mut w: Workspace, attempt: u64, text: str, good: bool) {
+    w.jobs.debug.open = [r.clone() for r in w.jobs.debug.open if r.attempt != attempt]
+    w.show_debug(attempt) { mut _, mut d =>
+        d.stage = .Over
+        if text != "" { d.outcome = text.clone(); d.good = good }
+    }
+}
+
+/// Lets go of the runs whose tabs are closed, or show something else.
+pub fn Workspace.settle_debug(mut w: Workspace) {
+    if w.jobs.debug.open.is_empty() { return }
+    let used = w.each({ tab => if tab.purpose is .Thing(x) && x.debug is .Some(d) && d.stage != .Over { d.attempt } else { 0 } })
+    for run in w.jobs.debug.open.clone() { if !used.contains(run.attempt) { w.let_debug_go(run) } }
+    w.jobs.debug.open = [r.clone() for r in w.jobs.debug.open if used.contains(r.attempt)]
+}
+
+/// Nobody waits for the answers any more, but what is asked is still done before the connections leave.
+priv fn Workspace.let_debug_go(mut w: Workspace, run: DebugRun) {
+    let (runs, steps, ends) = (w.debug_link(DEBUG_RUNS, run.attempt), w.debug_link(DEBUG_STEPS, run.attempt), w.debug_link(DEBUG_ENDS, run.attempt))
+    if run.keeping {
+        w.calls.push(.End(runs))
+        w.calls.push(.Cut(steps))
+        return
+    }
+    let by_stepper = run.called && !run.away && (run.free || run.ending)
+    if run.called && !run.ending && run.runner is .Some(runner) {
+        if !by_stepper { w.open_debug_line(DEBUG_ENDS, run.attempt) }
+        w.calls.push(.Ask { link: if by_stepper { steps } else { ends }, request: .Debug(.Quit(runner.clone())) })
+    }
+    if run.runner is .Some(_) { w.calls.push(if by_stepper { .End(steps) } else { .Cut(steps) }) }
+    if run.called && !by_stepper { w.calls.push(.End(ends)) }
+    w.calls.push(.Cut(runs))
+}
+
+/// Ends all of them. The tabs stay, and say `why`.
+pub fn Workspace.leave_debug(mut w: Workspace, why: str) {
+    for run in w.jobs.debug.open.clone() {
+        let text = if run.keeping { "${why} It was at its very end, so look whether what it did is there." } else { "${why} Nothing it did is kept." }
+        w.show_debug(run.attempt) { mut _, mut d =>
+            d.stage = .Over
+            d.outcome = text.clone()
+            d.good = false
+        }
+    }
+    w.settle_debug()
+}
+
+/// How far the run in the shown tab is.
+pub fn Workspace.debug_stage(w: Workspace) -> Option<DebugStage> { if w.tab.purpose is .Thing(x) && x.debug is .Some(d) { .Some(d.stage) } else { .None } }
+
+/// Whether something runs that the command to stop ends.
+pub fn Workspace.has_to_stop(w: Workspace) -> bool { w.busy || w.debug_stage() is .Some(.Starting | .Standing | .Going) }
+
+/// What the command to stop does here.
+pub fn Workspace.stop_msg(w: Workspace) -> Msg { if w.debug_stage() is .Some(stage) && stage != .Over { Msg.Work(.Debug(.Stop)) } else { Msg.Work(.Stop) } }
+
+pub fn Workspace.debug_commands(w: Workspace, open: bool) -> Vec<Command> {
+    let stands = open && w.debug_stage() == .Some(.Standing)
+    let can = open && w.tab.purpose is .Thing(x) && w.has_debugger(x) && w.debug_problem(x) == "" && (w.debug_stage() ?? .Over) == .Over
+    let out = [Command { menu: "Query/Debugger", label: "Debug Function…", msg: Msg.Work(.Debug(.Open)), enabled: can, line: true }].to_vec()
+    for (label, n, way) in [("Step Over", 6u8, bloodtable.session.DebugWay.Over), ("Step Into", 7, .Into), ("Continue", 8, .Go)] {
+        let key = press(.F { n }, ui.Mods {})
+        out.push(Command { menu: "Query/Debugger", label: label.clone(), key, msg: Msg.Work(.Debug(.Step(way))), enabled: stands })
+    }
+    out
+}
