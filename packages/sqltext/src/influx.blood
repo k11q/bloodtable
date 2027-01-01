@@ -1,0 +1,288 @@
+/// The languages of InfluxDB: InfluxQL, which version 2 knows too, Flux, and the SQL of version 3, which is that of DataFusion.
+namespace sqltext
+
+/// Whether it is a language of InfluxDB, where every row has a time.
+pub fn Dialect.has_points(d: Dialect) -> bool { d is .InfluxQl | .Flux | .DataFusion }
+
+/// Whether a text for version 2 is InfluxQL. Everything else is one script in Flux.
+pub fn is_influxql(text: str) -> bool {
+    for t in points_tokens(text, .InfluxQl) {
+        if t.kind is .Space | .Comment { continue }
+        return match std.text.lower(text[t.start..t.end]) {
+            "select" | "show" | "explain" | "drop" | "delete" | "create" | "alter" | "grant" | "revoke" | "kill" | "set" => true, _ => false
+        }
+    }
+    false
+}
+
+/// The tokens of InfluxQL and Flux. Whether a slash begins a pattern depends on what comes before it.
+priv fn influx_tokens(sql: str, dialect: Dialect) -> Vec<Token> { points_tokens(sql, if dialect == .Flux && is_influxql(sql) { .InfluxQl } else { dialect }) }
+
+priv fn points_tokens(sql: str, dialect: Dialect) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let (at, last): (u64, str) = (0, "")
+    while at < sql.len() {
+        let (kind, end) = influx_next(sql, dialect, at, last)
+        out.push(Token { kind, start: at, end })
+        if !(kind is .Space | .Comment) { last = std.text.lower(sql[at..end]) }
+        at = end
+    }
+    out
+}
+
+priv fn influx_next(sql: str, dialect: Dialect, at: u64, last: str) -> (Kind, u64) {
+    let (c, after, flux) = (sql.byte(at), peek(sql, at + 1), dialect == .Flux)
+    if is_space(c) { return (.Space, run(sql, at, { b => is_space(b) })) }
+    if c == after && (flux && c == '/' || !flux && c == '-') { return (.Comment, run(sql, at, { b => b != '\n' })) }
+    if !flux && c == '/' && after == '*' { return (.Comment, comment_end(sql, at, false)) }
+    if c == '/' && begins_pattern(last) && pattern_end(sql, at) is .Some(end) { return (.Text, end) }
+    if !flux && c == '\'' { return (.Text, quote_end(sql, at, c, true)) }
+    if c == '"' { return (if flux { .Text } else { .Name }, quote_end(sql, at, c, true)) }
+    if is_digit(c) || !flux && c == '.' && is_digit(after) {
+        if flux && is_date_at(sql, at) { return (.Number, run(sql, at, { b => is_name(b) || (b is '-' | '+' | ':' | '.') })) }
+        // With the unit of a duration, such as `1h30m`.
+        return (.Number, run(sql, number_end(sql, at), { b => is_name(b) }))
+    }
+    if is_name(c) {
+        let end = run(sql, at, { b => is_name(b) })
+        let word = sql[at..end]
+        let known = if flux { is_flux_word(word) } else { is_keyword(word) || is_influx_word(word) }
+        return (if known { .Keyword } else { .Name }, end)
+    }
+    (.Symbol, at + 1)
+}
+
+/// Only what can never stand before a division.
+priv fn begins_pattern(last: str) -> bool { last is "~" | "," | "(" | "." | "=" | "from" | "by" | "select" | ":" }
+
+priv fn pattern_end(sql: str, at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < sql.len() && sql.byte(i) != '\n' {
+        if sql.byte(i) == '/' { return .Some(i + 1) }
+        i += if sql.byte(i) == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+priv fn is_date_at(sql: str, at: u64) -> bool { at + 10 <= sql.len() && sql.is_char_boundary(at + 10) && is_date(sql[at..at + 10].clone()) }
+
+priv fn is_flux_word(word: str) -> bool {
+    word is "package" | "import" | "option" | "builtin" | "testcase" | "and" | "or" | "not" | "if" | "then" | "else" | "return" | "exists" | "with" | "true"
+        | "false"
+}
+
+/// Words that cannot be names in InfluxQL without quotes, and are not in `is_keyword`.
+priv fn is_influx_word(word: str) -> bool {
+    match std.text.ascii_lower_str(word) {
+        "continuous" | "databases" | "destinations" | "diagnostics" | "duration" | "every" | "field" | "grants" | "groups" | "inf" | "keys" | "kill"
+        | "measurement" | "measurements" | "name" | "password" | "policies" | "policy" | "privileges" | "queries" | "query" | "read" | "replication"
+        | "resample" | "retention" | "series" | "shard" | "shards" | "slimit" | "soffset" | "stats" | "subscription" | "subscriptions" | "tag" | "user"
+        | "users" | "write" => true
+        _ => false
+    }
+}
+
+/// A script in Flux is one statement.
+priv fn flux_statements(tokens: [Token]) -> Vec<Span> {
+    let own = [t for t in tokens if !(t.kind is .Space | .Comment)]
+    if own.is_empty() { [] } else { [Span { start: own[0].start, end: own[own.len() - 1].end }] }
+}
+
+priv fn influx_effect(words: [Word]) -> Effect {
+    if words.is_empty() { return .Reads }
+    match words[0].text {
+        "select" => if has(words, "into") { .Changes } else { .Reads }
+        "show" => .Reads
+        "explain" => influx_effect(words[(if words.len > 1 && (words[1].text is "analyze") { 2u64 } else { 1 })..words.len])
+        "drop" => .Destroys
+        "delete" if !has(words, "where") => .Destroys
+        // A shorter time to keep points deletes those that are older.
+        "alter" => .Destroys
+        _ => .Changes
+    }
+}
+
+/// Packages of Flux that only read or calculate.
+priv fn is_flux_package(path: str) -> bool {
+    path is "array" | "date" | "dict" | "generate" | "interpolate" | "join" | "json" | "math" | "regexp" | "strings" | "system" | "timezone" | "types"
+        | "influxdata/influxdb/schema" | "influxdata/influxdb/v1"
+}
+
+/// The functions of Flux that need no package and only read or calculate.
+priv const FLUX_READS: str = "aggregateWindow bool bottom buckets bytes chandeMomentumOscillator columns contains count cov covariance cumulativeSum derivative die difference display distinct doubleEMA drop duplicate duration elapsed exponentialMovingAverage fill filter findColumn findRecord first float from getColumn getRecord group highestAverage highestCurrent highestMax histogram histogramQuantile holtWinters hourSelection increase int integral join kaufmansAMA kaufmansER keep keyValues keys last length limit linearBins logarithmicBins lowestAverage lowestCurrent lowestMin map max mean median min mode movingAverage now pearsonr pivot quantile range reduce relativeStrengthIndex rename sample set skew sort spread stateCount stateDuration stateTracking stddev string sum tableFind tail time timeShift timeWeightedAvg timedMovingAverage today top toBool toFloat toInt toString toTime toUInt tripleEMA tripleExponentialDerivative truncateTimeColumn uint union unique window yield"
+
+/// Says `Changes` unless every function and package is known to only read, because Flux can write with `to` and with many packages.
+priv fn flux_effect(sql: str) -> Effect {
+    let all = [(t.kind, sql[t.start..t.end].clone()) for t in tokens(sql, .Flux) if !(t.kind is .Space | .Comment)]
+    let (packages, own): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..all.len() {
+        let (kind, text) = all[i].clone()
+        // A text can have code in it.
+        if kind == .Text && text.contains("$${") { return .Changes }
+        if kind == .Keyword && (text is "option" | "builtin" | "testcase" | "package") { return .Changes }
+        if kind == .Keyword && text == "import" {
+            let named = i + 2 < all.len() && all[i + 1].0 == .Name
+            let path = if named { all[i + 2].1.clone() } else if i + 1 < all.len() { all[i + 1].1.clone() } else { "" }
+            let bare = path.replace("\"", "")
+            if !is_flux_package(bare) { return .Changes }
+            let parts = bare.split("/")
+            packages.push(if named { all[i + 1].1.clone() } else { parts[parts.len() - 1].clone() })
+        }
+        if kind == .Name && i + 1 < all.len() && all[i + 1].1 == "=" && !(i + 2 < all.len() && all[i + 2].1 == "=") { own.push(text) }
+    }
+    let known = FLUX_READS.split(" ")
+    for i in 0..all.len() {
+        let (kind, text) = all[i].clone()
+        if kind != .Name { continue }
+        // Under another name, it would not be found where it is called.
+        if text is "to" | "wideTo" { return .Changes }
+        if !(i + 1 < all.len() && all[i + 1].1 == "(") { continue }
+        let member = i > 1 && all[i - 1].1 == "."
+        if if member { !packages.contains(all[i - 2].1) } else { !known.contains(text) && !own.contains(text) } { return .Changes }
+    }
+    .Reads
+}
+
+/// Whether a statement reads points from all times, as far as its text shows. What is not sure counts as all.
+pub fn reads_all_time(sql: str, dialect: Dialect) -> bool {
+    if dialect == .Flux && !is_influxql(sql) { return flux_from_start(sql) }
+    let all = plain_parts(sql, dialect)
+    if all.is_empty() || (all[0].text is "show" | "describe") || all[0].text == "explain" && !(all.len() > 1 && all[1].text == "analyze") { return false }
+    // The parts of the statement whose time has a beginning.
+    let covered: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        if all[i].kind != .Keyword || !(all[i].text is "from" | "join") { continue }
+        let end = part_end(all, i)
+        if begins_somewhere(all, i, end) { covered.push((i, end)) }
+        if [a <= i && i < b for (a, b) in covered].contains(true) { continue }
+        // What is in brackets has its own `from`.
+        if i + 1 < all.len() && (all[i + 1].text == "(" || dialect == .DataFusion && is_about_itself(all[i + 1].text)) { continue }
+        return true
+    }
+    false
+}
+
+priv fn is_about_itself(name: str) -> bool { bare(name) is "information_schema" | "system" }
+
+/// Whether conditions have a beginning for the time, and would be added with `and`.
+pub fn has_start(filter: str, dialect: Dialect) -> bool {
+    let all = plain_parts("where ${filter}", dialect)
+    begins_somewhere(all, 0, all.len())
+}
+
+priv fn plain_parts(sql: str, dialect: Dialect) -> Vec<Deep> {
+    let out: Vec<Deep> = []
+    let depth: u64 = 0
+    for t in tokens(sql, dialect) {
+        if t.kind is .Space | .Comment { continue }
+        let text = sql[t.start..t.end].clone()
+        if text == ")" { depth = depth.saturating_sub(1) }
+        out.push(Deep { text: if t.kind is .Text | .Number | .Symbol || text.starts_with("\"") { text.clone() } else { std.text.lower(text) }, kind: t.kind, depth })
+        if text == "(" { depth += 1 }
+    }
+    out
+}
+
+/// Where the `select` ends that the part at `at` belongs to.
+priv fn part_end(all: [Deep], at: u64) -> u64 {
+    for i in at + 1..all.len {
+        if all[i].depth < all[at].depth { return i }
+        if all[i].depth == all[at].depth && (all[i].text is "union" | "intersect" | "except" | ";") { return i }
+    }
+    all.len
+}
+
+/// Whether there is a `where` at this depth with something like `time > X`, that no `or` or `not` weakens.
+priv fn begins_somewhere(all: [Deep], from: u64, end: u64) -> bool {
+    let depth = all[from].depth
+    let (inside, found) = (false, false)
+    for i in from..end {
+        if all[i].depth != depth { continue }
+        if all[i].kind == .Keyword && all[i].text == "where" { inside = true; continue }
+        if !inside || all[i].kind is .Text { continue }
+        if all[i].text is "group" | "order" | "limit" { break }
+        if all[i].text is "or" | "not" { return false }
+        if bare(all[i].text) != "time" || all[i].kind == .Number || i + 2 >= end || !(all[i - 1].text is "where" | "and") { continue }
+        let sign = all[i + 1].text
+        let equals = all[i + 2].text == "="
+        let value = if sign == ">" && equals { i + 3 } else { i + 2 }
+        found = found || (sign is ">" | "=" | "between") && value < end && !is_first_time(all[value].text)
+    }
+    found
+}
+
+/// What people write for the beginning of all times.
+priv fn is_first_time(text: str) -> bool {
+    let plain = text.replace("'", "")
+    plain == "0" || plain.starts_with("0s") || plain.starts_with("1970") || plain.starts_with("1677") || plain.starts_with("0001") || plain is "-" | "timestamp"
+}
+
+priv fn flux_from_start(sql: str) -> bool {
+    let all = [sql[t.start..t.end].clone() for t in tokens(sql, .Flux) if !(t.kind is .Space | .Comment)]
+    for i in 0..all.len() {
+        if all[i] != "start" || i + 2 >= all.len() || all[i + 1] != ":" { continue }
+        let value = if all[i + 2] == "time" && i + 6 < all.len() { all[i + 6].clone() } else { all[i + 2].clone() }
+        if value is "0" || is_first_time(value) && value != "-" { return true }
+    }
+    false
+}
+
+/// What can be typed next in Flux. Only its own words and the names of measurements are known.
+priv fn flux_complete(text: str, at: u64, catalog: Catalog) -> Found {
+    for t in tokens(text, .Flux) {
+        if t.start >= at || at > t.end { continue }
+        let typed = text[t.start..at].clone()
+        if t.kind == .Text && typed.starts_with("\"") && typed.len() > 1 && !(at == t.end && typed.ends_with("\"")) {
+            let word = typed[1..typed.len()].clone()
+            let items = [Item { label: n.name.clone(), detail: "measurement", insert: n.name.replace("\\", "\\\\").replace("\"", "\\\"") } for n in catalog.tables]
+            return Found { start: t.start + 1, items: without(fitting(items, word), word) }
+        }
+        if !(t.kind is .Name | .Keyword) { continue }
+        let items = [Item { label: "${f}()", detail: "function", insert: "${f}(" } for f in FLUX_READS.split(" ")]
+        for word in ["import", "and", "or", "not", "if", "then", "else", "return", "exists", "true", "false"] {
+            items.push(Item { label: word.clone(), insert: word.clone() })
+        }
+        return Found { start: t.start, items: without(fitting(items, typed), typed) }
+    }
+    Found { start: at }
+}
+
+/// The words of InfluxQL.
+priv fn influx_words() -> Vec<str> {
+    [
+        "select", "from", "where", "group by", "order by time desc", "fill(null)", "limit", "offset", "slimit", "soffset", "and", "or", "as", "into", "true"
+        "false", "tz('UTC')", "show databases", "show measurements", "show field keys", "show tag keys", "show tag values", "show series"
+        "show retention policies", "with key =", "on", "explain", "drop measurement", "drop series", "delete from", "create database"
+        "create retention policy", "duration", "replication"
+    ]
+}
+
+priv fn influx_functions() -> Vec<str> {
+    [
+        "count", "distinct", "integral", "mean", "median", "mode", "spread", "stddev", "sum", "bottom", "first", "last", "max", "min", "percentile", "sample"
+        "top", "abs", "ceil", "cumulative_sum", "derivative", "difference", "elapsed", "floor", "moving_average", "non_negative_derivative"
+        "non_negative_difference", "round", "time", "now"
+    ]
+}
+
+/// `name` or a text as InfluxQL has them, where a backslash marks the quote.
+priv fn influx_quoted(text: str, quote: str) -> str {
+    "${quote}${text.replace("\\", "\\\\").replace(quote, "\\${quote}").replace("\n", "\\n")}${quote}"
+}
+
+/// A pattern of InfluxQL that finds `text` in any case, with something before and after it.
+pub fn influx_pattern(before: str, text: str, after: str) -> str {
+    let out = "/(?i)${before}"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 && !is_name(b) && b >= ' ' && b != ' ' { out.push("\\") }
+        if b == '\n' { out.push("\\n"); continue }
+        if b >= 128 {
+            // A letter outside ASCII has several bytes, which stay together.
+            if text.is_char_boundary(i) { let end = i + 1; while end < text.len() && !text.is_char_boundary(end) { end += 1 }; out.push(text[i..end]) }
+            continue
+        }
+        out.push(text[i..i + 1])
+    }
+    "${out}${after}/"
+}
