@@ -1,0 +1,271 @@
+/// Links that name a saved connection, and in it a table or some SQL. Anybody can write one, so all of it is only text until the user says yes.
+namespace bloodtable
+
+priv const TARGET: str = "bloodtable://open?"
+
+priv const LINK_BYTES: u64 = 200_000
+priv const LINK_SQL_BYTES: u64 = 50_000
+priv const LINK_NAME_BYTES: u64 = 300
+priv const LINK_VALUE_BYTES: u64 = 1_000
+priv const LINK_CONDITIONS: u64 = 20
+
+/// What a link leads to. `connection` is a name, and `kept` has a table with conditions, or SQL with its name, or nothing. Without a `database`, it is the one
+/// that is saved with the connection.
+@derive(Eq, Show) pub struct LinkTarget { pub connection: str, pub database: str = "", pub kept: Kept = Kept {} }
+
+/// The filter of a link. It has no place for a condition that is written as SQL.
+@derive(std.Json) priv struct LinkFilter { priv any: bool = false, priv conditions: Vec<bloodtable.look.Condition> }
+
+priv fn bad_link(why: str) -> connections.BadUrl { connections.BadUrl { message: why.clone() } }
+
+pub fn write_target(t: LinkTarget) -> str {
+    let parts: Vec<(str, str)> = [("connection", t.connection.clone()), ("database", t.database.clone())]
+    if t.kept.table is .Some(table) {
+        parts.push(("schema", table.schema.clone()))
+        parts.push(("table", table.name.clone()))
+        if !t.kept.look.conditions.is_empty() {
+            parts.push(("filter", std.json.encode(LinkFilter { any: t.kept.look.any, conditions: t.kept.look.conditions.clone() })))
+        }
+    }
+    parts.push(("name", t.kept.name.clone()))
+    parts.push(("sql", t.kept.sql.clone()))
+    let out = TARGET.clone()
+    for (key, value) in parts {
+        if value == "" { continue }
+        if !out.ends_with("?") { out.push("&") }
+        out.push("${key}=")
+        std.url.encode_component(mut out, value)
+    }
+    out
+}
+
+/// Reads such a link, or says why not. What it does not know it refuses, because the user would not hear of it.
+pub fn read_target(link: str) -> LinkTarget fails { connections.BadUrl } {
+    if link.len() > LINK_BYTES { fail bad_link("The link is too long. It may have ${grouped(LINK_BYTES)} bytes.") }
+    let query = link[TARGET.len()..link.len()].clone()
+    let (out, table, filter, seen, at): (LinkTarget, bloodtable.session.Table, str, Vec<str>, u64) = (
+        LinkTarget { connection: "" }, bloodtable.session.Table { name: "" }, "", [], 0
+    )
+    loop {
+        let p = try { std.url.next_param(query, mut at)? } catch {
+            NotFound => break
+            std.Malformed { .. } => fail bad_link("The link is damaged.")
+        }
+        let most = match p.key {
+            "connection" => { out.connection = p.value.clone(); LINK_NAME_BYTES }
+            "database" => { out.database = p.value.clone(); LINK_NAME_BYTES }
+            "schema" => { table.schema = p.value.clone(); LINK_NAME_BYTES }
+            "table" => { table.name = p.value.clone(); LINK_NAME_BYTES }
+            "name" => { out.kept.name = p.value.clone(); LINK_NAME_BYTES }
+            "sql" => { out.kept.sql = p.value.clone(); LINK_SQL_BYTES }
+            "filter" => { filter = p.value.clone(); LINK_BYTES }
+            _ => fail bad_link("This version does not know what the link means with “${first_chars(unhidden(p.key), 60)}”.")
+        }
+        if seen.contains(p.key) { fail bad_link("The link says twice what “${p.key}” is.") }
+        if p.value == "" || p.value.contains("\u{0}") { fail bad_link("The link does not say what “${p.key}” is.") }
+        if p.value.len() > most { fail bad_link("What the link has as “${p.key}” is too long. It may have ${grouped(most)} bytes.") }
+        seen.push(p.key.clone())
+    }
+    if out.connection == "" { fail bad_link("The link does not name a connection.") }
+    if table.name == "" && (table.schema != "" || filter != "") { fail bad_link("The link does not name a table.") }
+    let has_sql = out.kept.sql != ""
+    if !has_sql && out.kept.name != "" { fail bad_link("The link has the name of a query, but not its SQL.") }
+    if has_sql && table.name != "" { fail bad_link("A link is for a table or for a query, and not for both.") }
+    if table.name != "" { out.kept.table = .Some(table) }
+    if filter != "" { out.kept.look = read_filter(filter)? }
+    out
+}
+
+priv fn read_filter(text: str) -> bloodtable.look.Look fails { connections.BadUrl } {
+    let .Ok(f) = try std.json.decode<LinkFilter>(text) else { fail bad_link("This version cannot read the filter of the link.") }
+    // Something more in it would not be in the question.
+    let whole = std.json.Value.parse(text) ?? .Null
+    let known = has_only(whole, ["any", "conditions"])
+    if (try whole.get("conditions")) is .Ok(.List { items }) {
+        for i in 0..items.len() { known = known && has_only(items[i], ["column", "path", "compare", "value", "second", "on"]) }
+    }
+    if !known { fail bad_link("The filter of a link can only have conditions.") }
+    if f.conditions.is_empty() || f.conditions.len() > LINK_CONDITIONS { fail bad_link("The filter of a link has one to ${LINK_CONDITIONS} conditions.") }
+    for c in f.conditions {
+        for text in [c.column.clone(), c.path.clone(), c.value.clone(), c.second.clone()] {
+            if text.len() > LINK_VALUE_BYTES { fail bad_link("A value in the filter is too long. It may have ${grouped(LINK_VALUE_BYTES)} bytes.") }
+            if text.contains("\u{0}") { fail bad_link("The filter of the link is damaged.") }
+        }
+        // MongoDB would take it for an operator, and `$where` runs a program.
+        let names = "${c.column}.${c.path}".split(".")
+        if [n.starts_with("$$") for n in names].contains(true) { fail bad_link("A link cannot filter by a name that starts with $$.") }
+        if c.column == "" || !c.on || !c.is_complete() { fail bad_link("A condition in the filter of the link is not complete.") }
+    }
+    bloodtable.look.Look { any: f.any, conditions: f.conditions }
+}
+
+priv fn has_only(v: std.json.Value, known: [str]) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() { if !known.to_vec().contains(keys[i]) { return false } }
+    true
+}
+
+/// `text` with a name for each sign that cannot be seen, looks like a usual space, or turns the line around. Of `many` lines, the ends stay, and tabs.
+pub fn unhidden(text: str, many: bool = false) -> str {
+    let out = ""
+    for c in (if many { text.replace("\r\n", "\n") } else { text.clone() }).chars() {
+        if hides(c) && !(many && c is 9 | 10) { out.push("⟨U+${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}⟩") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn hides(c: std.text.Char) -> bool {
+    is_hidden(c) || c is 0xa0 | 0xad | 0x34f | 0x61c | 0x115f | 0x1160 | 0x1680 | 0x17b4 | 0x17b5 | 0x202f | 0x205f | 0x2800 | 0x3000 | 0x3164 | 0xffa0
+        || c >= 0x180b && c <= 0x180f || c >= 0x2000 && c <= 0x200a || c >= 0x206a && c <= 0x206f || c >= 0xfe00 && c <= 0xfe0f || c >= 0xfff0 && c <= 0xfffb
+        || c >= 0xe0000 && c <= 0xe0fff
+}
+
+/// The question what to do with a link.
+pub struct LinkQuestion {
+    pub target: LinkTarget
+    /// The saved connections it can mean, and the one to open. With several, the user has to choose.
+    pub places: Vec<connections.Connection>
+    pub at: Option<u64>
+    /// The SQL as it is shown, where nothing hides.
+    pub sql: codeedit.Editor
+    /// The server that the link offers, which is saved already.
+    pub offer: Option<connections.Found> = .None
+    /// How many others came at the same time. They are left out.
+    pub more: u64 = 0
+}
+
+pub enum LinkQuestionMsg { Choose(u64), Read(codeedit.Event), Open, AddCopy, Cancel }
+
+/// What opens as soon as the connection with this `id` is there.
+pub struct Landing { pub id: str, pub kept: Kept }
+
+/// Asks what to do with a link, or shows the page of the settings that it names.
+pub fn App.meet_link(mut app: App, link: str, more: u64) fails { connections.BadUrl } {
+    let start = std.text.lower(first_chars(link, 24))
+    if start.starts_with("bloodtable://settings") { app.show_page(link)?; return }
+    if start.starts_with(TARGET) {
+        let target = read_target(link)?
+        let places = app.named(target.connection)
+        if places.is_empty() { fail bad_link("There is no saved connection with the name “${unhidden(target.connection)}”, which a link wants to open.") }
+        if target.database != "" { places = [if c.engine.is_file() { c.clone() } else { c.in_database(target.database) } for c in places] }
+        app.ask_link(target, places, .None, more)
+        return
+    }
+    let found = read_link(link)?
+    let same = app.saved_like(found.connection)
+    if same.is_empty() { app.show_offer(found) } else { app.ask_link(LinkTarget { connection: "" }, same, .Some(found), more) }
+}
+
+priv fn App.ask_link(mut app: App, target: LinkTarget, places: Vec<connections.Connection>, offer: Option<connections.Found>, more: u64) {
+    app.opening.link = .Some(
+        LinkQuestion {
+            at: if places.len() == 1 { .Some(0) } else { .None }, sql: codeedit.Editor.new(unhidden(target.kept.sql, true)), target: target.clone(),
+            places: places.clone(), offer: offer.clone(), more
+        }
+    )
+}
+
+/// The form with what a link offers.
+priv fn App.show_offer(mut app: App, found: connections.Found) {
+    app.show_form(connections.Draft.from_found(found))
+    if app.editing.form.clone() is .Some(form) { form.linked = true; app.editing.form = .Some(form) }
+}
+
+priv fn App.show_page(mut app: App, link: str) fails { connections.BadUrl } {
+    let rest = std.text.lower(link["bloodtable://settings".len()..link.len()])
+    while rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    for topic in topics() {
+        if rest != "" && rest != std.text.lower(topic.label()).replace(" ", "-") { continue }
+        app.adjusting = .Some(Adjusting { topic })
+        app.focus = .Some(.KeySearch)
+        return
+    }
+    fail bad_link("The settings have no page “${first_chars(unhidden(rest), 60)}”, which a link wants to open.")
+}
+
+/// The saved connections with this name. Large and small letters only matter if that leaves one.
+priv fn App.named(app: App, name: str) -> Vec<connections.Connection> {
+    let all = app.connections.clone()
+    for s in app.linked.sources { for c in s.connections { all.push(c.clone()) } }
+    let exact = [c.clone() for c in all if c.name == name]
+    if exact.is_empty() { [c.clone() for c in all if std.text.lower(c.name) == std.text.lower(name)] } else { exact }
+}
+
+/// The saved connections to this database as this user. A link does not know the way there.
+priv fn App.saved_like(app: App, c: connections.Connection) -> Vec<connections.Connection> {
+    let out: Vec<connections.Connection> = []
+    for own in app.connections {
+        let whole = app.whole(own)
+        if whole.is_same_place(connections.Connection { route: whole.route.clone(), copied: whole.copied, ..c.clone() }) {
+            out.push(own.clone())
+        }
+    }
+    out
+}
+
+pub fn App.on_link(mut app: App, move msg: LinkQuestionMsg) {
+    let .Some(q) = app.opening.link.clone() else { return }
+    match move msg {
+        .Choose(i) => if i < q.places.len() { q.at = .Some(i); app.opening.link = .Some(q) }
+        .Read(event) => {
+            if event.action is .Copy { app.for_mac.copied = .Some(q.sql.selected()) }
+            if only_reads(event.action) { q.sql.apply(event.action, event.frame) }
+            app.opening.link = .Some(q)
+        }
+        .Open => if q.at is .Some(i) {
+            app.opening.link = .None
+            let c = q.places[i].clone()
+            if app.find_any(c.id) is .None { app.warn_here("This connection is not there any more."); return }
+            if q.target.kept != (Kept {}) { app.opening.landing = .Some(Landing { id: c.id.clone(), kept: q.target.kept.clone() }) }
+            app.start(c)
+        }
+        .AddCopy => if q.offer is .Some(found) { app.opening.link = .None; app.show_offer(found) }
+        .Cancel => app.opening.link = .None
+    }
+}
+
+/// Opens what a link brought, now that its connection is shown. SQL never runs here.
+pub fn App.land(mut app: App) {
+    let .Some(l) = std.mem.replace(mut app.opening.landing, .None) else { return }
+    if !app.is_open() || app.works[app.current].connection.id != l.id { return }
+    let has_table = l.kept.table is .Some(_)
+    app.works[app.current].open_query(l.kept)
+    if has_table { app.works[app.current].wants.focus = .Some(.Grid); app.works[app.current].load_due() }
+    app.collect(app.current)
+}
+
+/// Puts a link on the clipboard that leads to `kept` in the saved connection with this `id`. Only the name of the connection is in it.
+pub fn App.copy_link(mut app: App, id: str, database: str, move kept: Kept) {
+    let .Some(c) = app.find_any(id) else { app.warn_here("Save this connection first. A link has nothing of it but its name."); return }
+    if c.name == "" { app.warn_here("Give this connection a name first. A link has nothing of it but its name."); return }
+    if queries.is_secret(kept.sql) || has_login(kept.sql) { app.warn_here("This SQL may have a password in it, so there is no link for it."); return }
+    if kept.table.clone() is .Some(t) { kept.table = .Some(bloodtable.session.Table { schema: t.schema, name: t.name }) }
+    let filtered = kept.look.is_filtered()
+    let written = filtered && kept.look.sql is .Some(_)
+    // What is off or not finished does not filter here either.
+    let conditions = [x.clone() for x in kept.look.conditions if filtered && !written && x.on && x.is_complete()]
+    kept.look = bloodtable.look.Look { any: kept.look.any && !conditions.is_empty(), conditions }
+    let target = LinkTarget { connection: c.name.clone(), database: if database == c.database { "" } else { database.clone() }, kept }
+    let link = write_target(target)
+    match try read_target(link) {
+        .Ok(back) if back == target => {
+            app.for_mac.copied = .Some(link)
+            let has_filter = !target.kept.look.conditions.is_empty()
+            let filter = if written { " without the filter, because that is written as text" } else if has_filter { " with the filter" } else { "" }
+            app.say_here("Copied a link${filter}")
+        }
+        .Ok(_) => app.warn_here("A link cannot say this.")
+        .Err(e) => app.warn_here("There is no link for this. ${e.message}")
+    }
+}
+
+/// Says where the user is looking that something went well.
+priv fn App.say_here(mut app: App, text: str) {
+    if !app.shows_work() { app.home.say(text); return }
+    app.works[app.current].tab.failed = false
+    app.works[app.current].tab.status = text.clone()
+}
+
+/// The same for something in an open connection.
+pub fn App.copy_link_in(mut app: App, i: u64, move kept: Kept) { let c = app.works[i].connection.clone(); app.copy_link(c.id, c.database, kept) }
