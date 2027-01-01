@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, MongoDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, MongoDB, DynamoDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, DynamoDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -737,7 +737,7 @@ The diagram changes tables too. The panel at the right shows the columns and for
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
 tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
 
-Redis, MongoDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
+Redis, MongoDB, DynamoDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -970,6 +970,20 @@ an SSH server that leads to a socket, because there is only one server at the en
     The protocol cannot stop a statement, so **Stop** and the time limit close the connection, and the server may still finish it. `use` comes along to the next connection.
   - There is no import, backup, export as SQL, plan, list of activity, search in all tables, or form for tables, views and types: write a statement. Log in with a user
     and a password or without; there are no certificates of your own. Statements read and write with the consistency `LOCAL_QUORUM`, and that cannot be changed.
+- DynamoDB: **it was only tested with DynamoDB Local 3.3.2, which is a program of AWS, and never with an account at AWS.** For AWS, leave the address empty and enter
+  a region with an access key, or the name of a profile of the AWS CLI, whose keys are looked up each time you connect. For DynamoDB Local, enter its address; the region and
+  the keys are optional then. The secret key never leaves this Mac, because each request only has a signature that is made with it. To anything but this Mac the app only connects with TLS.
+  - Tables and their indexes are listed, and items are rows with a column for each attribute that one of them has. For tables after the first 200, keys and indexes are not
+    asked for, so their items can only be read. Opening a table reads one page. Filters are PartiQL, and if one does not say which value the partition key has, DynamoDB reads
+    the whole table and AWS charges for that. So the app says so and asks first, and also before it counts or exports all items. The number beside a table is from AWS, and up to six hours old.
+  - Pages follow one after the other, without a last page. Items are only sorted by the sort key, and only among those with one partition key. There is no "ends with", pattern or list of the values of an attribute.
+  - Values keep their type and all of their digits. Sets and bytes inside others are shown with their type, such as `{"SS": ["a"]}`. A missing attribute is not NULL. To give an attribute
+    another type, edit the item as JSON.
+  - A save changes up to 100 items, all of them or none, and only if what it changes is as it was loaded. A deleted item has to be the same as a whole, and a new one never replaces another.
+    The key of an item and the items of an index cannot be changed.
+  - Something that changes items is never sent twice, also if DynamoDB is busy or the connection breaks, and the app then says if it is not known whether it ran. What only reads is asked for up to six times.
+  - Tables and indexes are made and changed in the console of AWS or with its CLI. There is no import, backup, export as SQL, transaction that stays open, plan, list of activity or search in all
+    tables. Keys with a session token only work through a profile.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
@@ -1160,7 +1174,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
-| `packages/dynamo/` | Reads and writes the values of DynamoDB |
+| `packages/dynamo/` | Reads and writes the values of DynamoDB, and says what its errors mean |
 | `packages/sigv4/` | Signs requests to AWS |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
 | `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |

@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- DynamoDB: tables and their indexes, items with filters and pages, PartiQL, and changes that are only made if the item is as it was loaded. The app asks before it reads a whole table. Log in with keys or a profile of AWS, or use DynamoDB Local
+
 ## 0.1.1
 
 - Cassandra and ScyllaDB: keyspaces, tables, views and types, rows with filters and pages, and changes that are only made if the row is as it was loaded. The app asks before a filter reads the whole cluster
