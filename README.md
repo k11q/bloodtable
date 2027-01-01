@@ -677,8 +677,9 @@ degrees (such as WGS 84) and Web Mercator are on that map. All others are drawn 
 
 ## Change tables
 
-**Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
-it. Change them like rows: double-click a cell or type into it, press **Add** or **Remove** below the list, and save. Types,
+**Structure** shows the columns, indexes, foreign keys, checks and triggers of a table on one page. What is rarely needed is folded: a click
+on its name opens it. **Definition** shows the SQL that makes the table.
+Change all of it like rows: double-click a cell or type into it, press **Add** or **Remove** at the bottom, or the plus beside the name of a list, and save. Types,
 tables, columns and what happens on delete are offered in a list, which gets shorter while you type, and anything else can
 be typed too. Yes and no turn around at once. Under **More** are the parts of a column that have no place of their own.
 
@@ -686,7 +687,7 @@ Right-click a part, or press **⋯** below the list, to duplicate it, to copy it
 to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
 can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The panel at the right (⌥⌘I) shows and
 changes all fields of the selected parts at once. The lists can be
-filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⇧⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
+filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
 and leads to that user. The SQL of a table can have its owner and privileges too. Indexes that are never used, or not valid, have a note. A table of MySQL and all its
 columns can change to another character set. **Review** shows every change and
 all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
@@ -699,7 +700,7 @@ one that is there, but it can rename it, and new ones can stand anywhere. Ranges
 **Parts** has the files that ClickHouse keeps the rows in, with their partition and size. It merges them, and drops or detaches
 partitions. A detached one stays on the server until a query attaches it again.
 
-**Table** has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
+The button with the **i** at the bottom has what is set for the whole table, such as the engine and the character set of MySQL, and what the server knows
 about it, such as its size.
 
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQL Server also have comments: those of the columns are in the last column of

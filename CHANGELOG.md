@@ -12,6 +12,7 @@ The newest changes are first. A release has the lines below its version.
 - Rows start right below the tabs. How they are shown, Add row, the pages, Filter and Columns are in one bar below them, and what is not saved has its own bar above that
 - Each filter is a line with its own Apply, and green if the rows follow it. Apply All uses all that are ticked. ⌘F shows the filters, and ⇧⌘F finds text in the loaded rows
 - The panel of a row has each value below its name and type, with a menu of what fits, such as a calendar. **Linked rows** in it lists what the row belongs to, and what belongs to the row. Space shows the panel
+- The structure of a table is one page: columns, and below them indexes, foreign keys, checks and triggers. It has the same bar at the bottom as rows, with the definition one click away
 
 ## 0.1.1
 
