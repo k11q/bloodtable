@@ -1,0 +1,361 @@
+/// Answers requests from InfluxDB, in the language of its version. `influx_wire.blood` sends them, and `influx_rows.blood` reads the answers.
+namespace bloodtable.session
+
+/// For how many retention policies the measurements are asked for.
+priv const INFLUX_POLICIES: u64 = 50
+pub const INFLUX_VALUES: str = "InfluxQL cannot list the values of a column with how often each is there. Add a condition instead, or run: show tag values with key = …"
+priv const INFLUX_READS: str = "Points of InfluxDB are only read here. Write a statement to change something."
+priv const INFLUX_ODD: str = "While the rows were read, others with new columns came. Export them again."
+
+pub fn influx_errand(url: str, dialect: sqltext.Dialect, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let i = influx_config(url, dialect, door)?
+        i.started = std.sys.Clock.now()
+        let name = influx_greet(i)?
+        let .Serve { talk, writable, start, .. } = errand else { return .Some(.Tested { server: name, ms: 0 }) }
+        i.stop = .Some(talk.stop.sqlite)
+        i.limit = start.limit
+        i.writable = writable
+        let bad = run_start(talk, start) { sql => i.started = std.sys.Clock.now(); influx_reply(i, sql, 1) }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        i.started = std.sys.Clock.now()
+        if start.quiet { reply(talk, .Alive) } else { reply(talk, influx_lists(i, talk)?) }
+        serve(talk) { request => (guarded(writable, request, dialect) { i.started = std.sys.Clock.now(); influx_answer(mut i, talk, request) }, .None) }
+    } catch { e => {
+        let r = influx_failure(e)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+priv fn influx_answer(mut i: Influx, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if request is .Browse { look, table, .. } | .Count { look, table, .. } {
+        if bloodtable.look.refusal(look, i.dialect, table) is .Some(why) { return .Failed(why) }
+    }
+    try {
+        match request {
+            .Tables => influx_lists(i, talk)?
+            .Databases => .Databases(influx_databases(i)?)
+            .Browse { table, look, offset, rows } => {
+                let found = influx_read(i, bloodtable.look.page_sql(table, look, i.dialect, rows + 1, offset), rows)?
+                // Without them, no filter could be chosen.
+                if found.columns.is_empty() {
+                    found.columns = [c.name.clone() for c in table.types.all]
+                    found.kinds = [.Text for _ in table.types.all]
+                }
+                .Rows(found)
+            }
+            .Count { table, look, exact, few } => .Counted {
+                table: table.clone(), look: look.clone(), total: influx_count(i, table, look, exact, few)?, exact
+            }
+            .Values { column, sql } => if i.dialect == .DataFusion {
+                values_of(column, .Rows(influx_read(i, sql, bloodtable.MOST_VALUES)?))
+            } else {
+                .Failed(INFLUX_VALUES)
+            }
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                i.started = std.sys.Clock.now()
+                influx_reply(i, sql, request.most())
+            }
+            .Explain { sql, measure } => influx_reply(i, "explain ${if measure { "analyze " } else { "" }}${sql}", QUERY_ROWS)
+            .Export(e) => influx_export(i, talk, e)?
+            .Structure(table) => influx_structure(i, table)?
+            .Ping => { let _ = influx_text(i, httpwire.Request { method: "GET", path: "/ping" })?; .Alive }
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Save(_) | .Import(_) | .Alter { .. } => .Failed(INFLUX_READS)
+            _ => usual(talk, request, i.dialect)
+        }
+    } catch { e => influx_failure(e) }
+}
+
+/// Runs a statement of the user.
+priv fn influx_reply(i: Influx, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let changes = sqltext.effect(sql, i.dialect) != .Reads
+    try {
+        let found = influx_read(i, sql, limit)?
+        if changes && found.columns.is_empty() { .Done(-1) } else { .Rows(found) }
+    } catch { e => influx_failure(e) }
+}
+
+/// Up to `limit` rows of a statement.
+priv fn influx_read(i: Influx, sql: str, limit: u64) -> Rows
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let (found, names, more): (InfluxRows, Vec<str>, bool) = (InfluxRows.new(), [], false)
+    let all: Vec<(str, Vec<Point>)> = []
+    let columns = influx_each(i, sql) { name, points =>
+        if all.len() == limit { more = true; return false }
+        if !names.contains(name) { names.push(name.clone()) }
+        all.push((name.clone(), points.to_vec()))
+        true
+    }?
+    // The name only says something if there are several.
+    for (name, points) in all {
+        let own: Vec<Point> = if names.len() > 1 { [Point { name: "measurement", text: .Some(name.clone()) }] } else { [] }
+        for s in points { own.push(s.clone()) }
+        found.add(own)
+    }
+    let out = found.done()
+    if out.columns.is_empty() { out.columns = [c.name.clone() for c in columns]; out.kinds = [.Text for _ in columns] }
+    out.more = more
+    out
+}
+
+/// Gives `on` each row with the name of its measurement, until that says no. Returns the columns, where the server says them by itself.
+@inline
+priv fn influx_each(i: Influx, sql: str, on: |str, [Point]| -> bool) -> Vec<Typed>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let changes = sqltext.effect(sql, i.dialect) != .Reads
+    // Version 1 even changes something where it is only asked.
+    if changes && !i.writable { fail InfluxError.Said(READ_ONLY) }
+    let (columns, made) = influx_form(i, sql, changes)?
+    let (ask, form) = made
+    let (reader, wrong, silent) = (InfluxReader { form, columns: columns.clone() }, "", true)
+    let done: Result<(), InfluxError> = try {
+        let _ = influx_lines(i, ask, form != .Json) { line =>
+            silent = silent && line == ""
+            match reader.read(line) {
+                .Err(why) => { wrong = why; false }
+                .Ok(rows) => {
+                    let goes = true
+                    for (name, points) in rows { if goes { goes = on(name, points) } }
+                    goes
+                }
+            }
+        }?
+        // InfluxQL says something even where it finds nothing.
+        if silent && form == .Json && columns.is_empty() { fail InfluxError.Lost("The server sent an empty answer.") }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match done {
+        .Ok(_) => {}
+        // Only when the server itself said no is it sure that nothing ran.
+        .Err(.Lost(m)) => fail InfluxError.Lost(if changes { "${m}\n${ONCE}" } else { m.clone() })
+        .Err(.Said(m)) => fail InfluxError.Said(if changes && (m == STOPPED || m == TOO_LONG) { "${m}\n${ONCE}" } else { m.clone() })
+    }
+    if wrong != "" { fail InfluxError.Said(if i.secret != "" { wrong.replace(i.secret, "…") } else { wrong }) }
+    columns
+}
+
+/// How an answer is written.
+@derive(Copy, Eq, Show) priv enum InfluxForm { Json, Flux, Csv }
+
+/// Reads the lines of an answer in any form.
+priv struct InfluxReader { form: InfluxForm, columns: Vec<Typed>, flux: FluxReader = FluxReader.new(), head: Vec<str> = [] }
+
+/// The rows in a line, each with the name of its measurement.
+priv fn InfluxReader.read(mut r: InfluxReader, line: str) -> Result<Vec<(str, Vec<Point>)>, str> {
+    if line == "" && r.form != .Flux { return .Ok([]) }
+    match r.form {
+        .Json if r.columns.is_empty() => influx_series(line)
+        .Json => if influx_object(line, r.columns) is .Some(points) { .Ok([("", points)]) } else { .Err(NOT_INFLUX) }
+        .Flux => match r.flux.read(line) {
+            .Err(why) => .Err(why)
+            .Ok(.None) => .Ok([])
+            .Ok(.Some(points)) => .Ok([("", points)])
+        }
+        .Csv => {
+            let parts = influx_fields(line)
+            if r.head.is_empty() { r.head = parts; return .Ok([]) }
+            .Ok([("", [
+                Point { name: r.head[k].clone(), text: if parts[k] == "" { .None } else { .Some(parts[k].clone()) } }
+                for k in 0..std.num.min(r.head.len(), parts.len())
+            ])])
+        }
+    }
+}
+
+/// The request for a statement, how its answer is written, and its columns if they have to be known for that.
+priv fn influx_form(i: Influx, sql: str, changes: bool) -> (Vec<Typed>, (httpwire.Request, InfluxForm))
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    if i.dialect == .InfluxQl || i.dialect == .Flux && sqltext.is_influxql(sql) { return ([], (influx_ql(i, sql, changes), .Json)) }
+    if i.dialect == .Flux { return ([], (influx_flux(i, sql), .Flux)) }
+    let word = ""
+    for t in sqltext.tokens(sql, .DataFusion) { if !(t.kind is .Space | .Comment) { word = std.text.lower(sql[t.start..t.end]); break } }
+    if !(word is "select" | "with" | "values" | "(") { return ([], (influx_sql(i, sql, "csv")?, .Csv)) }
+    let columns: Vec<Typed> = []
+    let _ = influx_lines(i, influx_sql(i, "describe (${sql}\n)", "jsonl")?, false) { line =>
+        if (try std.json.Value.parse(line)) is .Ok(v) { columns.push(Typed { name: elastic_text(v, "column_name"), kind: elastic_text(v, "data_type") }) }
+        true
+    }?
+    for k in 0..columns.len() {
+        if [columns[n].name == columns[k].name for n in 0..k].contains(true) {
+            fail InfluxError.Said("Two columns are called ${columns[k].name}, and the server would send only one of them. Give one another name with “as”.")
+        }
+    }
+    (columns, (influx_sql(i, sql, "jsonl")?, .Json))
+}
+
+/// All rows of a statement of this app, as texts.
+priv fn influx_texts(i: Influx, sql: str) -> Vec<(str, Vec<str>)>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let out: Vec<(str, Vec<str>)> = []
+    let _ = influx_each(i, sql) { name, points => out.push((name.clone(), [s.text.clone() ?? "" for s in points])); true }?
+    out
+}
+
+priv fn influx_databases(i: Influx) -> Vec<str>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    if i.dialect != .DataFusion { return [row[0].clone() for (_, row) in influx_texts(i, "show databases")? if !row.is_empty()] }
+    let (text, _) = influx_text(i, httpwire.Request { method: "GET", path: "/api/v3/configure/database?format=json" })?
+    let .Ok(.List { items }) = try std.json.Value.parse(text) else { return [] }
+    [elastic_text(items[k], "iox::database") for k in 0..items.len() if elastic_text(items[k], "iox::database") != "_internal"]
+}
+
+/// Sends the measurements of the database, and returns what is in them. Without a database there are none, and the user chooses one.
+priv fn influx_lists(i: Influx, talk: Talk) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let tables = if i.database == "" { [] } else if i.dialect == .DataFusion { influx_tables(i)? } else { influx_measurements(i)? }
+    reply(talk, .Tables(tables.clone()))
+    typed_catalog(tables)
+}
+
+priv fn influx_tables(i: Influx) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let out: Vec<Table> = []
+    for (_, row) in influx_texts(
+        i, "select table_name, column_name, data_type from information_schema.columns where table_schema = 'iox' order by table_name, ordinal_position"
+    )? {
+        if out.is_empty() || out[out.len() - 1].name != row[0] { out.push(Table { name: row[0].clone() }) }
+        let last = out.len() - 1
+        // Only tags are written that way.
+        out[last].types.all.push(Typed { name: row[1].clone(), kind: if row[2].starts_with("Dictionary") { "tag" } else { row[2].clone() } })
+    }
+    out
+}
+
+/// The measurements that have points in a retention policy, listed under `schema`.
+priv fn influx_policy(i: Influx, policy: str, schema: str) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let from = "from ${sqltext.quote(policy, .InfluxQl)}./.*/"
+    let out: Vec<Table> = []
+    for (name, row) in influx_texts(i, "show tag keys ${from}")? { put_column(mut out, schema, name, Typed { name: row[0].clone(), kind: "tag" }) }
+    for (name, row) in influx_texts(i, "show field keys ${from}")? { put_column(mut out, schema, name, Typed { name: row[0].clone(), kind: row[1].clone() }) }
+    out
+}
+
+priv fn put_column(mut all: Vec<Table>, schema: str, name: str, column: Typed) {
+    let at = all.len()
+    for k in 0..all.len() { if all[k].name == name { at = k } }
+    if at == all.len() {
+        all.push(Table { schema: schema.clone(), name: name.clone(), types: Types { all: [Typed { name: "time", kind: "time" }] } })
+    }
+    // A field can have another type in older points.
+    if ![t.name == column.name for t in all[at].types.all].contains(true) { all[at].types.all.push(column.clone()) }
+}
+
+/// A measurement is listed for each retention policy that has points of it. The usual policy has no name here.
+priv fn influx_measurements(i: Influx) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let policies: Vec<(str, bool)> = []
+    let _ = influx_each(i, "show retention policies on ${sqltext.quote(i.database, .InfluxQl)}") { _, points =>
+        let (name, usual) = ("", false)
+        for s in points { if s.name == "name" { name = s.text.clone() ?? "" }; if s.name == "default" { usual = s.text == .Some("true") } }
+        policies.push((name, usual))
+        policies.len() < INFLUX_POLICIES
+    }?
+    let out: Vec<Table> = []
+    for (policy, usual) in policies {
+        for t in influx_policy(i, policy, if usual { "" } else { policy })? { out.push(t.clone()) }
+    }
+    out.sort_by({ a, b => "${a.schema}\n${a.name}".cmp("${b.schema}\n${b.name}") })
+    out
+}
+
+priv fn influx_structure(i: Influx, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    for t in if i.dialect == .DataFusion { influx_tables(i)? } else { influx_measurements(i)? } {
+        if t.name != table.name || t.schema != table.schema { continue }
+        let out = structure.Structure { schema: t.schema.clone(), name: t.name.clone() }
+        for c in t.types.all {
+            let kind = if c.kind is "tag" | "time" || i.dialect == .DataFusion { c.kind.clone() } else { "field, ${c.kind}" }
+            out.columns.push(structure.Column { name: c.name.clone(), kind, nullable: c.name != "time" })
+        }
+        return .Structure { found: out, sql: "" }
+    }
+    .Failed("This is not there any more.")
+}
+
+/// Counts points. InfluxQL only counts the values of a field, so where there are several fields, the points are read and counted here.
+priv fn influx_count(i: Influx, table: Table, look: bloodtable.look.Look, exact: bool, few: u64) -> Option<Total>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    if !exact && (i.dialect != .DataFusion || bloodtable.look.reads_all(table, look, i.dialect)) { return .None }
+    let sql = if exact { bloodtable.look.count_sql(table, look, i.dialect) } else { bloodtable.influxlook.few(table, look, few + 1) }
+    let (n, said): (u64, Option<u64>) = (0, .None)
+    let counts = sql.starts_with("select count(")
+    let _ = influx_each(i, sql) { _, points =>
+        n += 1
+        if counts && !points.is_empty() { said = try std.num.parse_u64(points[points.len() - 1].text.clone() ?? "") }
+        true
+    }?
+    // InfluxQL says nothing where there is nothing.
+    let all = if counts { said ?? 0 } else { n }
+    .Some(if !exact && all > few { .Over(few) } else { .Exact(all) })
+}
+
+/// Writes the rows as they come. Only SQL says the columns first. For the others all rows are read twice, and the first time only for their columns.
+priv fn influx_export(i: Influx, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let out = try { export_out(e, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = e.outlets(i.dialect)
+    for k in 0..outlets.len() {
+        e.each(talk, k)
+        let (sql, names, columns): (str, Vec<str>, Vec<str>) = (outlets[k].sql.clone(), [], [])
+        let known = influx_each(i, sql) { name, points =>
+            if i.dialect == .DataFusion { return false }
+            if !names.contains(name) { names.push(name.clone()) }
+            for s in points { if !columns.contains(s.name) { columns.push(s.name.clone()) } }
+            true
+        }?
+        if !known.is_empty() { columns = [c.name.clone() for c in known] }
+        if names.len() > 1 {
+            let all: Vec<str> = ["measurement"]
+            for c in columns { all.push(c.clone()) }
+            columns = all
+        }
+        out.start(outlets[k].format, columns, outlets[k].options)
+        let odd = false
+        let _ = influx_each(i, sql) { name, points =>
+            if [!columns.contains(s.name) for s in points].contains(true) { odd = true; return false }
+            out.row([influx_value(c, if names.len() > 1 { name } else { "" }, points) for c in columns])
+            !out.is_broken()
+        }?
+        if odd { out.abort(); return .Failed(INFLUX_ODD) }
+    }
+    out.finish()
+}
+
+priv fn influx_value(column: str, measurement: str, points: [Point]) -> rowtext.Value {
+    for s in points { if s.name == column { return if s.text is .Some(text) { value_of(s.kind, text) } else { .Null } } }
+    if column == "measurement" && measurement != "" { .Text(measurement.clone()) } else { .Null }
+}

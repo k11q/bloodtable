@@ -1,0 +1,161 @@
+/// Reads the answers of InfluxDB: InfluxQL as JSON, Flux as CSV with annotations, and SQL as a line of JSON for each row. Times and numbers
+/// stay the text that the server sent, so they keep all of their digits.
+namespace bloodtable.session
+
+/// One value of a row, with the name of its column. `None` is no value.
+@derive(Eq, Show) pub struct Point { pub name: str, pub kind: Kind = .Text, pub text: Option<str> = .None }
+
+priv fn influx_list(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    if v.get_view(name) is .Some(.List { items }) { [items[k].clone() for k in 0..items.len()] } else { [] }
+}
+
+/// A value of JSON. Numbers keep all of their digits.
+pub fn influx_point(name: str, v: std.json.Value) -> Point {
+    match v {
+        .Null => Point { name: name.clone() }
+        .Str { value } => Point { name: name.clone(), text: .Some(value.clone()) }
+        .Number { value } => Point { name: name.clone(), kind: .Number, text: .Some(value.text.clone()) }
+        .Bool { .. } => Point { name: name.clone(), kind: .Bool, text: .Some(v.encode()) }
+        _ => Point { name: name.clone(), text: .Some(v.encode()) }
+    }
+}
+
+/// The rows of one piece of an answer to InfluxQL, or the error in it. A row has the tags that its group is about first, and with `named` also
+/// the name of the measurement. Each goes with the name of its measurement.
+pub fn influx_series(line: str) -> Result<Vec<(str, Vec<Point>)>, str> {
+    let .Ok(v) = try std.json.Value.parse(line) else { return .Err("The server sent something that is not from InfluxDB.") }
+    if elastic_text(v, "error") != "" { return .Err(elastic_text(v, "error")) }
+    let out: Vec<(str, Vec<Point>)> = []
+    for result in influx_list(v, "results") {
+        if elastic_text(result, "error") != "" { return .Err(elastic_text(result, "error")) }
+        for s in influx_list(result, "series") {
+            let tags: Vec<Point> = if s.get_view("tags") is .Some(.Object { keys, values }) {
+                [influx_point(keys[k], values[k]) for k in 0..keys.len()]
+            } else {
+                []
+            }
+            let columns = [if c is .Str { value } { value.clone() } else { "" } for c in influx_list(s, "columns")]
+            let name = elastic_text(s, "name")
+            for row in influx_list(s, "values") {
+                let .List { items } = row else { continue }
+                let points: Vec<Point> = []
+                for k in 0..std.num.min(columns.len(), items.len()) {
+                    let point = influx_point(columns[k], items[k])
+                    points.push(if columns[k] == "time" && point.text is .Some(_) { Point { kind: .Date, ..point } } else { point })
+                }
+                // The time stays in front.
+                let first: u64 = if !columns.is_empty() && columns[0] == "time" { 1 } else { 0 }
+                let all = points[0..first].to_vec()
+                for p in tags { all.push(p.clone()) }
+                for p in points[first..points.len()] { all.push(p.clone()) }
+                out.push((name.clone(), all))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Reads the lines of Flux, where each table says its columns anew.
+pub struct FluxReader { kinds: Vec<Kind> = [], usual: Vec<str> = [], names: Vec<str> = [] }
+
+pub fn FluxReader.new() -> FluxReader { FluxReader {} }
+
+/// The row in a line, or nothing if it says something about the rows. Fails with the error of the server in it.
+pub fn FluxReader.read(mut r: FluxReader, line: str) -> Result<Option<Vec<Point>>, str> {
+    if line == "" { r.names = []; return .Ok(.None) }
+    let parts = influx_fields(line)
+    match parts[0] {
+        "#datatype" => {
+            r.names = []
+            r.kinds = [
+                if p is "long" | "unsignedLong" | "double" {
+                    .Number
+                } else if p == "boolean" {
+                    .Bool
+                } else if p.starts_with("dateTime") {
+                    .Date
+                } else {
+                    .Text
+                }
+                for p in parts
+            ]
+            return .Ok(.None)
+        }
+        "#group" => return .Ok(.None)
+        "#default" => { r.usual = parts; return .Ok(.None) }
+        _ => {}
+    }
+    if r.names.is_empty() { r.names = parts; return .Ok(.None) }
+    if r.names.len() > 1 && r.names[1] == "error" { return .Err(if parts.len() > 1 { parts[1].clone() } else { "The query failed." }) }
+    let out: Vec<Point> = []
+    for k in 1..std.num.min(parts.len(), r.names.len()) {
+        let text = if parts[k] == "" && k < r.usual.len() { r.usual[k].clone() } else { parts[k].clone() }
+        // Only a script with several results has names for them.
+        if r.names[k] == "result" && text == "_result" { continue }
+        let kind: Kind = if k < r.kinds.len() { r.kinds[k] } else { .Text }
+        out.push(Point { name: r.names[k].clone(), kind, text: if text == "" { .None } else { .Some(text) } })
+    }
+    .Ok(.Some(out))
+}
+
+/// The fields of a line of CSV.
+pub fn influx_fields(line: str) -> Vec<str> {
+    let (out, field, open, at): (Vec<str>, str, bool, u64) = ([], "", false, 0)
+    let from: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        if b == '"' {
+            field.push(line[from..at])
+            // Two of them are one in the text.
+            if open && at + 1 < line.len() && line.byte(at + 1) == '"' { field.push("\""); at += 1 } else { open = !open }
+            from = at + 1
+        } else if b == ',' && !open {
+            field.push(line[from..at])
+            out.push(field)
+            field = ""
+            from = at + 1
+        }
+        at += 1
+    }
+    field.push(line[from..line.len()])
+    out.push(field)
+    out
+}
+
+/// The row in a line of JSON, which has no nulls and has the columns in another order. A time there is in UTC and does not say so.
+pub fn influx_object(line: str, columns: [Typed]) -> Option<Vec<Point>> {
+    let .Ok(v) = try std.json.Value.parse(line) else { return .None }
+    if !(v is .Object { .. }) { return .None }
+    .Some([
+        {
+            let spot = influx_point(c.name, v.get(c.name) ?? .Null)
+            if spot.text is .Some(text) && c.kind.starts_with("Timestamp") {
+                Point { name: spot.name.clone(), kind: .Date, text: .Some(if c.kind.contains(",") || text.ends_with("Z") { text.clone() } else { "${text}Z" }) }
+            } else { spot }
+        }
+        for c in columns
+    ])
+}
+
+/// Rows with a column for each that any of them has, because the tables of Flux and the series of InfluxQL can be different.
+pub struct InfluxRows { rows: MongoRows = MongoRows {} }
+
+pub fn InfluxRows.new() -> InfluxRows { InfluxRows {} }
+
+pub fn InfluxRows.add(mut r: InfluxRows, points: [Point]) {
+    let row: Vec<Cell> = [.Missing for _ in r.rows.columns]
+    for s in points {
+        let name = s.name.clone()
+        // The same name twice in one row are two columns.
+        let n: u64 = 2
+        while (try r.rows.places.get(name)) is .Ok(col) && row[col] != .Missing { name = "${s.name}_${n}"; n += 1 }
+        r.rows.put(mut row, name, if s.text is .Some(text) { full_cell(text, MAX_WHOLE_BYTES) } else { .Null }, s.kind)
+    }
+    r.rows.rows.push(row)
+}
+
+pub fn InfluxRows.done(r: InfluxRows) -> Rows {
+    let out = r.rows.done()
+    out.rows = [[if c == .Missing { .Null } else { c.clone() } for c in row] for row in out.rows]
+    out
+}
