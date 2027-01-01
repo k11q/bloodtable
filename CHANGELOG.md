@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- The window opens in less than half the time, and the logos of the databases are there from the first moment
+
 ## 0.1.0
 
 - Trino: its catalogs, schemas, tables and views, rows with filters and pages, and queries that stop on the server
