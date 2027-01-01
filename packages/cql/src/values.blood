@@ -1,0 +1,267 @@
+/// What the bytes of a value mean, written as CQL writes it. Nothing is rounded: what cannot be written exactly is not taken for a whole value.
+namespace cql
+
+/// A value as text. If it is not `whole`, it was too long or not understood, and the text is only to look at.
+@derive(Eq, Show) pub struct Told { pub text: str, pub whole: bool }
+
+/// The most bytes of a number without a limit. Longer ones would take long to write.
+priv const MOST_DIGITS: u64 = 256
+/// How many digits after the point are written with zeros.
+priv const MOST_SCALE: i64 = 64
+pub const DAY_MS: i64 = 86400000
+/// The first and the last day that are written as a date, from year 1 to 9999. CQL takes others only as numbers.
+priv const FIRST_DAY: i64 = -719162
+priv const LAST_DAY: i64 = 2932896
+
+/// A list or the like ends after about `most` bytes. Other values are always whole.
+pub fn told(t: Type, raw: [u8], most: u64) -> Told {
+    let out = ""
+    if (try push(mut out, t, raw, most, 0)) is .Ok(_) { return Told { text: out, whole: true } }
+    Told { text: if out.len() > most { out } else { hex(raw[0..std.num.min(raw.len, most / 2 + 1)]) }, whole: false }
+}
+
+pub fn hex(raw: [u8]) -> str { "0x${std.enc.hex_str(raw)}" }
+
+pub fn quoted(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+priv fn exactly(raw: [u8], size: u64) -> u64 fails { Bad } {
+    if raw.len != size { fail Bad {} }
+    let at: u64 = 0
+    number(raw, mut at, size)?
+}
+
+/// At a `depth`, it is part of another value, where texts and times are in quotes.
+priv fn push(mut out: str, t: Type, raw: [u8], most: u64, depth: u64) fails { Bad } {
+    if depth > DEPTH || depth > 0 && out.len() > most { fail Bad {} }
+    let at: u64 = 0
+    match t.kind {
+        .List | .Set | .Map => push_all(mut out, t, raw, mut at, .{ most, depth })?
+        .Tuple | .User => push_fields(mut out, t, raw, mut at, .{ most, depth })?
+        .Vector => push_vector(mut out, t, raw, mut at, .{ most, depth })?
+        kind => {
+            let (text, quotes) = plain(kind, raw)?
+            out.push(if quotes && depth > 0 { quoted(text) } else { text })
+            return
+        }
+    }
+    if at != raw.len { fail Bad {} }
+}
+
+/// How far it may go: a text of about `most` bytes.
+@derive(Copy) priv struct Room { most: u64, depth: u64 }
+
+priv fn push_part(mut out: str, t: Type, raw: Option<[u8]>, room: Room) fails { Bad } {
+    if raw is .Some(bytes) { push(mut out, t, bytes, room.most, room.depth + 1)?; return }
+    if out.len() > room.most { fail Bad {} }
+    out.push("null")
+}
+
+priv fn push_all(mut out: str, t: Type, raw: [u8], mut at: u64, room: Room) fails { Bad } {
+    let (open, close) = if t.kind == .List { ("[", "]") } else { ("{", "}") }
+    out.push(open)
+    for i in 0..count_of(raw, mut at)? {
+        if i > 0 { out.push(", ") }
+        push_part(mut out, t.parts[0], field(raw, mut at)?, room)?
+        if t.kind != .Map { continue }
+        out.push(": ")
+        push_part(mut out, t.parts[1], field(raw, mut at)?, room)?
+    }
+    out.push(close)
+}
+
+priv fn push_fields(mut out: str, t: Type, raw: [u8], mut at: u64, room: Room) fails { Bad } {
+    let (open, close) = if t.kind == .User { ("{", "}") } else { ("(", ")") }
+    out.push(open)
+    for i in 0..t.parts.len() {
+        if i > 0 { out.push(", ") }
+        if t.kind == .User { out.push("${name(t.names[i])}: ") }
+        // Fields that were added later are not in older values.
+        push_part(mut out, t.parts[i], if at == raw.len { .None } else { field(raw, mut at)? }, room)?
+    }
+    out.push(close)
+}
+
+priv fn push_vector(mut out: str, t: Type, raw: [u8], mut at: u64, room: Room) fails { Bad } {
+    let size = width(t.parts[0], 0)
+    // Each value has at least one byte, so this also limits how many there are.
+    if t.count > raw.len { fail Bad {} }
+    out.push("[")
+    for i in 0..t.count {
+        if i > 0 { out.push(", ") }
+        let length = size ?? vint(raw, mut at)?
+        push_part(mut out, t.parts[0], .Some(take(raw, mut at, length)?), room)?
+    }
+    out.push("]")
+}
+
+/// A value that has no others in it, and whether it is in quotes inside another one.
+priv fn plain(kind: Kind, raw: [u8]) -> (str, bool) fails { Bad } {
+    match kind {
+        .Ascii | .Text => (std.text.from_utf8_slice(raw) ?? fail Bad {}, true)
+        .Blob => (hex(raw), false)
+        .Tinyint => ("${exactly(raw, 1)?.to_u8().to_i8()}", false)
+        .Smallint => ("${exactly(raw, 2)?.to_u16().to_i16()}", false)
+        .Int => ("${exactly(raw, 4)?.to_u32().to_i32()}", false)
+        .Bigint | .Counter => ("${exactly(raw, 8)?.to_i64()}", false)
+        .Varint => (digits(raw)?, false)
+        .Decimal => (decimal(raw)?, false)
+        .Float => (real("${std.f32.from_bits(exactly(raw, 4)?.to_u32())}"), false)
+        .Double => (real("${std.f64.from_bits(exactly(raw, 8)?)}"), false)
+        .Boolean => match exactly(raw, 1)? { 0 => ("false", false), 1 => ("true", false), _ => fail Bad {} }
+        .Uuid | .Timeuuid => {
+            if raw.len != 16 { fail Bad {} }
+            let h = std.enc.hex_str(raw)
+            ("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}", false)
+        }
+        .Inet => (address(raw)?, true)
+        .Date => {
+            let n = exactly(raw, 4)?
+            let day = n.to_i64() - 2147483648
+            if day < FIRST_DAY || day > LAST_DAY { ("${n}", false) } else { (std.time.format_date(std.time.civil_from_days(day)), true) }
+        }
+        .Time => {
+            let n = exactly(raw, 8)?
+            if n >= 86400000000000 { fail Bad {} }
+            (clock(n), true)
+        }
+        .Timestamp => {
+            let text = moment(exactly(raw, 8)?.to_i64())
+            let quotes = text.contains(":")
+            (text, quotes)
+        }
+        .Duration => (duration(raw)?, false)
+        .List | .Set | .Map | .Tuple | .User | .Vector | .Other => fail Bad {}
+    }
+}
+
+/// How many bytes a value of this type has in a vector, if they are always as many. The server counts small numbers, dates and times among the others.
+priv fn width(t: Type, depth: u64) -> Option<u64> {
+    match t.kind {
+        .Boolean => .Some(1)
+        .Int | .Float => .Some(4)
+        .Bigint | .Double | .Timestamp => .Some(8)
+        .Uuid | .Timeuuid => .Some(16)
+        // So many that it does not fit into an answer is not one either.
+        .Vector if depth < DEPTH && t.count < 1_000_000_000 => {
+            let one = width(t.parts[0], depth + 1)?
+            if one < 1_000_000_000 { .Some(one * t.count) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// A name inside a value, in quotes if it needs them.
+pub fn name(text: str) -> str {
+    let plain = text != "" && !std.text.is_ascii_digit(text.byte(0))
+    for c in std.bytes.of_str(text) { plain = plain && (std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_') }
+    if plain && !(text is "true" | "false" | "null" | "nan" | "infinity") { text.clone() } else { "\"${text.replace("\"", "\"\"")}\"" }
+}
+
+priv fn real(text: str) -> str { match text { "inf" => "Infinity", "-inf" => "-Infinity", "nan" | "NaN" | "-nan" => "NaN", _ => text.clone() } }
+
+/// A whole number of any size, with the sign in its first bit.
+priv fn digits(raw: [u8]) -> str fails { Bad } {
+    if raw.len == 0 || raw.len > MOST_DIGITS { fail Bad {} }
+    let negative = raw[0] >= 128
+    // Groups of nine digits, the lowest first.
+    let groups: Vec<u64> = [0]
+    for c in raw {
+        let carry = if negative { 255 - c.to_u64() } else { c.to_u64() }
+        for i in 0..groups.len() {
+            let n = groups[i] * 256 + carry
+            groups[i] = n % 1000000000
+            carry = n / 1000000000
+        }
+        if carry > 0 { groups.push(carry) }
+    }
+    if negative {
+        let i: u64 = 0
+        while i < groups.len() && groups[i] == 999999999 { groups[i] = 0; i += 1 }
+        if i == groups.len() { groups.push(1) } else { groups[i] += 1 }
+    }
+    let out = "${if negative { "-" } else { "" }}${groups[groups.len() - 1]}"
+    for k in 1..groups.len() { out.push(padded(groups[groups.len() - 1 - k], 9)) }
+    out
+}
+
+priv fn padded(n: u64, size: u64) -> str {
+    let text = "${n}"
+    while text.len() < size { text = "0${text}" }
+    text
+}
+
+priv fn decimal(raw: [u8]) -> str fails { Bad } {
+    let at: u64 = 0
+    let scale = int(raw, mut at)?
+    let all = digits(raw[at..raw.len])?
+    if scale == 0 { return all }
+    if scale < 0 || scale > MOST_SCALE { return "${all}E${-scale}" }
+    let text = all.replace("-", "")
+    let point = scale.to_u64()
+    while text.len() <= point { text = "0${text}" }
+    let whole = text.len() - point
+    "${if all.starts_with("-") { "-" } else { "" }}${text[0..whole]}.${text[whole..text.len()]}"
+}
+
+priv fn address(raw: [u8]) -> str fails { Bad } {
+    if raw.len == 4 { return "${raw[0]}.${raw[1]}.${raw[2]}.${raw[3]}" }
+    if raw.len != 16 { fail Bad {} }
+    let h = std.enc.hex_str(raw)
+    let ip = std.sys.IpAddr.parse(std.text.join([h[i * 4..i * 4 + 4].clone() for i in 0..8], ":")) ?? fail Bad {}
+    ip.text()
+}
+
+/// Nanoseconds since midnight, with as many digits after the point as are needed, in groups of three.
+priv fn clock(n: u64) -> str {
+    let s = n / 1000000000
+    let out = "${padded(s / 3600, 2)}:${padded(s / 60 % 60, 2)}:${padded(s % 60, 2)}"
+    let part = padded(n % 1000000000, 9)
+    let keep: u64 = if n % 1000000000 == 0 { 0 } else if n % 1000000 == 0 { 3 } else if n % 1000 == 0 { 6 } else { 9 }
+    if keep > 0 { out.push(".${part[0..keep]}") }
+    out
+}
+
+/// Milliseconds since 1970 as a date with its time in UTC, or as they are.
+pub fn moment(ms: i64) -> str {
+    let (day, rest) = (ms / DAY_MS, ms % DAY_MS)
+    if rest < 0 { day -= 1; rest += DAY_MS }
+    if day < FIRST_DAY || day > LAST_DAY { return "${ms}" }
+    "${std.time.format_date(std.time.civil_from_days(day))} ${clock(rest.to_u64() * 1000000)}Z"
+}
+
+/// A number that says in its first byte how many more there are.
+priv fn vint(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    let first = take(b, mut at, 1)?[0].to_u64()
+    let more: u64 = 0
+    while more < 8 && first & (128 >> more) != 0 { more += 1 }
+    let out = first & (127 >> more)
+    for c in take(b, mut at, more)? { out = (out << 8) | c.to_u64() }
+    out
+}
+
+/// Such as `1y2mo3d4h`. Months, days and the rest are kept apart, because not all of them are equally long.
+priv fn duration(raw: [u8]) -> str fails { Bad } {
+    let at: u64 = 0
+    let parts: Vec<u64> = []
+    let (negative, positive) = (false, false)
+    for _ in 0..3 {
+        let n = vint(raw, mut at)?
+        // The sign is the lowest bit.
+        parts.push((n >> 1) + (n & 1))
+        if n & 1 == 1 { negative = true } else if n > 0 { positive = true }
+    }
+    if at != raw.len || negative && positive { fail Bad {} }
+    if !negative && !positive { return "0s" }
+    let out = if negative { "-" } else { "" }
+    push_unit(mut out, parts[0] / 12, "y")
+    push_unit(mut out, parts[0] % 12, "mo")
+    push_unit(mut out, parts[1], "d")
+    let rest = parts[2]
+    for (size, unit) in [(3600000000000u64, "h"), (60000000000, "m"), (1000000000, "s"), (1000000, "ms"), (1000, "us"), (1, "ns")] {
+        push_unit(mut out, rest / size, unit)
+        rest = rest % size
+    }
+    out
+}
+
+priv fn push_unit(mut out: str, n: u64, unit: str) { if n > 0 { out.push("${n}${unit}") } }
