@@ -237,10 +237,21 @@ uint64_t blood_macshell_has_font(const uint8_t *name, uint64_t len) {
 uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
         NSMutableSet<NSString *> *found = [NSMutableSet new];
-        for (NSString *name in [NSFontManager.sharedFontManager availableFontNamesWithTraits:NSFixedPitchFontMask]) {
-            NSFont *font = [NSFont fontWithName:name size:13];
+        // NSFontManager gives the same ones, and takes five times as long.
+        NSDictionary *wanted = @{(id)kCTFontTraitsAttribute: @{(id)kCTFontSymbolicTrait: @(kCTFontTraitMonoSpace)}};
+        CTFontDescriptorRef any = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)wanted);
+        NSArray *all = CFBridgingRelease(CTFontDescriptorCreateMatchingFontDescriptors(any, (__bridge CFSetRef)[NSSet setWithObject:(id)kCTFontTraitsAttribute]));
+        CFRelease(any);
+        for (id one in all) {
+            CTFontRef font = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)one, 13, NULL);
+            NSString *family = CFBridgingRelease(CTFontCopyFamilyName(font));
+            CTFontSymbolicTraits traits = CTFontGetSymbolicTraits(font);
+            UniChar letter = 'a';
+            CGGlyph glyph = 0;
             // Some have only pictures or other signs. A dot marks the system's own ones, which cannot be asked for.
-            if (font.familyName && ![font.familyName hasPrefix:@"."] && [font.coveredCharacterSet characterIsMember:'a'] && !(font.fontDescriptor.symbolicTraits & NSFontDescriptorTraitItalic)) [found addObject:font.familyName];
+            bool fits = (traits & kCTFontTraitMonoSpace) && !(traits & kCTFontTraitItalic) && CTFontGetGlyphsForCharacters(font, &letter, &glyph, 1);
+            if (fits && family && ![family hasPrefix:@"."]) [found addObject:family];
+            CFRelease(font);
         }
         uint64_t len = 0;
         for (NSString *family in [found.allObjects sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)]) {
