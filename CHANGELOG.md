@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## 0.1.0
 
+- Debug functions and procedures of PostgreSQL line by line, with breakpoints, variables and calls
 - **Services** in the app's menu gives the selected SQL to other apps
 - A map of the points, lines and areas in the rows, without asking any server for it
 - `bloodtable query -c Shop "select …"` in Terminal, in scripts and in Shortcuts, with the connections of the app
