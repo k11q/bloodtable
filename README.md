@@ -623,8 +623,8 @@ from each other, in the order of the rows.
 
 ## Maps
 
-If a column of the loaded rows has points, lines or areas, **⌥⌘5** or **Map** beside **Chart** shows them on a map. It reads PostGIS, MySQL and MariaDB,
-ClickHouse, GeoJSON, `geo_point` of Elasticsearch, and WKT or WKB from anywhere. Two columns with latitude and longitude work too, such as `lat` and
+If a column of the loaded rows has points, lines or areas, **⌥⌘5** or **Map** beside **Chart** shows them on a map. It reads PostGIS, the points and polygons of
+PostgreSQL itself, MySQL, MariaDB, ClickHouse, GeoJSON, `geo_point` of Elasticsearch, and WKT or WKB from anywhere. Two columns with latitude and longitude work too, such as `lat` and
 `lng`, or `pickup_latitude` and `pickup_longitude`. If there are several, **Places** chooses.
 
 Drag or scroll to move the map, and hold ⌘ while you scroll to zoom. Click a shape to select its row, and double-click it to go to that row in the table. The
