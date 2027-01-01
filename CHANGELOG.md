@@ -31,6 +31,7 @@ The newest changes are first. A release has the lines below its version.
 - Projects, linked folders and encrypted exports for connections, and passwords of other apps
 - Hide values until they are revealed
 - Keys like those of TablePlus, and other icons for the Dock
+- New versions download by themselves if you want, say what is new, and bring back the connections that were open
 - Themes: well-known ones, your own, and those of VS Code
 - Folders of SQL files in the list of queries, with Git
 - Join tables without writing SQL
