@@ -29,7 +29,8 @@ such a copy the first time: open **System Settings**, **Privacy & Security**, an
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
 **Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
-work, and starts again. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
+work, and starts again with the connections that were open. **Updates** in Settings, General, can also download it beforehand, so that only the restart is
+left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
 
 The app only installs an update that is signed with a key that is not on GitHub, so whoever takes over the GitHub account cannot send you one. If that key is ever
@@ -233,6 +234,7 @@ into the app instead.
 | Option-Command-/ | Show all keys |
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
+**Services** in the app's menu gives the selected SQL to other apps, for example into a new note.
 
 The search in the settings looks through all of them, and **Reset all…** at the bottom gives everything its usual value again. SQL and data can have
 their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
@@ -320,6 +322,27 @@ only stop statements.
 Above the list are the numbers that each server knows about itself, such as connections, statements in a second, cache hits and the size
 of the database. **Slow queries** has what runs for more than a second, and for Redis its log of slow commands. A right click copies rows
 as CSV, JSON or Markdown.
+
+### Debug a function
+
+**Debug…** is beside **Write a call…** in the tab of a PostgreSQL function or procedure in PL/pgSQL. It asks for the arguments, and stops at the
+first line. From there, **Step over** (F6) goes to the next line, **Step into** (F7) goes into a function that is called, and **Continue** (F8) goes on
+to the next breakpoint or the end. A click beside the number of a line sets a breakpoint. Beside the text are the variables and the calls: click one
+to see where it stands.
+
+The function really runs, so Safe Mode asks first, and a read-only connection cannot start it. All of it is one transaction: what it did is kept once it
+finishes. **Stop**, an error, and closing the tab, the connection or the app undo it. Meanwhile it holds its locks, so others may wait
+for it. What is outside of a transaction stays, such as the next number of a sequence.
+
+The server needs the extension `pldbgapi`. If it is missing, the app says what to do, with a statement to copy. An administrator installs the package
+`pldebugger`, such as `postgresql-17-pldebugger`, adds `plugin_debugger` to `shared_preload_libraries`, restarts the server, and runs
+`create extension pldbgapi` in the database.
+
+- A procedure that commits or rolls back by itself ends with an error there, and nothing is kept.
+- A trigger function cannot be started alone. Debug a function that changes the table, and step into it.
+- Variables can be read but not changed, and records are not among them. **Hidden values** do not hide them.
+- With breakpoints, **Continue** steps through every line on the server, so a long loop is slower.
+- It needs two connections, and a third one for a moment to end a busy function. Where SSH asks for a code each time, it cannot start.
 
 ### Boards
 
@@ -501,7 +524,7 @@ foreign keys, and you can choose another one or another kind of join. The query 
 
 **Link a Folder of SQL Files…** in the File menu shows a folder in the list of queries, with all SQL files below it. They open in tabs and
 are saved where they are. If the folder belongs to a Git repository, each file says whether it is new or changed, and you can commit, pull,
-push, look at earlier versions and take back changes. The first lines of a file can say what it is:
+push, look at earlier versions and put one back, and take back changes. The first lines of a file can say what it is:
 
 ```sql
 -- name: Late orders

@@ -1,0 +1,334 @@
+/// Debugging a function from its tab, without a server. Real ones are in `session_debug_tests` and below with `local`.
+namespace bloodtable.debugging_tests
+
+priv const SQL: str = "CREATE OR REPLACE FUNCTION public.add(a integer)\n RETURNS integer\n LANGUAGE plpgsql\nAS $$function$$begin\n perform other(a);\n return a + 1;\nend$$function$$\n"
+priv const CALL: str = "select * from public.\"add\"('7'::integer);"
+priv const RUNNER: bloodtable.session.Runner = bloodtable.session.Runner { port: 4, pid: 99, start: "2027-01-01", routine: 500, schema: "public" }
+
+/// Which connection of a run something goes over.
+priv const RUNS: u64 = 1 << 41
+priv const STEPS: u64 = 1 << 42
+priv const ENDS: u64 = 1 << 43
+
+priv fn found(language: str, inner: bool) -> bloodtable.session.Definition {
+    bloodtable.session.Definition {
+        sql: SQL, args: "integer", about: [language.clone(), "owned by me"], inner, inputs: [bloodtable.session.Input { name: "a", kind: "integer" }]
+    }
+}
+
+priv fn tab(safety: connections.Safety = .Off, language: str = "plpgsql", inner: bool = false) -> bloodtable.Workspace {
+    let w = bloodtable.thing_tab_tests.opened()
+    w.receive(.Thing(found(language, inner)))
+    w.safety = safety
+    w.calls = []
+    w
+}
+
+priv fn link(w: bloodtable.Workspace, part: u64, attempt: u64 = 1) -> bloodtable.session.Link { bloodtable.session.Link { work: w.link.work + part, attempt } }
+
+/// What was asked since the last look, in short: the connection, and what it has to do.
+priv fn told(mut w: bloodtable.Workspace) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in std.mem.take(mut w.calls) {
+        let to = match c { .Start { link, .. } | .Ask { link, .. } | .Stop { link, .. } => link, .End(link) | .Cut(link) => link }
+        let part = match (to.work - w.link.work) >> 41 { 1 => "runs", 2 => "steps", 4 => "ends", _ => "user" }
+        out.push("${part} ${match c {
+            .Start { .. } => "start", .Stop { .. } => "stop", .End(_) => "end", .Cut(_) => "cut"
+            .Ask { request: .Debug(ask), .. } => match ask {
+                .Ready { .. } => "ready", .Call(_) => "call", .Keep => "keep", .Attach(_) => "attach"
+                .Frame { level, .. } => "frame ${level}", .Quit(_) => "quit"
+                .Step { way, marks, .. } => "${match way { .Into => "into", .Over => "over", .Go => "go" }} ${[m.line for m in marks]}"
+            }
+            .Ask { .. } => "ask"
+        }}")
+    }
+    out
+}
+
+priv fn hear(mut w: bloodtable.Workspace, part: u64, reply: bloodtable.session.Reply) { let to = link(w, part); w.receive_debug(to, reply.clone()) }
+
+priv fn debug(w: bloodtable.Workspace) -> bloodtable.Debug {
+    if w.tab.purpose is .Thing(x) && x.debug is .Some(d) { return d.clone() }
+    bloodtable.Debug { attempt: 0, sql: "", text: codeedit.Editor.new("") }
+}
+
+priv fn stand(lines: [(u64, u64)], level: u64 = 0) -> bloodtable.session.Reply {
+    .Debugged(
+        .At(
+            bloodtable.session.Stand {
+                calls: [bloodtable.session.DebugCall { name: "add(integer)", at: bloodtable.session.Mark { routine: r, line: l } } for (r, l) in lines], level,
+                variables: [bloodtable.session.Variable { name: "a", kind: "integer", value: "7" }], source: "begin\n return 2;\nend"
+            }
+        )
+    )
+}
+
+/// Started, with the arguments of the form.
+priv fn started(safety: connections.Safety = .Off) -> bloodtable.Workspace {
+    let w = tab(safety)
+    w.on(.Debug(.Open))
+    w.on(.Call(.Type { at: 0, text: "7" }))
+    w.on(.Call(.Write))
+    w
+}
+
+/// It stands at its first line.
+priv fn standing() -> bloodtable.Workspace {
+    let w = started()
+    hear(mut w, RUNS, .Alive)
+    hear(mut w, RUNS, .Debugged(.Ready(RUNNER.clone())))
+    hear(mut w, STEPS, .Alive)
+    hear(mut w, STEPS, stand([(500, 2)]))
+    let _ = told(mut w)
+    w
+}
+
+test "the two connections begin one after the other, and the end is kept once" {
+    let w = started()
+    assert w.confirm is .None && debug(w).sql == CALL && w.is_debugging() && !w.busy
+    assert w.calls[0] is .Start { job: .Open { writable: true, start, .. }, .. } && start.quiet && start.limit == 0
+    assert told(mut w) == ["runs start", "runs ready"]
+    hear(mut w, RUNS, .Alive)
+    hear(mut w, RUNS, .Debugged(.Ready(RUNNER.clone())))
+    assert told(mut w) == ["steps start"]
+    hear(mut w, STEPS, .Alive)
+    // The one that steps is on its way before the function is called.
+    assert told(mut w) == ["steps attach", "runs call"]
+    hear(mut w, STEPS, stand([(500, 2)]))
+    assert debug(w).stage == .Standing && !w.waits_for_debug()
+    w.on(.Debug(.Step(.Over)))
+    assert told(mut w) == ["steps over []"] && debug(w).stage == .Going && w.waits_for_debug()
+    // A second click does nothing.
+    w.on(.Debug(.Step(.Over)))
+    assert told(mut w).is_empty()
+    hear(mut w, RUNS, .Said(["Notice: in it"]))
+    hear(mut w, RUNS, .Rows(bloodtable.session.Rows { columns: ["add"], rows: [[.Text("8")]] }))
+    assert told(mut w) == ["runs keep"] && debug(w).stage == .Keeping
+    // Nothing takes that back.
+    w.on(.Debug(.Stop))
+    assert told(mut w).is_empty()
+    hear(mut w, RUNS, .Debugged(.Kept))
+    assert told(mut w) == ["runs end", "steps cut"] && debug(w).good && debug(w).stage == .Over && !w.is_debugging()
+    assert debug(w).said == ["Notice: in it"] && debug(w).result == ["add = 8"]
+    hear(mut w, STEPS, .Failed("debugger connection terminated"))
+    assert debug(w).good
+}
+
+test "a stop ends it over the connection that steps, or over a third one while that is busy" {
+    let w = standing()
+    w.on(.Debug(.Stop))
+    assert told(mut w) == ["steps quit"] && debug(w).stage == .Ending
+    hear(mut w, RUNS, .Failed("Stopped."))
+    assert debug(w).stage == .Ending
+    hear(mut w, STEPS, .Debugged(.Gone))
+    assert told(mut w) == ["runs cut", "steps cut"] && debug(w).stage == .Over && debug(w).outcome.contains("undone")
+    let busy = standing()
+    busy.on(.Debug(.Step(.Go)))
+    let _ = told(mut busy)
+    busy.on(.Debug(.Stop))
+    assert told(mut busy) == ["ends start", "ends quit"]
+    // It got to its end in the same moment, which changes nothing any more.
+    hear(mut busy, RUNS, .Rows(bloodtable.session.Rows {}))
+    assert told(mut busy).is_empty()
+    hear(mut busy, ENDS, .Debugged(.Gone))
+    assert told(mut busy) == ["runs cut", "steps cut", "ends cut"] && !debug(busy).good
+    let early = started()
+    let _ = told(mut early)
+    early.on(.Debug(.Stop))
+    assert told(mut early) == ["runs cut"] && !early.is_debugging()
+}
+
+test "if the one that steps cannot end it, a third one tries, and the tab says if that fails too" {
+    let w = standing()
+    w.on(.Debug(.Stop))
+    let _ = told(mut w)
+    hear(mut w, STEPS, .Lost("reset"))
+    assert told(mut w) == ["ends start", "ends quit"]
+    hear(mut w, ENDS, .Lost("refused"))
+    assert !w.is_debugging() && debug(w).outcome.contains("not sure") && debug(w).outcome.contains("refused")
+}
+
+test "nothing is kept if it never stopped, or if the one that steps is lost" {
+    let w = started()
+    hear(mut w, RUNS, .Debugged(.Ready(RUNNER.clone())))
+    hear(mut w, STEPS, .Alive)
+    let _ = told(mut w)
+    hear(mut w, RUNS, .Rows(bloodtable.session.Rows {}))
+    assert told(mut w) == ["ends start", "ends quit"] && debug(w).outcome.contains("strict")
+    let lost = standing()
+    hear(mut lost, STEPS, .Lost("reset"))
+    assert told(mut lost) == ["ends start", "ends quit"]
+    hear(mut lost, RUNS, .Done(1))
+    assert told(mut lost).is_empty()
+    let unsure = standing()
+    unsure.on(.Debug(.Step(.Go)))
+    hear(mut unsure, RUNS, .Done(1))
+    hear(mut unsure, RUNS, .Lost("reset"))
+    assert debug(unsure).outcome.contains("look whether") && !unsure.is_debugging()
+}
+
+test "an error says so, and the same arguments run again" {
+    let w = standing()
+    w.on(.Debug(.Step(.Go)))
+    let _ = told(mut w)
+    hear(mut w, RUNS, .Failed("invalid transaction termination"))
+    assert told(mut w) == ["runs end", "steps cut"] && debug(w).outcome.contains("commits or rolls back by itself")
+    w.on(.Debug(.Again))
+    assert told(mut w) == ["runs start", "runs ready"] && debug(w).sql == CALL && debug(w).attempt == 2 && debug(w).stage == .Starting
+}
+
+test "closing the tab, the connection or a lost one leaves nothing behind" {
+    let w = standing()
+    w.on(.Tabs(.Close(0)))
+    assert told(mut w) == ["steps quit", "steps end", "runs cut"] && !w.is_debugging()
+    let going = standing()
+    going.on(.Debug(.Step(.Go)))
+    let _ = told(mut going)
+    going.on(.Tabs(.Close(0)))
+    assert told(mut going) == ["ends start", "ends quit", "steps cut", "ends end", "runs cut"]
+    let keeping = standing()
+    keeping.on(.Debug(.Step(.Go)))
+    hear(mut keeping, RUNS, .Done(1))
+    let _ = told(mut keeping)
+    keeping.on(.Tabs(.Close(0)))
+    assert told(mut keeping) == ["runs end", "steps cut"]
+    let left = standing()
+    left.leave()
+    assert told(mut left)[0..3] == ["steps quit", "steps end", "runs cut"]
+    let off = standing()
+    off.on(.Disconnect)
+    assert told(mut off)[0..3] == ["steps quit", "steps end", "runs cut"] && debug(off).stage == .Over && debug(off).outcome.contains("Disconnected")
+    let lost = standing()
+    lost.receive(.Lost("reset"))
+    assert !lost.is_debugging() && debug(lost).outcome.contains("lost")
+    let reading = standing()
+    reading.on(.SetSafety(.ReadOnly))
+    assert told(mut reading)[0..3] == ["steps quit", "steps end", "runs cut"] && debug(reading).stage == .Over
+}
+
+test "another tab can be used meanwhile" {
+    let w = standing()
+    w.on(.Tabs(.New))
+    assert w.is_debugging() && told(mut w).is_empty()
+    hear(mut w, STEPS, stand([(500, 3)]))
+    w.on(.Tabs(.Go(0)))
+    assert debug(w).stand is .Some(s) && s.calls[0].at.line == 3
+}
+
+/// What the button says where nothing can run.
+priv fn refused(there: bloodtable.Workspace) -> str {
+    let w = there.clone()
+    w.on(.Debug(.Open))
+    if !told(mut w).is_empty() || w.tab.purpose is .Thing(x) && x.call is .Some(_) { return "it began" }
+    w.tab.status.clone()
+}
+
+test "Safe Mode asks, and what cannot run says why" {
+    for safety in [connections.Safety.AskChanges, .AskAll] {
+        let w = started(safety)
+        assert w.confirm is .Some(c) && c.statements == [CALL] && c.debugs && told(mut w).is_empty()
+        w.on(.CancelConfirm)
+        assert told(mut w).is_empty() && !w.is_debugging()
+        w.on(.Debug(.Open))
+        w.on(.Call(.Type { at: 0, text: "7" }))
+        w.on(.Call(.Write))
+        w.on(.Confirm)
+        assert told(mut w) == ["runs start", "runs ready"]
+    }
+    assert refused(tab(.ReadOnly)).contains("read-only")
+    assert refused(tab(.Off, "sql")).contains("this one is in sql")
+    assert refused(tab(.Off, "plpgsql", true)).contains("Only a trigger")
+    let changed = tab()
+    bloodtable.thing_tab_tests.write(mut changed, "create function x")
+    assert refused(changed).contains("Save or discard")
+    let coded = tab()
+    coded.dial.coded = true
+    assert refused(coded).contains("another code")
+}
+
+test "a missing debugger comes with a statement to copy" {
+    let w = started()
+    let _ = told(mut w)
+    hear(mut w, RUNS, .Debugged(.Lacks { why: "This database has no debugger.", sql: "create extension pldbgapi;" }))
+    assert told(mut w) == ["runs end"] && debug(w).outcome == "This database has no debugger." && !w.is_debugging()
+    w.on(.Debug(.CopyFix))
+    assert w.clip.copied == .Some("create extension pldbgapi;")
+    w.on(.Debug(.Close))
+    assert debug(w).attempt == 0
+}
+
+priv const FRAME: codeedit.Frame = codeedit.Frame { w: 400.0, h: 60.0, cell_w: 8.0, line_h: 20.0 }
+
+priv fn mark(mut w: bloodtable.Workspace, line: u64) { w.on(.Debug(.Read(codeedit.Event { action: .Mark(line), frame: FRAME }))) }
+priv fn stops(w: bloodtable.Workspace) -> codeedit.Stops { if w.tab.purpose is .Thing(x) { x.stops() } else { codeedit.Stops {} } }
+
+test "a breakpoint is beside a line of the text, and the server counts from the body" {
+    assert bloodtable.body_line(SQL) == 3
+    let w = tab()
+    mark(mut w, 1)
+    assert stops(w).lines.is_empty()
+    mark(mut w, 5)
+    mark(mut w, 4)
+    mark(mut w, 4)
+    assert stops(w).lines == [5] && stops(w).first == 3 && stops(w).at is .None
+    w.on(.Debug(.Open))
+    w.on(.Call(.Type { at: 0, text: "7" }))
+    w.on(.Call(.Write))
+    hear(mut w, RUNS, .Debugged(.Ready(RUNNER.clone())))
+    hear(mut w, STEPS, .Alive)
+    hear(mut w, STEPS, stand([(500, 2)]))
+    assert stops(w).at == .Some(4) && stops(w).follow
+    let _ = told(mut w)
+    w.on(.Debug(.Step(.Into)))
+    assert told(mut w) == ["steps into [3]"]
+    // In another function, the lines and the breakpoints are its own.
+    hear(mut w, STEPS, stand([(600, 2), (500, 2)]))
+    assert debug(w).text.text() == "begin\n return 2;\nend" && stops(w).at == .Some(1) && stops(w).lines.is_empty()
+    mark(mut w, 2)
+    w.on(.Debug(.Call(1)))
+    assert told(mut w) == ["steps frame 1"]
+    hear(mut w, STEPS, stand([(600, 2), (500, 2)], 1))
+    assert debug(w).text.text() == SQL && stops(w).at == .Some(4) && stops(w).lines == [5]
+    w.on(.Debug(.Step(.Go)))
+    assert told(mut w) == ["steps go [3, 3]"]
+}
+
+test "the text can be read but not changed, and looking around stays where it is" {
+    let w = standing()
+    w.on(.Debug(.Read(codeedit.Event { action: .Insert("x"), frame: FRAME })))
+    assert debug(w).text.text() == SQL && w.tab.is_saved()
+    w.on(.Debug(.Read(codeedit.Event { action: .Scroll { dx: 0.0, dy: -900.0 }, frame: FRAME })))
+    assert !stops(w).follow
+    hear(mut w, STEPS, stand([(500, 3)]))
+    assert stops(w).follow
+}
+
+test "the buttons stay where they are, from the first line to the end" {
+    let app = bloodtable.app_tests.showing(tab())
+    let scene = bloodtable.draw_tests.open(app, 1000.0, 700.0)
+    let main = bloodtable.panel().child("body").child("main")
+    bloodtable.draw_tests.click(mut scene, mut app, main.child("thing").child("debug"))
+    assert app.has_dialog()
+    bloodtable.draw_tests.send(mut scene, mut app, .Commit { text: "7" })
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .Enter })
+    let to = link(app.works[0], RUNS)
+    app.receive(bloodtable.session.Answer { link: to, reply: .Debugged(.Ready(RUNNER.clone())) })
+    let steps = link(app.works[0], STEPS)
+    app.receive(bloodtable.session.Answer { link: steps, reply: .Alive })
+    app.receive(bloodtable.session.Answer { link: steps, reply: stand([(500, 2)]) })
+    bloodtable.draw_tests.render(mut scene, app)
+    bloodtable.draw_tests.send(mut scene, mut app, .Move { x: 1.0, y: 1.0 })
+    let (stop, go) = (scene.rect_of(main.child("steps").child("stop")), scene.rect_of(main.child("steps").child("go")))
+    assert stop is .Some(a) && go is .Some(b) && a.x < b.x
+    bloodtable.draw_tests.send(mut scene, mut app, .Key { key: .F { n: 6 } })
+    assert debug(app.works[0]).stage == .Going
+    bloodtable.draw_tests.render(mut scene, app)
+    assert scene.rect_of(main.child("steps").child("go")) == go && scene.rect_of(main.child("steps").child("stop")) == stop
+    app.receive(bloodtable.session.Answer { link: to, reply: .Failed("division by zero") })
+    bloodtable.draw_tests.render(mut scene, app)
+    assert scene.rect_of(main.child("steps").child("go")) == go && debug(app.works[0]).stage == .Over
+    bloodtable.draw_tests.click(mut scene, mut app, main.child("steps").child("go"))
+    assert debug(app.works[0]).stage == .Over
+    bloodtable.draw_tests.click(mut scene, mut app, main.child("debug").child("end").child("buttons").child("again"))
+    assert debug(app.works[0]).stage == .Starting
+}

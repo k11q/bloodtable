@@ -18,6 +18,8 @@ wait_for() {
 # SQL Server does not start in every Docker for Apple silicon, so it is not started here. `tools/mssql.sh` can do that.
 if [ -z "${BLOODTABLE_TEST_MSSQL:-}" ] && nc -z 127.0.0.1 21433 2>/dev/null; then export BLOODTABLE_TEST_MSSQL='sqlserver://sa:Test-1234@127.0.0.1:21433/master'; fi
 [ -n "${BLOODTABLE_TEST_MSSQL:-}" ] || echo "There is no SQL Server, so its tests are skipped."
+# The image of PostgreSQL has no debugger. This needs a server with the package pldebugger and the extension pldbgapi.
+[ -n "${BLOODTABLE_TEST_DEBUGGER:-}" ] || echo "There is no PostgreSQL with a debugger, so its tests are skipped."
 # DuckDB's library is not downloaded here. The driver's own `check.sh` does that, in ../duckdb.
 [ -n "${DUCKDB_LIBRARY:-}" ] || DUCKDB_LIBRARY="$(cd .. && pwd)/duckdb/.duckdb/libduckdb.dylib"
 if [ -f "$DUCKDB_LIBRARY" ]; then export DUCKDB_LIBRARY; else unset DUCKDB_LIBRARY; echo "There is no DuckDB library, so its tests are skipped."; fi
