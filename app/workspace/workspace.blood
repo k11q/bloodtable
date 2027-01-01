@@ -536,6 +536,24 @@ pub fn Workspace.lose(mut w: Workspace, message: str) {
 
 priv const READS_ALL: str = "This reads the whole table on every server of the cluster. It can take long, and slow the cluster down for everyone else."
 
+priv const READS_ITEMS: str = "DynamoDB reads the whole table for this. AWS charges for every item that it reads, and other apps may have to wait."
+
+/// What to say before `request` runs `statements`, if it reads a whole table, or nothing.
+priv fn Workspace.reads_whole(w: Workspace, request: bloodtable.session.Request, statements: [str]) -> str {
+    if w.dialect() == .Cql { return if [sqltext.cql_reads_all(sql) for sql in statements].contains(true) { READS_ALL } else { "" } }
+    if w.dialect() != .Dynamo || request is .Save(_) { return "" }
+    // Without a condition, it stops when there are enough items.
+    let all = request is .RunFully(_) | .Count { .. } | .Export(_)
+    for sql in statements {
+        let .Some((name, index)) = sqltext.partiql_source(sql) else { continue }
+        if sqltext.effect(sql, .Dynamo) != .Reads || !all && !sqltext.partiql_filters(sql) { continue }
+        let (schema, own) = if index == "" { ("", name) } else { (name, index) }
+        let found = [!t.key.is_empty() && sqltext.partiql_finds(sql, t.key[0]) for t in w.tables if t.schema == schema && t.name == own]
+        if !found.contains(true) { return READS_ITEMS }
+    }
+    ""
+}
+
 /// Sends `request`, which runs `statements`, or asks first if that is needed.
 pub fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.Request, status: str, move statements: Vec<str>) {
     w.send_warned(Confirm.new(move request, status, move statements, []))
@@ -543,14 +561,14 @@ pub fn Workspace.send_safely(mut w: Workspace, move request: bloodtable.session.
 
 /// The same, but always asks if there are losses, or with `ask`.
 pub fn Workspace.send_warned(mut w: Workspace, move c: Confirm, ask: bool = false) {
-    let (changes, whole) = (false, w.dialect() == .Cql && [sqltext.cql_reads_all(sql) for sql in c.statements].contains(true))
-    if whole { c.title = if c.title == "" { "Read the whole table?" } else { c.title }; c.losses.push("${READS_ALL}") }
+    let (changes, whole) = (false, w.reads_whole(c.request, c.statements))
+    if whole != "" { c.title = if c.title == "" { "Read the whole table?" } else { c.title }; c.losses.push(whole.clone()) }
     for sql in c.statements {
         let effect = sqltext.effect(sql, w.dialect())
         changes = changes || effect != .Reads
         c.destroys = c.destroys || effect == .Destroys
     }
-    let asks = ask || whole || match w.safety { .Off => c.destroys, .AskChanges => changes, .AskAll => true, .ReadOnly => false }
+    let asks = ask || whole != "" || match w.safety { .Off => c.destroys, .AskChanges => changes, .AskAll => true, .ReadOnly => false }
     if asks {
         c.sql = codeedit.Editor.new("${std.text.join(c.statements, ";\n")};")
         w.confirm = .Some(move c)
@@ -572,6 +590,7 @@ pub fn dialect_of(engine: connections.Engine) -> sqltext.Dialect {
         .Elastic => .Elastic
         .Trino => .Trino
         .Cassandra => .Cql
+        .Dynamo => .Dynamo
         _ => .Mysql
     }
 }

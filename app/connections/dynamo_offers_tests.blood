@@ -1,0 +1,113 @@
+/// What the app offers with DynamoDB, and what it says where it does not.
+namespace bloodtable.dynamo_offers_tests
+
+/// A table with one more page.
+priv fn opened() -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(connections.Connection {
+        id: "t", engine: .Dynamo, place: .Host { host: "localhost", port: 8000 }, database: "eu-west-1", user: "ann", safety: .Off
+    })
+    let all: Vec<bloodtable.session.Typed> = [bloodtable.session.Typed { name: "id", kind: "text" }, bloodtable.session.Typed { name: "at", kind: "number" }]
+    let types = bloodtable.session.Types { all, parts: 1 }
+    w.receive(.Tables([
+        bloodtable.session.Table { name: "t", key: ["id", "at"], types }
+        bloodtable.session.Table { schema: "t", name: "by_g", key: ["g"], is_view: true, is_stored: true }, bloodtable.session.Table { name: "u" }
+    ]))
+    // One row is a whole page here.
+    w.settings.page_rows = 1
+    w.on(.PickTable(0))
+    w.receive(.Rows(page("1")))
+    w.receive(.Counted { table: w.tables[0].clone(), look: bloodtable.look.Look {}, total: .Some(.About(7)), exact: false })
+    w.calls = []
+    w
+}
+
+priv fn page(id: str) -> bloodtable.session.Rows {
+    let out = bloodtable.session.DynRows.new(["id", "at"])
+    out.add(std.json.Value.parse("{\"id\":{\"S\":\"${id}\"},\"at\":{\"N\":\"1\"},\"n\":{\"N\":\"1.5\"}}") ?? .Null)
+    let rows = out.done()
+    rows.more = true
+    rows
+}
+
+test "the menus have only what works with DynamoDB" {
+    let w = opened()
+    assert w.new_actions().is_empty() && !w.can_copy_rows() && !w.can_restore() && !w.can_join() && !w.can_explain()
+    assert !w.actions().contains(.Import) && !w.actions().contains(.Copy(.Sql)) && !w.formats_for(.All).contains(.Sql)
+    assert [s.title.clone() for s in w.listing().sections].contains("t · Indexes")
+    assert !bloodtable.can_hunt(.Dynamo) && !bloodtable.can_copy(.Dynamo) && bloodtable.thing_kinds(.Dynamo).is_empty()
+    for a in bloodtable.table_actions([w.tables[0].clone()], .Dynamo, true) { assert !(a is .Empty | .Drop | .Rename | .Import | .CopyCreate | .CopyInsert) }
+}
+
+test "a filter that reads the whole table asks first, and one for the key does not" {
+    let w = opened()
+    bloodtable.rowmenu_tests.on_cell(mut w, 0, 2)
+    bloodtable.rowmenu_tests.pick(mut w, "Where n equals 1.5")
+    assert w.calls.is_empty() && w.confirm is .Some(c) && c.title == "Read the whole table?" && c.losses[0].contains("AWS charges")
+    w.on(.Confirm)
+    assert w.calls.len() == 1 && w.calls[0] is .Ask { request: .Browse { .. }, .. }
+    w.receive(.Rows(page("1")))
+    w.calls = []
+    w.tab.look = bloodtable.look.Look {}
+    bloodtable.rowmenu_tests.on_cell(mut w, 0, 0)
+    bloodtable.rowmenu_tests.pick(mut w, "Where id equals 1")
+    assert w.confirm is .None && w.calls.len() == 1
+}
+
+test "counting and all rows ask first, and pages go one by one" {
+    let w = opened()
+    w.on(.Page(.Count))
+    assert w.calls.is_empty() && w.confirm is .Some(c) && c.title == "Read the whole table?"
+    w.confirm = .None
+    w.on(.Page(.Last))
+    assert w.calls.is_empty() && w.tab.status == bloodtable.ONE_BY_ONE
+}
+
+/// Whether running `sql` asks first.
+priv fn asks(sql: str) -> bool {
+    let w = opened()
+    w.send_safely(.Run([sql.clone()]), "", [sql.clone()])
+    w.confirm is .Some(_)
+}
+
+test "a statement that reads the whole table asks, also if its table is not known" {
+    assert !asks("select * from \"t\"") && !asks("select * from \"t\" where \"id\" = 'a'") && !asks("select * from \"t\".\"by_g\" where g = 'a'")
+    assert asks("select * from \"t\" where n = 1") && asks("select * from \"t\".\"by_g\" where id = 'a'") && asks("select * from \"t\" where id > 'a'")
+    assert asks("select * from \"other\" where id = 'a'") && asks("select * from \"u\" where id = 'a'")
+}
+
+test "a save is always shown first, and not where values are hidden" {
+    let w = opened()
+    w.tab.edits.deleted = [0]
+    w.save_rows(false)
+    assert w.confirm is .Some(c) && c.review is .Some(r) && r.sql.text().contains("DeleteItem") && r.sql.text().contains("1.5")
+    w.confirm = .None
+    w.connection.hides = true
+    w.connection.masks = [masks.Rule { column: "n" }]
+    w.save_rows(false)
+    assert w.confirm is .Some(c) && c.review is .Some(r) && r.sql.text().contains("hidden values") && !r.sql.text().contains("1.5")
+}
+
+test "all of a value that is bytes is shown as bytes" {
+    let w = opened()
+    let out = bloodtable.session.DynRows.new(["id", "at"])
+    out.add(std.json.Value.parse("{\"id\":{\"S\":\"1\"},\"at\":{\"N\":\"1\"},\"b\":{\"B\":\"AP8=\"}}") ?? .Null)
+    w.tab.rows = out.done()
+    w.load_whole(datagrid.Cell { row: 0, col: 2 }, .None)
+    assert w.tab.viewer is .Some(_) && w.calls.is_empty()
+}
+
+test "only the sort key sorts, and a missing attribute is not looked for as NULL" {
+    let w = opened()
+    for (col, sorts) in [(0u64, false), (1, true), (2, false)] {
+        w.on(.Grid { action: .Menu { on: .Head(col), x: 5.0, y: 6.0 }, view: datagrid.Size { w: 500.0, h: 300.0 } })
+        assert [item.label.clone() for (_, item) in w.row_items()].contains("Sort up") == sorts
+    }
+    w.sort(1, false)
+    assert w.calls.is_empty() && w.tab.status.contains("Filter by that first")
+}
+
+test "an item is added with a key and changed, but its key stays" {
+    let w = opened()
+    assert w.refusal(datagrid.Span { first: 0, end: 1 }, 0) is .Some(why) && why.contains("never changes")
+        && w.refusal(datagrid.Span { first: 0, end: 1 }, 2) is .None
+}

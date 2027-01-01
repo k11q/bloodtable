@@ -1,0 +1,173 @@
+/// The items of DynamoDB as rows that can be changed: which type a new value gets, and the requests that save it.
+namespace bloodtable.items
+
+/// The items of a page. Those that cannot be changed are not there.
+pub struct Page {
+    pub docs: Vec<Option<dynamo.Item>>
+    /// The type of each attribute, or nothing if it has several.
+    priv kinds: Map<str, str>
+}
+
+pub fn Page.new(rows: bloodtable.session.Rows) -> Page {
+    let docs: Vec<Option<dynamo.Item>> = []
+    let kinds: Map<str, str> = Map.new()
+    for text in rows.docs {
+        let item: Option<dynamo.Item> = try dynamo.item_from(text)
+        if item is .Some(i) {
+            for (name, v) in i.fields {
+                if v is .Null { continue }
+                let (known, now): (Option<str>, str) = (try kinds.get(name), v.kind())
+                if known is .None { let _ = kinds.insert(name.clone(), now) } else if known is .Some(k) && k != now { let _ = kinds.insert(name.clone(), "") }
+            }
+        }
+        docs.push(item)
+    }
+    Page { docs, kinds }
+}
+
+/// What the item of a loaded row has in this attribute.
+pub fn Page.loaded(p: Page, row: u64, name: str) -> Option<dynamo.Value> { if row < p.docs.len() && p.docs[row] is .Some(d) { d.get(name) } else { .None } }
+
+/// The value that a typed text stands for. It keeps the type that the attribute has. A new one gets that of the other items, or
+/// what it looks like.
+pub fn Page.typed(p: Page, row: u64, name: str, text: str) -> dynamo.Value fails { bloodtable.store.Error } {
+    if p.loaded(row, name) is .Some(old) && !(old is .Null) {
+        if read_as(text, old.kind()) is .Some(v) { return v }
+        let given = if text == "" { "an empty text" } else { bloodtable.shortened(text.replace("\n", " "), 40) }
+        fail bloodtable.store.Error {
+            message: "${name} has the type ${old.kind()} here, and ${given} does not fit that. To give it another type, edit the item as JSON."
+        }
+    }
+    let usual: Option<str> = try p.kinds.get(name)
+    if usual is .Some(k) && k != "" && read_as(text, k) is .Some(v) { return v }
+    natural(text)
+}
+
+/// `text` as a value of this type, if it can be one. Numbers keep all of their digits.
+priv fn read_as(text: str, wanted: str) -> Option<dynamo.Value> {
+    if wanted == "text" { return .Some(.Text(text.clone())) }
+    let v: Option<dynamo.Value> = try dynamo.from_text(text)
+    if v is .Some(found) && found.kind() == wanted { v } else { .None }
+}
+
+/// What `text` looks like. Only JSON is something else than text, so `007` is not a number.
+priv fn natural(text: str) -> dynamo.Value {
+    if std.text.trim(text) == text && (try dynamo.from_text(text)) is .Ok(v) && !(v is .Null | .Text(_)) { return v }
+    .Text(text.clone())
+}
+
+/// What the grid shows of a value, or nothing for null and bytes.
+pub fn shown(v: dynamo.Value) -> Option<str> { match v { .Null | .Bytes(_) => .None, .Text(t) => .Some(t.clone()), _ => .Some(v.to_text()) } }
+
+/// The item with what stands for the values that `how` hides.
+pub fn covered(item: dynamo.Item, how: |str| -> Option<masks.Hiding>) -> dynamo.Item {
+    let out = dynamo.Item {}
+    for (name, v) in item.fields {
+        let hiding: Option<masks.Hiding> = if v is .Null { .None } else { how(name) }
+        out.fields.push((name.clone(), if hiding is .Some(h) { .Text(masks.masked(shown(v) ?? masks.DOTS, h)) } else { v.clone() }))
+    }
+    out
+}
+
+/// Why an attribute cannot be changed by itself, if it cannot.
+pub fn locked(table: bloodtable.session.Table, name: str, is_new: bool) -> Option<str> {
+    if table.key.contains(name) && !is_new { return .Some(KEY_STAYS) }
+    if name == bloodtable.session.MONGO_REST { return .Some(bloodtable.documents.REST_STAYS) }
+    .None
+}
+
+pub const KEY_STAYS: str = "The key of an item never changes. Add a new item, and delete this one."
+
+/// The value of an edit, or nothing for no attribute.
+pub fn edited(e: bloodtable.edits.Edit) -> Option<dynamo.Value> {
+    if e.is_default { return .None }
+    let .Some(text) = e.value else { return .Some(.Null) }
+    if e.is_bytes { return .Some(.Bytes(std.enc.hex_decode_vec(text) ?? [])) }
+    let exact: Option<dynamo.Value> = try dynamo.from_text(e.exact)
+    .Some(if exact is .Some(v) { v.clone() } else { .Text(text.clone()) })
+}
+
+/// The item of a row with its unsaved changes.
+pub fn Page.now(p: Page, e: bloodtable.edits.Edits, columns: [str], row: u64) -> dynamo.Item {
+    let base = if row < p.docs.len() { p.docs[row].clone() ?? dynamo.Item {} } else { dynamo.Item {} }
+    base.fields = e.with_fields(base.fields, columns, row, { edit => edited(edit) })
+    base
+}
+
+/// The parts of a request that stand for names and values, which its expressions call `#0` and `:0`.
+priv struct Parts { names: Vec<str> = [], values: Vec<dynamo.Value> = [] }
+
+priv fn Parts.name(mut p: Parts, name: str) -> str {
+    for i in 0..p.names.len() { if p.names[i] == name { return "#${i}" } }
+    p.names.push(name.clone())
+    "#${p.names.len() - 1}"
+}
+
+priv fn Parts.value(mut p: Parts, v: dynamo.Value) -> str { p.values.push(v.clone()); ":${p.values.len() - 1}" }
+
+/// The condition that an attribute is as it was loaded. One that was not there must still be missing.
+priv fn Parts.same(mut p: Parts, item: dynamo.Item, name: str) -> str {
+    let mark = p.name(name)
+    if item.get(name) is .Some(v) { "${mark} = ${p.value(v)}" } else { "attribute_not_exists(${mark})" }
+}
+
+priv fn request(action: str, table: str, what: Vec<str>, p: Parts) -> bloodtable.session.Change {
+    let all: Vec<str> = ["\"TableName\":${std.json.encode(table.clone())}"]
+    for w in what { all.push(w.clone()) }
+    if !p.names.is_empty() {
+        let names = std.text.join(["\"#${i}\":${std.json.encode(p.names[i].clone())}" for i in 0..p.names.len()], ",")
+        all.push("\"ExpressionAttributeNames\":{${names}}")
+    }
+    if !p.values.is_empty() {
+        let values = std.text.join(["\":${i}\":${p.values[i].to_json()}" for i in 0..p.values.len()], ",")
+        all.push("\"ExpressionAttributeValues\":{${values}}")
+    }
+    bloodtable.session.Change { sql: "${action}\n${bloodtable.laid_out("{${std.text.join(all, ",")}}")}" }
+}
+
+/// A request for each changed item. Its condition is that what is changed still is as it was loaded, and for one that is deleted, all of it.
+pub fn changes(e: bloodtable.edits.Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let (page, out): (Page, Vec<bloodtable.session.Change>) = (Page.new(rows), [])
+    for row in e.deleted {
+        if row >= page.docs.len() { continue }
+        let .Some(item) = page.docs[row].clone() else { continue }
+        let p = Parts {}
+        // The key names the item, but a missing one has none.
+        let parts: Vec<str> = ["attribute_exists(${p.name(table.key[0])})"]
+        for (name, _) in item.fields { if !table.key.contains(name) { parts.push(p.same(item, name)) } }
+        out.push(request("DeleteItem", table.name, [place(table, item), condition(parts)], p))
+    }
+    for row in 0..rows.rows.len() + e.added {
+        if e.is_deleted(row) || row < rows.rows.len() && !e.touches(row) { continue }
+        let now = page.now(e, rows.columns, row)
+        let p = Parts {}
+        if row >= rows.rows.len() {
+            let free: Vec<str> = ["attribute_not_exists(${p.name(table.key[0])})"]
+            out.push(request("PutItem", table.name, ["\"Item\":${now.to_json()}", condition(free)], p))
+            continue
+        }
+        if row >= page.docs.len() { continue }
+        let .Some(old) = page.docs[row].clone() else { continue }
+        let (sets, gone): (Vec<str>, Vec<str>) = ([], [])
+        let parts: Vec<str> = ["attribute_exists(${p.name(table.key[0])})"]
+        for (name, v) in now.fields {
+            if old.get(name) is .Some(before) && before.is_same(v) { continue }
+            parts.push(p.same(old, name))
+            sets.push("${p.name(name)} = ${p.value(v)}")
+        }
+        for (name, _) in old.fields { if now.get(name) is .None { parts.push(p.same(old, name)); gone.push(p.name(name)) } }
+        if sets.is_empty() && gone.is_empty() { continue }
+        let does: Vec<str> = []
+        if !sets.is_empty() { does.push("SET ${std.text.join(sets, ", ")}") }
+        if !gone.is_empty() { does.push("REMOVE ${std.text.join(gone, ", ")}") }
+        let update = "\"UpdateExpression\":${std.json.encode(std.text.join(does, " "))}"
+        out.push(request("UpdateItem", table.name, [place(table, old), update, condition(parts)], p))
+    }
+    out
+}
+
+priv fn place(table: bloodtable.session.Table, item: dynamo.Item) -> str {
+    "\"Key\":${dynamo.Item { fields: [(k.clone(), item.get(k) ?? .Null) for k in table.key] }.to_json()}"
+}
+
+priv fn condition(parts: Vec<str>) -> str { "\"ConditionExpression\":${std.json.encode(std.text.join(parts, " and "))}" }
