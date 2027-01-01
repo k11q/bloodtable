@@ -487,7 +487,7 @@ foreign keys, and you can choose another one or another kind of join. The query 
 
 **Link a Folder of SQL Files…** in the File menu shows a folder in the list of queries, with all SQL files below it. They open in tabs and
 are saved where they are. If the folder belongs to a Git repository, each file says whether it is new or changed, and you can commit, pull,
-push, look at earlier versions and take back changes. The first lines of a file can say what it is:
+push, look at earlier versions and put one back, and take back changes. The first lines of a file can say what it is:
 
 ```sql
 -- name: Late orders
