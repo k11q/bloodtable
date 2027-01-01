@@ -1,0 +1,212 @@
+/// Values as text, written as Cypher writes them. Nothing is rounded: what cannot be written exactly is not taken for a whole value.
+namespace bolt
+
+/// A value as text. If it is not `whole`, it was too long or is of a type that is not known here, and the text is only to look at.
+@derive(Eq, Show) pub struct Told { pub text: str, pub whole: bool }
+
+priv const DAY: i64 = 86400
+priv const SECOND: i64 = 1_000_000_000
+/// The first and the last day that Neo4j knows, in the years -999999999 and 999999999.
+priv const FIRST_DAY: i64 = -365243219162
+priv const LAST_DAY: i64 = 365241780471
+
+/// A list, a node or the like ends after about `most` bytes. Other values are always whole. A text, a time and a UUID stand as they are, and only
+/// inside another value as Cypher would take them, such as `date('2020-01-01')`.
+pub fn told(v: Value, most: u64) -> Told {
+    let out = ""
+    let whole = (try push(mut out, v, most, true)) is .Ok(_)
+    Told { text: out, whole }
+}
+
+priv fn push(mut out: str, v: Value, most: u64, alone: bool = false) fails { Bad } {
+    if out.len() > most { out.push("…"); fail Bad {} }
+    match v {
+        .Null => out.push("null")
+        .Bool(yes) => out.push(if yes { "true" } else { "false" })
+        .Int(n) => out.push("${n}")
+        .Float(f) => out.push(real("${f}"))
+        // Cypher has no way to write these.
+        .Bytes(b) => out.push("0x${std.enc.hex_str(b)}")
+        .Text(t) => out.push(if alone { t.clone() } else { quoted(t) })
+        .Uuid(u) => push_call(mut out, "uuid", u, alone)
+        .List(items) => push_list(mut out, items, most)?
+        .Map(entries) => push_map_text(mut out, entries, most)?
+        .Node(n) => push_node(mut out, n, most)?
+        .Relation(r) => push_relation(mut out, r, most)?
+        .Path(p) => {
+            push_node(mut out, p.nodes[0], most)?
+            for s in p.steps {
+                out.push(if s.forward { "-" } else { "<-" })
+                push_relation(mut out, p.relations[s.relation], most)?
+                out.push(if s.forward { "->" } else { "-" })
+                push_node(mut out, p.nodes[s.node], most)?
+            }
+        }
+        .Date(days) => push_call(mut out, "date", day(days)?, alone)
+        .Time { nanos, offset } => {
+            let zone = if offset is .Some(seconds) { shift(seconds) } else { "" }
+            push_call(mut out, if offset is .Some(_) { "time" } else { "localtime" }, "${clock(nanos)?}${zone}", alone)
+        }
+        .Moment { seconds, nanos, zone } => push_moment(mut out, .{ seconds, nanos }, zone, alone)?
+        .Duration { months, days, seconds, nanos } => {
+            let text = "${amount(months, days)}${time_amount(seconds, nanos)?}"
+            push_call(mut out, "duration", if text == "" { "PT0S" } else { "P${text}" }, alone)
+        }
+        .Point { srid, at } => {
+            out.push("point({srid: ${srid}")
+            for i in 0..at.len() { out.push(", ${["x", "y", "z"][i]}: ${real("${at[i]}")}") }
+            out.push("})")
+        }
+        .Vector { kind, items } => push_vector(mut out, kind, items, most)?
+        .Newer(name) => { out.push("${name}, which this version of the app cannot read"); fail Bad {} }
+    }
+}
+
+priv fn push_call(mut out: str, name: str, text: str, alone: bool) { out.push(if alone { text.clone() } else { "${name}(${quoted(text)})" }) }
+
+priv fn push_list(mut out: str, items: [Value], most: u64) fails { Bad } {
+    out.push("[")
+    for i in 0..items.len { if i > 0 { out.push(", ") }; push(mut out, items[i], most)? }
+    out.push("]")
+}
+
+priv fn push_map_text(mut out: str, entries: [(str, Value)], most: u64) fails { Bad } {
+    out.push("{")
+    for i in 0..entries.len {
+        if i > 0 { out.push(", ") }
+        out.push("${name(entries[i].0)}: ")
+        push(mut out, entries[i].1, most)?
+    }
+    out.push("}")
+}
+
+priv fn push_vector(mut out: str, kind: str, items: [Value], most: u64) fails { Bad } {
+    out.push("vector([")
+    for i in 0..items.len {
+        if out.len() > most { out.push("…"); fail Bad {} }
+        if i > 0 { out.push(", ") }
+        // A small number is kept as its text.
+        if items[i] is .Text(t) { out.push(real(t)) } else { push(mut out, items[i], most)? }
+    }
+    out.push("], ${items.len}, ${kind})")
+}
+
+/// Such as `(:Person {name: 'Ann'})`.
+priv fn push_node(mut out: str, n: Node, most: u64) fails { Bad } {
+    out.push("(")
+    for l in n.labels { out.push(":${name(l)}") }
+    push_inside(mut out, n.properties, n.labels.is_empty(), most)?
+    out.push(")")
+}
+
+priv fn push_relation(mut out: str, r: Relation, most: u64) fails { Bad } {
+    out.push("[:${name(r.kind)}")
+    push_inside(mut out, r.properties, false, most)?
+    out.push("]")
+}
+
+priv fn push_inside(mut out: str, properties: [(str, Value)], first: bool, most: u64) fails { Bad } {
+    if properties.len == 0 { return }
+    if !first { out.push(" ") }
+    push_map_text(mut out, properties, most)?
+}
+
+/// A text in quotes, so that nothing in it can end it.
+pub fn quoted(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// A name of a label, a type or a property, in backticks if it needs them.
+pub fn name(text: str) -> str {
+    let plain = text != "" && !std.text.is_ascii_digit(text.byte(0))
+    for c in std.bytes.of_str(text) { plain = plain && (std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_') }
+    if plain { text.clone() } else { "`${text.replace("`", "``")}`" }
+}
+
+priv fn real(text: str) -> str { match text { "inf" => "Infinity", "-inf" => "-Infinity", "nan" | "NaN" | "-nan" => "NaN", _ => text.clone() } }
+
+priv fn padded(n: i64, size: u64) -> str {
+    let text = "${n}"
+    while text.len() < size { text = "0${text}" }
+    text
+}
+
+priv fn day(days: i64) -> str fails { Bad } {
+    if days < FIRST_DAY || days > LAST_DAY { fail Bad {} }
+    let iso = std.time.format_date(std.time.civil_from_days(days))
+    // Cypher wants a sign before a year with more than four digits.
+    if days > 2932896 { "+${iso}" } else { iso }
+}
+
+/// The time of a day, with as many digits after the point as are needed, in groups of three.
+priv fn clock(nanos: i64) -> str fails { Bad } {
+    if nanos < 0 || nanos >= DAY * SECOND { fail Bad {} }
+    let s = nanos / SECOND
+    let out = "${padded(s / 3600, 2)}:${padded(s / 60 % 60, 2)}:${padded(s % 60, 2)}"
+    let rest = nanos % SECOND
+    let part = padded(rest, 9)
+    let keep: u64 = if rest == 0 { 0 } else if rest % 1000000 == 0 { 3 } else if rest % 1000 == 0 { 6 } else { 9 }
+    if keep > 0 { out.push(".${part[0..keep]}") }
+    out
+}
+
+/// Such as `+01:00`.
+priv fn shift(seconds: i64) -> str {
+    if seconds == 0 { return "Z" }
+    let n = if seconds < 0 { -seconds } else { seconds }
+    let out = "${if seconds < 0 { "-" } else { "+" }}${padded(n / 3600, 2)}:${padded(n / 60 % 60, 2)}"
+    if n % 60 != 0 { out.push(":${padded(n % 60, 2)}") }
+    out
+}
+
+@derive(Copy) priv struct Instant { seconds: i64, nanos: i64 }
+
+priv fn push_moment(mut out: str, at: Instant, zone: Zone, alone: bool) fails { Bad } {
+    match zone {
+        .Local => push_call(mut out, "localdatetime", wall(at, 0)?, alone)
+        .Offset(offset) => push_call(mut out, "datetime", "${wall(at, offset)?}${shift(offset)}", alone)
+        // What the clocks there showed is not known here, so the time is that of UTC.
+        .Named(place) => {
+            let text = "${wall(at, 0)?}Z[${place}]"
+            out.push(if alone { text } else { "datetime({epochSeconds: ${at.seconds}, nanosecond: ${at.nanos}, timezone: ${quoted(place)}})" })
+        }
+        .NamedLocal(place) => push_call(mut out, "datetime", "${wall(at, 0)?}[${place}]", alone)
+    }
+}
+
+/// What a clock shows that is `offset` seconds ahead.
+priv fn wall(at: Instant, offset: i64) -> str fails { Bad } {
+    if at.nanos < 0 || at.nanos >= SECOND || at.seconds < -MOST_SECONDS || at.seconds > MOST_SECONDS { fail Bad {} }
+    let all = at.seconds + offset
+    let (days, rest) = (all / DAY, all % DAY)
+    if rest < 0 { days -= 1; rest += DAY }
+    "${day(days)?}T${clock(rest * SECOND + at.nanos)?}"
+}
+
+/// Months and days of a duration. They are kept apart from the rest, because not all of them are equally long.
+priv fn amount(months: i64, days: i64) -> str {
+    let out = ""
+    for (n, unit) in [(months / 12, "Y"), (months % 12, "M"), (days, "D")] { if n != 0 { out.push("${n}${unit}") } }
+    out
+}
+
+/// The rest, such as `T1H-2M0.5S`.
+priv fn time_amount(seconds: i64, nanos: i64) -> str fails { Bad } {
+    if nanos < 0 || nanos >= SECOND { fail Bad {} }
+    // The nanoseconds are always added, also to a negative number.
+    let back = seconds < 0 && nanos > 0
+    let whole = if back { seconds + 1 } else { seconds }
+    let part = if back { SECOND - nanos } else { nanos }
+    let out = ""
+    for (n, unit) in [(whole / 3600, "H"), (whole / 60 % 60, "M")] { if n != 0 { out.push("${n}${unit}") } }
+    let s = whole % 60
+    if s != 0 || part != 0 {
+        if s == 0 && back { out.push("-") }
+        out.push("${s}")
+        if part != 0 {
+            let digits = padded(part, 9)
+            while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+            out.push(".${digits}")
+        }
+        out.push("S")
+    }
+    if out == "" { out } else { "T${out}" }
+}
