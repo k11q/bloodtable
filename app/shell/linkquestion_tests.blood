@@ -51,9 +51,9 @@ priv fn requests(app: bloodtable.App) -> Vec<bloodtable.session.Request> {
 }
 
 test "whatever a link says, it only asks, and no key says yes" {
-    for l in [link("Shop"), link("Shop", table("orders")), link("Shop", bloodtable.Kept { sql: "drop table orders" }), link("Shop", bloodtable.links_tests.filtered())] {
+    for kept in [bloodtable.Kept {}, table("orders"), bloodtable.Kept { sql: "drop table orders" }, bloodtable.links_tests.filtered()] {
         let app = home()
-        come(mut app, [l.clone()])
+        come(mut app, [link("Shop", kept)])
         assert app.opening.link is .Some(_) && app.has_dialog() && is_quiet(app)
         assert words(app).contains("Shop") && words(app).contains("db.example")
         let scene = bloodtable.draw_tests.open(app, 900.0, 700.0)
@@ -75,7 +75,11 @@ test "the question shows all of it, and what hides in it" {
     let app = home()
     come(mut app, [link("Shop", bloodtable.links_tests.filtered())])
     let all = words(app)
-    for part in ["sales.late & \"odd\" orders", "one of these is true", "total is between “5” and “10”", "doc → address.city equals “'; drop table x; -- 100%25 + é”", "sent is NULL"] {
+    for part in [
+        "sales.late & \"odd\" orders", "one of these is true", "total is between “5” and “10”"
+        "doc → address.city equals “'; drop table x; -- 100%25 + é”"
+        "sent is NULL"
+    ] {
         assert all.contains(part)
     }
 }
@@ -199,5 +203,101 @@ test "a server that is saved already opens as it is saved, or as a copy" {
         let app = home()
         come(mut app, [other.clone()])
         assert app.opening.link is .None && app.editing.form is .Some(_)
+    }
+}
+
+/// What a link on the clipboard leads to.
+priv fn copied(mut app: bloodtable.App) -> Option<bloodtable.LinkTarget> {
+    let .Some(link) = std.mem.replace(mut app.for_mac.copied, .None) else { return .None }
+    assert !link.contains("example") && !link.contains("/data") && !link.contains("pw")
+    if (try bloodtable.read_target(link)) is .Ok(t) { .Some(t) } else { .None }
+}
+
+/// `Shop` is open, and has the tables `customers` and `orders`.
+priv fn shop() -> bloodtable.App {
+    let app = home()
+    app.connect(app.connections[0], connections.Secrets { password: "pw" })
+    arrive(mut app, ["customers", "orders"])
+    app
+}
+
+test "a connection is copied by its name, and one without a name is not" {
+    let app = home()
+    for (id, name) in [("1", "Shop"), ("2", "Notes")] {
+        app.on(.Home(.CopyLink(id.clone())))
+        assert copied(mut app) == .Some(bloodtable.LinkTarget { connection: name.clone() }) && !app.home.failed
+    }
+    app.on(.Home(.CopyLink("5")))
+    assert app.for_mac.copied is .None && app.home.failed && app.home.status.contains("name first")
+}
+
+test "a table is copied with the filter it is shown with" {
+    let app = shop()
+    app.on(.Work(.Menu(.Open(1))))
+    app.on(.Work(.Menu(.Pick(.CopyLink))))
+    assert copied(mut app) is .Some(t) && t.connection == "Shop" && t.kept.table is .Some(x) && x.name == "orders" && x.schema == "public"
+        && t.kept.look == bloodtable.look.Look {}
+    let on = bloodtable.look.Condition { column: "total", value: "5" }
+    let look = bloodtable.look.Look { conditions: [on.clone(), bloodtable.look.Condition { column: "id", value: "1", on: false }] }
+    app.works[0].browse(bloodtable.Page { table: 1, offset: 0 }, look)
+    app.works[0].receive(.Rows(bloodtable.session.Rows { columns: ["id"], rows: [[.Text("7")]] }))
+    app.on(.Work(.Menu(.Open(1))))
+    app.on(.Work(.Menu(.Pick(.CopyLink))))
+    assert copied(mut app) is .Some(t) && t.kept.look.conditions == [on] && app.works[0].tab.status.contains("with the filter")
+    app.works[0].tab.look = bloodtable.look.Look { sql: .Some("total = 5") }
+    app.on(.Work(.Menu(.Open(1))))
+    app.on(.Work(.Menu(.Pick(.CopyLink))))
+    assert copied(mut app) is .Some(t) && t.kept.look == bloodtable.look.Look {} && app.works[0].tab.status.contains("without the filter")
+    // Another table has no filter here.
+    app.on(.Work(.Menu(.Open(0))))
+    app.on(.Work(.Menu(.Pick(.CopyLink))))
+    assert copied(mut app) is .Some(t) && t.kept.look.conditions.is_empty()
+}
+
+test "a query is copied with its SQL, unless that may have a password" {
+    let app = shop()
+    app.works[0].connection.database = "other"
+    for (sql, works) in [("select 1", true), ("alter role me password 'x'", false), ("select 'postgres://a:b@c'", false), ("x".repeat(50001), false)] {
+        app.papers.queries = [queries.Saved { id: "q", name: "Late", sql: sql.clone() }]
+        app.for_mac.copied = .None
+        app.on(.Lists(.Show(.Queries)))
+        app.on(.Lists(.Menu(.Saved(0))))
+        app.on(.Lists(.Do(.CopyLink)))
+        assert app.for_mac.copied is .Some(_) == works && app.works[0].tab.failed != works
+        if works {
+            assert copied(mut app) is .Some(t) && t.database == "other" && t.kept == (bloodtable.Kept { name: "Late", sql: "select 1" })
+        }
+    }
+}
+
+test "a file with exported connections is known, and other JSON is not" {
+    let app = home()
+    come(mut app, ["/x/Connections.JSON"])
+    assert app.wishes == [.OpenJson("/x/Connections.JSON")] && app.home.importing is .None
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.json")?
+        for password in ["", "pw"] {
+            bloodtable.foreign.write(path, bloodtable.transfer.Parcel { connections: [app.connections[0].clone()] }, password)?
+            assert bloodtable.foreign.is_export(path) && bloodtable.foreign.is_locked(path) == (password != "")
+        }
+        for text in ["[{\"id\": 1}]", "{}", "{", ""] {
+            std.sys.Fs.write_atomic(path, text)?
+            assert !bloodtable.foreign.is_export(path)
+        }
+        assert !bloodtable.foreign.is_export("${path}.none")
+    }
+}
+
+test "a filter of a link by a column that is not there says so in SQLite" {
+    for (column, wrong) in [("ID", false), ("nope", true)] {
+        let app = home()
+        let look = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), compare: .NotEquals, value: "1" }] }
+        come(mut app, [link("Notes", table("orders", look))])
+        say(mut app, .Open)
+        arrive(mut app, ["orders"])
+        app.works[0].receive(.Rows(bloodtable.session.Rows { columns: ["id"], rows: [[.Text("7")]] }))
+        assert app.works[0].tab.failed == wrong && app.works[0].tab.status.contains("no column nope") == wrong
     }
 }

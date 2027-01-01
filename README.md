@@ -36,8 +36,22 @@ The app only installs an update that is signed with a key that is not on GitHub,
 lost, no update can be signed any more, and everybody has to install the app once by hand. The line above, a download from the releases and Homebrew do not check that
 signature: they trust GitHub and the encrypted connection to it.
 
-The app also opens database, SQL, CSV, TSV, JSON and Excel files from the Finder, with **Open With**. **Copy link without password**, in the menu of a
-connection, makes a `bloodtable://` link for a colleague. Such a link, or an address like `postgres://` that another app hands over, only fills in the form. Nothing connects before you press a button there.
+The app also opens database, SQL, CSV, TSV, JSON and Excel files from the Finder, with **Open With**. A file with connections that you exported starts
+their import.
+
+**Copy link**, in the menu of a connection, a table or a query, makes a `bloodtable://` link for a wiki, a ticket or a chat. It has the name of the connection, and
+no address, user, password or path. A table that you see with a filter takes the filter along, and a query its SQL, so look at what is in them before you share a link.
+Whoever opens it needs a saved connection with the same name. The app shows all that the link wants and waits for a click. SQL opens in a new tab and never runs by itself.
+
+| Link | Leads to |
+| --- | --- |
+| `bloodtable://open?connection=Shop` | The saved connection, and with `&database=other` another database there |
+| `…&schema=public&table=orders` | A table. `&filter=` can have conditions as JSON: `{"conditions":[{"column":"total","compare":"Greater","value":"5"}]}` |
+| `…&name=Late&sql=select%201` | A new tab with this SQL |
+| `bloodtable://settings/data` | A page of the settings: `general`, `appearance`, `editor`, `data`, `connections`, `ai-apps` or `keys` |
+
+**Copy link that adds it elsewhere** has the address of the server instead, without the password, for a colleague who does not have the connection yet. Such a link, or an
+address like `postgres://` that another app hands over, only fills in the form, or says that the server is saved already. Nothing connects before you press a button.
 
 ## Build
 
