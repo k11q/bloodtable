@@ -8,6 +8,7 @@ The newest changes are first. A release has the lines below its version.
 - The structure of a table has its parts as tabs, with the definition as the last one, and the same bar at the bottom as rows. That bar adds, removes and filters
 - The list of connections has groups, tags and favourites with their numbers at the left, and New connection, Edit and Open below it. A new connection starts with all databases at a glance, and Return in the form saves and opens
 - The buttons of a query are in the same kind of bar as those of a table, and the last line says where the caret is
+- The diagram, boards and the server activity have their buttons in one bar at the bottom. The activity says who waits for whom
 - Tabs are as wide as their names, so more of them fit, and each has its button to close
 
 ## 0.1.2
