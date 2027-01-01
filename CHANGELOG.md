@@ -5,6 +5,7 @@ The newest changes are first. A release has the lines below its version.
 ## Next
 
 - The structure of a table has its parts as tabs, with the definition as the last one, and the same bar at the bottom as rows. That bar adds, removes and filters
+- Tabs are as wide as their names, so more of them fit, and each has its button to close
 
 ## 0.1.2
 
