@@ -185,7 +185,7 @@ into the app instead.
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, the `.sql` file or the saved query of the tab, or name a new query. Marked tables come after those |
 | Shift-Command-S | Save the SQL of the tab as a `.sql` file, and stay with that file |
-| Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
+| Option-Command-1 to 5 | Show data, structure, the rows as JSON, a chart or a map |
 | Option-Command-I | Show the whole row beside the grid |
 | Option-Shift-Command-D | Show who is connected to the server |
 | Option-Shift-Command-U | Show its users and roles |
@@ -621,6 +621,19 @@ and one that splits the rows into series. The pointer or the arrow keys show the
 added up. At most 2,000 points and 20 series are drawn; the bar at the bottom says what was left out. Dates have the same distance
 from each other, in the order of the rows.
 
+## Maps
+
+If a column of the loaded rows has points, lines or areas, **⌥⌘5** or **Map** beside **Chart** shows them on a map. It reads PostGIS, MySQL and MariaDB,
+ClickHouse, GeoJSON, `geo_point` of Elasticsearch, and WKT or WKB from anywhere. Two columns with latitude and longitude work too, such as `lat` and
+`lng`, or `pickup_latitude` and `pickup_longitude`. If there are several, **Places** chooses.
+
+Drag or scroll to move the map, and hold ⌘ while you scroll to zoom. Click a shape to select its row, and double-click it to go to that row in the table. The
+arrow keys go from row to row. The bar at the bottom says how many rows are not on the map, and why. Values up to 32,000 bytes are loaded whole for this, but
+only 1,000 bytes of a text in SQLite and DuckDB. A hidden column has no map until you reveal the whole column.
+
+The land is part of the app, so a map asks no server, and nobody learns what you look at. It is coarse: it has no streets, borders or names. Coordinates in
+degrees (such as WGS 84) and Web Mercator are on that map. All others are drawn flat, without land. Curves are not drawn. The panel at the right (⌥⌘I) has a small map of each shape in the row.
+
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
@@ -1052,6 +1065,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/rows/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/boards/chart.blood` | A chart of the loaded rows |
+| `app/maps/maps.blood` | The map of the loaded rows: which columns have places, and what is selected |
+| `app/ui/camera.blood` | Moving and zooming the diagram and the map |
 | `app/boards/tiles.blood`, `app/boards/tilelook.blood`, `app/boards/boardfilters.blood`, `app/boards/boardfile.blood` | Boards: when tiles run, what they show, their filters and their files |
 | `app/boards/shapes.blood` | Pictures as shapes, which the window paints and a file gets as SVG |
 | `app/rows/elements.blood` | The elements of a list in a cell |
@@ -1090,6 +1105,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
+| `packages/shapes/` | Reads points, lines and areas as databases write them, and lays them out for a map. `tools/land.py` makes its outline of the land |
 | `packages/textdiff/` | Compares two texts line by line |
 | `packages/lists/` | Reads and writes lists as each database does |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |

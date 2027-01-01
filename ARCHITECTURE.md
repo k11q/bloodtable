@@ -31,6 +31,7 @@ A folder is a part of the app that a user could name. In it are what the part kn
 | `datafile` | Files with rows, such as CSV, opened as if they were a table |
 | `server` | What a server is doing: sessions, users, health, live messages, terminal |
 | `boards` | Tiles with charts |
+| `maps` | The places in rows on a map |
 | `schedule` | What runs by the clock |
 | `mcp` | Access for other programs |
 | `outside` | The `bloodtable` command in the terminal, which asks the app through `mcp` |

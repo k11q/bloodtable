@@ -5,6 +5,7 @@ bloodtable is under the MIT licence. It is built with:
 - [Blood](https://blood-lang.org), its standard library, and its packages for windows, PostgreSQL, Redis, TLS and Excel
 - [SQLite](https://sqlite.org), which is in the public domain
 - [DuckDB](https://duckdb.org), MIT licence, which is only downloaded if you install it
+- the outline of the land from [Natural Earth](https://www.naturalearthdata.com), which is in the public domain
 - the symbols and fonts of macOS
 
 The logos of the databases in `app/ui/logos.blood` are only there to say which database is meant. They are trademarks of their owners, who have nothing
