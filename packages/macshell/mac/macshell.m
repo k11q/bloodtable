@@ -223,6 +223,17 @@ int32_t blood_macshell_dark(void) {
 }
 
 // The families with a line break between them. Those that no longer fit are left out.
+// Without reading the list of all fonts, which takes a hundred times as long.
+uint64_t blood_macshell_has_font(const uint8_t *name, uint64_t len) {
+    @autoreleasepool {
+        NSString *family = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
+        if (family.length == 0) return 0;
+        NSFontDescriptor *wanted = [NSFontDescriptor fontDescriptorWithFontAttributes:@{NSFontFamilyAttribute: family}];
+        NSFontDescriptor *found = [wanted matchingFontDescriptorWithMandatoryKeys:[NSSet setWithObject:NSFontFamilyAttribute]];
+        return [[found objectForKey:NSFontFamilyAttribute] isEqual:family];
+    }
+}
+
 uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
         NSMutableSet<NSString *> *found = [NSMutableSet new];

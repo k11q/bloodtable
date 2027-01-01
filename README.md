@@ -24,6 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/k11q/bloodtable/main/packaging/inst
 
 It checks the download, puts the app into `/Applications`, or `~/Applications` if you may not write there, and never asks for your Mac's password.
 
+With Homebrew, it is `brew install k11q/tap/bloodtable`, and `brew upgrade bloodtable` for a newer one.
+
 You can also download the zip from the [releases](https://github.com/k11q/bloodtable/releases). The app has no certificate from Apple, so macOS blocks
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
