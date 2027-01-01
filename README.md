@@ -184,7 +184,7 @@ into the app instead.
 | Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
 | Backspace or Delete | Delete the selected rows when saving. Again keeps them |
 | Click a value in the panel with the whole row | Change it there for all selected rows |
-| Space | On a foreign key, look at the row that it means |
+| Space | Show or hide the panel with the whole row. On a foreign key, look at the row that it means |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
@@ -613,8 +613,9 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, a tree to search and to copy parts from, where the arrow of a foreign key opens the row that it means
-right there, only what is changed, or facts about the table, such as its size.
+at once. The arrow in a value has what fits its type: a calendar, now, NULL, the default, or the values of an enum. **Linked rows** lists the rows that
+this one belongs to, and the tables with rows that belong to it. The menu beside the search copies the row, and shows it as JSON, a tree to search and
+to copy parts from, where the arrow of a foreign key opens the row that it means right there, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
