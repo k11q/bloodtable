@@ -1,0 +1,290 @@
+/// Tests against DynamoDB Local, which is a program of AWS. `check.sh` starts it; without it these are skipped. Each has tables of its own.
+namespace bloodtable.dynamo_server_tests
+
+priv fn url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_DYNAMO") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Dynamo(bloodtable.session.Address { url: url.clone() }) }
+
+/// The tables, and the replies to `requests`.
+priv fn ask(requests: Vec<bloodtable.session.Request>, writable: bool = true) -> (Vec<bloodtable.session.Table>, Vec<bloodtable.session.Reply>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all = [r.clone() for r in bloodtable.session_tests.ask(.Open { target: target(url()), writable }, [r.clone() for r in requests])? if r != .Apart]
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    (if all[0] is .Tables(tables) { tables.clone() } else { [] }, [all[i].clone() for i in 1..all.len()])
+}
+
+/// Sends what this app itself never does, which is to make tables.
+priv fn send(action: str, body: str) -> str
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails {
+        httpwire.Error, connections.BadUrl
+    } {
+    let .Host { host, port } = connections.read_url(url())?.connection.place else { return "" }
+    let own = [("content-type", "application/x-amz-json-1.0"), ("x-amz-target", "DynamoDB_20120810.${action}")]
+    let to = sigv4.Endpoint { host: "${host}:${port}", area: "us-east-1", service: "dynamodb" }
+    let keys = sigv4.Keys { id: "local", secret: "local", token: "" }
+    let at = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let request = httpwire.Request { path: "/", headers: sigv4.sign(keys, to, own, body, at), body: body.clone() }
+    let answer = httpwire.send(httpwire.Server { host, port }, .None, .None, request)?
+    defer answer.close()
+    let raw = std.bytes.Bytes.new()
+    while answer.read(mut raw)? {}
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Makes the table `name` with the key `id` of text, and `at` if it is sorted, which is a number. `more` is for its indexes.
+priv fn made(name: str, sorted: bool = false, more: str = "")
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails {
+        httpwire.Error, connections.BadUrl
+    } {
+    let _ = send("DeleteTable", "{\"TableName\":\"${name}\"}")?
+    let (at, by) = if sorted {
+        (",{\"AttributeName\":\"at\",\"AttributeType\":\"N\"}", ",{\"AttributeName\":\"at\",\"KeyType\":\"RANGE\"}")
+    } else { ("", "") }
+    let kinds = "[{\"AttributeName\":\"id\",\"AttributeType\":\"S\"}${at}${if more == "" { "" } else { ",{\"AttributeName\":\"g\",\"AttributeType\":\"S\"}" }}]"
+    let said = send(
+        "CreateTable",
+        "{\"TableName\":\"${name}\",\"BillingMode\":\"PAY_PER_REQUEST\",\"AttributeDefinitions\":${kinds},
+        \"KeySchema\":[{\"AttributeName\":\"id\",\"KeyType\":\"HASH\"}${by}]${more}}"
+    )?
+    if !said.contains("TableDescription") { std.r#test.fail_msg(said) }
+}
+
+priv fn put(name: str, item: str)
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails {
+        httpwire.Error, connections.BadUrl
+    } {
+    let said = send("PutItem", "{\"TableName\":\"${name}\",\"Item\":${item}}")?
+    if said != "{}" { std.r#test.fail_msg(said) }
+}
+
+/// Puts items with the numbers from `first` on into it, 25 at a time.
+priv fn filled(name: str, part: str, first: u64, last: u64)
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails {
+        httpwire.Error, connections.BadUrl
+    } {
+    let at = first
+    while at < last {
+        let end = std.num.min(at + 25, last)
+        let all = ["{\"PutRequest\":{\"Item\":{\"id\":{\"S\":\"${part}\"},\"at\":{\"N\":\"${i}\"},\"n\":{\"N\":\"${i % 10}\"}}}}" for i in at..end]
+        let said = send("BatchWriteItem", "{\"RequestItems\":{\"${name}\":[${std.text.join(all, ",")}]}}")?
+        if !said.contains("\"UnprocessedItems\":{}") { std.r#test.fail_msg(said) }
+        at = end
+    }
+}
+
+priv fn named(all: [bloodtable.session.Table], name: str) -> bloodtable.session.Table {
+    for t in all { if t.name == name { return t.clone() } }
+    bloodtable.session.Table { name: "missing" }
+}
+
+priv fn rows_of(r: bloodtable.session.Reply) -> bloodtable.session.Rows {
+    if r is .Rows(rows) { rows.clone() } else { bloodtable.session.Rows { columns: ["${r}"] } }
+}
+
+priv fn when(column: str, value: str) -> bloodtable.look.Condition { bloodtable.look.Condition { column: column.clone(), value: value.clone() } }
+
+priv fn browse(t: bloodtable.session.Table, offset: u64 = 0, conditions: [bloodtable.look.Condition] = []) -> bloodtable.session.Request {
+    .Browse { table: t.clone(), look: bloodtable.look.Look { conditions: conditions.to_vec() }, offset, rows: 300 }
+}
+
+priv fn place(r: bloodtable.session.Rows, name: str) -> u64 { [i for i in 0..r.columns.len() if r.columns[i] == name].get(0) ?? 99 }
+
+/// What the grid does with a typed text.
+priv fn typed(mut e: bloodtable.edits.Edits, r: bloodtable.session.Rows, row: u64, name: str, text: str) fails { bloodtable.store.Error } {
+    let v = bloodtable.items.Page.new(r).typed(row, name, text)?
+    e.put(bloodtable.edits.Edit { row, col: place(r, name), value: bloodtable.items.shown(v), exact: v.to_text() }, false)
+}
+
+const GLOBAL: str = ",\"GlobalSecondaryIndexes\":[{
+    \"IndexName\":\"by.g\",\"KeySchema\":[{\"AttributeName\":\"g\",\"KeyType\":\"HASH\"}],\"Projection\":{\"ProjectionType\":\"KEYS_ONLY\"}}]"
+
+@tag("local") test "DynamoDB says what it is, and something else is not taken for it" {
+    provide { bloodtable.session.Machine } {
+        assert bloodtable.session_tests.ask(.Test(target(url())), [])?[0] is .Tested { server, .. } && server == "DynamoDB in us-east-1"
+        let nobody = bloodtable.session_tests.ask(.Test(target("dynamodb://localhost:1")), [])?[0].clone()
+        if !(nobody is .Failed(_) | .Lost(_)) { std.r#test.fail_msg("${nobody}") }
+    }
+}
+
+@tag("local") test "tables and their indexes are listed with their keys" {
+    provide { bloodtable.session.Machine } {
+        made("Listed-1.a", true, GLOBAL)?
+        put("Listed-1.a", "{\"id\":{\"S\":\"a\"},\"at\":{\"N\":\"1\"},\"g\":{\"S\":\"x\"},\"more\":{\"S\":\"y\"}}")?
+        let (all, _) = ask([])?
+        let (t, index) = (named(all, "Listed-1.a"), named(all, "by.g"))
+        assert t.key == ["id", "at"] && [k.kind.clone() for k in t.types.all] == ["text", "number"] && !t.is_view
+        assert index.is_view && index.schema == "Listed-1.a" && index.key == ["g"]
+        let (_, r) = ask([.Structure(t.clone()), browse(index, 0, [when("g", "x")]), .Count { table: t.clone(), look: bloodtable.look.Look {}, exact: true }])?
+        assert r[0] is .Structure { found, sql } && found.columns[1].kind == "number (sort key)" && found.indexes[0].name == "by.g"
+            && found.indexes[0].kind == "global, only keys" && sql.contains("\"KeySchema\"")
+        // The index does not have the attribute `more`.
+        assert rows_of(r[1]).columns == ["g", "at", "id"] && rows_of(r[1]).rows.len() == 1
+        assert r[2] is .Counted { total: .Some(.Exact(1)), .. }
+    }
+}
+
+@tag("local") test "a page follows the one before, also with a filter" {
+    provide { bloodtable.session.Machine } {
+        made("pages", true)?
+        for part in ["a", "b", "c", "d"] { filled("pages", part, 0, 200)? }
+        let t = named(ask([])?.0, "pages")
+        let last: Vec<bloodtable.look.Sort> = [bloodtable.look.Sort { column: "at", descending: true }]
+        let (_, r) = ask([
+            browse(t), browse(t, 300), browse(t, 600), browse(t), browse(t, 600), browse(t, 0, [when("n", "5")]), browse(t, 0, [when("id", "b")])
+            .Browse { table: t.clone(), look: bloodtable.look.Look { conditions: [when("id", "b")], sort: last }, offset: 0, rows: 300 }
+            .Browse { table: t.clone(), look: bloodtable.look.Look { conditions: [when("n", "5")] }, offset: 0, rows: 30 }
+            .Browse { table: t.clone(), look: bloodtable.look.Look { conditions: [when("n", "5")] }, offset: 30, rows: 30 }
+            .Browse { table: t.clone(), look: bloodtable.look.Look { conditions: [when("n", "5")] }, offset: 60, rows: 30 }
+            .Count { table: t.clone(), look: bloodtable.look.Look { conditions: [when("n", "5")] }, exact: true }
+            .Run(["select * from \"pages\""]), .Browse { table: t.clone(), look: bloodtable.look.Look { sql: .Some("nonsense(") }, offset: 0, rows: 5 }
+        ])?
+        let p = [rows_of(r[i]) for i in 0..11]
+        assert [x.rows.len() for x in p] == [300, 300, 200, 300, 200, 80, 200, 200, 30, 30, 20] && p[0].more && p[1].more && p[9].more && !p[10].more
+        assert p[3] == p[0] && p[4] == p[2] && p[7].rows[0][1] == .Text("199")
+        let seen = std.Set.new<str>()
+        for one in [p[0].clone(), p[1].clone(), p[2].clone()] { for row in one.rows { let _ = seen.insert("${row}") } }
+        assert seen.len() == 800 && r[11] is .Counted { total: .Some(.Exact(80)), .. } && rows_of(r[12]).rows.len() > 0
+        assert r[13] is .Failed(_)
+    }
+}
+
+/// An item with every type, as DynamoDB writes it.
+priv const EVERY: str = "{\"id\":{\"S\":\"a\"},\"big\":{\"N\":\"12345678901234567890123456789012345678\"},\"bin\":{\"B\":\"AP8=\"},
+    \"bins\":{\"BS\":[\"AA==\",\"/w==\"]},\"empty\":{\"S\":\"\"},\"list\":{\"L\":[{\"N\":\"1\"},{\"S\":\"1\"},{\"NULL\":true},{\"L\":[]}]},
+    \"map\":{\"M\":{\"S\":{\"S\":\"x\"},\"it's \\\"q\\\"\":{\"M\":{}}}},\"none\":{\"NULL\":true},\"nums\":{\"NS\":[\"1.5\",\"-2\"]},
+    \"small\":{\"N\":\"-0.00000000000000000000000000000000000000000000000001\"},\"texts\":{\"SS\":[\"p\",\"q\"]},\"yes\":{\"BOOL\":true}}"
+
+@tag("local") test "every type comes back as it was, and an item that is copied is the same" {
+    provide { bloodtable.session.Machine } {
+        made("kinds")?
+        put("kinds", EVERY)?
+        let t = named(ask([])?.0, "kinds")
+        let page = rows_of(ask([browse(t)])?.1[0])
+        let item = bloodtable.items.Page.new(page).docs[0].clone() ?? dynamo.Item {}
+        assert page.rows[0][place(page, "big")] == .Text("12345678901234567890123456789012345678") && page.rows[0][place(page, "none")] == .Null
+        // As someone pastes it as JSON and changes the key.
+        let e = bloodtable.edits.Edits { added: 1 }
+        for (name, v) in dynamo.item_from(item.to_text())?.fields {
+            let (shown, exact) = if name == "id" { (Option<str>.Some("b"), "\"b\"") } else { (bloodtable.items.shown(v), v.to_text()) }
+            let edit = bloodtable.edits.Edit { row: 1, col: place(page, name), value: shown, exact }
+            if v is .Bytes(b) { edit = bloodtable.edits.Edit { value: .Some(std.enc.hex_str(b)), is_bytes: true, ..edit } }
+            e.put(edit, false)
+        }
+        let (_, r) = ask([.Save(e.changes(t, page, .Dynamo)), browse(t, 0, [when("id", "b")])])?
+        if r[0] != .Saved { std.r#test.fail_msg("${r[0]}") }
+        let second = bloodtable.items.Page.new(rows_of(r[1])).docs[0].clone() ?? dynamo.Item {}
+        for (name, v) in item.fields {
+            if name != "id" && !(second.get(name) is .Some(other) && other.is_same(v)) { std.r#test.fail_msg("${name}: ${second.to_text()}") }
+        }
+        assert second.fields.len() == item.fields.len()
+        // Deleting compares all of them.
+        let gone = bloodtable.edits.Edits { deleted: [0] }
+        let (_, r) = ask([.Save(gone.changes(t, rows_of(r[1]), .Dynamo)), browse(t)])?
+        if r[0] != .Saved { std.r#test.fail_msg("${r[0]}") }
+        assert rows_of(r[1]).rows.len() == 1
+    }
+}
+
+@tag("local") test "a change of somebody else is never overwritten" {
+    provide { bloodtable.session.Machine } {
+        made("edits")?
+        for id in ["a", "b", "c"] { put("edits", "{\"id\":{\"S\":\"${id}\"},\"n\":{\"N\":\"1\"},\"t\":{\"S\":\"x\"}}")? }
+        let t = named(ask([])?.0, "edits")
+        let find = browse(t, 0, [when("id", "a")])
+        let old = rows_of(ask([find.clone()])?.1[0])
+        let e = bloodtable.edits.Edits {}
+        typed(mut e, old, 0, "n", "2")?
+        e.put(bloodtable.edits.Edit { row: 0, col: place(old, "t"), value: .None, is_default: true }, false)
+        let save = bloodtable.session.Request.Save(e.changes(t, old, .Dynamo))
+        // The second time, `n` is not as it was loaded.
+        let (_, r) = ask([save.clone(), find.clone(), save.clone()])?
+        assert r[0] == .Saved && rows_of(r[1]).columns == ["id", "n"] && rows_of(r[1]).rows[0][1] == .Text("2")
+        assert r[2] is .Failed(m) && m.contains("changed or deleted since") && m.contains("Nothing was saved")
+        let gone = bloodtable.session.Request.Save(bloodtable.edits.Edits { deleted: [0] }.changes(t, old, .Dynamo))
+        assert ask([gone.clone()])?.1[0] is .Failed(_)
+        // One that is gone does not come back with only the changed attribute.
+        let now = rows_of(r[1])
+        let late = bloodtable.edits.Edits {}
+        typed(mut late, now, 0, "n", "3")?
+        let (_, r) = ask([
+            .Save(bloodtable.edits.Edits { deleted: [0] }.changes(t, now, .Dynamo)), .Save(late.changes(t, now, .Dynamo)), find.clone()
+        ])?
+        assert r[0] == .Saved && r[1] is .Failed(_) && rows_of(r[2]).rows.is_empty()
+    }
+}
+
+@tag("local") test "several changes are saved together or not at all" {
+    provide { bloodtable.session.Machine } {
+        made("together")?
+        for id in ["a", "b"] { put("together", "{\"id\":{\"S\":\"${id}\"},\"n\":{\"N\":\"1\"}}")? }
+        let t = named(ask([])?.0, "together")
+        let page = rows_of(ask([browse(t)])?.1[0])
+        let e = bloodtable.edits.Edits { added: 1 }
+        typed(mut e, page, 0, "n", "5")?
+        // This key is there already.
+        typed(mut e, page, 2, "id", "b")?
+        let (_, r) = ask([.Save(e.changes(t, page, .Dynamo)), browse(t)])?
+        assert r[0] is .Failed(m) && m.contains("with this key already") && m.contains("Nothing was saved") && rows_of(r[1]) == page
+        typed(mut e, page, 2, "id", "c")?
+        let (_, r) = ask([.Save(e.changes(t, page, .Dynamo)), browse(t)])?
+        assert r[0] == .Saved && rows_of(r[1]).rows.len() == 3
+        let many = bloodtable.edits.Edits { added: 101 }
+        for i in 0..101 { typed(mut many, page, 2 + i, "id", "m${i}")? }
+        let (_, r) = ask([.Save(many.changes(t, page, .Dynamo)), browse(t)])?
+        assert r[0] is .Failed(m) && m.contains("up to 100") && rows_of(r[1]).rows.len() == 3
+    }
+}
+
+@tag("local") test "statements run, and read-only refuses those that change" {
+    provide { bloodtable.session.Machine } {
+        made("runs")?
+        let insert = "insert into \"runs\" value {'id': 'a', 'n': 1}"
+        assert ask([.Run([insert.clone()])], false)?.1[0] is .Failed(_)
+        let (_, r) = ask([
+            .Run([insert.clone()]), .Run([insert.clone()]), .Run(["update \"runs\" set n = 2 where id = 'a' returning all new *"])
+            .Run(["select n from \"runs\" where id = 'a'"]), .Run(["drop table \"runs\""]), .Run(["delete from \"runs\" where id = 'a'"])
+            .Run(["select * from \"runs\""])
+        ])?
+        assert r[0] == .Done(1) && r[1] is .Failed(m) && m.contains("uplicate") && rows_of(r[2]).rows.len() == 1
+        assert rows_of(r[3]).columns == ["n"] && rows_of(r[3]).rows == [[.Text("2")]] && r[4] is .Failed(_) && r[5] == .Done(1) && rows_of(r[6]).rows.is_empty()
+    }
+}
+
+@tag("local") test "all items are written to a file, with a column for each attribute" {
+    provide { bloodtable.session.Machine } {
+        made("files")?
+        put("files", "{\"id\":{\"S\":\"a\"},\"n\":{\"N\":\"12345678901234567890123456789012345678\"}}")?
+        put("files", "{\"id\":{\"S\":\"b\"},\"late\":{\"SS\":[\"x\"]}}")?
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for format in [rowtext.Format.Csv, .Json] {
+            let path = dir.join("out")?
+            let (_, r) = ask([.Export(bloodtable.session.Export { table: "files", sql: "select * from \"files\"", path: path.clone(), format, by_app: true })])?
+            if r[0] is .Failed(m) { std.r#test.fail_msg(m) }
+            let text = std.sys.Fs.read_text(path)?
+            for one in ["id", "late", "12345678901234567890123456789012345678"] { if !text.contains(one) { std.r#test.fail_msg(text) } }
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+@tag("local") test "one whole value is read by its key" {
+    provide { bloodtable.session.Machine } {
+        made("whole")?
+        put("whole", "{\"id\":{\"S\":\"a\"},\"m\":{\"M\":{\"x\":{\"N\":\"1\"}}}}")?
+        let (_, r) = ask([
+            .Whole("select \"m\" from \"whole\" where \"id\" = 'a'"), .Whole("select \"m\" from \"whole\" where \"id\" = 'none'")
+            .Values { column: "m", sql: "" }
+        ])?
+        assert r[0] is .Whole(.Some(text)) && text.contains("\"x\"") && r[1] is .Failed(_) && r[2] is .Failed(_)
+    }
+}

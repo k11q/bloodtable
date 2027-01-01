@@ -1,0 +1,101 @@
+/// Conditions for DynamoDB in PartiQL. A value there only equals one of its own type, so one that someone typed is looked for as each type that it can be.
+namespace bloodtable.dynamolook
+
+pub fn compares() -> Vec<bloodtable.look.Compare> {
+    [
+        .Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .InListOrNull, .IsNull
+        .NotNull, .IsEmpty, .NotEmpty
+    ]
+}
+
+/// Why the items cannot be read like this, if they cannot.
+pub fn refusal(look: bloodtable.look.Look, table: bloodtable.session.Table) -> Option<str> {
+    if !look.off && look.sql is .None {
+        for c in look.conditions {
+            if !c.on || compares().contains(c.compare) { continue }
+            return .Some("DynamoDB has no condition \"${c.compare.label()}\". It knows how a text starts, and what it contains.")
+        }
+    }
+    if look.sort.is_empty() { return .None }
+    let by = if table.key.len() > 1 && look.sort.len() == 1 { look.sort[0].column == table.key[1] } else { false }
+    if by && look.is_filtered() && !reads_all(table, look) { return .None }
+    .Some(
+        if table.key.len() > 1 {
+            "DynamoDB only sorts by ${table.key[1]}, and only the items with one ${table.key[0]}. Filter by that first."
+        } else {
+            "DynamoDB cannot sort this table, because its key has only one part."
+        }
+    )
+}
+
+/// Whether DynamoDB has to read every item to find these.
+pub fn reads_all(table: bloodtable.session.Table, look: bloodtable.look.Look) -> bool {
+    look.is_filtered() && (table.key.is_empty() || !sqltext.partiql_finds(all(table, look), table.key[0]))
+}
+
+/// The statement that finds the items. Its pages are not part of it.
+pub fn all(table: bloodtable.session.Table, look: bloodtable.look.Look, what: str = "*") -> str {
+    let filter = if look.is_filtered() { " where ${written(look, table)}" } else { "" }
+    let order = if look.sort.is_empty() { "" } else { " order by ${quoted(look.sort[0].column)}${if look.sort[0].descending { " desc" } else { "" }}" }
+    "select ${what} from ${bloodtable.look.table_name(table, .Dynamo)}${filter}${order}"
+}
+
+priv fn quoted(name: str) -> str { sqltext.quote(name, .Dynamo) }
+
+/// The conditions as someone would write them.
+pub fn written(look: bloodtable.look.Look, table: bloodtable.session.Table) -> str {
+    if look.sql is .Some(sql) { return sql.clone() }
+    let on = [condition(c, bloodtable.look.kind_in(table, c.column)) for c in look.conditions if c.on]
+    std.text.join(on, if look.any { " or " } else { " and " })
+}
+
+/// What a typed value can be there. An attribute of a key has just one type, which is its `kind`.
+priv fn literals(value: str, kind: str) -> Vec<str> {
+    let text = sqltext.literal(value, .Dynamo)
+    if kind == "text" { return [text] }
+    let out: Vec<str> = if kind == "number" { [] } else { [text.clone()] }
+    if (try dynamo.from_text(value)) is .Ok(v) && !(v is .Null | .Text(_)) && v.to_partiql() is .Some(other) {
+        out = if kind == "number" { [other] } else { [other, text.clone()] }
+    }
+    if out.is_empty() { [text] } else { out }
+}
+
+priv fn any_of(parts: Vec<str>) -> str { if parts.len() == 1 { parts[0].clone() } else { "(${std.text.join(parts, " or ")})" } }
+
+priv fn condition(c: bloodtable.look.Condition, kind: str) -> str {
+    let name = quoted(c.column)
+    if c.path != "" { for part in c.path.split(".") { name.push(".${quoted(part)}") } }
+    let values = literals(c.value, if c.path == "" { kind } else { "" })
+    let listed: Vec<str> = []
+    for one in bloodtable.look.split_list(c.value) { for v in literals(one, if c.path == "" { kind } else { "" }) { listed.push(v.clone()) } }
+    let among = "${name} in [${std.text.join(listed, ", ")}]"
+    let same = if values.len() == 1 { "${name} = ${values[0]}" } else { "${name} in [${std.text.join(values, ", ")}]" }
+    let is_null = "attribute_type(${name}, 'NULL')"
+    let is_empty = "(${name} is missing or ${is_null} or ${name} = '')"
+    match c.compare {
+        .Equals => same
+        .NotEquals => if values.len() == 1 { "${name} <> ${values[0]}" } else { "not ${same}" }
+        .Greater => any_of(["${name} > ${v}" for v in values])
+        .Less => any_of(["${name} < ${v}" for v in values])
+        .AtLeast => any_of(["${name} >= ${v}" for v in values])
+        .AtMost => any_of(["${name} <= ${v}" for v in values])
+        .Between => {
+            let ends = literals(c.second, if c.path == "" { kind } else { "" })
+            // Both ends have the same type.
+            if ends.len() != values.len() { ends = [sqltext.literal(c.second, .Dynamo)]; values = [sqltext.literal(c.value, .Dynamo)] }
+            any_of(["${name} between ${values[i]} and ${ends[i]}" for i in 0..values.len()])
+        }
+        .Contains => any_of(["contains(${name}, ${v})" for v in values])
+        .NotContains => "not ${any_of(["contains(${name}, ${v})" for v in values])}"
+        .StartsWith => "begins_with(${name}, ${sqltext.literal(c.value, .Dynamo)})"
+        .InList => among
+        .NotInList => "not ${among}"
+        .InListOrNull => "(${among} or ${is_null})"
+        .IsNull => is_null
+        .NotNull => "(${name} is not missing and not ${is_null})"
+        .IsEmpty => is_empty
+        .NotEmpty => "not ${is_empty}"
+        // They never come here, because of `refusal`.
+        .EndsWith | .Matches => same
+    }
+}

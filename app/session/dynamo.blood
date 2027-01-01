@@ -1,0 +1,379 @@
+/// Answers requests from DynamoDB. `dynamo_wire.blood` sends them, and `dynamo_files.blood` exports.
+namespace bloodtable.session
+
+/// The most tables that are listed, and for how many of them their keys and indexes are asked for, which takes a request for each.
+priv const DYN_TABLES: u64 = 10_000
+priv const DYN_DESCRIBED: u64 = 200
+/// What one transaction can have.
+priv const DYN_TOGETHER: u64 = 100
+priv const DYN_GONE: str = "An item was changed or deleted since it was loaded."
+priv const DYN_NOTHING: str = "Nothing was saved."
+priv const DYN_NO_TABLES: str = "Change tables in the console of AWS, or with its CLI. PartiQL only knows items."
+
+/// Where the pages of a statement begin that were loaded before: the mark of the server, and how many items behind it.
+priv struct DynPages { sql: str, marks: Vec<(u64, str, u64)> = [] }
+
+pub fn dynamo_errand(url: str, token: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let d = dyn_config(url, token, door)?
+        let said = dyn_greet(d)?
+        let .Serve { talk, writable, start, .. } = errand else { return .Some(.Tested { server: "DynamoDB in ${d.to.area}", ms: 0 }) }
+        d.stop = .Some(talk.stop.sqlite)
+        d.limit = start.limit
+        d.writable = writable
+        let bad = run_start(talk, start) { sql => try { dyn_run(mut d, sql, 1)? } catch { e => dyn_failure(e) } }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        d.started = std.sys.Clock.now()
+        if start.quiet { reply(talk, .Alive) } else {
+            let tables = if said == "" { dyn_tables(mut d)? } else { [] }
+            say(talk, if said == "" { [] } else { ["The tables cannot be listed. ${said}"] })
+            reply(talk, .Tables(tables.clone()))
+            reply(talk, typed_catalog(tables))
+        }
+        serve(talk) { request => (guarded(writable, request, .Dynamo) { dyn_answer(mut d, talk, request) }, .None) }
+    } catch { e => {
+        let r = dyn_failure(e)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+/// Finds out whether this is DynamoDB and takes the keys. Returns why the tables cannot be listed, if this user may not do that.
+priv fn dyn_greet(d: Dyn) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let v = try { dyn_ask(d, "ListTables", "{\"Limit\":1}")? } catch {
+        DynError.Fault(f) if f.kind == "AccessDeniedException" => return f.text()
+        e => fail e
+    }
+    if v.get_view("TableNames") is .None { fail DynError.Said("This server is not DynamoDB.") }
+    ""
+}
+
+priv fn dyn_answer(mut d: Dyn, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    d.started = std.sys.Clock.now()
+    if request is .Browse { look, table, .. } | .Count { look, table, .. } {
+        if bloodtable.look.refusal(look, .Dynamo, table) is .Some(why) { return .Failed(why) }
+    }
+    try {
+        match request {
+            .Tables => {
+                let tables = dyn_tables(mut d)?
+                reply(talk, .Tables(tables.clone()))
+                typed_catalog(tables)
+            }
+            .Browse { table, look, offset, rows } => dyn_browse(mut d, table, look, offset, rows)?
+            .Count { table, look, exact, .. } => {
+                let total: Option<Total> = if exact { .Some(.Exact(dyn_count(d, table, look)?)) } else { dyn_guess(d, table, look) }
+                .Counted { table: table.clone(), look: look.clone(), total, exact }
+            }
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                d.started = std.sys.Clock.now()
+                try { dyn_run(mut d, sql, request.most())? } catch { e => dyn_failure(e) }
+            }
+            .Save(changes) => dyn_save(d, changes)
+            .Export(x) => dyn_export(d, talk, x)?
+            .Structure(table) => dyn_structure(d, table)?
+            .Whole(sql) => dyn_whole(d, sql)?
+            .Ping => { let _ = dyn_greet(d)?; .Alive }
+            .Values { .. } => .Failed(NO_VALUES)
+            .Explain { .. } => .Failed("DynamoDB does not tell how it runs a statement.")
+            .Alter { .. } => .Failed(DYN_NO_TABLES)
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Import(_) => .Failed("Files cannot be imported here.")
+            _ => usual(talk, request, .Dynamo)
+        }
+    } catch { e => dyn_failure(e) }
+}
+
+pub const NO_VALUES: str = "DynamoDB cannot list the values of an attribute. Add a condition instead."
+
+priv fn dyn_list(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    if v.get_view(name) is .Some(.List { items }) { [items[i].clone() for i in 0..items.len()] } else { [] }
+}
+
+priv fn dyn_tables(mut d: Dyn) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let names: Vec<str> = []
+    let after = ""
+    while names.len() < DYN_TABLES {
+        let v = dyn_ask(d, "ListTables", if after == "" { "{}" } else { "{\"ExclusiveStartTableName\":${std.json.encode(after.clone())}}" })?
+        for one in dyn_list(v, "TableNames") { if one is .Str { value } { names.push(value.clone()) } }
+        let next = elastic_text(v, "LastEvaluatedTableName")
+        if next == "" || next == after { break }
+        after = next
+    }
+    let out: Vec<Table> = []
+    for i in 0..names.len() {
+        if i >= DYN_DESCRIBED { out.push(Table { name: names[i].clone() }); continue }
+        match try dyn_about(d, names[i]) {
+            .Ok(about) => for t in dyn_shape(names[i], about) {
+                if t.schema == "" && !t.key.is_empty() { let _ = d.parts.insert(t.name.clone(), t.key[0].clone()) }
+                out.push(t.clone())
+            }
+            // This user may not ask, or someone deletes the table right now.
+            .Err(.Fault(_)) => out.push(Table { name: names[i].clone() })
+            .Err(e) => fail e
+        }
+    }
+    out
+}
+
+priv fn dyn_about(d: Dyn, name: str) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    dyn_ask(d, "DescribeTable", "{\"TableName\":${std.json.encode(name.clone())}}")?.get("Table") ?? .Null
+}
+
+/// The table, and then its indexes, as what it is made of says.
+pub fn dyn_shape(name: str, about: std.json.Value) -> Vec<Table> {
+    let kinds = [(elastic_text(a, "AttributeName"), elastic_text(a, "AttributeType")) for a in dyn_list(about, "AttributeDefinitions")]
+    let out = [dyn_keyed(Table { name: name.clone() }, about, kinds)]
+    for list in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
+        for index in dyn_list(about, list) {
+            out.push(dyn_keyed(Table { schema: name.clone(), name: elastic_text(index, "IndexName"), is_view: true, is_stored: true }, index, kinds))
+        }
+    }
+    out
+}
+
+/// The partition key comes first, and then the sort key if there is one.
+priv fn dyn_keyed(move t: Table, about: std.json.Value, kinds: [(str, str)]) -> Table {
+    for role in ["HASH", "RANGE"] {
+        for k in dyn_list(about, "KeySchema") {
+            let name = elastic_text(k, "AttributeName")
+            if elastic_text(k, "KeyType") != role || name == "" { continue }
+            t.key.push(name.clone())
+            for (other, kind) in kinds {
+                if other == name { t.types.all.push(Typed { name: name.clone(), kind: match kind { "S" => "text", "N" => "number", _ => "bytes" } }) }
+            }
+        }
+    }
+    t
+}
+
+/// One answer to a statement: its items, and where the rest begins or nothing.
+priv fn dyn_page(d: Dyn, sql: str, mark: str, most: u64, strong: bool) -> (Vec<std.json.Value>, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let body = "{\"Statement\":${std.json.encode(sql.clone())}"
+    if most > 0 { body.push(",\"Limit\":${most}") }
+    if strong { body.push(",\"ConsistentRead\":true") }
+    if mark != "" { body.push(",\"NextToken\":${std.json.encode(mark.clone())}") }
+    let v = dyn_ask(d, "ExecuteStatement", "${body}}")?
+    (dyn_list(v, "Items"), elastic_text(v, "NextToken"))
+}
+
+/// Whether the newest values are asked for. That costs twice as much, so not where the whole table is read, and an index does not have them.
+priv fn dyn_is_strong(d: Dyn, sql: str) -> bool {
+    let .Some((name, index)) = sqltext.partiql_source(sql) else { return false }
+    if index != "" { return false }
+    if !sqltext.partiql_filters(sql) { return true }
+    (try d.parts.get(name)) is .Ok(key) && sqltext.partiql_finds(sql, key)
+}
+
+/// Gives `on` each item with its place behind the mark that it came after, until that says no.
+@inline
+priv fn dyn_each(d: Dyn, sql: str, mark: str, most: u64, on: |std.json.Value, str, u64| -> bool) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    // With a condition, the server would count what it looks at, and not what it finds.
+    let (strong, at, left) = (dyn_is_strong(d, sql), mark.clone(), if sqltext.partiql_filters(sql) { 0 } else { most })
+    loop {
+        let (items, next) = dyn_page(d, sql, at, left, strong)?
+        for i in 0..items.len() { if !on(items[i], at, i) { return "" } }
+        if next == "" || next == at { return "" }
+        at = next
+        if left > 0 { left = left.saturating_sub(items.len()); if left == 0 { return at } }
+    }
+}
+
+/// The items of one page. Goes on from the nearest place that is known.
+priv fn dyn_browse(mut d: Dyn, table: Table, look: bloodtable.look.Look, offset: u64, rows: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let sql = bloodtable.look.page_sql(table, look, .Dynamo, rows, offset)
+    let known = std.mem.replace(mut d.pages, .None)
+    let pages = if known is .Some(p) && p.sql == sql && offset > 0 { p } else { DynPages { sql: sql.clone() } }
+    let (at, mark, skip): (u64, str, u64) = (0, "", 0)
+    for (place, m, s) in pages.marks {
+        if place > offset || place <= at { continue }
+        at = place
+        mark = m.clone()
+        skip = s
+    }
+    let (found, first): (DynRows, str) = (DynRows.new(table.key), mark.clone())
+    let next: Option<(str, u64)> = .None
+    let rest = dyn_each(d, sql, mark, skip + offset - at + rows) { item, from, i =>
+        if from == first && i < skip { return true }
+        if at < offset { at += 1; return true }
+        if found.rows.rows.len() == rows { next = .Some((from.clone(), i)); return false }
+        found.add(item)
+        true
+    }?
+    if rest != "" { next = .Some((rest, 0)) }
+    if next is .Some((m, s)) {
+        found.rows.more = true
+        if ![place == offset + rows for (place, _, _) in pages.marks].contains(true) { pages.marks.push((offset + rows, m.clone(), s)) }
+    }
+    d.pages = .Some(pages)
+    .Rows(found.done())
+}
+
+/// Items as rows: first the key, and then a column for each other attribute that any of them has.
+pub struct DynRows { key: Vec<str>, rows: MongoRows }
+
+pub fn DynRows.new(key: [str]) -> DynRows { DynRows { key: key.to_vec(), rows: MongoRows {} } }
+
+pub fn DynRows.add(mut r: DynRows, v: std.json.Value) {
+    let read: Option<dynamo.Item> = try dynamo.item_of(v)
+    let item = read.clone() ?? dynamo.Item {}
+    let row: Vec<Cell> = [.Missing for _ in r.rows.columns]
+    // The server sends them in any order.
+    let names = [name.clone() for (name, _) in item.fields if !r.key.contains(name)]
+    names.sort()
+    let rest = dynamo.Item {}
+    let all = [k.clone() for k in r.key if item.get(k) is .Some(_)]
+    for name in names { all.push(name.clone()) }
+    for name in all {
+        let .Some(value) = item.get(name) else { continue }
+        if (try r.rows.places.get(name)) is .Err(_) && r.rows.columns.len() >= MONGO_FIELDS { rest.fields.push((name.clone(), value)); continue }
+        let (cell, kind) = dyn_cell(value)
+        r.rows.put(mut row, name, cell, kind)
+    }
+    if !rest.fields.is_empty() { r.rows.put(mut row, MONGO_REST, .Partial(bloodtable.shortened(rest.to_text(), MAX_VALUE_BYTES)), .Text) }
+    r.rows.rows.push(row)
+    // Without it, the item cannot be changed.
+    let text = if read is .None || r.rows.kept > MONGO_KEPT { "" } else { item.to_json() }
+    r.rows.kept += text.len()
+    r.rows.docs.push(text)
+}
+
+pub fn DynRows.done(r: DynRows) -> Rows {
+    let out = r.rows.done()
+    // Without them, no item could be added.
+    if out.rows.is_empty() { out.columns = r.key.clone(); out.kinds = [.Text for _ in r.key] }
+    out
+}
+
+/// What the grid shows of a value.
+pub fn dyn_cell(v: dynamo.Value) -> (Cell, Kind) {
+    match v {
+        .Null => (.Null, .Text)
+        .Bytes(b) => (blob_cell(b, b.len()), .Bytes)
+        .Number(n) => (.Text(n.clone()), .Number)
+        .Bool(b) => (.Text("${b}"), .Bool)
+        _ => (full_cell(bloodtable.items.shown(v) ?? ""), .Text)
+    }
+}
+
+/// What DynamoDB wrote down about the number of items. It does that about every six hours.
+priv fn dyn_guess(d: Dyn, table: Table, look: bloodtable.look.Look) -> Option<Total>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if look.is_filtered() || table.is_view { return .None }
+    let .Ok(about) = try dyn_about(d, table.name) else { return .None }
+    if about.get_view("ItemCount") is .Some(n) && n.as_u64() is .Some(n) { .Some(.About(n)) } else { .None }
+}
+
+priv fn dyn_count(d: Dyn, table: Table, look: bloodtable.look.Look) -> u64
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let n: u64 = 0
+    let _ = dyn_each(d, bloodtable.look.count_sql(table, look, .Dynamo), "", 0) { _, _, _ => n += 1; true }?
+    n
+}
+
+/// Runs a statement of the user and keeps up to `limit` items.
+priv fn dyn_run(mut d: Dyn, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let source = sqltext.partiql_source(sql) ?? ("", "")
+    let key: Vec<str> = if (try d.parts.get(source.0)) is .Ok(k) { [k.clone()] } else { [] }
+    let found = DynRows.new(key)
+    if sqltext.effect(sql, .Dynamo) != .Reads {
+        let v = dyn_change(d, "ExecuteStatement", "{\"Statement\":${std.json.encode(sql.clone())}}")?
+        for item in dyn_list(v, "Items") { found.add(item) }
+        // A statement there is about one item.
+        if found.rows.rows.is_empty() { return .Done(1) }
+    } else {
+        let rest = dyn_each(d, sql, "", limit) { item, _, _ =>
+            if found.rows.rows.len() == limit { found.rows.more = true; return false }
+            found.add(item)
+            true
+        }?
+        found.rows.more = found.rows.more || rest != ""
+    }
+    .Rows(found.done())
+}
+
+priv fn dyn_whole(d: Dyn, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let (items, _) = dyn_page(d, sql, "", 1, true)?
+    if items.is_empty() { return .Failed(NO_ROW) }
+    let item = dynamo.item_of(items[0]) ?? dynamo.Item {}
+    if item.fields.is_empty() { return .Failed(NO_ROW) }
+    match item.fields[0].1 {
+        .Null => .Whole(.None)
+        .Bytes(b) => whole_bytes(b.clone())
+        v => whole(bloodtable.items.shown(v) ?? "")
+    }
+}
+
+/// The attributes of its keys, which are the only ones that the server knows, and its indexes.
+priv fn dyn_structure(d: Dyn, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let name = if table.schema == "" { table.name.clone() } else { table.schema.clone() }
+    let about = dyn_about(d, name)?
+    let all = dyn_shape(name, about)
+    let own = ([t.clone() for t in all if t.name == table.name && t.schema == table.schema].get(0) ?? return .Failed("This is not there any more.")).clone()
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone(), key: own.key.clone() }
+    for i in 0..own.types.all.len() {
+        let role = if i == 0 { "partition key" } else { "sort key" }
+        out.columns.push(structure.Column { name: own.types.all[i].name.clone(), kind: "${own.types.all[i].kind} (${role})", nullable: false, key: true })
+    }
+    for t in all {
+        if !t.is_view || table.is_view { continue }
+        let local = [elastic_text(i, "IndexName") for i in dyn_list(about, "LocalSecondaryIndexes")].contains(t.name)
+        let has = ""
+        for i in dyn_list(about, if local { "LocalSecondaryIndexes" } else { "GlobalSecondaryIndexes" }) {
+            if elastic_text(i, "IndexName") == t.name { has = elastic_text(i.get("Projection") ?? .Null, "ProjectionType") }
+        }
+        let holds = if has == "ALL" { "all attributes" } else if has == "KEYS_ONLY" { "only keys" } else { "some attributes" }
+        let kind = "${if local { "local" } else { "global" }}, ${holds}"
+        out.indexes.push(structure.Index { name: t.name.clone(), columns: std.text.join(t.key, ", "), kind })
+    }
+    .Structure { found: out, sql: bloodtable.laid_out(about.encode()) }
+}
+
+/// Saves all changes or none. Each has the condition that nobody changed the item since it was loaded.
+priv fn dyn_save(d: Dyn, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if changes.len > DYN_TOGETHER {
+        return .Failed("DynamoDB saves up to ${DYN_TOGETHER} items together, and these are ${changes.len}. Save some of them first.\n${DYN_NOTHING}")
+    }
+    let all: Vec<(str, str)> = []
+    for c in changes {
+        let end = c.sql.find("\n") ?? c.sql.len()
+        let action = c.sql[0..end].clone()
+        if !(action is "PutItem" | "UpdateItem" | "DeleteItem") { return .Failed("This change cannot be sent.") }
+        all.push((action, c.sql[end..c.sql.len()].clone()))
+    }
+    let (action, body) = if all.len() == 1 { all[0].clone() } else {
+        let parts = ["{\"${name[0..name.len() - "Item".len()]}\":${text}}" for (name, text) in all]
+        ("TransactWriteItems", "{\"TransactItems\":[${std.text.join(parts, ",")}]}")
+    }
+    let problem: Option<DynError> = try { let _ = dyn_change(d, action, body)?; .None } catch { e => .Some(e) }
+    match problem {
+        .None => .Saved
+        .Some(.Fault(f)) => {
+            let at = ([i for i in 0..f.reasons.len() if f.reasons[i] != "None"].get(0) ?? 0)
+            let why = if f.is_clash() {
+                if at < all.len() && all[at].0 == "PutItem" { "There is an item with this key already." } else { DYN_GONE }
+            } else if f.reasons.contains("TransactionConflict") || f.kind == "TransactionConflictException" {
+                "Someone else changes one of these items right now."
+            } else {
+                f.text()
+            }
+            if f.has_expired() { .Lost("${why}\n${DYN_NOTHING}") } else { .Failed("${why}\n${DYN_NOTHING}") }
+        }
+        .Some(e) => dyn_failure(e)
+    }
+}
