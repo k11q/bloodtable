@@ -1,0 +1,217 @@
+/// Answers requests from Trino. Its catalogs are what other servers call databases. `trino_http.blood` has the protocol.
+namespace bloodtable.session
+
+priv const NO_ORDER: str = "Sort by a column to see further pages. Without an order, Trino can show the same rows again and leave out others."
+priv const TRINO_READS: str = "This app only reads from Trino and runs SQL. Write a statement to change something."
+
+pub fn trino_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let t = trino_config(url, door)?
+        match errand {
+            .Serve { talk, writable, start, .. } => {
+                let _ = trino_greet(mut t)?
+                t.stop = .Some(talk.stop.sqlite)
+                t.limit = start.limit
+                t.writable = writable
+                let bad = run_start(talk, start) { sql => trino_reply(mut t, talk, sql, 1) }
+                if bad is .Some(_) { return bad }
+                begin(talk, start, .Tables)
+                if start.quiet { reply(talk, .Alive) } else { reply(talk, trino_lists(mut t, talk)?) }
+                serve(talk) { request => (guarded(writable, request, .Trino) { trino_answer(mut t, talk, request) }, .None) }
+            }
+            .Version => .Some(.Tested { server: trino_greet(mut t)?, ms: 0 })
+            // The worker itself stops.
+            .Halt(_) => .None
+        }
+    } catch { e => {
+        let r = trino_failure(e)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+priv fn trino_failure(e: TrinoError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()), .Stopped => .Failed(STOPPED) } }
+
+/// Returns the name of the server with its version, once it takes this user.
+priv fn trino_greet(mut t: Trino) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let found = trino_texts(mut t, "select version()")?
+    if found.is_empty() { fail TrinoError.Said(NOT_TRINO) }
+    "Trino ${found[0][0]}"
+}
+
+/// Runs a statement and keeps up to `limit` rows.
+priv fn trino_run(mut t: Trino, talk: Talk, sql: str, own: bool, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let q = trino_start(mut t, sql, own)?
+    let out = Rows {}
+    while trino_next(mut t, mut q)? is .Some(row) {
+        if out.rows.len() < limit { out.rows.push(trino_cells(row, q.columns, talk.cut)); continue }
+        out.more = true
+        // One that changes something must come to its end.
+        if q.does == "" { let _ = trino_leave(t, mut q); break }
+    }
+    out.columns = [c.name.clone() for c in q.columns]
+    out.kinds = [trino_kind_of(c.kind) for c in q.columns]
+    if own && q.first is .Some(_) { reply(talk, .Timed(Timing { first: q.first })) }
+    let only = if out.columns.len() == 1 { out.columns[0].clone() } else { "" }
+    if out.columns.is_empty() || q.does != "" && (only is "rows" | "result") { .Done(q.count) } else { .Rows(out) }
+}
+
+priv fn trino_cells(row: std.json.Value, columns: [TrinoColumn], cut: u64) -> Vec<Cell> {
+    let .List { items } = row else { return [] }
+    [trino_cell(items[i], columns[i], cut) for i in 0..columns.len]
+}
+
+/// The same as an answer, for a statement of the user.
+priv fn trino_reply(mut t: Trino, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try { trino_run(mut t, talk, sql, true, limit)? } catch { e => trino_failure(e) }
+}
+
+/// The plan is one long text, which is shown line by line.
+priv fn trino_explain(mut t: Trino, talk: Talk, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r = trino_reply(mut t, Talk { cut: MAX_WHOLE_BYTES, ..talk }, sql, 1)
+    if r is .Rows(found) && found.rows.len() == 1 && found.rows[0][0] is .Text(text) { plan_rows([], std.text.trim(text)) } else { r }
+}
+
+/// All rows of a statement of this app, as texts.
+priv fn trino_texts(mut t: Trino, sql: str) -> Vec<Vec<str>>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let q = trino_start(mut t, sql, false)?
+    let out: Vec<Vec<str>> = []
+    while trino_next(mut t, mut q)? is .Some(.List { items }) {
+        out.push([if items[i] is .Null { "" } else { trino_plain(items[i], q.columns[i]) } for i in 0..items.len()])
+    }
+    out
+}
+
+priv fn trino_answer(mut t: Trino, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        match request {
+            .Tables => trino_lists(mut t, talk)?
+            .Databases => .Databases([row[0].clone() for row in trino_texts(mut t, "show catalogs")?])
+            .Browse { look, offset, .. } if offset > 0 && look.sort.is_empty() => .Failed(NO_ORDER)
+            .Browse { table, look, offset, rows } => trino_run(
+                mut t, talk, bloodtable.look.page_sql(table, look, .Trino, rows + 1, offset), false, rows
+            )?
+            .Values { column, sql } => values_of(column, trino_run(mut t, talk, sql, false, bloodtable.MOST_VALUES)?)
+            .Count { table, look, exact, few } => count_rows(table, look, exact, few, .Trino) { sql =>
+                try { trino_run(mut t, talk, sql, false, 1)? } catch { e => trino_failure(e) }
+            }
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                trino_reply(mut t, talk, sql, request.most())
+            }
+            .Explain { sql, measure } => trino_explain(mut t, talk, "explain ${if measure { "analyze " } else { "" }}${sql}")
+            .Export(e) => trino_export(mut t, talk, e)?
+            .Structure(table) => trino_structure(mut t, table)?
+            .Whole(sql) => trino_whole(mut t, sql)?
+            .Ping => { let _ = trino_wire(t, trino_ask("GET", "/v1/info")) { => true }?; .Alive }
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Save(_) | .Import(_) | .Alter { .. } => .Failed(TRINO_READS)
+            _ => usual(talk, request, .Trino)
+        }
+    } catch { e => trino_failure(e) }
+}
+
+/// Sends the tables of the catalog, and returns what is in them. Without a catalog there are none, and the user chooses one.
+priv fn trino_lists(mut t: Trino, talk: Talk) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let (tables, out): (Vec<Table>, sqltext.Catalog) = ([], sqltext.Catalog {})
+    if t.home.0 == "" { reply(talk, .Tables(tables)); return .Catalog(out) }
+    let info = "${sqltext.quote(t.home.0, .Trino)}.information_schema"
+    for row in trino_texts(
+        mut t, "select table_schema, table_name, table_type from ${info}.tables where table_schema <> 'information_schema' order by 1, 2"
+    )? { tables.push(Table { schema: row[0].clone(), name: row[1].clone(), is_view: row[2] == "VIEW" }) }
+    // Without the types, filters only work for text, and a page cannot be told from the next. So this must work too.
+    let columns = trino_texts(
+        mut t,
+        "select table_schema, table_name, column_name, data_type from ${info}.columns
+            where table_schema <> 'information_schema' order by 1, 2, ordinal_position"
+    )?
+    let at: u64 = 0
+    for row in columns {
+        // Both are in the same order, but a table can come or go between the two.
+        while at < tables.len() && (tables[at].schema.clone(), tables[at].name.clone()) < (row[0].clone(), row[1].clone()) { at += 1 }
+        if at == tables.len() { break }
+        if tables[at].schema != row[0] || tables[at].name != row[1] { continue }
+        tables[at].types.push(Typed { name: row[2].clone(), kind: row[3].clone() })
+    }
+    for table in tables {
+        out.tables.push(
+            sqltext.Shape {
+                schema: table.schema.clone(), name: table.name.clone(), is_view: table.is_view,
+                columns: [sqltext.Column { name: c.name.clone(), kind: c.kind.clone() } for c in table.types]
+            }
+        )
+    }
+    reply(talk, .Tables(tables))
+    .Catalog(out)
+}
+
+priv fn trino_structure(mut t: Trino, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let (schema, name) = (sqltext.literal(table.schema, .Trino), sqltext.literal(table.name, .Trino))
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    for row in trino_texts(
+        mut t,
+        "select column_name, data_type, is_nullable, column_default from information_schema.columns
+            where table_schema = ${schema} and table_name = ${name} order by ordinal_position"
+    )? {
+        out.columns.push(structure.Column { name: row[0].clone(), kind: row[1].clone(), nullable: row[2] != "NO", default: row[3].clone() })
+    }
+    // Not every user may see this, and not every catalog has it.
+    let made = try { trino_texts(mut t, "show create ${if table.is_view { "view" } else { "table" }} ${bloodtable.look.table_name(table, .Trino)}")? } catch {
+        TrinoError.Lost(m) => fail TrinoError.Lost(m)
+        TrinoError.Stopped => fail TrinoError.Stopped
+        TrinoError.Said(m) => { let note: Vec<Vec<str>> = [["-- ${m.replace("\n", " ")}"]]; note }
+    }
+    .Structure { found: out, sql: if made.is_empty() { "" } else { made[0][0].clone() } }
+}
+
+/// One value as a whole.
+priv fn trino_whole(mut t: Trino, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let q = trino_start(mut t, sql, false)?
+    let .Some(.List { items }) = trino_next(mut t, mut q)? else { return .Failed(NO_ROW) }
+    if trino_next(mut t, mut q)? is .Some(_) { let _ = trino_leave(t, mut q); return .Failed("There are several rows with exactly these values.") }
+    match trino_value(items[0], q.columns[0]) { .Null => .Whole(.None), .Bytes(bytes) => whole_bytes(bytes), _ => whole(trino_plain(items[0], q.columns[0])) }
+}
+
+/// Writes each page before it fetches the next.
+priv fn trino_export(mut t: Trino, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let out = try { export_out(e, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = e.outlets(.Trino)
+    for i in 0..outlets.len() {
+        e.each(talk, i)
+        let q = trino_start(mut t, outlets[i].sql, !e.by_app)?
+        // The columns can come later than the first answer.
+        while q.columns.is_empty() && q.next is .Some(_) { trino_fetch(mut t, mut q)? }
+        out.start(outlets[i].format, [c.name.clone() for c in q.columns], outlets[i].options)
+        while !out.is_broken() {
+            let .Some(.List { items }) = trino_next(mut t, mut q)? else { break }
+            out.row([trino_value(items[k], q.columns[k]) for k in 0..items.len()])
+        }
+        let _ = trino_leave(t, mut q)
+    }
+    out.finish()
+}

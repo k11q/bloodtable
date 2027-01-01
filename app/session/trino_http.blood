@@ -1,0 +1,342 @@
+/// The protocol of Trino: a statement is sent once with `POST`, and its rows are fetched with `GET` from one address after the other.
+/// The server keeps nothing between two statements, so what `use` changes is kept here and sent along.
+namespace bloodtable.session
+
+/// The most of one page that is read.
+priv const TRINO_MOST: u64 = 32_000_000
+/// How long to ask again while the server says that it is busy, and how long to wait in between if it does not say.
+priv const TRINO_BUSY_NS: u64 = 60_000_000_000
+priv const TRINO_AGAIN_NS: u64 = 75_000_000
+/// How long a statement that was stopped may take to begin, and how long ending it may take.
+priv const TRINO_PATIENCE_NS: u64 = 20_000_000_000
+priv const TRINO_LEAVE_NS: u64 = 5_000_000_000
+/// Without these, the server cuts times to milliseconds. What is not in the list is refused by the server itself, such as `set path`.
+priv const TRINO_CAN: str = "PARAMETRIC_DATETIME"
+priv const ONCE: str = "It is not known whether the statement ran. It was not sent again."
+priv const NOT_TRINO: str = "The server sent something that is not from Trino."
+/// What the protocol can ask of a client and this app does not do, and what to say then.
+priv const TRINO_REFUSED: [(str, str); 7] = [
+    ("X-Trino-Added-Prepare", "Prepared statements are not kept here. Use execute immediate '…' instead.")
+    ("X-Trino-Deallocated-Prepare", "Prepared statements are not kept here.")
+    ("X-Trino-Started-Transaction-Id", "Transactions of Trino are not supported here. Each statement is saved by itself.")
+    ("X-Trino-Set-Role", "Roles cannot be changed here. Use an account that has the role already.")
+    ("X-Trino-Set-Authorization-User", "The user cannot be changed here. Connect as the other user.")
+    ("X-Trino-Set-Original-Roles", "The user cannot be changed here. Connect as the other user."), ("X-Trino-Set-Path", "The path cannot be changed here.")
+]
+
+@derive(Eq, Show) pub enum TrinoError {
+    /// The server or this app said no. The next statement can still work.
+    Said(str)
+    Lost(str)
+    Stopped
+}
+
+pub struct Trino {
+    server: httpwire.Server
+    door: bloodtable.route.Door
+    pub encrypted: bool
+    ca_file: Option<str>
+    user: str
+    /// What proves who the user is, or nothing.
+    login: str
+    /// Those of the connection, or empty. The app itself only looks there.
+    home: (str, str)
+    /// Those that count for the user now.
+    catalog: str
+    schema: str
+    /// Names and values, as the server wrote them.
+    settings: Vec<(str, str)> = []
+    stop: Option<sqlite.Stopper> = .None
+    /// In seconds, or 0.
+    limit: u64 = 0
+    writable: bool = false
+}
+
+priv struct TrinoHeard { status: u16, headers: str, text: str }
+
+/// A statement on the server. `next` is where its next page is, as a path, or nothing once it is over.
+priv struct TrinoQuery {
+    next: Option<str> = .None
+    started: u64
+    /// When its first rows came, in milliseconds since then.
+    first: Option<u64> = .None
+    columns: Vec<TrinoColumn> = []
+    page: Vec<std.json.Value> = []
+    at: u64 = 0
+    /// Such as `INSERT`, or empty if it only reads.
+    does: str = ""
+    count: i64 = 0
+    headers: Vec<str> = []
+    /// Whether the user wrote it.
+    own: bool
+}
+
+/// How to reach the server. Refuses to send a password where others can read it.
+pub fn trino_config(url: str, door: bloodtable.route.Door) -> Trino fails { TrinoError } {
+    let wanted = try { connections.read_url(url)?.connection.tls } catch { e => fail TrinoError.Said(e.message) }
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail TrinoError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail TrinoError.Said("This is not the address of a server.") }
+    if c.user == "" { fail TrinoError.Said("Trino needs the name of a user.") }
+    if found.password != "" && wanted == .Off {
+        fail TrinoError.Said("Trino only takes a password over an encrypted connection, so nothing was sent. Turn encryption on, or leave out the password.")
+    }
+    let parts = c.database.split("/")
+    let home = (parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+    Trino {
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+        door: door.clone()
+        // A password is encrypted even where nobody else should be able to listen.
+        encrypted: c.tls == .Required || found.password != ""
+        ca_file: server.ca_file.clone()
+        user: c.user.clone()
+        login: if found.password == "" { "" } else { "Basic ${std.enc.base64_str(std.bytes.of_str("${c.user}:${found.password}"), .Standard)}" }
+        home: home.clone()
+        catalog: home.0.clone()
+        schema: home.1.clone()
+    }
+}
+
+/// Why a statement must end now, or nothing.
+priv fn trino_why(t: Trino, started: u64) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if t.stop is .Some(stop) && stop.is_stopped() { STOPPED }
+        else if t.limit > 0 && std.sys.Clock.now() - started > t.limit * bloodtable.SECOND_NS { TOO_LONG }
+        else { "" }
+}
+
+priv fn trino_ask(method: str, path: str) -> httpwire.Request { httpwire.Request { method: method.clone(), path: path.clone(), headers: [], body: "" } }
+
+/// One request on a connection of its own. It is never repeated here.
+priv fn trino_wire(t: Trino, ask: httpwire.Request, going: || -> bool) -> TrinoHeard
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { TrinoError } {
+    let headers: Vec<(str, str)> = [("X-Trino-User", t.user.clone()), ("X-Trino-Source", "bloodtable")]
+    if t.login != "" { headers.push(("Authorization", t.login.clone())) }
+    for h in ask.headers { headers.push(h.clone()) }
+    let roots: Option<tls.TrustStore> = if t.encrypted {
+        let trusted = if t.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail TrinoError.Said("${e}") } }
+            else { try { tls.TrustStore.system()? } catch { e => fail TrinoError.Said("${e}") } }
+        .Some(trusted)
+    } else {
+        .None
+    }
+    let socket = try { bloodtable.route.open(t.door)? } catch { e => fail TrinoError.Lost("${e}") }
+    let request = httpwire.Request { headers, ..ask.clone() }
+    let answer = try { httpwire.send_while(t.server, move socket, move roots, request) { => going() }? } catch { e => fail trino_wrong(e) }
+    defer answer.close()
+    let raw = std.bytes.Bytes.new()
+    while (try { answer.read_while(mut raw) { => going() }? } catch { e => fail trino_wrong(e) }) {
+        if raw.len() > TRINO_MOST { fail TrinoError.Said("One page of the answer is larger than 32 MB. Read fewer or shorter values at once.") }
+    }
+    TrinoHeard { status: answer.status, headers: answer.headers.clone(), text: std.text.from_utf8_lossy(raw.view_of()) }
+}
+
+priv fn trino_wrong(e: httpwire.Error) -> TrinoError {
+    match e { .Stopped => .Stopped, .Io(m) | .Protocol(m) => .Lost(m.clone()), .Tls(m) => .Said("${NO_TLS}${m}"), .Config(m) => .Said(m.clone()) }
+}
+
+/// Sends a statement, once, whatever happens. If it fails, nothing of it goes on, as far as the server can still be told.
+priv fn trino_start(mut t: Trino, sql: str, own: bool) -> TrinoQuery
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    // No setting of the server refuses changes.
+    if !t.writable && sqltext.effect(sql, .Trino) != .Reads { fail TrinoError.Said(READ_ONLY) }
+    let q = TrinoQuery { started: std.sys.Clock.now(), own }
+    let why = trino_why(t, q.started)
+    if why != "" { fail TrinoError.Said(why) }
+    let headers: Vec<(str, str)> = [("X-Trino-Client-Capabilities", TRINO_CAN), ("Content-Type", "text/plain; charset=utf-8")]
+    let (catalog, schema) = if own { (t.catalog.clone(), t.schema.clone()) } else { t.home.clone() }
+    if catalog != "" { headers.push(("X-Trino-Catalog", catalog)) }
+    if schema != "" { headers.push(("X-Trino-Schema", schema)) }
+    if !t.settings.is_empty() { headers.push(("X-Trino-Session", std.text.join(["${name}=${value}" for (name, value) in t.settings], ","))) }
+    let since: u64 = 0
+    let note = if own { "\n${ONCE}" } else { "" }
+    let heard = try {
+        trino_wire(t, httpwire.Request { method: "POST", path: "/v1/statement", headers, body: sql.clone() }) { =>
+            // Only its answer says how to end it, so that is worth waiting for.
+            if since == 0 && trino_why(t, q.started) != "" { since = std.sys.Clock.now() }
+            since == 0 || std.sys.Clock.now() - since < TRINO_PATIENCE_NS
+        }?
+    } catch {
+        TrinoError.Stopped => fail TrinoError.Said(NOT_STOPPED)
+        TrinoError.Lost(m) => fail TrinoError.Lost("${m}${note}")
+        e => fail e
+    }
+    if heard.status != 200 {
+        let sure = heard.status is 400 | 401 | 403 | 404 || heard.status >= 300 && heard.status < 400
+        fail TrinoError.Said("${trino_status(t, heard)}${if sure { "" } else { note }}")
+    }
+    try { trino_take(mut t, mut q, heard)? } catch { e => { let _ = trino_leave(t, mut q); fail e } }
+    move q
+}
+
+/// Fetches the next page. If that fails, the statement is over.
+priv fn trino_fetch(mut t: Trino, mut q: TrinoQuery)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let .Some(path) = q.next.clone() else { return }
+    try { let heard = trino_hear(t, path, q.started)?; trino_take(mut t, mut q, heard)? } catch { e => {
+        let ended = trino_leave(t, mut q)
+        match e {
+            .Stopped => fail TrinoError.Said(if ended { trino_why(t, q.started) } else { NOT_STOPPED })
+            .Lost(m) if q.own => fail TrinoError.Lost("${m}\n${ONCE}")
+            _ => fail e
+        }
+    } }
+}
+
+/// The answer at `path`. It is asked for again only after an answer that allows it.
+priv fn trino_hear(t: Trino, path: str, started: u64) -> TrinoHeard
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let until: u64 = 0
+    loop {
+        let heard = trino_wire(t, trino_ask("GET", path)) { => trino_why(t, started) == "" }?
+        if heard.status == 200 { return heard }
+        if !(heard.status is 429 | 502 | 503 | 504) { fail TrinoError.Said(trino_status(t, heard)) }
+        let now = std.sys.Clock.now()
+        if until == 0 { until = now + TRINO_BUSY_NS }
+        let wanted: Option<u64> = try std.num.parse_u64(trino_header(heard.headers, "Retry-After"))
+        let pause = if heard.status == 429 && wanted is .Some(s) { std.num.min(s, 3600) * bloodtable.SECOND_NS } else { TRINO_AGAIN_NS }
+        if now + pause > until { fail TrinoError.Said("The server is too busy to send the rows (status ${heard.status}).") }
+        while std.sys.Clock.now() < now + pause {
+            if trino_why(t, started) != "" { fail TrinoError.Stopped }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+}
+
+/// Ends a statement that is not over. Returns whether the server agreed.
+priv fn trino_leave(t: Trino, mut q: TrinoQuery) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(path) = std.mem.replace(mut q.next, .None) else { return true }
+    let until = std.sys.Clock.now() + TRINO_LEAVE_NS
+    (try trino_wire(t, trino_ask("DELETE", path)) { => std.sys.Clock.now() < until }) is .Ok(heard) && heard.status < 300
+}
+
+/// Takes in one answer.
+priv fn trino_take(mut t: Trino, mut q: TrinoQuery, heard: TrinoHeard)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    let .Ok(v) = try std.json.Value.parse(heard.text) else { fail TrinoError.Said(NOT_TRINO) }
+    if !(v.get_view("id") is .Some(.Str { .. })) { fail TrinoError.Said(NOT_TRINO) }
+    if v.get_view("error") is .Some(problem) {
+        q.next = .None
+        let said = trino_text_in(problem, "message")
+        fail TrinoError.Said(if said == "" { "The server refused this without a reason." } else { said })
+    }
+    let address = trino_text_in(v, "nextUri")
+    q.next = if v.get_view("nextUri") is .Some(_) {
+        let .Some(path) = trino_path(address, t.server, t.encrypted) else {
+            let hint = "Behind a proxy, Trino needs http-server.process-forwarded=true to know its own address."
+            let where_to = bloodtable.shortened(address, 200)
+            fail TrinoError.Said("The server answered that the rows are at another address, which this app does not follow: ${where_to}\n${hint}")
+        }
+        .Some(path)
+    } else {
+        .None
+    }
+    q.headers.push(heard.headers.clone())
+    let does = trino_text_in(v, "updateType")
+    if does != "" { q.does = does }
+    if v.get_view("updateCount") is .Some(.Number { value }) { q.count = std.num.parse_i64(value.text) ?? 0 }
+    if q.columns.is_empty() && (try v.get("columns")) is .Ok(.List { items }) {
+        for i in 0..items.len() { q.columns.push(trino_column(items[i])) }
+    }
+    q.page = []
+    q.at = 0
+    if v.get_view("data") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if !(items[i] is .List { items: cells } && cells.len() == q.columns.len() && !q.columns.is_empty()) { fail TrinoError.Said(NOT_TRINO) }
+            q.page.push(items[i].clone())
+        }
+        if items.len() > 0 && q.first is .None { q.first = .Some((std.sys.Clock.now() - q.started) / bloodtable.MS_NS) }
+    }
+}
+
+/// The next row, a list with one value for each column. After the last, what the statement changed for the user is kept.
+priv fn trino_next(mut t: Trino, mut q: TrinoQuery) -> Option<std.json.Value>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        TrinoError
+    } {
+    while q.at >= q.page.len() {
+        let why = trino_why(t, q.started)
+        if why != "" && q.next is .Some(_) { fail TrinoError.Said(if trino_leave(t, mut q) { why } else { NOT_STOPPED }) }
+        if q.next is .None { if q.own { trino_keep(mut t, q)? }; return .None }
+        trino_fetch(mut t, mut q)?
+    }
+    q.at += 1
+    .Some(q.page[q.at - 1].clone())
+}
+
+/// Keeps the catalog, the schema and the settings that a statement chose. All of them come back to the server in headers, so nothing
+/// else than names and plain values is taken.
+priv fn trino_keep(mut t: Trino, q: TrinoQuery) fails { TrinoError } {
+    for i in 0..TRINO_REFUSED.len {
+        let (name, why) = TRINO_REFUSED[i]
+        if [trino_header(headers, name) != "" for headers in q.headers].contains(true) { fail TrinoError.Said("${why}") }
+    }
+    for headers in q.headers {
+        let (catalog, schema) = (trino_header(headers, "X-Trino-Set-Catalog"), trino_header(headers, "X-Trino-Set-Schema"))
+        if catalog != "" { t.catalog = catalog }
+        if schema != "" { t.schema = schema }
+        for name in trino_headers(headers, "X-Trino-Clear-Session") { t.settings = [s.clone() for s in t.settings if s.0 != name] }
+        for text in trino_headers(headers, "X-Trino-Set-Session") {
+            let .Some((name, value)) = trino_setting(text) else { fail TrinoError.Said("The server sent a setting that is not valid, so it does not count.") }
+            t.settings = [s.clone() for s in t.settings if s.0 != name]
+            t.settings.push((name, value))
+        }
+    }
+}
+
+/// `name=value`, where the value is encoded like in an address. A comma or a space would begin something else.
+priv fn trino_setting(text: str) -> Option<(str, str)> {
+    let at = text.find("=") ?? return .None
+    let (name, value) = (text[0..at].clone(), text[at + 1..text.len()].clone())
+    for b in std.bytes.of_str("${name}${value}") {
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b is '_' | '-' | '.' | '%' | '+' | '*' | '~') { return .None }
+    }
+    if name == "" { .None } else { .Some((name, value)) }
+}
+
+/// The values of all headers with this name, in any case.
+priv fn trino_headers(headers: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in headers.split("\n") {
+        let at = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..at], name) { out.push(std.text.trim(line[at + 1..line.len()]).clone()) }
+    }
+    out
+}
+
+priv fn trino_header(headers: str, name: str) -> str { let all = trino_headers(headers, name); if all.is_empty() { "" } else { all[0].clone() } }
+
+/// The path of `url`, if that leads to a statement on the server of the connection and nowhere else.
+pub fn trino_path(url: str, server: httpwire.Server, encrypted: bool) -> Option<str> {
+    let .Ok(found) = try std.url.parse_view(url) else { return .None }
+    let (scheme, usual) = if encrypted { ("https", 443u16) } else { ("http", 80u16) }
+    let host = if server.host.contains(":") { "[${server.host}]" } else { server.host.clone() }
+    let same = std.text.eq_ignore_ascii_case(found.scheme, scheme) && std.text.eq_ignore_ascii_case(found.host, host) && (found.port ?? usual) == server.port
+    if !same || found.userinfo != "" || !found.path.starts_with("/v1/statement/") || url.contains("#") { return .None }
+    .Some("${found.path}${if found.query is .Some(query) { "?${query}" } else { "" }}")
+}
+
+/// What an answer means that is not the one that was asked for.
+priv fn trino_status(t: Trino, heard: TrinoHeard) -> str {
+    if heard.status >= 300 && heard.status < 400 { return "The server answered that this is at another address, which this app does not follow." }
+    if heard.status == 401 {
+        return if t.login == "" {
+            "Authentication failed: this server wants a password."
+        } else {
+            "Authentication failed: the server does not take this user with this password."
+        }
+    }
+    let said = bloodtable.shortened(std.text.trim(heard.text), 300)
+    "The server answered with status ${heard.status}.${if said == "" { "" } else { " ${said}" }}"
+}
+
+priv fn trino_text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(.Str { value }) { value.clone() } else { "" } }
