@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## 0.1.0
 
+- Trino: its catalogs, schemas, tables and views, rows with filters and pages, and queries that stop on the server
 - A map of the points, lines and areas in the rows, without asking any server for it
 - `bloodtable query -c Shop "select …"` in Terminal, in scripts and in Shortcuts, with the connections of the app
 - The menu of a right click opens once, where the pointer is, and a right click elsewhere opens the menu of what is there
