@@ -1,0 +1,258 @@
+/// Tests against a made-up server, which can also lie, break off and say nothing.
+namespace bloodtable.cassandra_tests
+
+/// What the server hears: the statements in order, and how many connections there were.
+priv struct Played { replies: Vec<bloodtable.session.Reply>, heard: Vec<str>, conns: u64 }
+
+/// What the server does with a statement: gives these rows of texts, maybe with the mark of a next page, or an error, or the bytes of an answer in hex.
+@derive(Eq, Show) priv enum Act { Rows(Vec<str>, Vec<Vec<str>>, str), Problem(u64, str), Raw(str), Quiet, Leave }
+
+priv fn short_hex(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_u16_be(n.to_u16()); std.enc.hex_str(b.view_of()) }
+
+priv fn int_hex(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_u32_be(n.to_u32()); std.enc.hex_str(b.view_of()) }
+
+priv fn text_hex(s: str) -> str { "${short_hex(s.len())}${std.enc.hex_str(std.bytes.of_str(s))}" }
+
+/// Each column has its name, maybe with the number of its type such as `n:0009`. The values of those are in hex.
+priv fn rows_hex(columns: [str], rows: [Vec<str>], state: str) -> str {
+    let out = "00000002${int_hex(if state == "" { 1 } else { 3 })}${int_hex(columns.len)}"
+    if state != "" { out.push("${int_hex(state.len())}${std.enc.hex_str(std.bytes.of_str(state))}") }
+    out.push("${text_hex("ks")}${text_hex("t")}")
+    for c in columns { let parts = c.split(":"); out.push("${text_hex(parts[0])}${if parts.len() > 1 { parts[1].clone() } else { "000d" }}") }
+    out.push(int_hex(rows.len))
+    for row in rows {
+        for i in 0..row.len() {
+            let raw = if columns[i].contains(":") { row[i].clone() } else { std.enc.hex_str(std.bytes.of_str(row[i])) }
+            out.push("${int_hex(raw.len() / 2)}${raw}")
+        }
+    }
+    out
+}
+
+priv fn one(value: str) -> Act { .Rows(["a"], [[value.clone()]], "") }
+
+priv fn done() -> Act { .Raw("00000001") }
+
+priv fn applied(yes: bool) -> Act { .Rows(["[applied]:0004"], [[if yes { "01" } else { "00" }]], "") }
+
+/// What a well-behaved server with one table says while a connection opens, and to everything that a test does not care about.
+priv fn usual(sql: str) -> Act {
+    let name = sql.replace("use ", "").replace("\"", "")
+    if sql.starts_with("use ") { return .Raw("00000003${text_hex(name)}") }
+    if sql.contains("system_schema.tables") { return .Rows(["k", "t"], [["s", "t"], ["system", "local"]], "") }
+    if sql.contains("system_schema.views") { return .Rows(["k", "v"], [["s", "by_name"], ["s", "t_n_idx_index"]], "") }
+    if sql.contains("system_schema.indexes") { return .Rows(["k", "t", "i", "o"], [["s", "t", "t_n_idx", "{'class_name': 'x', 'target': '\"N\"'}"]], "") }
+    if sql.contains("system_schema.columns") {
+        let all = ["id:clustering:0:int", "N:regular:-1:text", "b:partition_key:1:int", "a:partition_key:0:text", "one:static:-1:int"]
+        let rows: Vec<Vec<str>> = []
+        for text in all { let p = text.split(":"); rows.push(["s", "t", p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone()]) }
+        return .Rows(["k", "t", "c", "kind", "position", "type"], rows, "")
+    }
+    done()
+}
+
+priv fn serve(listener: std.os.Fd, script: [(str, Act)]) -> (Vec<str>, u64) needs { std.sys.Net } {
+    let (heard, used, conns): (Vec<str>, Vec<u64>, u64) = ([], [], 0)
+    loop {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return (heard, conns) }
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        conns += 1
+        while message(fd, mut got) is .Some((op, stream, body)) {
+            if op == 0 { return (heard, conns - 1) }
+            if op != 7 { send(fd, "8400${stream}0200000000"); continue }
+            // After the statement come its consistency, its flags, the size of a page, and maybe where it begins.
+            let end = 4 + std.num.min(int(body, 0), body.len() - 4)
+            let (sql, state) = (std.text.from_utf8_lossy(body[4..end]), std.text.from_utf8_lossy(body[std.num.min(end + 11, body.len())..body.len()]))
+            heard.push(if state == "" { sql.clone() } else { "${sql} @${state}" })
+            let act = usual(sql)
+            for i in 0..script.len { if !used.contains(i) && sql.contains(script[i].0) { act = script[i].1.clone(); used.push(i); break } }
+            let (op, body) = match act {
+                .Rows(columns, rows, state) => ("08", rows_hex(columns, rows, state))
+                .Problem(code, text) => ("00", "${int_hex(code)}${text_hex(text)}")
+                .Raw(body) => ("08", body)
+                .Quiet => continue
+                .Leave => break
+            }
+            send(fd, "8400${stream}${op}${int_hex(body.len() / 2)}${body}")
+        }
+    }
+}
+
+priv fn int(b: [u8], at: u64) -> u64 { b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64() }
+
+priv fn send(fd: std.os.Fd, hex: str) needs { std.sys.Net } { let _ = (try std.sys.Net.send(fd, std.enc.hex_decode_vec(hex) ?? [])) is .Ok(_) }
+
+/// The next message: its code, its number and its body. One that is not of the protocol has the code 0 and ends the server.
+priv fn message(fd: std.os.Fd, mut got: std.bytes.Bytes) -> Option<(u8, str, Vec<u8>)> needs { std.sys.Net } {
+    loop {
+        let b = got.view_of()
+        if b.len > 0 && b[0] != 4 { return .Some((0, "", [])) }
+        if b.len >= 9 && b.len >= 9 + int(b, 5) {
+            let out = (b[4], std.enc.hex_str(b[2..4]), b[9..9 + int(b, 5)].to_vec())
+            got.consume(9 + out.2.len())
+            return .Some(out)
+        }
+        if !((try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0) { return .None }
+    }
+}
+
+/// Lets the app open a connection and ask. Each of `script` is used once, for the first statement that has its text in it.
+priv fn play(
+    script: [(str, Act)], requests: Vec<bloodtable.session.Request>, writable: bool = true, tail: str = "",
+    start: bloodtable.session.Start = bloodtable.session.Start {}
+) -> Played
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { serve(listener, script) }
+        let target = bloodtable.session.Target.Cql(bloodtable.session.Address { url: "cassandra://127.0.0.1:${port}${tail}" })
+        let replies = try bloodtable.session_tests.ask(.Open { target, writable, start: start.clone() }, [r.clone() for r in requests])
+        if (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)) is .Ok(fd) {
+            send(fd, "ff")
+            std.sys.Net.close_quiet(move fd)
+        }
+        let (heard, conns) = playing.join_ok()
+        Played { replies: [r.clone() for r in (move replies)? if r != .Apart], heard, conns }
+    }
+}
+
+/// The statements without those that open the connection.
+priv fn lines(p: Played) -> Vec<str> { [h.clone() for h in p.heard if !h.contains("system_schema")] }
+
+priv fn run(sql: str) -> bloodtable.session.Request { .Run([sql.clone()]) }
+
+priv fn last(p: Played) -> bloodtable.session.Reply { p.replies[p.replies.len() - 1].clone() }
+
+priv fn text(r: bloodtable.session.Reply) -> str { match r { .Failed(m) | .Lost(m) => m.clone(), _ => "" } }
+
+priv fn browse(offset: u64, look: bloodtable.look.Look = bloodtable.look.Look {}) -> bloodtable.session.Request {
+    .Browse { table: bloodtable.session.Table { schema: "s", name: "t" }, look: look.clone(), offset, rows: 2 }
+}
+
+test "the tables have their keys, and the views that ScyllaDB makes for an index are left out" {
+    provide { bloodtable.session.Machine } {
+        let p = play([], [], true, "/s")?
+        let .Tables(all) = p.replies[0] else { assert false; return }
+        assert [t.name.clone() for t in all] == ["by_name", "t", "local"] && all[0].is_view && all[2].is_system
+        assert all[1].key == ["a", "b", "id"] && all[1].types.parts == 2 && all[1].types.indexed == ["N"] && all[1].types.shared == ["one"]
+        // The keyspace of the address is the one that counts.
+        assert p.heard[0] == "use \"s\"" && p.heard[1].ends_with("where keyspace_name = 's'")
+    }
+}
+
+priv fn page(values: [str], state: str) -> Act { .Rows(["a"], [[v.clone()] for v in values], state.clone()) }
+
+test "pages are fetched with the marks of the server, also short and empty ones" {
+    provide { bloodtable.session.Machine } {
+        let p = play([
+            ("s\"", page(["1"], "A")), ("s\"", page([], "B")), ("s\"", page(["2"], "C")), ("s\"", page(["3", "4"], "D")), ("s\"", page(["5"], ""))
+            ("s\"", page(["3", "4"], "D"))
+        ], [browse(0), browse(2), browse(4), browse(2)])?
+        let sql = "select * from \"s\".\"t\""
+        assert lines(p) == ["${sql}", "${sql} @A", "${sql} @B", "${sql} @C", "${sql} @D", "${sql} @C"]
+        for (i, values) in [(1u64, ["1", "2"].to_vec()), (2, ["3", "4"].to_vec()), (3, ["5"].to_vec()), (4, ["3", "4"].to_vec())] {
+            assert bloodtable.session_tests.cells(p.replies[i]) == [.Text("${v}") for v in values]
+        }
+        assert p.replies[1] is .Rows(r) && r.more && p.replies[3] is .Rows(r) && !r.more
+        // Without a mark it goes there from the start, and past the end there is nothing.
+        let p = play([("s\"", page(["1", "2"], "A")), ("s\"", page(["3"], ""))], [browse(2)])?
+        assert lines(p) == ["${sql}", "${sql} @A"] && bloodtable.session_tests.cells(last(p)) == [.Text("3")]
+        let p = play([("s\"", page(["1"], ""))], [browse(2)])?
+        assert last(p) is .Rows(r) && r.rows.is_empty() && r.columns == ["a"]
+    }
+}
+
+test "a statement that changes something is sent once, whatever happens" {
+    provide { bloodtable.session.Machine } {
+        let sql = "insert into t (a) values (1)"
+        // Unavailable, overloaded, timeouts, and a server error.
+        for code in [0x1000u64, 0x1001, 0x1100, 0x1500, 0x0000] {
+            let p = play([("insert", .Problem(code, "no"))], [run("${sql}"), run("select 7")])?
+            assert lines(p) == ["${sql}", "select 7"] && p.conns == 1 && p.replies[1] is .Failed(m) && m.contains("It was not sent again")
+        }
+        // These it refused.
+        let p = play([("insert", .Problem(0x2200, "bad"))], [run("${sql}")])?
+        assert last(p) == .Failed("bad")
+        let p = play([("insert", .Leave)], [run("${sql}"), run("${sql}")])?
+        assert lines(p) == ["${sql}"] && p.conns == 1 && last(p) is .Lost(m) && m.contains("It was not sent again")
+        // Reading is not sent again either, and nobody has to wonder.
+        let p = play([("select 7", .Leave)], [run("select 7")])?
+        assert lines(p) == ["select 7"] && last(p) is .Lost(m) && !m.contains("It was not sent again")
+        // What comes is not an answer.
+        let p = play([("insert", .Raw("00000009"))], [run("${sql}")])?
+        assert lines(p) == ["${sql}"] && last(p) is .Lost(m) && m.contains("It was not sent again")
+    }
+}
+
+test "the time limit closes the connection, and the next statement has the same keyspace" {
+    provide { bloodtable.session.Machine } {
+        let start = bloodtable.session.Start { limit: 1 }
+        let p = play([("insert", .Quiet)], [run("use \"Mine\""), run("insert into t (a) values (1)"), run("select 7")], true, "", start)?
+        assert lines(p) == ["use \"Mine\"", "insert into t (a) values (1)", "use \"Mine\"", "select 7"] && p.conns == 2
+        assert p.replies[2] is .Failed(m) && m.contains("longer than the time limit") && m.contains("may still finish it")
+    }
+}
+
+test "changes of rows say how many of them did happen" {
+    provide { bloodtable.session.Machine } {
+        let changes = [bloodtable.session.Change { sql: "${sql}" } for sql in ["delete 1", "update 2", "insert 3"]]
+        let save = bloodtable.session.Request.Save(changes)
+        let p = play([("delete", applied(true)), ("update", applied(true)), ("insert", applied(true))], [save.clone()])?
+        assert last(p) == .Saved && lines(p) == ["delete 1", "update 2", "insert 3"]
+        let p = play([("delete", applied(false))], [save.clone()])?
+        assert lines(p) == ["delete 1"] && text(last(p)) == "The row was changed or deleted since it was loaded.\nNothing was saved."
+        let p = play([("delete", applied(true)), ("update", applied(true)), ("insert", applied(false))], [save.clone()])?
+        assert text(last(p)) == "There is a row with this key already.\nThe first 2 changes did happen, and cannot be undone."
+        // A condition that timed out may be true.
+        let p = play([("delete", .Problem(0x1100, "late"))], [save.clone()])?
+        assert lines(p) == ["delete 1"] && text(last(p)).contains("not known") && !text(last(p)).contains("Nothing was saved")
+        let p = play([("delete", done())], [save.clone()])?
+        assert lines(p) == ["delete 1"] && text(last(p)) == "The server did not say whether this was saved."
+        let p = play([("delete", applied(true)), ("update", .Leave)], [save.clone()])?
+        assert last(p) is .Lost(m) && m.contains("not known") && m.contains("The first 1 change did happen")
+    }
+}
+
+test "nothing that changes something reaches the server on a read-only connection" {
+    provide { bloodtable.session.Machine } {
+        let save = bloodtable.session.Request.Save([bloodtable.session.Change { sql: "delete 1" }])
+        let all = [run("insert into t (a) values (1)"), run("-- a\rtruncate t"), run("begin batch delete from t where a = 1 apply batch"), run("what"), save]
+        let p = play([("select 7", one("7"))], [all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone(), all[4].clone(), run("select 7")], false)?
+        assert lines(p) == ["select 7"] && bloodtable.session_tests.cells(last(p)) == [.Text("7")]
+        for i in 1..6 { assert p.replies[i] is .Failed(m) && m.contains("read-only") }
+    }
+}
+
+test "a password goes to another computer only with encryption, unless the user chose otherwise" {
+    for (tail, encrypted) in [("@db.example", true), ("@localhost", false), ("@db.example?sslmode=require", true), ("@localhost?sslmode=require", true)
+        ("@db.example?sslmode=disable", false)] {
+        for scheme in ["cassandra", "scylla"] {
+            assert (try bloodtable.session.cass_way("${scheme}://ann:test${tail}", .Direct)) is .Ok(way) && way.encrypted == encrypted
+        }
+    }
+    provide { bloodtable.session.Machine } {
+        // This server does not understand encryption, and hears nothing else.
+        let p = play([], [], true, "?sslmode=require")?
+        assert p.heard.is_empty() && p.conns == 0 && text(last(p)).contains("encrypted connection failed")
+    }
+}
+
+test "what these servers cannot do is refused, and nothing is sent" {
+    provide { bloodtable.session.Machine } {
+        let sorted = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "a" }] }
+        let table = bloodtable.session.Table { schema: "s", name: "t" }
+        let p = play([], [
+            browse(0, sorted), .Explain { sql: "select 1", measure: false }, .Count { table, look: bloodtable.look.Look {}, exact: false }
+        ])?
+        assert lines(p) == [] && text(p.replies[1]).contains("inside one partition") && text(p.replies[2]).contains("do not tell")
+        assert p.replies[3] is .Counted { total: .None, .. }
+    }
+}

@@ -1,0 +1,215 @@
+/// The connection to Cassandra or ScyllaDB. The protocol cannot end a statement, so stopping one closes the connection, and the next one opens another.
+namespace bloodtable.session
+
+/// How many rows to ask for at once, however many are wanted.
+priv const CASS_STEP: u64 = 5000
+priv const CASS_LEFT: str = "The connection was closed, because these servers cannot be told to end a statement. The server may still finish it."
+priv const CASS_LARGE: str = "The answer is larger than 64 MB. Read fewer rows at once, or fewer columns."
+
+@derive(Eq, Show) pub enum CassError {
+    /// The server or this app said no. The next statement can still work.
+    Said(str)
+    Lost(str)
+}
+
+/// How to reach the server.
+pub struct CassWay {
+    server: httpwire.Server
+    client: cql.Client
+    door: bloodtable.route.Door
+    pub encrypted: bool
+    ca_file: Option<str>
+    /// The keyspace of the connection, or empty.
+    home: str
+}
+
+/// Where the pages of a statement begin that were loaded before. Only the page before tells where one begins.
+priv struct CassPages { sql: str, marks: Vec<(u64, Vec<u8>)> = [] }
+
+pub linear struct Cass {
+    way: CassWay
+    /// Nothing once it was closed, until the next statement.
+    conn: Option<cql.Conn>
+    /// The one that `use` chose, which a new connection has to choose again.
+    keyspace: str
+    stop: Option<sqlite.Stopper> = .None
+    /// In seconds, or 0.
+    limit: u64 = 0
+    writable: bool = false
+    /// When the statement began, which can have many pages.
+    started: u64 = 0
+    pages: Option<CassPages> = .None
+}
+
+pub fn cass_way(url: str, door: bloodtable.route.Door) -> CassWay fails { CassError } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail CassError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail CassError.Said("This is not the address of a server.") }
+    let named = c.user != "" || found.password != ""
+    let login: Option<cql.Login> = if named { .Some(cql.Login { user: c.user.clone(), password: found.password }) } else { .None }
+    CassWay {
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+        door: door.clone()
+        encrypted: c.tls == .Required
+        ca_file: server.ca_file.clone()
+        client: cql.Client { name: "bloodtable", login }
+        home: c.database.clone()
+    }
+}
+
+priv fn cass_open(way: CassWay) -> Cass
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let conn = cass_dial(way, way.home) { => "" }?
+    Cass { way: way.clone(), conn: .Some(conn), keyspace: way.home.clone() }
+}
+
+pub fn Cass.close(move c: Cass) needs { std.sys.Net, std.sys.Poll } {
+    let Cass { conn, .. } = move c
+    if move conn is .Some(conn) { conn.close() }
+}
+
+/// Connects and chooses `keyspace`. Nothing of the user is sent yet, so if this fails, nothing of it ran.
+priv fn cass_dial(way: CassWay, keyspace: str, why: || -> str) -> cql.Conn
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let roots: Option<tls.TrustStore> = if way.encrypted {
+        let trusted = if way.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail CassError.Said("${e}") } }
+            else { try { tls.TrustStore.system()? } catch { e => fail CassError.Said("${e}") } }
+        .Some(trusted)
+    } else {
+        .None
+    }
+    let socket = try { bloodtable.route.open(way.door)? } catch { e => fail CassError.Lost("${e}") }
+    let said = ""
+    let conn = try { cql.Conn.open(way.server, move socket, move roots, way.client) { => said = why().clone(); said == "" }? } catch {
+        e => fail cass_wrong(e, said)
+    }
+    if keyspace == "" { return conn }
+    errdefer conn.close()
+    let page = cql.Page { size: 1 }
+    try { let _ = conn.query("use ${sqltext.quote(keyspace, .Cql)}", page) { => said = why().clone(); said == "" }? } catch { e => fail cass_wrong(e, said) }
+    conn
+}
+
+/// `said` is why the app itself stopped it.
+priv fn cass_wrong(e: cql.Error, said: str) -> CassError {
+    match e {
+        .Config(m) => .Said(m.clone())
+        .Tls(m) => .Said("${NO_TLS}${m}")
+        .Refused(m) => .Said("Authentication failed: ${m}")
+        .Said { message, .. } => .Said(message.clone())
+        .Lost(m) => .Lost(m.clone())
+        .Large => .Said(CASS_LARGE)
+        .Stopped => .Said(said.clone())
+    }
+}
+
+/// Why a statement must end now, or nothing.
+priv fn cass_why(stop: Option<sqlite.Stopper>, limit: u64, started: u64) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if stop is .Some(s) && s.is_stopped() { STOPPED }
+        else if limit > 0 && std.sys.Clock.now() - started > limit * bloodtable.SECOND_NS { TOO_LONG }
+        else { "" }
+}
+
+/// The time for the next statement begins.
+priv fn cass_begin(mut c: Cass) needs { std.sys.Clock } { c.started = std.sys.Clock.now() }
+
+/// Sends a statement, once, whatever happens, and returns up to `size` of its rows.
+priv fn cass_ask(mut c: Cass, sql: str, size: u64, state: Option<Vec<u8>>) -> cql.Answer
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let changes = sqltext.effect(sql, .Cql) != .Reads
+    // No setting of the server refuses changes.
+    if !c.writable && changes { fail CassError.Said(READ_ONLY) }
+    let (stop, limit, started) = (c.stop, c.limit, c.started)
+    let why = cass_why(stop, limit, started)
+    if why != "" { fail CassError.Said(why) }
+    let conn = match std.mem.replace(mut c.conn, .None) { .Some(conn) => conn, .None => cass_dial(c.way, c.keyspace) { => cass_why(stop, limit, started) }? }
+    let result = try conn.query(sql, cql.Page { size: std.num.min(size, CASS_STEP).to_u32(), state: state.clone() }) { =>
+        why = cass_why(stop, limit, started)
+        why == ""
+    }
+    match move result {
+        .Ok(answer) => {
+            cass_keep(mut c, move conn)
+            if answer.keyspace is .Some(name) { c.keyspace = name.clone() }
+            answer
+        }
+        .Err(e) => {
+            if e is .Said { .. } | .Refused(_) { cass_keep(mut c, move conn) } else { conn.close() }
+            let note = if changes && e.is_unsure() { "\n${ONCE}" } else { "" }
+            match e {
+                .Stopped => fail CassError.Said("${why}\n${CASS_LEFT}")
+                .Lost(m) => fail CassError.Lost("${m}${note}")
+                .Said { message, .. } => fail CassError.Said("${message}${note}")
+                // It is the answer to a statement, and not to a login.
+                .Refused(m) => fail CassError.Said(m.clone())
+                _ => { let .Said(m) | .Lost(m) = cass_wrong(e, why); fail CassError.Said("${m}${note}") }
+            }
+        }
+    }
+}
+
+/// Uses the connection again for the next statement.
+priv fn cass_keep(mut c: Cass, move conn: cql.Conn) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut c.conn, .Some(conn)) is .Some(old) { old.close() }
+}
+
+/// What came of reading. `state` is where the rest begins, if there can be more, and `first` when the first rows were there, in milliseconds.
+priv struct CassRead { columns: Vec<cql.Column> = [], rows: u64 = 0, state: Option<Vec<u8>> = .None, first: Option<u64> = .None, warnings: Vec<str> = [] }
+
+/// Gives `on` up to `most` rows from `state` on. A server can send fewer rows than it was asked for, or none, and still have more.
+@inline
+priv fn cass_read(mut c: Cass, sql: str, most: u64, state: Option<Vec<u8>>, on: |[cql.Column], [Option<Vec<u8>>]| -> bool) -> CassRead
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let out = CassRead { state: state.clone() }
+    loop {
+        let answer = cass_ask(mut c, sql, most - out.rows, out.state)?
+        if out.columns.is_empty() { out.columns = answer.columns.clone() }
+        for w in answer.warnings { if !out.warnings.contains(w) { out.warnings.push(w.clone()) } }
+        while cass_row(mut answer)? is .Some(row) {
+            // More than it was asked for would be lost, and a row of another shape does not fit.
+            if out.rows == most || row.len() != out.columns.len() { fail CassError.Lost("The server sent other rows than it was asked for.") }
+            if out.first is .None { out.first = .Some((std.sys.Clock.now() - c.started) / bloodtable.MS_NS) }
+            out.rows += 1
+            if !on(out.columns, row) { return out }
+        }
+        out.state = answer.state.clone()
+        if out.state is .None || out.rows == most { return out }
+    }
+}
+
+priv fn cass_row(mut a: cql.Answer) -> Option<Vec<Option<Vec<u8>>>> fails { CassError } { try { a.next()? } catch { e => fail cass_wrong(e, "") } }
+
+priv fn cass_kind(t: cql.Type) -> Kind {
+    match t.kind {
+        .Tinyint | .Smallint | .Int | .Bigint | .Counter | .Varint | .Decimal | .Float | .Double => .Number
+        .Boolean => .Bool
+        .Blob => .Bytes
+        .Date | .Timestamp => .Date
+        _ => .Text
+    }
+}
+
+priv fn cass_cell(t: cql.Type, raw: Option<Vec<u8>>, cut: u64) -> Cell {
+    let .Some(bytes) = raw else { return .Null }
+    if t.kind == .Blob { return blob_cell(bytes, bytes.len(), cut) }
+    let told = cql.told(t, bytes, cut)
+    if told.whole { full_cell(told.text, cut) } else { .Partial(told.text) }
+}
+
+/// The same for a file, where nothing is cut.
+priv fn cass_value(t: cql.Type, raw: Option<Vec<u8>>) -> rowtext.Value {
+    let .Some(bytes) = raw else { return .Null }
+    if t.kind == .Blob { return .Bytes(bytes.clone()) }
+    let text = cql.told(t, bytes, cql.MOST).text
+    // Such as `NaN`.
+    if cass_kind(t) == .Number && !sqltext.is_number(text) { .Text(text) } else { value_of(cass_kind(t), text) }
+}

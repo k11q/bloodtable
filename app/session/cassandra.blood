@@ -1,0 +1,336 @@
+/// Answers requests from Cassandra and ScyllaDB. Their keyspaces are what other servers call databases. `cassandra_wire.blood` has the connection.
+namespace bloodtable.session
+
+/// The most rows that the app reads of the server's own lists.
+priv const CASS_LISTED: u64 = 1_000_000
+priv const CASS_SYSTEM: [str; 11] = [
+    "system", "system_schema", "system_auth", "system_distributed", "system_distributed_everywhere", "system_traces", "system_views", "system_virtual_schema"
+    "system_replicated_keys", "system_cluster_metadata", "audit"
+]
+priv const CASS_NO_PLAN: str = "These servers do not tell how they run a statement. Run it with tracing on in cqlsh to see that."
+priv const CASS_NO_IMPORT: str = "Files cannot be imported here."
+priv const CASS_NO_ALTER: str = "Write a statement to change a table or a type here."
+
+pub fn cass_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let c = cass_open(cass_way(url, door)?)?
+        defer c.close()
+        let .Serve { talk, writable, start, .. } = errand else { return .Some(.Tested { server: cass_greet(mut c)?, ms: 0 }) }
+        c.stop = .Some(talk.stop.sqlite)
+        c.limit = start.limit
+        c.writable = writable
+        let bad = run_start(talk, start) { sql => cass_reply(mut c, talk, sql, 1) }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        if start.quiet { reply(talk, .Alive) } else { reply(talk, cass_lists(mut c, talk)?) }
+        if writable && !start.quiet { reply(talk, .Apart) }
+        serve(talk) { request => (guarded(writable, request, .Cql) { cass_answer(mut c, talk, request) }, .None) }
+    } catch { e => {
+        let r = cass_failure(e)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+priv fn cass_failure(e: CassError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()) } }
+
+/// Returns the name of the server with its version.
+priv fn cass_greet(mut c: Cass) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    // Only ScyllaDB has this table. It also says which Cassandra it is like, which would be wrong here.
+    for (name, sql) in [("ScyllaDB", "select version from system.versions"), ("Cassandra", "select release_version from system.local")] {
+        match try cass_texts(mut c, sql) {
+            .Ok(rows) => if !rows.is_empty() { return "${name} ${rows[0][0]}" }
+            .Err(e) => if e is .Lost(_) { fail e }
+        }
+    }
+    "Cassandra"
+}
+
+/// All rows of a statement of this app, as texts.
+priv fn cass_texts(mut c: Cass, sql: str) -> Vec<Vec<str>>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    cass_begin(mut c)
+    let out: Vec<Vec<str>> = []
+    let _ = cass_read(mut c, sql, CASS_LISTED, .None) { columns, row =>
+        out.push([cass_text(columns[i].kind, row[i]) for i in 0..row.len])
+        true
+    }?
+    out
+}
+
+priv fn cass_text(t: cql.Type, raw: Option<Vec<u8>>) -> str {
+    let .Some(bytes) = raw else { return "" }
+    let told = cql.told(t, bytes, cql.MOST)
+    told.text.clone()
+}
+
+/// Runs a statement of the user and keeps up to `limit` rows.
+priv fn cass_run(mut c: Cass, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    cass_begin(mut c)
+    let out = Rows {}
+    let read = cass_read(mut c, sql, std.num.max(limit, 1), .None) { columns, row =>
+        out.rows.push([cass_cell(columns[i].kind, row[i], talk.cut) for i in 0..row.len])
+        true
+    }?
+    say(talk, read.warnings)
+    // The server does not tell how many rows it changed.
+    if read.columns.is_empty() { return .Done(-1) }
+    if read.first is .Some(_) { reply(talk, .Timed(Timing { first: read.first })) }
+    out.named(read.columns)
+    out.more = read.state is .Some(_)
+    .Rows(out)
+}
+
+priv fn Rows.named(mut r: Rows, columns: [cql.Column]) { r.columns = [c.name.clone() for c in columns]; r.kinds = [cass_kind(c.kind) for c in columns] }
+
+/// The same as an answer.
+priv fn cass_reply(mut c: Cass, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try { cass_run(mut c, talk, sql, limit)? } catch { e => cass_failure(e) }
+}
+
+priv fn cass_answer(mut c: Cass, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if request is .Browse { look, .. } | .Count { look, .. } && bloodtable.look.refusal(look, .Cql) is .Some(why) { return .Failed(why) }
+    try {
+        match request {
+            .Tables => cass_lists(mut c, talk)?
+            .Databases => {
+                let all = [row[0].clone() for row in cass_texts(mut c, "select keyspace_name from system_schema.keyspaces")? if !is_cass_system(row[0])]
+                all.sort()
+                .Databases(all)
+            }
+            .Browse { table, look, offset, rows } => cass_browse(mut c, talk, table, look, (offset, rows))?
+            // Nothing there tells the number without reading all of them.
+            .Count { table, look, exact: false, .. } => .Counted { table: table.clone(), look: look.clone(), total: .None, exact: false }
+            .Count { table, look, .. } => count_rows(table, look, true, 0, .Cql) { sql => cass_reply(mut c, talk, sql, 1) }
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                cass_reply(mut c, talk, sql, request.most())
+            }
+            .Export(e) => cass_export(mut c, talk, e)?
+            .Structure(table) => cass_structure(mut c, table)?
+            .Things => .Things([
+                Thing { kind: .Type, schema: row[0].clone(), name: row[1].clone() }
+                for row in cass_texts(mut c, "select keyspace_name, type_name from system_schema.types${cass_home(c.way)}")? if !is_cass_system(row[0])
+            ])
+            .Thing(t) => .Thing(Definition { sql: cass_made(mut c, "type", t.schema, t.name)? })
+            .Whole(sql) => cass_whole(mut c, sql)?
+            .Save(changes) => cass_save(mut c, changes)
+            .Ping => { let _ = cass_texts(mut c, "select key from system.local")?; .Alive }
+            .Explain { .. } => .Failed(CASS_NO_PLAN)
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Import(_) => .Failed(CASS_NO_IMPORT)
+            .Alter { .. } => .Failed(CASS_NO_ALTER)
+            _ => usual(talk, request, .Cql)
+        }
+    } catch { e => cass_failure(e) }
+}
+
+priv fn is_cass_system(keyspace: str) -> bool { [name == keyspace for name in CASS_SYSTEM].contains(true) }
+
+/// Only the keyspace of the connection, if it has one.
+priv fn cass_home(way: CassWay) -> str { if way.home == "" { "" } else { " where keyspace_name = ${sqltext.literal(way.home, .Cql)}" } }
+
+/// Sends the tables and the views, and returns what is in them.
+priv fn cass_lists(mut c: Cass, talk: Talk) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let home = cass_home(c.way)
+    let indexes = cass_texts(mut c, "select keyspace_name, table_name, index_name, options from system_schema.indexes${home}")?
+    let views = cass_texts(mut c, "select keyspace_name, view_name from system_schema.views${home}")?
+    let (tables, places): (Vec<Table>, std.Map<str, u64>) = ([], std.Map.new())
+    let found = [(row[0].clone(), row[1].clone(), true) for row in views]
+    for row in cass_texts(mut c, "select keyspace_name, table_name from system_schema.tables${home}")? { found.push((row[0].clone(), row[1].clone(), false)) }
+    found.sort()
+    for (schema, name, is_view) in found {
+        // ScyllaDB keeps each index as a view.
+        if is_view && [row[0] == schema && "${row[2]}_index" == name for row in indexes].contains(true) { continue }
+        if (try places.get("${schema}.${name}")) is .Ok(_) { continue }
+        places.insert("${schema}.${name}", tables.len())
+        tables.push(Table { schema: schema.clone(), name: name.clone(), is_view, is_stored: is_view, is_system: is_cass_system(schema) })
+    }
+    for row in indexes { if (try places.get("${row[0]}.${row[1]}")) is .Ok(i) { tables[i].types.indexed.push(cass_target(row[3])) } }
+    let keys: Vec<(u64, bool, u64, str)> = []
+    for row in cass_texts(mut c, "select keyspace_name, table_name, column_name, kind, position, type from system_schema.columns${home}")? {
+        let .Ok(i) = try places.get("${row[0]}.${row[1]}") else { continue }
+        tables[i].types.all.push(Typed { name: row[2].clone(), kind: row[5].clone() })
+        if row[3] == "static" { tables[i].types.shared.push(row[2].clone()) }
+        if row[3] is "partition_key" | "clustering" { keys.push((i, row[3] == "clustering", std.num.parse_u64(row[4]) ?? 0, row[2].clone())) }
+    }
+    keys.sort()
+    for (i, clusters, _, name) in keys { tables[i].key.push(name.clone()); if !clusters { tables[i].types.parts += 1 } }
+    reply(talk, .Tables(tables.clone()))
+    .Catalog(sqltext.Catalog {
+        tables: [
+            sqltext.Shape {
+                schema: t.schema.clone(), name: t.name.clone(), is_view: t.is_view,
+                columns: [sqltext.Column { name: k.name.clone(), kind: k.kind.clone() } for k in t.types.all]
+            }
+            for t in tables
+        ]
+    })
+}
+
+/// The column of an index, from its options such as `{'target': 'a'}`. One that is about parts of a value has more there, which no column is called like.
+priv fn cass_target(options: str) -> str {
+    let mark = "'target': '"
+    let from = (options.find(mark) ?? return "") + mark.len()
+    let text = options[from..from + (options[from..options.len()].find("'") ?? return "")].clone()
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return text }
+    let inner = text[1..text.len() - 1].clone()
+    inner.replace("\"\"", "\"")
+}
+
+/// Goes from the nearest place that is known to the page, because the server knows no other way.
+priv fn cass_browse(mut c: Cass, talk: Talk, table: Table, look: bloodtable.look.Look, span: (u64, u64)) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let (offset, rows) = span
+    cass_begin(mut c)
+    let sql = bloodtable.look.page_sql(table, look, .Cql, rows, offset)
+    let known = std.mem.replace(mut c.pages, .None)
+    let pages = if known is .Some(p) && p.sql == sql && offset > 0 { p } else { CassPages { sql: sql.clone() } }
+    let (at, state): (u64, Option<Vec<u8>>) = (0, .None)
+    for (place, mark) in pages.marks { if place <= offset && place > at { at = place; state = .Some(mark.clone()) } }
+    let out = Rows {}
+    while at < offset {
+        let read = cass_read(mut c, sql, offset - at, state) { _, _ => true }?
+        at += read.rows
+        state = read.state.clone()
+        if state is .None {
+            // There are not so many.
+            out.named(read.columns)
+            c.pages = .Some(pages)
+            return .Rows(out)
+        }
+    }
+    let read = cass_read(mut c, sql, rows, state) { columns, row => out.rows.push([cass_cell(columns[i].kind, row[i], talk.cut) for i in 0..row.len]); true }?
+    out.named(read.columns)
+    if read.state is .Some(next) {
+        out.more = true
+        if ![place == offset + rows for (place, _) in pages.marks].contains(true) { pages.marks.push((offset + rows, next.clone())) }
+    }
+    c.pages = .Some(pages)
+    .Rows(out)
+}
+
+priv fn cass_structure(mut c: Cass, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let place = "keyspace_name = ${sqltext.literal(table.schema, .Cql)} and table_name = ${sqltext.literal(table.name, .Cql)}"
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone(), key: table.key.clone() }
+    let ranks: Vec<((u64, u64, str), structure.Column)> = []
+    for row in cass_texts(mut c, "select column_name, type, kind, position, clustering_order from system_schema.columns where ${place}")? {
+        let rank: u64 = match row[2] { "partition_key" => 0, "clustering" => 1, "static" => 2, _ => 3 }
+        let more = match rank { 0 => "partition key", 1 => "clustering ${row[4]}", 2 => "static", _ => "" }
+        let column = structure.Column { name: row[0].clone(), kind: row[1].clone(), nullable: rank > 1, key: rank < 2, more }
+        ranks.push(((rank, std.num.parse_u64(row[3]) ?? 0, row[0].clone()), column))
+    }
+    ranks.sort_by_key { one => one.0.clone() }
+    out.columns = [column.clone() for (_, column) in ranks]
+    if !table.is_view {
+        for row in cass_texts(mut c, "select index_name, kind, options from system_schema.indexes where ${place}")? {
+            out.indexes.push(structure.Index { name: row[0].clone(), columns: cass_target(row[2]), kind: std.text.lower(row[1]) })
+        }
+    }
+    .Structure { found: out, sql: cass_made(mut c, if table.is_view { "materialized view" } else { "table" }, table.schema, table.name)? }
+}
+
+/// The statements that make something, or why the server does not tell.
+priv fn cass_made(mut c: Cass, what: str, schema: str, name: str) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    match try cass_texts(mut c, "describe ${what} ${sqltext.quote(schema, .Cql)}.${sqltext.quote(name, .Cql)}") {
+        .Ok(rows) => std.text.join([row[3].clone() for row in rows if row.len() > 3], "\n\n")
+        .Err(.Said(m)) => "-- ${m.replace("\n", " ")}"
+        .Err(e) => fail e
+    }
+}
+
+/// One value as a whole.
+priv fn cass_whole(mut c: Cass, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    cass_begin(mut c)
+    let out = Reply.Failed(NO_ROW)
+    let _ = cass_read(mut c, sql, 1, .None) { columns, row =>
+        out = match row[0] {
+            .None => .Whole(.None)
+            .Some(raw) => if columns[0].kind.kind == .Blob { whole_bytes(raw.clone()) } else {
+                let told = cql.told(columns[0].kind, raw, MAX_WHOLE_BYTES)
+                if told.whole { whole(told.text) } else { .Failed("This value is too large to show, or of a type that this app does not know.") }
+            }
+        }
+        false
+    }?
+    out
+}
+
+/// Saves one change after the other, each with its condition. None of them can be undone.
+priv fn cass_save(mut c: Cass, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    for i in 0..changes.len {
+        let before = if i == 0 { "Nothing was saved." } else { "The first ${bloodtable.count(i, "change")} did happen, and cannot be undone." }
+        cass_begin(mut c)
+        let applied: Option<bool> = .None
+        let problem: Option<CassError> = try {
+            // The answer says first whether the condition was true.
+            let _ = cass_read(mut c, changes[i].sql, 1, .None) { columns, row =>
+                if columns[0].name == "[applied]" { applied = .Some(row[0] == .Some([1])) }
+                false
+            }?
+            .None
+        } catch { e => .Some(e) }
+        let why = match problem {
+            .None => if applied == .Some(true) { continue } else if applied is .None { "The server did not say whether this was saved." }
+                else if changes[i].sql.starts_with("insert") { "There is a row with this key already." }
+                else { "The row was changed or deleted since it was loaded." }
+            .Some(.Said(m)) => m.clone()
+            .Some(.Lost(m)) => return .Lost(if i == 0 { m.clone() } else { "${m}\n${before}" })
+        }
+        // What is not known is not nothing.
+        let unsure = problem is .None && applied is .None || why.contains(ONCE) || why.contains(CASS_LEFT)
+        return .Failed(if i == 0 && unsure { why } else { "${why}\n${before}" })
+    }
+    .Saved
+}
+
+/// Writes each page before it fetches the next.
+priv fn cass_export(mut c: Cass, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        CassError
+    } {
+    let out = try { export_out(e, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = e.outlets(.Cql)
+    for i in 0..outlets.len() {
+        e.each(talk, i)
+        cass_begin(mut c)
+        let state: Option<Vec<u8>> = .None
+        let begun = false
+        while !out.is_broken() {
+            let answer = cass_ask(mut c, outlets[i].sql, CASS_STEP, state)?
+            if !begun { out.start(outlets[i].format, [k.name.clone() for k in answer.columns], outlets[i].options); begun = true }
+            while cass_row(mut answer)? is .Some(row) { out.row([cass_value(answer.columns[k].kind, row[k]) for k in 0..row.len()]) }
+            state = answer.state.clone()
+            if state is .None { break }
+        }
+    }
+    out.finish()
+}
