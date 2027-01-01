@@ -307,6 +307,27 @@ Above the list are the numbers that each server knows about itself, such as conn
 of the database. **Slow queries** has what runs for more than a second, and for Redis its log of slow commands. A right click copies rows
 as CSV, JSON or Markdown.
 
+### Debug a function
+
+**Debug…** is beside **Write a call…** in the tab of a PostgreSQL function or procedure in PL/pgSQL. It asks for the arguments, and stops at the
+first line. From there, **Step over** (F6) goes to the next line, **Step into** (F7) goes into a function that is called, and **Continue** (F8) goes on
+to the next breakpoint or the end. A click beside the number of a line sets a breakpoint. Beside the text are the variables and the calls: click one
+to see where it stands.
+
+The function really runs, so Safe Mode asks first, and a read-only connection cannot start it. All of it is one transaction: what it did is kept once it
+finishes. **Stop**, an error, and closing the tab, the connection or the app undo it. Meanwhile it holds its locks, so others may wait
+for it. What is outside of a transaction stays, such as the next number of a sequence.
+
+The server needs the extension `pldbgapi`. If it is missing, the app says what to do, with a statement to copy. An administrator installs the package
+`pldebugger`, such as `postgresql-17-pldebugger`, adds `plugin_debugger` to `shared_preload_libraries`, restarts the server, and runs
+`create extension pldbgapi` in the database.
+
+- A procedure that commits or rolls back by itself ends with an error there, and nothing is kept.
+- A trigger function cannot be started alone. Debug a function that changes the table, and step into it.
+- Variables can be read but not changed, and records are not among them. **Hidden values** do not hide them.
+- With breakpoints, **Continue** steps through every line on the server, so a long loop is slower.
+- It needs two connections, and a third one for a moment to end a busy function. Where SSH asks for a code each time, it cannot start.
+
 ### Boards
 
 **Tiles**, in the same tab, shows saved queries as a board: numbers, bars, stacked bars, lines, areas, rings, heat maps, funnels and tables.
