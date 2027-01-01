@@ -623,7 +623,7 @@ other columns, text that was JSON and is not any more is kept only with **Keep a
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
 time now or a new UUID, random or by time (v7). **Custom…** below the values of an enum takes any other text.
 
-**Restore Previous Values…** in the Data menu, and in the menu above the rows, puts back what the last save of a table replaced, also deleted rows. It shows
+**Restore Previous Values…** in the Data menu, and in the menu below the rows, puts back what the last save of a table replaced, also deleted rows. It shows
 all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
 
 ## Look at whole values
