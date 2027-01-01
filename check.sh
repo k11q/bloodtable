@@ -27,7 +27,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -89,6 +89,12 @@ if docker info >/dev/null 2>&1; then
         -e "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m" -e cluster.routing.allocation.disk.threshold_enabled=false "opensearchproject/opensearch:${OPENSEARCH:-3}")
     wait_for "$opensearch" curl -sf "http://$(docker port "$opensearch" 9200/tcp)/_cluster/health?wait_for_status=yellow"
     export BLOODTABLE_TEST_OPENSEARCH="opensearch://$(docker port "$opensearch" 9200/tcp)/?sslmode=disable"
+
+    # At 8080 everyone can come in, and at 8443 only with TLS and a password. With 2 GB, Linux ends it in the middle of the tests.
+    trino=$(docker run -d --rm -m 3g -p 127.0.0.1::8080 -p 127.0.0.1::8443 -v "$PWD/app/testdata:/testdata:ro" --entrypoint bash trinodb/trino:484 /testdata/trino.sh)
+    wait_for "$trino" logged "$trino" 'SERVER STARTED'
+    export BLOODTABLE_TEST_TRINO="trino://ann@$(docker port "$trino" 8080/tcp)"
+    export BLOODTABLE_TEST_TRINO_TLS="trino://ann:s3cret@localhost:$(docker port "$trino" 8443/tcp | cut -d : -f 2)"
 
     # Servers that belong together tell their addresses, so these have the same ports on this Mac as in the container.
     spread=$(docker run -d --rm -m 300m -p 127.0.0.1:27101-27103:27101-27103 -p 127.0.0.1:27111-27112:27111-27112 -p 127.0.0.1:27121-27122:27121-27122 -v "$PWD/app/testdata:/testdata:ro" --entrypoint sh redis:8-alpine /testdata/redis.sh)
