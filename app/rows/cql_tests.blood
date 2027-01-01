@@ -1,0 +1,114 @@
+namespace bloodtable.cql_tests
+
+priv fn orders() -> bloodtable.session.Table {
+    let kinds = [
+        ("shop", "text"), ("day", "date"), ("id", "timeuuid"), ("name", "text"), ("tags", "set<text>"), ("total", "decimal"), ("raw", "blob"), ("owner", "text")
+    ]
+    bloodtable.session.Table {
+        schema: "s", name: "T", key: ["shop", "day", "id"],
+        types: bloodtable.session.Types {
+            all: [bloodtable.session.Typed { name: "${name}", kind: "${kind}" } for (name, kind) in kinds], parts: 2, indexed: ["name"], shared: ["owner"]
+        }
+    }
+}
+
+priv fn when(column: str, compare: bloodtable.look.Compare, value: str, second: str = "") -> bloodtable.look.Condition {
+    bloodtable.look.Condition { column: column.clone(), compare, value: value.clone(), second: second.clone() }
+}
+
+priv fn filter(conditions: [bloodtable.look.Condition]) -> (str, bool) {
+    let look = bloodtable.look.Look { conditions: conditions.to_vec() }
+    let sql = bloodtable.look.page_sql(orders(), look, .Cql, 100, 300)
+    (sql["select * from \"s\".\"T\"".len()..sql.len()].clone(), bloodtable.look.reads_all(orders(), look, .Cql))
+}
+
+priv fn written(sql: str) -> bool { bloodtable.look.reads_all(orders(), bloodtable.look.Look { sql: .Some(sql.clone()) }, .Cql) }
+
+priv fn why(look: bloodtable.look.Look) -> str { bloodtable.look.refusal(look, .Cql) ?? "" }
+
+test "filters of CQL have values of the column's type, and say when all of the table is read" {
+    assert filter([]) == ("", false)
+    assert filter([when("total", .Equals, "1.50")]) == (" where \"total\" = 1.50 allow filtering", true)
+    assert filter([when("total", .Equals, "1 or 1=1")]) == (" where \"total\" = '1 or 1=1' allow filtering", true)
+    assert filter([when("shop", .Equals, "it's")]) == (" where \"shop\" = 'it''s' allow filtering", true)
+    assert filter([when("total", .Between, "1", "2")]) == (" where \"total\" >= 1 and \"total\" <= 2 allow filtering", true)
+    // Only these partitions are read.
+    let place: Vec<bloodtable.look.Condition> = [when("shop", .Equals, "a"), when("day", .InList, "2024-01-01, 2024-01-02")]
+    assert filter(place) == (" where \"shop\" = 'a' and \"day\" in ('2024-01-01', '2024-01-02')", false)
+    place.push(when("total", .Greater, "3"))
+    assert filter(place) == (" where \"shop\" = 'a' and \"day\" in ('2024-01-01', '2024-01-02') and \"total\" > 3 allow filtering", false)
+    place[1].compare = .AtLeast
+    assert filter(place).1
+    // An index finds equal values, and nothing else.
+    assert filter([when("name", .Equals, "5")]) == (" where \"name\" = '5'", false)
+    assert filter([when("name", .Greater, "5")]).1
+    assert filter([when("name", .Equals, "5"), when("total", .Less, "1")]) == (" where \"name\" = '5' and \"total\" < 1 allow filtering", false)
+    assert written("total > 1 allow filtering") && !written("shop = 'a' and day = '2024-01-01'")
+    assert bloodtable.look.count_sql(orders(), bloodtable.look.Look {}, .Cql) == "select count(*) from \"s\".\"T\""
+}
+
+test "what CQL cannot do is refused with the reason" {
+    assert why(bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "day" }] }).contains("only sort inside one partition")
+    let all: Vec<bloodtable.look.Condition> = [when("name", .Contains, "a"), when("name", .IsNull, "")]
+    assert why(bloodtable.look.Look { conditions: [all[0].clone()] }).contains("\"contains\"")
+    assert why(bloodtable.look.Look { conditions: [all[1].clone()] }).contains("never with NULL")
+    let some: Vec<bloodtable.look.Condition> = [when("total", .Less, "1"), when("total", .Greater, "2")]
+    assert why(bloodtable.look.Look { conditions: some.clone(), any: true }).contains("no \"or\"")
+    assert why(bloodtable.look.Look { conditions: some.clone() }) == "" && why(bloodtable.look.Look { conditions: all.clone(), off: true }) == ""
+    assert bloodtable.look.refusal(bloodtable.look.Look { conditions: all.clone() }, .Postgres) is .None
+}
+
+const ID: str = "50554d6e-29bb-11e5-b345-feff819cdc9f"
+const PLACE: str = " where \"shop\" = 'a' and \"day\" = '2024-01-01' and \"id\" = 50554d6e-29bb-11e5-b345-feff819cdc9f if "
+
+/// One row: a name, tags, no total, bytes, and the owner that it shares.
+priv fn loaded(name: bloodtable.session.Cell) -> bloodtable.session.Rows {
+    bloodtable.session.Rows {
+        columns: [t.name.clone() for t in orders().types.all],
+        rows: [[.Text("a"), .Text("2024-01-01"), .Text(ID), name.clone(), .Text("{'x', 'y'}"), .Null, .Blob { start: [1, 255], size: 2 }, .Text("me")]]
+    }
+}
+
+priv fn saved(e: bloodtable.edits.Edits, rows: bloodtable.session.Rows) -> str {
+    std.text.join([c.sql.clone() for c in e.changes(orders(), rows, .Cql)], "\n")
+}
+
+test "a row of CQL is only changed while it is as it was loaded" {
+    let (rows, e) = (loaded(.Text("it's")), bloodtable.edits.Edits {})
+    e.set(rows, 0, 3, .Some("b"))
+    e.set(rows, 0, 4, .None)
+    assert saved(e, rows) == "update \"s\".\"T\" set \"name\" = 'b', \"tags\" = null${PLACE}\"name\" = 'it''s' and \"tags\" = {'x', 'y'}"
+    // A row that is gone also has NULL there, and must not come back.
+    let more = bloodtable.edits.Edits {}
+    more.set(rows, 0, 5, .Some("1.5"))
+    assert saved(more, rows) == "update \"s\".\"T\" set \"total\" = 1.5${PLACE}\"total\" = null and \"name\" = 'it''s'"
+    let gone = bloodtable.edits.Edits { deleted: [0] }
+    assert saved(gone, rows) == "delete from \"s\".\"T\"${PLACE}\"name\" = 'it''s' and \"tags\" = {'x', 'y'} and \"total\" = null and \"raw\" = 0x01ff"
+    assert gone.cql_refusal(orders(), rows) is .None
+}
+
+test "a new row of CQL takes no other's place, and names only what it has" {
+    let rows = loaded(.Null)
+    let e = bloodtable.edits.Edits { added: 1 }
+    for (col, value) in [(0u64, "b"), (1, "2024-01-02"), (2, ID)] { e.set(rows, 1, col, .Some("${value}")) }
+    e.set(rows, 1, 5, .None)
+    e.put(bloodtable.edits.Edit { row: 1, col: 6, value: .Some("00ff"), is_bytes: true }, false)
+    assert saved(e, rows) == "insert into \"s\".\"T\" (\"shop\", \"day\", \"id\", \"raw\") values ('b', '2024-01-02', ${ID}, 0x00ff) if not exists"
+}
+
+test "rows of CQL that cannot be compared are not changed" {
+    let rows = loaded(.Partial("long"))
+    let e = bloodtable.edits.Edits {}
+    e.set(rows, 0, 5, .Some("1"))
+    // Another column is no reason, and is not taken for a value.
+    assert e.cql_refusal(orders(), rows) is .None && saved(e, rows).ends_with("if \"total\" = null and \"tags\" = {'x', 'y'}")
+    e.set(rows, 0, 3, .Some("b"))
+    assert e.cql_refusal(orders(), rows) is .Some(why) && why.contains("Only the start of name")
+    assert (bloodtable.edits.Edits { deleted: [0] }).cql_refusal(orders(), rows) is .Some(_)
+    for (name, is_new, free) in [("shop", false, false), ("shop", true, true), ("owner", true, false), ("owner", false, false), ("name", false, true)] {
+        assert bloodtable.edits.cql_locked(orders(), name, is_new) is .None == free
+    }
+    let counted = bloodtable.session.Table { types: bloodtable.session.Types { all: [bloodtable.session.Typed { name: "n", kind: "counter" }] }, ..orders() }
+    assert bloodtable.edits.nameless(counted, rows, 0, .Cql) == .Some("${bloodtable.edits.COUNTERS}")
+    assert bloodtable.edits.nameless(orders(), rows, 0, .Cql) is .None
+}

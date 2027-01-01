@@ -1,0 +1,91 @@
+/// Changes to rows of Cassandra and ScyllaDB. Each has a condition, so that nothing is overwritten that someone else changed. Plain statements of other
+/// programs at the same moment can still win, because these servers only keep an order among those that have a condition.
+namespace bloodtable.edits
+
+/// Why a column cannot be changed, if it cannot.
+pub fn cql_locked(table: bloodtable.session.Table, column: str, is_new: bool) -> Option<str> {
+    if table.types.shared.contains(column) { return .Some("${column} is static: all rows of a partition share it. Write a statement to change it.") }
+    if !is_new && table.key.contains(column) { return .Some("The primary key of a row cannot be changed here. Add a new row, and delete this one.") }
+    .None
+}
+
+/// Why it could not be told whether someone else changed one of these rows, if it could not.
+pub fn Edits.cql_refusal(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Option<str> {
+    for row in 0..rows.rows.len() {
+        let gone = e.is_deleted(row)
+        if !gone && !e.touches(row) { continue }
+        for col in 0..rows.columns.len() {
+            let counts = gone && is_own(table, rows.columns[col]) || e.get(row, col) is .Some(_)
+            if !counts || cql_old(table, rows, row, col) is .Some(_) { continue }
+            return .Some("Only the start of ${rows.columns[col]} is here, so nobody could tell if someone else changed it. Open it once to load all of it.")
+        }
+    }
+    .None
+}
+
+/// Whether the column belongs to one row, and does not name it.
+priv fn is_own(table: bloodtable.session.Table, column: str) -> bool { !table.key.contains(column) && !table.types.shared.contains(column) }
+
+/// The loaded value as CQL, if all of it is here.
+priv fn cql_old(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, col: u64) -> Option<str> {
+    match rows.rows[row][col] {
+        .Null | .Missing => .Some("null")
+        .Text(text) => .Some(cql.literal(bloodtable.look.kind_in(table, rows.columns[col]), text))
+        .Blob { start, size } => if start.len() == size { .Some(cql.hex(start)) } else { .None }
+        .Partial(_) => .None
+    }
+}
+
+priv fn cql_new(table: bloodtable.session.Table, rows: bloodtable.session.Rows, edit: Edit) -> str {
+    let .Some(value) = edit.value else { return "null" }
+    if edit.is_bytes { "0x${value}" } else { cql.literal(bloodtable.look.kind_in(table, rows.columns[edit.col]), value) }
+}
+
+/// Like `changes`. The values are in the statements, so what is shown is what is sent.
+pub fn Edits.cql_changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let (name, loaded) = (bloodtable.look.table_name(table, .Cql), rows.rows.len())
+    let out: Vec<bloodtable.session.Change> = []
+    for row in e.deleted {
+        if row >= loaded { continue }
+        let all = [col for col in 0..rows.columns.len() if is_own(table, rows.columns[col])]
+        out.push(bloodtable.session.Change { sql: "delete from ${name}${cql_place(table, rows, row)} if ${cql_same_row(table, rows, row, all)}" })
+    }
+    for row in 0..loaded {
+        let edits = e.of_row(row)
+        if edits.is_empty() || e.is_deleted(row) { continue }
+        let sets = ["${sqltext.quote(rows.columns[edit.col], .Cql)} = ${cql_new(table, rows, edit)}" for edit in edits]
+        let fits = cql_same_row(table, rows, row, [edit.col for edit in edits])
+        out.push(bloodtable.session.Change { sql: "update ${name} set ${std.text.join(sets, ", ")}${cql_place(table, rows, row)} if ${fits}" })
+    }
+    for row in loaded..loaded + e.added {
+        if e.is_deleted(row) { continue }
+        // A null here would be kept as a mark of something deleted.
+        let edits = [edit.clone() for edit in e.of_row(row) if edit.value is .Some(_)]
+        let names = std.text.join([sqltext.quote(rows.columns[edit.col], .Cql) for edit in edits], ", ")
+        let values = std.text.join([cql_new(table, rows, edit) for edit in edits], ", ")
+        out.push(bloodtable.session.Change { sql: "insert into ${name} (${names}) values (${values}) if not exists" })
+    }
+    out
+}
+
+priv fn cql_place(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64) -> str {
+    let parts = [
+        "${sqltext.quote(key, .Cql)} = ${if column(rows, key) is .Some(col) { cql_old(table, rows, row, col) ?? "null" } else { "null" }}" for key in table.key
+    ]
+    " where ${std.text.join(parts, " and ")}"
+}
+
+/// The condition that these columns are as they were loaded. NULL is also what a row has that is gone, so a value that is there goes along if there is one.
+priv fn cql_same_row(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, cols: [u64]) -> str {
+    let all = cols.to_vec()
+    if ![cql_has(rows, row, col) for col in cols].contains(true) {
+        for col in 0..rows.columns.len() { if is_own(table, rows.columns[col]) && cql_has(rows, row, col) { all.push(col); break } }
+    }
+    if all.is_empty() { return "exists" }
+    std.text.join(["${sqltext.quote(rows.columns[col], .Cql)} = ${cql_old(table, rows, row, col) ?? "null"}" for col in all], " and ")
+}
+
+/// Whether there is a value, and all of it is here.
+priv fn cql_has(rows: bloodtable.session.Rows, row: u64, col: u64) -> bool {
+    match rows.rows[row][col] { .Null | .Missing | .Partial(_) => false, .Text(_) => true, .Blob { start, size } => start.len() == size }
+}
