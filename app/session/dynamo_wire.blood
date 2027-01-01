@@ -1,0 +1,151 @@
+/// Sends requests to DynamoDB. Each one has its own connection and its own signature, and the secret key never leaves this file.
+namespace bloodtable.session
+
+/// The most of an answer that is read. DynamoDB itself stops at 1 MB of items, and at 16 MB for anything else.
+priv const DYN_MOST: u64 = 64_000_000
+/// How often to ask again for something that only reads, and how long to wait before the first time.
+priv const DYN_TRIES: u64 = 6
+priv const DYN_WAIT_MS: u64 = 100
+priv const DYN_ONCE: str = "It is not known whether this was saved. It was not sent again."
+/// What DynamoDB Local takes from everyone.
+priv const DYN_ANYONE: str = "local"
+
+@derive(Eq, Show) priv enum DynError {
+    /// The server said no.
+    Fault(dynamo.Fault)
+    /// This app said no, or stopped it.
+    Said(str)
+    Lost(str)
+}
+
+priv struct Dyn {
+    keys: sigv4.Keys
+    to: sigv4.Endpoint
+    server: httpwire.Server
+    encrypted: bool
+    door: bloodtable.route.Door
+    ca_file: Option<str>
+    writable: bool = false
+    /// In seconds, or 0.
+    limit: u64 = 0
+    stop: Option<sqlite.Stopper> = .None
+    /// When the request of the user began, which can take many of the server.
+    started: u64 = 0
+    pages: Option<DynPages> = .None
+    /// The partition key of each table.
+    parts: std.Map<str, str>
+}
+
+/// How to reach the server. Refuses to send items where others can read them.
+priv fn dyn_config(url: str, token: str, door: bloodtable.route.Door) -> Dyn fails { DynError } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail DynError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail DynError.Said("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    if !encrypted && !bloodtable.server.is_private(url, door) {
+        fail DynError.Said("Others on the network could read the items, so nothing was sent. Turn on the encryption, or connect through SSH.")
+    }
+    let anyone = c.user == "" && found.password == ""
+    let name = if host.contains(":") { "[${host}]" } else { host.clone() }
+    let area = if c.database == "" { connections.dynamo_region(host) } else { c.database.clone() }
+    Dyn {
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+        door: door.clone(), encrypted, ca_file: server.ca_file.clone()
+        keys: sigv4.Keys {
+            id: if anyone { DYN_ANYONE } else { c.user.clone() }, secret: if anyone { DYN_ANYONE } else { found.password.clone() }, token: token.clone()
+        }
+        to: sigv4.Endpoint {
+            host: if encrypted && port == 443 { name } else { "${name}:${port}" }
+            area, service: "dynamodb"
+        }
+        parts: std.Map.new()
+    }
+}
+
+priv fn dyn_failure(e: DynError) -> Reply {
+    match e {
+        // The next connection gets new keys.
+        .Fault(f) => if f.has_expired() { .Lost(f.text()) } else { .Failed(f.text()) }
+        .Said(m) => .Failed(m.clone())
+        .Lost(m) => .Lost(m.clone())
+    }
+}
+
+/// Why it must end now, or nothing.
+priv fn dyn_why(d: Dyn) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if d.stop is .Some(s) && s.is_stopped() { STOPPED }
+        else if d.limit > 0 && std.sys.Clock.now() - d.started > d.limit * bloodtable.SECOND_NS { TOO_LONG }
+        else { "" }
+}
+
+/// Asks for something that only reads. If DynamoDB is busy, it asks again a few times.
+priv fn dyn_ask(d: Dyn, action: str, body: str) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let tries: u64 = 1
+    loop {
+        match try dyn_send(d, action, body) {
+            .Ok(v) => return v
+            .Err(e) => {
+                if !(e is .Fault(f) && f.is_busy()) || tries == DYN_TRIES { fail e }
+                std.sys.Clock.sleep(std.time.millis((DYN_WAIT_MS << tries).to_i64()))
+                tries += 1
+            }
+        }
+    }
+}
+
+/// Sends something that changes items, once, whatever happens. Says if it is not known whether that worked.
+priv fn dyn_change(d: Dyn, action: str, body: str) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    // The server has no setting that refuses changes.
+    if !d.writable { fail DynError.Said(READ_ONLY) }
+    let why = dyn_why(d)
+    if why != "" { fail DynError.Said(why) }
+    try { dyn_send(d, action, body)? } catch {
+        DynError.Fault(f) => fail if f.is_sure() { DynError.Fault(f.clone()) } else { DynError.Said("${f.text()}\n${DYN_ONCE}") }
+        DynError.Said(m) if m == STOPPED || m == TOO_LONG => fail DynError.Said("${m}\n${DYN_ONCE}")
+        DynError.Lost(m) => fail DynError.Lost("${m}\n${DYN_ONCE}")
+        e => fail e
+    }
+}
+
+/// Sends one request and reads all of the answer.
+priv fn dyn_send(d: Dyn, action: str, body: str) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let why = dyn_why(d)
+    if why != "" { fail DynError.Said(why) }
+    let own = [("content-type", "application/x-amz-json-1.0"), ("x-amz-target", "DynamoDB_20120810.${action}")]
+    let at = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let request = httpwire.Request { path: "/", headers: sigv4.sign(d.keys, d.to, own, body, at), body: body.clone() }
+    let roots: Option<tls.TrustStore> = if !d.encrypted { .None }
+        else if d.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { p => fail DynError.Said("${p}") }) }
+        else { .Some(try { tls.TrustStore.system()? } catch { p => fail DynError.Said("${p}") }) }
+    let socket = try { bloodtable.route.open(d.door)? } catch { p => fail DynError.Lost("${p}") }
+    let answer = try {
+        httpwire.send_while(d.server, move socket, move roots, request) { => why = dyn_why(d); why == "" }?
+    } catch { p => fail dyn_wrong(p, why) }
+    let raw = std.bytes.Bytes.new()
+    let read: Result<(), DynError> = try {
+        while (try { answer.read_while(mut raw) { => why = dyn_why(d); why == "" }? } catch { p => fail dyn_wrong(p, why) }) {
+            if raw.len() > DYN_MOST { fail DynError.Lost("The answer is larger than 64 MB.") }
+        }
+        .Ok(())
+    } catch { p => .Err(p) }
+    let (status, text) = (answer.status, std.text.from_utf8_lossy(raw.view_of()))
+    answer.close()
+    read?
+    if status >= 400 { fail DynError.Fault(dynamo.fault(status, text)) }
+    let found: Option<std.json.Value> = try std.json.Value.parse(text)
+    if status == 200 && found is .Some(v) && v is .Object { .. } { return v }
+    fail DynError.Lost("This server is not DynamoDB. It answered with status ${status}.")
+}
+
+priv fn dyn_wrong(e: httpwire.Error, why: str) -> DynError {
+    match e {
+        .Stopped => .Said(why.clone())
+        .Io(m) | .Protocol(m) => .Lost(m.clone())
+        .Tls(m) => .Said("${NO_TLS}${m}")
+        .Config(m) => .Said(m.clone())
+    }
+}

@@ -12,7 +12,7 @@ namespace connections
 @derive(Copy, Eq, Show) pub enum Via { Direct, Socket, Ssh, Socks, Command }
 
 /// Where the password comes from. `secret` says more about the last three.
-@derive(Copy, Eq, Show) pub enum Source { Keychain, Ask, Pgpass, Variable, File, Command, Entra, Kerberos }
+@derive(Copy, Eq, Show) pub enum Source { Keychain, Ask, Pgpass, Variable, File, Command, Entra, Kerberos, Profile }
 
 /// Every field as it is typed, so that nothing is lost while it is not valid yet.
 @derive(Eq, Show)
@@ -99,6 +99,13 @@ priv const SSH_PORT: u16 = 22
 priv const SOCKS_PORT: u16 = 1080
 
 priv fn fill(c: Connection) -> Draft {
+    let out = filled(c)
+    // Without an address, it is the one of AWS.
+    if c.engine == .Dynamo && c.place == (Place.Host { host: dynamo_host(c.database), port: 443 }) { out.host = ""; out.port = "" }
+    out
+}
+
+priv fn filled(c: Connection) -> Draft {
     let out = Draft {
         engine: c.engine, name: c.name.clone(), database: c.database.clone(), user: c.user.clone()
         login_from: c.login_from.clone(), route_from: c.route_from.clone(), tls: c.tls, ca_file: c.ca_file.clone(), options: c.options.clone(),
@@ -120,6 +127,7 @@ priv fn fill(c: Connection) -> Draft {
         .Command(text) => { out.source = .Command; out.secret = text.clone() }
         .Entra(tenant) => { out.source = .Entra; out.secret = tenant.clone() }
         .Kerberos => out.source = .Kerberos
+        .Profile(name) => { out.source = .Profile; out.secret = name.clone() }
     }
     match c.place {
         .File(path) => out.file = path.clone()
@@ -250,10 +258,11 @@ pub fn Draft.problems(d: Draft) -> Vec<Problem> {
         out.push(Problem { field: .Database, message: "A cluster has only the database 0." })
     }
     if d.servers != .Srv && typed_port(d.port, d.engine.info().port) is .None { out.push(Problem { field: .Port, message: BAD_PORT }) }
-    let needs_user = !(d.engine is .Redis | .Clickhouse | .Mongo | .Libsql | .Elastic)
+    let needs_user = !(d.engine is .Redis | .Clickhouse | .Mongo | .Libsql | .Elastic | .Dynamo)
     if needs_user && d.user == "" && d.login_from == "" {
         out.push(Problem { field: .User, message: "Enter the user name." })
     }
+    if d.engine == .Dynamo { d.check_aws(mut out) }
     d.check_secret(mut out)
     d.check_route(mut out)
     if (try option_check(d.options, d.engine)) is .Err(problem) { out.push(problem) }
@@ -261,6 +270,19 @@ pub fn Draft.problems(d: Draft) -> Vec<Problem> {
     if d.can_limit() && typed_limit(d.statement_limit) is .None { out.push(Problem { field: .StatementLimit, message: BAD_LIMIT }) }
     d.check_size(mut out)
     out
+}
+
+/// Whether the form means DynamoDB at AWS, and not a server of its own.
+pub fn Draft.is_aws(d: Draft) -> bool { d.engine == .Dynamo && std.text.trim(d.host) == "" }
+
+priv fn Draft.check_aws(d: Draft, mut out: Vec<Problem>) {
+    let area = std.text.trim(d.database)
+    let plain = ![std.text.is_ascii_alnum(b) || b == '-' for b in std.bytes.of_str(area)].contains(false)
+    // It becomes a part of an address.
+    if !plain || area == "" && d.is_aws() { out.push(Problem { field: .Database, message: "Enter a region of AWS, such as eu-central-1." }) }
+    if d.is_aws() && d.user == "" && d.login_from == "" && d.source != .Profile {
+        out.push(Problem { field: .User, message: "Enter the ID of the access key, or take the keys from a profile of AWS." })
+    }
 }
 
 /// The same for another database, without what does not fit there.
@@ -271,10 +293,13 @@ pub fn Draft.changed_to(d: Draft, engine: Engine) -> Draft {
         out.first_sql = ""
         if d.via == .Socket { out.via = .Direct }
         out.ssh_socket = ""
-        if d.source is .Pgpass | .Kerberos || d.source == .Entra && !engine.has_entra() { out.source = .Keychain }
+        if d.source is .Pgpass | .Kerberos | .Profile || d.source == .Entra && !engine.has_entra() { out.source = .Keychain }
+        // It was the name of a profile.
+        if d.source == .Profile { out.secret = "" }
     }
-    // In Redis it is a number.
-    if !engine.has_databases() || (engine == .Redis) != (d.engine == .Redis) { out.database = "" }
+    // In Redis it is a number, and in DynamoDB a region.
+    let alike = engine.has_databases() && d.engine != .Dynamo && (engine == .Redis) == (d.engine == .Redis)
+    if engine != d.engine && !alike { out.database = "" }
     if engine == .Libsql { out.user = "" }
     if engine.is_file() && !d.engine.is_file() {
         // The way to a server says nothing about where a file is.
@@ -352,7 +377,7 @@ priv fn Draft.check_secret(d: Draft, mut out: Vec<Problem>) {
         .Kerberos => if d.has_others() && std.text.trim(d.others) != "" {
             out.push(Problem { field: .Others, message: "With Kerberos, there can be only one host." })
         }
-        .Keychain | .Ask | .Pgpass => {}
+        .Keychain | .Ask | .Pgpass | .Profile => {}
     }
 }
 
@@ -500,33 +525,25 @@ priv fn typed_port(field: str, usual: Option<u16>) -> Option<u16> {
 /// The connection to save, once there are no `problems`. `id` is for a new one.
 pub fn Draft.connection(d: Draft, id: str) -> Connection {
     let server = !d.engine.is_file()
-    let host = std.text.trim(d.host)
     Connection {
         id: if d.saved is .Some(c) { c.id.clone() } else { id.clone() }
         name: std.text.trim(d.name)
         engine: d.engine
-        place: if server {
-            .Host {
-                host: if host == "" { "localhost" } else { host },
-                port: if d.servers == .Srv { d.servers.port(d.engine) } else { typed_port(d.port, .Some(d.servers.port(d.engine))) ?? 0 }
-            }
-        } else {
-            .File(std.text.trim(d.file))
-        }
+        place: if server { d.server_place() } else { .File(std.text.trim(d.file)) }
         route: if d.is_here() { .Direct } else { d.route() }
         copied: d.copied && !server && !d.is_here()
         files: d.files && d.engine == .DuckDb
-        database: if server && d.engine != .Libsql && d.engine != .Elastic { d.database.clone() } else { "" }
+        database: if !server || (d.engine is .Libsql | .Elastic) { "" } else if d.engine == .Dynamo { std.text.trim(d.database) } else { d.database.clone() }
         others: if d.has_others() { parts(d.others, ",") } else { [] }
         servers: d.servers
         master: if d.servers == .Sentinel { std.text.trim(d.master) } else { "" }
         attached: if d.is_here() { [Attached { name: std.text.trim(a.name).clone(), path: a.path.clone() } for a in d.attached] } else { [] }
         extensions: if d.has_extensions() { d.extensions.clone() } else { [] }
-        user: if server && d.engine != .Libsql && d.login_from == "" { d.user.clone() } else { "" }
+        user: if server && d.engine != .Libsql && d.login_from == "" && !(d.password_from() is .Profile(_)) { d.user.clone() } else { "" }
         login_from: if server { d.login_from.clone() } else { "" }
         route_from: if d.engine == .DuckDb { "" } else { d.route_from.clone() }
         password: if server { d.password_from() } else { .Keychain }
-        tls: if server && d.password_from() is .Entra(_) { .Required } else if server { d.tls } else { .Automatic }
+        tls: if d.is_aws() || server && d.password_from() is .Entra(_) { .Required } else if server { d.tls } else { .Automatic }
         ca_file: if server && d.tls != .Off { std.text.trim(d.ca_file) } else { "" }
         options: if server { d.options.clone() } else { "" }
         safety: if d.copied && !server && !d.is_here() { .ReadOnly } else { d.safety }
@@ -549,6 +566,15 @@ pub fn Draft.connection(d: Draft, id: str) -> Connection {
     }
 }
 
+priv fn Draft.server_place(d: Draft) -> Place {
+    if d.is_aws() { return .Host { host: dynamo_host(std.text.trim(d.database)), port: 443 } }
+    let host = std.text.trim(d.host)
+    .Host {
+        host: if host == "" { "localhost" } else { host },
+        port: if d.servers == .Srv { d.servers.port(d.engine) } else { typed_port(d.port, .Some(d.servers.port(d.engine))) ?? 0 }
+    }
+}
+
 /// The rules that name a column. The usual ones are not written down.
 priv fn Draft.mask_rules(d: Draft) -> Vec<masks.Rule> {
     let out = [masks.Rule { column: std.text.trim(r.column), table: std.text.trim(r.table), how: r.how } for r in d.masks if std.text.trim(r.column) != ""]
@@ -567,6 +593,7 @@ priv fn Draft.password_from(d: Draft) -> PasswordFrom {
         .Command => .Command(secret)
         .Entra => if d.engine.has_entra() { .Entra(secret) } else { .Keychain }
         .Kerberos => if d.engine.speaks() == .Postgres { .Kerberos } else { .Keychain }
+        .Profile => if d.engine == .Dynamo { .Profile(secret) } else { .Keychain }
     }
 }
 
