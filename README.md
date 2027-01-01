@@ -571,15 +571,15 @@ Click on the name of a column to sort by it, again to turn the order around, and
 Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. For a column with JSON, a condition
-can be about a field inside it, such as `address.city`. Combine conditions, or
-press **Write as SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
-Safe Mode, and suggests columns and words while you type: Tab takes one. **Turn off** keeps the filter for later.
+can be about a field inside it, such as `address.city`. Each filter is a line: press **Apply** to use only that one, or **Apply All**
+for all that are ticked. What the rows follow is green and says **Applied**. Press **SQL** to write what comes after `where`. Like other SQL, a written filter follows the rules of
+Safe Mode, and suggests columns and words while you type: Tab takes one. **View > Use the Filter** turns it off and keeps it for later.
 
-With two or more, **Match** above them says whether all or any must be true. The menu of a condition uses only that one, duplicates it or moves it. The menu of the bar clears all of them, and saves a filter under a
-name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
+With two or more, the arrow beside **Apply All** chooses whether all or any must be true. **⌘F** shows the filters, **⌘I** adds one, **⇧⌘I** removes it, **⌘B** ticks it,
+**⌘↑** and **⌘↓** go to the next, and **⌘↩** applies all. Right-click a line to duplicate or move it. The menu at the left saves a filter under a name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
 Escape first takes such changes back.
 
-**⌘F** finds text in the loaded rows, or in the SQL if the cursor is there. Its menu looks for whole words, for a regular expression or in one column only. **⌥⌘F** also replaces:
+**⇧⌘F** finds text in the loaded rows of a table. In the SQL and in the result of a query, **⌘F** does. Its menu looks for whole words, for a regular expression or in one column only. **⌥⌘F** also replaces:
 the new text is taken as it is, and nothing is saved until you save. **Search all rows** asks the database, in place of the filter.
 
 **Colour…** in the menu of a cell colours all rows, or only the cells, with the same value. **Colour rules…** there lists the rules of the
@@ -685,7 +685,7 @@ Right-click a part, or press **⋯** below the list, to duplicate it, to copy it
 to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
 can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The panel at the right (⌥⌘I) shows and
 changes all fields of the selected parts at once. The lists can be
-filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
+filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⇧⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
 and leads to that user. The SQL of a table can have its owner and privileges too. Indexes that are never used, or not valid, have a note. A table of MySQL and all its
 columns can change to another character set. **Review** shows every change and
 all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
