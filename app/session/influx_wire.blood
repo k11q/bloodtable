@@ -1,0 +1,217 @@
+/// Sends requests to InfluxDB, over HTTP. Each one has its own connection and is sent once, whatever happens. The token never leaves this
+/// file, except to the server.
+namespace bloodtable.session
+
+/// The most of one line of an answer, and of an error, that is read.
+priv const INFLUX_LINE: u64 = 64_000_000
+/// How many points the server sends together. Each such piece is one line.
+priv const INFLUX_CHUNK: u64 = 1000
+priv const NOT_INFLUX: str = "This server is not InfluxDB."
+
+/// `Said` is a no of the server or of this app, and the next request can still work.
+@derive(Eq, Show) priv enum InfluxError { Said(str), Lost(str) }
+
+priv struct Influx {
+    server: httpwire.Server
+    door: bloodtable.route.Door
+    encrypted: bool
+    ca_file: Option<str>
+    dialect: sqltext.Dialect
+    /// What proves who the user is, or nothing.
+    login: str
+    secret: str
+    /// Only in version 2.
+    organization: str
+    database: str
+    writable: bool = false
+    /// In seconds, or 0.
+    limit: u64 = 0
+    stop: Option<sqlite.Stopper> = .None
+    /// When the request of the user began, which can take many of the server.
+    started: u64 = 0
+}
+
+priv fn secret_word(d: sqltext.Dialect) -> str { if d == .InfluxQl { "password" } else { "token" } }
+
+/// How to reach the server. Refuses to send a token where others can read it.
+priv fn influx_config(url: str, dialect: sqltext.Dialect, door: bloodtable.route.Door) -> Influx fails { InfluxError } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail InfluxError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail InfluxError.Said("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    if !encrypted && !bloodtable.server.is_private(url, door) {
+        fail InfluxError.Said(
+            "Others on the network could read the ${secret_word(dialect)} and the points, so nothing was sent. Turn on the encryption, or connect through SSH."
+        )
+    }
+    let secret = std.text.trim(found.password).clone()
+    // It becomes a line of the request.
+    if [b < 32 || b == 127 for b in std.bytes.of_str(secret)].contains(true) {
+        fail InfluxError.Said("The token has a line break or another sign that no token has.")
+    }
+    let login = match dialect {
+        .InfluxQl => if c.user == "" { "" } else { "Basic ${std.enc.base64_str(std.bytes.of_str("${c.user}:${found.password}"), .Standard)}" }
+        .Flux => "Token ${secret}"
+        _ => if secret == "" { "" } else { "Bearer ${secret}" }
+    }
+    Influx {
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+        door: door.clone(), encrypted, ca_file: server.ca_file.clone(), dialect, login,
+        secret: if dialect == .InfluxQl { found.password.clone() } else { secret }
+        organization: if dialect == .Flux { c.user.clone() } else { "" }, database: c.database.clone()
+    }
+}
+
+priv fn influx_failure(e: InfluxError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()) } }
+
+/// Why it must end now, or nothing.
+priv fn influx_why(i: Influx) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if i.stop is .Some(s) && s.is_stopped() { STOPPED }
+        else if i.limit > 0 && std.sys.Clock.now() - i.started > i.limit * bloodtable.SECOND_NS { TOO_LONG }
+        else { "" }
+}
+
+/// A path with these names and values behind it.
+priv fn influx_path(path: str, values: [(str, str)]) -> str {
+    let out = path.clone()
+    for k in 0..values.len {
+        out.push("${if k == 0 { "?" } else { "&" }}${values[k].0}=")
+        std.url.encode_component(mut out, values[k].1)
+    }
+    out
+}
+
+/// The request for a statement in InfluxQL. Only one that changes something goes by `POST`, as version 1 wants it.
+priv fn influx_ql(i: Influx, sql: str, changes: bool) -> httpwire.Request {
+    let values: Vec<(str, str)> = [("q", sql.clone())]
+    if i.database != "" { values.push(("db", i.database.clone())) }
+    if !changes { values.push(("chunked", "true")); values.push(("chunk_size", "${INFLUX_CHUNK}")) }
+    httpwire.Request { method: if changes { "POST" } else { "GET" }, path: influx_path("/query", values) }
+}
+
+priv fn influx_flux(i: Influx, script: str) -> httpwire.Request {
+    let dialect = "{\"annotations\":[\"datatype\",\"group\",\"default\"],\"dateTimeFormat\":\"RFC3339Nano\"}"
+    httpwire.Request {
+        path: influx_path("/api/v2/query", [("org", i.organization.clone())]), headers: [("Content-Type", "application/json")]
+        body: "{\"query\":${std.json.encode(script.clone())},\"type\":\"flux\",\"dialect\":${dialect}}"
+    }
+}
+
+/// `format` is `jsonl` or `csv`. JSON leaves out nulls, and CSV has no types.
+priv fn influx_sql(i: Influx, sql: str, format: str) -> httpwire.Request fails { InfluxError } {
+    if i.database == "" { fail InfluxError.Said("Choose a database first.") }
+    httpwire.Request {
+        path: "/api/v3/query_sql", headers: [("Content-Type", "application/json")]
+        body: "{\"db\":${std.json.encode(i.database.clone())},\"q\":${std.json.encode(sql.clone())},\"format\":\"${format}\"}"
+    }
+}
+
+/// What the server says in an error, without what logs in to it.
+priv fn influx_said(i: Influx, status: u16, text: str) -> str {
+    let out = std.text.trim(text).clone()
+    if (try std.json.Value.parse(text)) is .Ok(v) {
+        for name in ["error", "message"] { if elastic_text(v, name) != "" { out = elastic_text(v, name) } }
+    }
+    if i.secret != "" { out = out.replace(i.secret, "…") }
+    out = bloodtable.shortened(out, 2000)
+    if out == "" { out = "The server answered with status ${status}." }
+    if status == 401 { "Authentication failed. ${out}" } else { out }
+}
+
+/// Sends a request, and gives `on` each line of the answer until that says no. With `quoted`, a line goes on while a quote is open, as in
+/// CSV. Returns the status and the headers.
+@inline
+priv fn influx_lines(i: Influx, ask: httpwire.Request, quoted: bool, on: |str| -> bool) -> (u16, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let why = influx_why(i)
+    if why != "" { fail InfluxError.Said(why) }
+    let headers = [h.clone() for h in ask.headers]
+    if i.login != "" { headers.push(("Authorization", i.login.clone())) }
+    let request = httpwire.Request { headers, ..ask.clone() }
+    let roots: Option<tls.TrustStore> = if !i.encrypted { .None }
+        else if i.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { p => fail InfluxError.Said("${p}") }) }
+        else { .Some(try { tls.TrustStore.system()? } catch { p => fail InfluxError.Said("${p}") }) }
+    let socket = try { bloodtable.route.open(i.door)? } catch { p => fail InfluxError.Lost("${p}") }
+    let answer = try {
+        httpwire.send_while(i.server, move socket, move roots, request) { => why = influx_why(i); why == "" }?
+    } catch { p => fail influx_wrong(p, why) }
+    defer answer.close()
+    let (raw, from, open, more) = (std.bytes.Bytes.new(), 0u64, false, true)
+    while more {
+        more = try { answer.read_while(mut raw) { => why = influx_why(i); why == "" }? } catch { p => fail influx_wrong(p, why) }
+        if raw.len() > INFLUX_LINE { fail InfluxError.Said("One piece of the answer is larger than 64 MB.") }
+        if answer.status >= 400 { continue }
+        let start: u64 = 0
+        // The last line may end without a sign for it.
+        while from < raw.len() || !more && start < raw.len() {
+            let end = from
+            if from < raw.len() {
+                let b = raw.byte(from)
+                from += 1
+                if quoted && b == '"' { open = !open }
+                if b != '\n' || open { continue }
+            }
+            if !on(influx_line(raw, start, end)) { return (answer.status, answer.headers.clone()) }
+            start = if from > end { from } else { raw.len() }
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(raw.view_range(start, raw.len()))
+        raw = rest
+        from -= start
+    }
+    if answer.status >= 400 { fail InfluxError.Said(influx_said(i, answer.status, std.text.from_utf8_lossy(raw.view_of()))) }
+    (answer.status, answer.headers.clone())
+}
+
+priv fn influx_line(raw: std.bytes.Bytes, start: u64, end: u64) -> str {
+    let last = if end > start && raw.byte(end - 1) == '\r' { end - 1 } else { end }
+    std.text.from_utf8_lossy(raw.view_range(start, last))
+}
+
+priv fn influx_wrong(e: httpwire.Error, why: str) -> InfluxError {
+    match e {
+        .Stopped => .Said(why.clone())
+        .Io(m) | .Protocol(m) => .Lost(m.clone())
+        .Tls(m) => .Said("${NO_TLS}${m}")
+        .Config(m) => .Said(m.clone())
+    }
+}
+
+/// The whole of a short answer, as one text.
+priv fn influx_text(i: Influx, ask: httpwire.Request) -> (str, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let out = ""
+    let (_, headers) = influx_lines(i, ask, false) { line => out.push("${line}\n"); true }?
+    (out, headers)
+}
+
+/// Finds out which version this is, and whether it takes the login. Returns the name of the server with its version.
+priv fn influx_greet(i: Influx) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        InfluxError
+    } {
+    let (_, headers) = influx_text(i, httpwire.Request { method: "GET", path: "/ping" })?
+    let version = ""
+    for line in headers.split("\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == "x-influxdb-version" { version = std.text.trim(line[colon + 1..line.len()]).clone() }
+    }
+    if version == "" { fail InfluxError.Said(NOT_INFLUX) }
+    if version.starts_with("v") { version = version[1..version.len()].clone() }
+    let own = match i.dialect { .InfluxQl => "1", .Flux => "2", _ => "3" }
+    let first = version[0..version.find(".") ?? version.len()].clone()
+    if first != own && (first is "1" | "2" | "3") {
+        fail InfluxError.Said("This server is InfluxDB ${version}. Choose InfluxDB ${first} as the database in the form of this connection.")
+    }
+    // The first answer does not need a login in versions 1 and 2.
+    if i.dialect == .InfluxQl { let _ = influx_texts(i, "show databases")? }
+    if i.dialect == .Flux {
+        let _ = influx_text(i, httpwire.Request { method: "GET", path: influx_path("/api/v2/buckets", [("org", i.organization.clone()), ("limit", "1")]) })?
+    }
+    "InfluxDB ${version}"
+}

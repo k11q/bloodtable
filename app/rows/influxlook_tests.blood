@@ -1,0 +1,71 @@
+/// Which points the statements for InfluxDB read.
+namespace bloodtable.influxlook_tests
+
+priv fn cpu() -> bloodtable.session.Table {
+    let all = [
+        bloodtable.session.Typed { name: "time", kind: "time" }, bloodtable.session.Typed { name: "host", kind: "tag" }
+        bloodtable.session.Typed { name: "load", kind: "float" }, bloodtable.session.Typed { name: "note", kind: "string" }
+    ]
+    bloodtable.session.Table { name: "cpu", types: bloodtable.session.Types { all: [c.clone() for c in all] } }
+}
+
+priv fn where_of(conditions: Vec<bloodtable.look.Condition>, d: sqltext.Dialect, any: bool = false) -> str {
+    bloodtable.influxlook.where_part(bloodtable.look.Look { conditions: conditions.clone(), any }, cpu(), d)
+}
+
+test "a table opens with its last day, the newest first" {
+    let look = bloodtable.look.Look {}
+    assert bloodtable.look.page_sql(
+        cpu(), look, .InfluxQl, 101, 200
+    ) == "select * from \"cpu\" where time > now() - 24h order by \"time\" desc limit 101 offset 200"
+    assert bloodtable.look.page_sql(cpu(), look, .Flux, 101, 0) == bloodtable.look.page_sql(cpu(), look, .InfluxQl, 101, 0)
+    let sql = bloodtable.look.page_sql(cpu(), look, .DataFusion, 101, 0)
+    assert sql.contains("where \"time\" > now() - interval '24 hours' order by \"time\" desc, \"host\" limit 101")
+}
+
+test "a beginning in the filter takes the place of the range, and nothing else does" {
+    for d in [sqltext.Dialect.InfluxQl, .Flux, .DataFusion] {
+        let since = bloodtable.look.Condition { compare: .AtLeast, column: "time", value: "2026-01-02 03:04" }
+        assert !where_of([since.clone()], d).contains("now()") && where_of([since.clone()], d).contains("2026-01-02 03:04")
+        assert where_of([bloodtable.look.Condition { compare: .AtMost, column: "time", value: "2026-01-02" }], d).contains("now()")
+        assert where_of([since.clone(), bloodtable.look.Condition { column: "host", value: "a" }], d, true).contains("now()")
+        let all = bloodtable.look.Look { span: .All }
+        assert bloodtable.look.reads_all(cpu(), all, d) && !bloodtable.look.reads_all(cpu(), bloodtable.look.Look {}, d)
+        assert !bloodtable.look.reads_all(cpu(), bloodtable.look.Look { span: .All, conditions: [since.clone()] }, d)
+        assert !bloodtable.look.reads_all(cpu(), bloodtable.look.Look { span: .All, sql: .Some("time > now() - 2h") }, d)
+        assert sqltext.reads_all_time(bloodtable.look.all_sql(cpu(), all, d), d) && !sqltext.reads_all_time(
+            bloodtable.look.all_sql(cpu(), bloodtable.look.Look {}, d), d
+        )
+    }
+    // An own "or" cannot get around the range.
+    let own = bloodtable.influxlook.where_part(bloodtable.look.Look { sql: .Some("host = 'a' or host = 'b'") }, cpu(), .InfluxQl)
+    assert own == " where time > now() - 24h and (host = 'a' or host = 'b')"
+}
+
+test "values are written as their column needs them" {
+    assert where_of([bloodtable.look.Condition { column: "host", value: "5" }], .InfluxQl).ends_with("and \"host\" = '5'")
+    assert where_of([bloodtable.look.Condition { column: "load", value: "5" }], .InfluxQl).ends_with("and \"load\" = 5")
+    assert where_of([bloodtable.look.Condition { column: "host", compare: .Contains, value: "a/b" }], .InfluxQl).ends_with("\"host\" =~ /(?i)a\\/b/")
+    assert where_of([bloodtable.look.Condition { column: "host", compare: .Contains, value: "5%" }], .DataFusion).contains("ilike '%5\\%%'")
+    assert where_of([bloodtable.look.Condition { column: "host", value: "o'b" }], .InfluxQl).ends_with("= 'o\\'b'")
+}
+
+priv fn why(look: bloodtable.look.Look) -> str { bloodtable.influxlook.refusal(look, cpu(), .InfluxQl) ?? "" }
+
+test "what InfluxQL cannot do is refused with its reason" {
+    assert why(bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "load" }] }).contains("only sort by time")
+    assert why(bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "time" }] }) == ""
+    assert why(bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "load", compare: .IsNull }] }).contains("no NULL")
+    assert why(bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "load", compare: .Contains, value: "1" }] }).contains("no text")
+    assert why(bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "time", compare: .Contains, value: "1" }] }).contains("for the time")
+    assert bloodtable.influxlook.refusal(bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "load" }] }, cpu(), .DataFusion) is .None
+}
+
+test "one field is counted by the server, and several by their points" {
+    let look = bloodtable.look.Look {}
+    assert bloodtable.look.count_sql(cpu(), look, .InfluxQl).starts_with("select * from")
+    let one = cpu()
+    one.types.all = [c.clone() for c in one.types.all if c.name != "note"]
+    assert bloodtable.look.count_sql(one, look, .InfluxQl).starts_with("select count(\"load\") from")
+    assert bloodtable.look.count_sql(cpu(), look, .DataFusion).starts_with("select count(*) from")
+}

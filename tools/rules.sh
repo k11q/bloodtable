@@ -11,7 +11,7 @@ MOST_LINES=800
 LARGE='app/shell/app.blood 714
 app/workspace/workspace_tests.blood 870
 app/connections/home_tests.blood 1191
-app/structure/design_tests.blood 1057
+app/structure/design_tests.blood 1019
 app/shell/commands.blood 939
 app/structure/maintain_tests.blood 815
 app/session/session.blood 817'
