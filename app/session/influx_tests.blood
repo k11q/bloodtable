@@ -1,0 +1,146 @@
+/// What is sent to InfluxDB and read from it, with a server on this Mac that only plays it.
+namespace bloodtable.influx_tests
+
+test "the series of InfluxQL become rows with their tags, and keep every digit" {
+    let line = "{\"results\":[{\"statement_id\":0,\"series\":[{\"name\":\"cpu\",\"tags\":{\"host\":\"a\"},\"columns\":[\"time\",\"n\",\"on\"],
+        \"values\":[[\"2026-01-02T03:04:05.123456789Z\",9223372036854775807,true],[\"2026-01-02T03:04:06Z\",null,false]]}]}]}"
+    let .Ok(rows) = bloodtable.session.influx_series(line) else { return std.r#test.fail_msg("no rows") }
+    let all = bloodtable.session.InfluxRows.new()
+    for (name, points) in rows { assert name == "cpu"; all.add(points) }
+    let out = all.done()
+    assert out.columns == ["time", "host", "n", "on"] && out.kinds == [.Date, .Text, .Number, .Bool]
+    assert out.rows[0] == [.Text("2026-01-02T03:04:05.123456789Z"), .Text("a"), .Text("9223372036854775807"), .Text("true")] && out.rows[1][2] == .Null
+    assert bloodtable.session.influx_series("{\"results\":[{\"error\":\"no such thing\"}]}") == .Err("no such thing")
+    assert bloodtable.session.influx_series("<html>") is .Err(_)
+}
+
+test "the tables of Flux become one, and a column that one of them lacks is empty there" {
+    let text = "#datatype,string,long,dateTime:RFC3339,long,string
+#group,false,false,false,false,true
+#default,_result,,,,
+,result,table,_time,_value,host
+,,0,2026-01-02T03:04:05.123456789Z,-9223372036854775808,\"a,\"\"b\"\"\"
+
+#datatype,string,long,double
+#group,false,false,false
+#default,_result,,
+,result,table,_value
+,,1,1.5"
+    let (reader, all) = (bloodtable.session.FluxReader.new(), bloodtable.session.InfluxRows.new())
+    for line in text.split("\n") { if reader.read(line) is .Ok(.Some(points)) { all.add(points) } }
+    let out = all.done()
+    assert out.columns == ["table", "_time", "_value", "host"] && out.kinds[1] == .Date && out.kinds[2] == .Number
+    assert out.rows[0] == [.Text("0"), .Text("2026-01-02T03:04:05.123456789Z"), .Text("-9223372036854775808"), .Text("a,\"b\"")]
+    assert out.rows[1] == [.Text("1"), .Null, .Text("1.5"), .Null]
+}
+
+test "an error in the middle of Flux is not a row" {
+    let reader = bloodtable.session.FluxReader.new()
+    let found: Vec<str> = []
+    for line in ["#datatype,string,string", "#group,true,true", "#default,,", ",error,reference", ",failed to read,897"] {
+        if reader.read(line) is .Err(why) { found.push(why) }
+    }
+    assert found == ["failed to read"]
+}
+
+test "a row of SQL has all columns in their order, with the zone that its time leaves out" {
+    let columns = [
+        bloodtable.session.Typed { name: "time", kind: "Timestamp(ns)" }, bloodtable.session.Typed { name: "host", kind: "tag" }
+        bloodtable.session.Typed { name: "n", kind: "UInt64" }
+    ]
+    let .Some(points) = bloodtable.session.influx_object("{\"n\":18446744073709551615,\"time\":\"2026-01-02T03:04:05.123456789\"}", columns) else {
+        return std.r#test.fail_msg("no row")
+    }
+    assert [p.text.clone() ?? "-" for p in points] == ["2026-01-02T03:04:05.123456789Z", "-", "18446744073709551615"]
+}
+
+/// Connects to a server that gives these answers, and returns the replies with what it heard.
+priv fn played(
+    url: str, dialect: sqltext.Dialect, requests: [bloodtable.session.Request], script: [(str, str)], writable: bool = true
+) -> (Vec<bloodtable.session.Reply>, Vec<str>)
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { bloodtable.trino_tests.serve(listener, port, script) }
+        let target = bloodtable.session.Target.Influx(bloodtable.session.Address { url: url.replace("PORT", "${port}") }, dialect)
+        let replies = try bloodtable.session_tests.ask(.Open { target, writable }, requests.to_vec())
+        bloodtable.trino_tests.quit(port)
+        let heard = playing.join_ok()
+        ([r.clone() for r in (move replies)? if r != .Apart], heard)
+    }
+}
+
+priv const ONE: str = "influxdb://ann:S3CRET@127.0.0.1:PORT/metrics"
+priv const TWO: str = "influxdb2://home:S3CRET@127.0.0.1:PORT/metrics"
+priv const THREE: str = "influxdb3://:S3CRET@127.0.0.1:PORT/metrics"
+
+priv fn says(body: str, status: str = "200 OK", more: str = "") -> str { bloodtable.trino_tests.says(body, status, more) }
+
+/// What a server of version 1 says while the app connects.
+priv fn first(more: [(str, str)], version: str = "1.13.2") -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("GET /ping", says("", "200 OK", "X-Influxdb-Version: ${version}\r\n"))]
+    for (path, answer) in more { out.push((path.clone(), answer.clone())) }
+    // The rest of connecting.
+    for _ in 0..4 { out.push(("GET /query", says("{\"results\":[{\"statement_id\":0}]}"))) }
+    out
+}
+
+priv fn of_user(heard: [str], sign: str) -> Vec<str> { [h.clone() for h in heard if h.contains(sign)] }
+
+test "a change is sent once, by POST, whatever the server does" {
+    provide { bloodtable.session.Machine } {
+        for answer in [says("{\"error\":\"timeout S3CRET\"}", "500 Oops"), "", says("no json")] {
+            let (replies, heard) = played(ONE, .InfluxQl, [.Run(["drop measurement cpu"])], first([("POST /query", "${answer}")]))?
+            let sent = of_user(heard, "drop%20measurement")
+            assert sent.len() == 1 && sent[0].starts_with("POST ") && replies[replies.len() - 1] is (.Failed(m) | .Lost(m)) && !m.contains("S3CRET")
+        }
+        let (replies, heard) = played(ONE, .InfluxQl, [.Run(["drop measurement cpu"])], first([("POST /query", says("{\"results\":[{\"statement_id\":0}]}"))]))?
+        assert replies[replies.len() - 1] is .Done(_) && of_user(heard, "drop%20measurement").len() == 1
+    }
+}
+
+test "read-only sends no change, in any language" {
+    provide { bloodtable.session.Machine } {
+        for sql in ["drop measurement cpu", "select * into b from cpu", "delete from cpu"] {
+            let (replies, heard) = played(ONE, .InfluxQl, [.Run(["${sql}"])], first([]), false)?
+            assert replies[replies.len() - 1] is .Failed(_) && of_user(heard, "drop").is_empty() && of_user(heard, "into").is_empty()
+                && of_user(heard, "delete").is_empty()
+        }
+        let (replies, heard) = played(
+            TWO, .Flux, [.Run(["from(bucket: \"a\") |> range(start: -1h) |> to(bucket: \"b\")"])]
+            first([("GET /api/v2/buckets", says("{}"))], "v2.10.3"), false
+        )?
+        assert replies[replies.len() - 1] is .Failed(_) && of_user(heard, "POST").is_empty()
+    }
+}
+
+test "another version is named, and its choice in the form" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played(ONE, .InfluxQl, [], first([], "v2.10.3"))?
+        assert replies.len() == 1 && replies[0] is .Failed(m) && m.contains("InfluxDB 2.10.3") && m.contains("Choose InfluxDB 2") && heard.len() == 1
+        let (replies, _) = played(THREE, .DataFusion, [], [("GET /ping", says("<html>"))])?
+        assert replies[0] is .Failed(m) && m.contains("not InfluxDB")
+        let (replies, _) = played(THREE, .DataFusion, [], [("GET /ping", says("{\"error\":\"bad S3CRET\"}", "401 No"))])?
+        assert replies[0] is .Cause(_) && replies[1] is .Failed(m) && m.contains("Authentication failed") && !m.contains("S3CRET")
+    }
+}
+
+test "a token goes nowhere without encryption, except to this Mac" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in [
+            ("influxdb://ann:S3CRET@db.example/metrics?sslmode=disable", sqltext.Dialect.InfluxQl)
+            ("influxdb2://home:S3CRET@db.example/metrics?sslmode=disable", .Flux)
+            ("influxdb3://:S3CRET@db.example/metrics?sslmode=disable", .DataFusion)
+        ] {
+            let (replies, _) = played(url, d, [], [])?
+            assert replies.len() == 1 && replies[0] is .Failed(m) && m.contains("nothing was sent") && !m.contains("S3CRET")
+        }
+    }
+}

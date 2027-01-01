@@ -33,12 +33,13 @@ priv fn points_tokens(sql: str, dialect: Dialect) -> Vec<Token> {
 priv fn influx_next(sql: str, dialect: Dialect, at: u64, last: str) -> (Kind, u64) {
     let (c, after, flux) = (sql.byte(at), peek(sql, at + 1), dialect == .Flux)
     if is_space(c) { return (.Space, run(sql, at, { b => is_space(b) })) }
-    if c == after && (flux && c == '/' || !flux && c == '-') { return (.Comment, run(sql, at, { b => b != '\n' })) }
+    if c == after && c == (if flux { '/' } else { '-' }) { return (.Comment, run(sql, at, { b => b != '\n' })) }
     if !flux && c == '/' && after == '*' { return (.Comment, comment_end(sql, at, false)) }
     if c == '/' && begins_pattern(last) && pattern_end(sql, at) is .Some(end) { return (.Text, end) }
     if !flux && c == '\'' { return (.Text, quote_end(sql, at, c, true)) }
     if c == '"' { return (if flux { .Text } else { .Name }, quote_end(sql, at, c, true)) }
-    if is_digit(c) || !flux && c == '.' && is_digit(after) {
+    let is_part = !flux && c == '.' && is_digit(after)
+    if is_part || is_digit(c) {
         if flux && is_date_at(sql, at) { return (.Number, run(sql, at, { b => is_name(b) || (b is '-' | '+' | ':' | '.') })) }
         // With the unit of a duration, such as `1h30m`.
         return (.Number, run(sql, number_end(sql, at), { b => is_name(b) }))
@@ -138,7 +139,8 @@ priv fn flux_effect(sql: str) -> Effect {
         if text is "to" | "wideTo" { return .Changes }
         if !(i + 1 < all.len() && all[i + 1].1 == "(") { continue }
         let member = i > 1 && all[i - 1].1 == "."
-        if if member { !packages.contains(all[i - 2].1) } else { !known.contains(text) && !own.contains(text) } { return .Changes }
+        let reads = if member { packages.contains(all[i - 2].1) } else { own.contains(text) || known.contains(text) }
+        if !reads { return .Changes }
     }
     .Reads
 }
@@ -147,7 +149,9 @@ priv fn flux_effect(sql: str) -> Effect {
 pub fn reads_all_time(sql: str, dialect: Dialect) -> bool {
     if dialect == .Flux && !is_influxql(sql) { return flux_from_start(sql) }
     let all = plain_parts(sql, dialect)
-    if all.is_empty() || (all[0].text is "show" | "describe") || all[0].text == "explain" && !(all.len() > 1 && all[1].text == "analyze") { return false }
+    if all.is_empty() || (all[0].text is "show" | "describe") { return false }
+    // Without `analyze`, nothing is read for it.
+    if all[0].text == "explain" && (all.len() < 2 || all[1].text != "analyze") { return false }
     // The parts of the statement whose time has a beginning.
     let covered: Vec<(u64, u64)> = []
     for i in 0..all.len() {
@@ -156,7 +160,8 @@ pub fn reads_all_time(sql: str, dialect: Dialect) -> bool {
         if begins_somewhere(all, i, end) { covered.push((i, end)) }
         if [a <= i && i < b for (a, b) in covered].contains(true) { continue }
         // What is in brackets has its own `from`.
-        if i + 1 < all.len() && (all[i + 1].text == "(" || dialect == .DataFusion && is_about_itself(all[i + 1].text)) { continue }
+        let from = if i + 1 < all.len() { all[i + 1].text.clone() } else { "" }
+        if from == "(" || dialect == .DataFusion && is_about_itself(from) { continue }
         return true
     }
     false
@@ -164,9 +169,9 @@ pub fn reads_all_time(sql: str, dialect: Dialect) -> bool {
 
 priv fn is_about_itself(name: str) -> bool { bare(name) is "information_schema" | "system" }
 
-/// Whether conditions have a beginning for the time, and would be added with `and`.
+/// Whether conditions have a beginning for the time, and would be added with `and`. Those for version 2 are in InfluxQL.
 pub fn has_start(filter: str, dialect: Dialect) -> bool {
-    let all = plain_parts("where ${filter}", dialect)
+    let all = plain_parts("where ${filter}", if dialect == .Flux { .InfluxQl } else { dialect })
     begins_somewhere(all, 0, all.len())
 }
 
@@ -195,17 +200,31 @@ priv fn part_end(all: [Deep], at: u64) -> u64 {
 /// Whether there is a `where` at this depth with something like `time > X`, that no `or` or `not` weakens.
 priv fn begins_somewhere(all: [Deep], from: u64, end: u64) -> bool {
     let depth = all[from].depth
-    let (inside, found) = (false, false)
     for i in from..end {
-        if all[i].depth != depth { continue }
-        if all[i].kind == .Keyword && all[i].text == "where" { inside = true; continue }
-        if !inside || all[i].kind is .Text { continue }
-        if all[i].text is "group" | "order" | "limit" { break }
+        if all[i].depth != depth || all[i].kind != .Keyword || all[i].text != "where" { continue }
+        let last = i + 1
+        while last < end && !(all[last].depth == depth && (all[last].text is "group" | "order" | "limit")) { last += 1 }
+        return all_begin(all, i + 1, last)
+    }
+    false
+}
+
+/// The same for conditions, also in brackets.
+priv fn all_begin(all: [Deep], from: u64, end: u64) -> bool {
+    let found = false
+    for i in from..end {
+        if all[i].depth != all[from].depth || all[i].kind == .Text { continue }
         if all[i].text is "or" | "not" { return false }
-        if bare(all[i].text) != "time" || all[i].kind == .Number || i + 2 >= end || !(all[i - 1].text is "where" | "and") { continue }
+        if !(i == from || all[i - 1].text == "and") { continue }
+        if all[i].text == "(" {
+            let close = i + 1
+            while close < end && all[close].depth > all[i].depth { close += 1 }
+            found = found || all_begin(all, i + 1, close)
+            continue
+        }
+        if bare(all[i].text) != "time" || i + 2 >= end { continue }
         let sign = all[i + 1].text
-        let equals = all[i + 2].text == "="
-        let value = if sign == ">" && equals { i + 3 } else { i + 2 }
+        let value = if sign == ">" && all[i + 2].text == "=" { i + 3 } else { i + 2 }
         found = found || (sign is ">" | "=" | "between") && value < end && !is_first_time(all[value].text)
     }
     found
@@ -279,7 +298,10 @@ pub fn influx_pattern(before: str, text: str, after: str) -> str {
         if b == '\n' { out.push("\\n"); continue }
         if b >= 128 {
             // A letter outside ASCII has several bytes, which stay together.
-            if text.is_char_boundary(i) { let end = i + 1; while end < text.len() && !text.is_char_boundary(end) { end += 1 }; out.push(text[i..end]) }
+            if !text.is_char_boundary(i) { continue }
+            let end = i + 1
+            while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+            out.push(text[i..end])
             continue
         }
         out.push(text[i..i + 1])
