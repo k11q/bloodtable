@@ -1,0 +1,304 @@
+/// Tests against a made-up server, which can also lie, break off and say nothing. `played_tests.blood` says where its bytes come from.
+namespace oracle
+
+/// What the server does next. `Say` sends a message in a packet of data, `Raw` a whole packet, and `Parts` a message in packets of a few bytes.
+@derive(Eq, Show) priv enum Act { Hear, Say(str), Raw(str), Parts(str), Leave }
+
+/// What the client says at the end, and the packets that the server heard, in hex and without their sizes.
+priv struct Played { out: str, heard: Vec<str> }
+
+/// The random numbers that python-oracledb was given.
+priv layer Dice: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { joined(joined(counted(0x30, 48), counted(0x40, 16)), counted(0x50, 16)) } }
+
+priv const RESET_HEX: str = "0c000000010002"
+priv const BREAK_HEX: str = "0c000000010001"
+
+priv fn packet_hex(data: str) -> str { let b = std.bytes.Bytes.new(); b.push_u32_be((data.len() / 2 + 10).to_u32()); "${std.enc.hex_str(b.view_of())}060000000000${data}" }
+
+priv fn marker(hex: str) -> Act { .Raw("0000000b${hex}") }
+
+priv fn logged_in(acts: [Act]) -> Vec<Act> {
+    let out: Vec<Act> = [.Hear, .Raw(ACCEPTED.clone())]
+    for said in [GREETED, TYPED, ASKED_12, PROVEN_12] { out.push(.Hear); out.push(.Say(said.clone())) }
+    for act in acts { out.push(act.clone()) }
+    out
+}
+
+priv fn serve(listener: std.os.Fd, acts: [Act]) -> Vec<str> needs { std.sys.Net } {
+    let heard: Vec<str> = []
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return heard }
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    for act in acts {
+        match act {
+            .Hear => loop {
+                let at: u64 = 0
+                // The size has two bytes in the first packets, and after that four, of which the first two are 0.
+                let size = if got.len() < 8 { 0 } else { number(got.view_of(), mut at, if got.byte(0) != 0 || got.byte(1) != 0 { 2 } else { 4 }) ?? 0 }
+                if size > 0 && got.len() >= size { heard.push(std.enc.hex_str(got.view_of()[4..size])); got.consume(size); break }
+                if !((try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0) { return heard }
+            }
+            .Say(hex) => send_hex(fd, packet_hex(hex))
+            .Raw(hex) => send_hex(fd, hex)
+            .Parts(hex) => {
+                let at: u64 = 0
+                while at < hex.len() { let end = std.num.min(at + 14, hex.len()); send_hex(fd, packet_hex(hex[at..end])); at = end }
+            }
+            .Leave => return heard
+        }
+    }
+    // What else the client says, until it closes.
+    while (try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0 {}
+    while got.len() >= 8 {
+        let at: u64 = 0
+        let size = number(got.view_of(), mut at, 4) ?? 0
+        if size < 8 || size > got.len() { break }
+        heard.push("more ${std.enc.hex_str(got.view_of()[4..size])}")
+        got.consume(size)
+    }
+    heard
+}
+
+priv fn send_hex(fd: std.os.Fd, hex: str) needs { std.sys.Net } { let _ = (try std.sys.Net.send(fd, raw_of(hex))) is .Ok(_) }
+
+priv fn play(acts: [Act], statements: [str] = [], patience_ms: u64 = 5000, target: Target = .Service("XEPDB1"), about: str = "", password: str = "tiger") -> Played
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { serve(listener, acts) }
+        let (out, until) = ("", std.sys.Clock.now() + patience_ms * 1000000)
+        let client = Client { name: "bloodtable", login: Login { user: "scott", password: password.clone() } }
+        try { talk(mut out, httpwire.Server { host: "127.0.0.1", port }, target, client, about, statements, until)? } catch { e => out.push("${e} ${e.is_unsure()}") }
+        Played { out, heard: playing.join_ok() }
+    }
+}
+
+/// Runs `statements`, where `commit` and `rollback` are done by messages of their own, and `read` reads the large object of the last row.
+priv fn talk(mut out: str, server: httpwire.Server, target: Target, client: Client, about: str, statements: [str], until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let c = Conn.open(server, .None, .None, target, client, about) { => std.sys.Clock.now() < until }?
+    defer c.close()
+    out.push("${c.version()}: ")
+    let last: Value = .Null
+    for sql in statements {
+        if sql == "commit" { c.commit { => std.sys.Clock.now() < until }?; out.push("kept;"); continue }
+        if sql == "rollback" { c.rollback { => std.sys.Clock.now() < until }?; out.push("back;"); continue }
+        if sql == "read" {
+            if last is .Large(lob) { let (raw, all) = c.read(lob, if lob.size > 5 { 500000 } else { 4 }) { => std.sys.Clock.now() < until }?; out.push("${std.text.from_utf8_lossy(raw)} ${all};") }
+            continue
+        }
+        let a = try { c.query(sql, 2, sql.starts_with("keep")) { => std.sys.Clock.now() < until }? } catch {
+            // The connection is still good.
+            Error.Said { code, at, unsure, .. } => { out.push("said ${code} ${at ?? 0} ${unsure};"); continue }
+            e => fail e
+        }
+        loop {
+            for row in a.rows {
+                for i in 0..row.len() {
+                    if row[i] is .Large(_) { last = row[i].clone() }
+                    out.push(match row[i] { .Null => "null,", .Bytes(raw) => "${told(a.columns[i].kind, raw).text},", .Large(lob) => "<${lob.size}>,", .Hidden => "hidden," })
+                }
+                out.push("|")
+            }
+            if !a.more { break }
+            if last is .Large(lob) { let (raw, all) = c.read(lob, if lob.size > 5 { 500000 } else { 4 }) { => std.sys.Clock.now() < until }?; out.push("${std.text.from_utf8_lossy(raw)} ${all};") }
+            c.more(mut a, 2) { => std.sys.Clock.now() < until }?
+        }
+        if a.columns.is_empty() { out.push("${a.count} changed, open ${c.in_transaction()};") }
+        if a.warning is .Some(w) { out.push("warns ${w};") }
+    }
+}
+
+/// What python-oracledb sends, without the flag that asks for the results that a block returns by itself. This app does not ask for these.
+priv fn as_sent(hex: str) -> str { "060000000000${if hex.ends_with("028000000000") { "${hex[0..hex.len() - 12]}00000000" } else { hex.clone() }}" }
+
+test "a login, statements and a commit are what python-oracledb sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            let acts = logged_in([.Hear, .Say(ONE_ROW.clone()), .Hear, .Say(FOUR_GONE.clone()), .Hear, .Say(FINE.clone())])
+            let p = play(acts, ["select a from t", "delete from t", "commit"])?
+            assert p.out == "19.0.0: 1,|4 changed, open true;kept;"
+            assert p.heard[5] == as_sent(SELECT) && p.heard[6] == as_sent(DELETE) && p.heard[7] == as_sent(COMMITTED)
+            assert p.heard.len() == 8
+            // The password is nowhere.
+            for h in p.heard { assert !std.text.from_utf8_lossy(raw_of(h)).contains("tiger") && !h.contains(std.enc.hex_str(std.bytes.of_str("tiger"))) }
+            let proof = prove("tiger", newer(), joined(joined(counted(0x30, 48), counted(0x40, 16)), counted(0x50, 16)))?
+            let sent = std.text.from_utf8_lossy(raw_of(p.heard[4]))
+            for part in [proof.half, proof.speedy, proof.password] { assert sent.contains(part) }
+        }
+    }
+}
+
+priv fn said(hex: str, whole: bool) -> Act { if whole { .Say(hex.clone()) } else { .Parts(hex.clone()) } }
+
+test "all kinds of values, in pages, and text that is read by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            for whole in [true, false] {
+                let acts = logged_in([.Hear, said(ALL_COLUMNS, whole), .Hear, said(FIRST_ROW, whole), .Hear, said(READ_TEXT, whole), .Hear, said(SECOND_ROW, whole)])
+                let p = play(acts, ["select * from v"])?
+                let rest = "one,hé,AAAR67AAEAAABJjAAF,AAAR67AAEAAABJjAAG,long text,<5>,null,null,0xcafe,true,null,2024-02-29 08:35:59.123456789 -04:30,|"
+                assert p.out == "19.0.0: 1,${rest}hé€😀 false;2,${rest}"
+                assert p.heard[5] == as_sent(SELECT_ALL) && p.heard[6] == as_sent(DEFINED) && p.heard[7] == as_sent(READ) && p.heard[8] == as_sent(FETCHED)
+            }
+        }
+    }
+}
+
+test "a large object is read in parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            // The size of 5 becomes 400000.
+            let large = FIRST_ROW.replace("0128010502", "012803061a8002")
+            let p = play(logged_in([.Hear, .Say(ALL_COLUMNS.clone()), .Hear, .Say(large), .Hear, .Say(READ_TEXT.clone()), .Hear, .Say(READ_TEXT.clone()), .Hear, .Say(SECOND_ROW.clone())]), ["select * from v"])?
+            assert p.out.contains("<400000>,") && p.out.contains("|hé€😀hé€😀 true;2,")
+            assert p.heard[7].contains("0102000001010001") && p.heard[7].ends_with("0303d090") && p.heard[8].contains("010200000303d0910001") && p.heard[8].ends_with("030249f0")
+        }
+    }
+}
+
+test "rows that come only when they are asked for, and a statement that is kept at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            // Nothing but that it worked, and the number of the statement.
+            let p = play(logged_in([.Hear, .Say(ALL_COLUMNS.clone()), .Hear, .Say(ALL_COLUMNS[ALL_COLUMNS.len() - 64..ALL_COLUMNS.len()].clone()), .Hear, .Say(SECOND_ROW[SECOND_ROW.find("0400000002057b")?..SECOND_ROW.len()].clone())]), ["select * from v"])?
+            assert p.heard[7].starts_with("0600000000000305") && p.heard[7].ends_with("01050102") && p.out == "19.0.0: " && p.heard.len() == 8
+            let p = play(logged_in([.Hear, .Say(FOUR_GONE.clone())]), ["keep this"])?
+            // As python-oracledb sends it when it commits by itself.
+            assert p.out == "19.0.0: 4 changed, open true;" && p.heard[5].starts_with("060000000000035e0302812100")
+        }
+    }
+}
+
+priv fn failing(code_hex: str, message: str, place: str = "00") -> str {
+    let b = std.bytes.Bytes.new()
+    push_field(mut b, std.bytes.of_str(message))
+    "0400000000000000${place}0000000000000000000000000000000000000000${code_hex}00${std.enc.hex_str(b.view_of())}"
+}
+
+test "an error says where it is, and the connection goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            let missing = failing("0203ae", "ORA-00942: table or view does not exist\n", "010e")
+            // With markers, as servers do it, and without.
+            for acts in [
+                logged_in([.Hear, marker(BREAK_HEX), .Hear, marker(RESET_HEX), .Say(missing.clone()), .Hear, .Say(FINE.clone())])
+                logged_in([.Hear, .Say(missing.clone()), .Hear, .Say(FINE.clone())])
+            ] {
+                let p = play(acts, ["select a from nothere", "rollback"])?
+                assert p.out == "19.0.0: said 942 14 false;back;" && p.heard[p.heard.len() - 1].starts_with("060000000000030f")
+            }
+            // A block can have kept something before it failed.
+            let p = play(logged_in([.Hear, .Say(failing("01c9", "ORA-00201")), .Leave]), ["begin x; end;"])?
+            assert p.out == "19.0.0: said 201 0 true;"
+            // The server ended the session, so nobody knows.
+            let p = play(logged_in([.Hear, .Say(failing("020c29", "ORA-03113: end-of-file")), .Hear]), ["delete from t"])?
+            assert p.out == "19.0.0: ${Error.Lost("ORA-03113: end-of-file")} true" && p.heard.len() == 6
+        }
+    }
+}
+
+test "a statement is never repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            for act in [Act.Leave, .Raw("00000029060000000000"), .Raw("0000")] {
+                let p = play(logged_in([.Hear, act.clone(), .Leave]), ["delete from t"])?
+                assert p.out == "19.0.0: ${Error.Lost(CUT)} true" && p.heard.len() == 6
+            }
+            // python-oracledb runs it again after these.
+            for code in ["0203ef", "0203a4"] {
+                let p = play(logged_in([.Hear, .Say(failing(code, "ORA"))]), ["select f from t"])?
+                assert p.out.contains("said") && p.heard.len() == 6
+            }
+        }
+    }
+}
+
+test "stopping ends the statement and keeps the connection if the server confirms it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            let ended = failing("0203f5", "ORA-01013: user requested cancel of current operation\n")
+            let p = play(logged_in([.Hear, .Hear, marker(BREAK_HEX), .Hear, marker(RESET_HEX), .Say(ended)]), ["delete from t"], 1000)?
+            assert p.out == "19.0.0: said 1013 0 false;"
+            // As python-oracledb sends it.
+            assert p.heard[6] == "0c000000010003" && p.heard[7] == RESET_HEX && p.heard.len() == 8
+            // It had already finished, so the server can still say that it stopped.
+            let p = play(logged_in([.Hear, .Hear, .Say(FOUR_GONE.clone())]), ["delete from t"], 1000)?
+            assert p.out == "19.0.0: ${Error.Stopped} true"
+        }
+    }
+}
+
+test "what the listener can say instead" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (code, part) in [("12514", "service"), ("12505", "SID"), ("12170", "ORA-12170"), ("1034", "ORA-01034")] {
+            let text = "(DESCRIPTION=(TMP=)(VSNNUM=318767104)(ERR=${code})(ERROR_STACK=(ERROR=(CODE=${code})(EMFI=4))))"
+            let p = play([.Hear, .Raw(listener_hex(4, "0000${size_hex(text.len())}${std.enc.hex_str(std.bytes.of_str(text))}"))])?
+            assert p.out.contains(part) && p.out.ends_with("false")
+        }
+        let to = "(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.7)(PORT=1522))\0(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=x)(SERVER=dedicated)))"
+        let hex = std.enc.hex_str(std.bytes.of_str(to))
+        // In one packet, and as python-oracledb expects it.
+        for acts in [[Act.Hear, .Raw(listener_hex(5, "${size_hex(to.len())}${hex}"))], [.Hear, .Raw("${listener_hex(5, size_hex(to.len()))}${listener_hex(6, "0000${hex}")}")]] {
+            let p = play(acts)?
+            assert p.out == "${Error.Moved(Moved { host: "10.0.0.7", port: 1522, about: to[to.find("\0")? + 1..to.len()].clone() })} false"
+        }
+        let p = play([.Hear, .Leave], [], 5000, .Service("x"), "(DESCRIPTION=(HERE=1))")?
+        assert p.heard[0].starts_with("0104") && std.text.from_utf8_lossy(raw_of(p.heard[0])).ends_with("(DESCRIPTION=(HERE=1))")
+        // It wants the first packet again.
+        let p = play([.Hear, .Raw("000800000b000000"), .Hear, .Leave])?
+        assert p.out == "${Error.Lost(CUT)} true" && p.heard.len() == 2 && p.heard[0] == p.heard[1]
+        let wants = "${ACCEPTED[0..44]}10${ACCEPTED[46..ACCEPTED.len()]}"
+        assert play([.Hear, .Raw(wants)])?.out.contains("own encryption")
+        assert play([.Hear, .Raw(ACCEPTED.replace("013e", "013a"))])?.out.contains("12.1")
+        // The start of MySQL and of HTTP, and packets that do not exist or do not belong there.
+        for hex in ["4a0000000a352e372e3434", "485454502f312e31", "00080000ff000000", "0008000006000000"] {
+            assert play([.Hear, .Raw(hex.clone())])?.out == "${Error.Lost(STRANGE)} true"
+        }
+    }
+}
+
+priv fn size_hex(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_u16_be(n.to_u16()); std.enc.hex_str(b.view_of()) }
+
+priv fn listener_hex(kind: u8, data: str) -> str { "${size_hex(data.len() / 2 + 8)}0000${std.enc.hex_str([kind])}000000${data}" }
+
+test "nothing is sent to a server that cannot be named safely, and the password only to one that proves itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for target in [Target.Service("x)(HOST=evil"), .Sid(""), .Service("a b"), .Sid("x\0")] {
+            assert (try description(httpwire.Server { host: "db", port: 1521 }, false, target, "me")) is .Err(.Config(_))
+        }
+        provide { Dice } {
+            // Another password gives another key, so the answer of the server is not the right one.
+            let p = play(logged_in([]), [], 5000, .Sid("XE"), "", "lion")?
+            assert p.out.contains("did not prove") && p.out.ends_with("false") && !p.out.contains("lion")
+            assert std.text.from_utf8_lossy(raw_of(p.heard[0])).contains("(SID=XE)")
+            let p = play([.Hear, .Raw(ACCEPTED.clone()), .Hear, .Say(GREETED.clone()), .Hear, .Say(TYPED.clone()), .Hear, .Say(failing("0203f9", "ORA-01017: invalid username/password; logon denied"))])?
+            assert p.out.contains("Refused") && p.out.contains("ORA-01017") && p.heard.len() == 4
+        }
+        assert !"${Client { name: "x", login: Login { user: "ann", password: "secret-word" } }}".contains("secret-word")
+    }
+}
+
+test "what a hostile server sends is refused before it costs anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            let columns = ONE_ROW[0..ONE_ROW.find("06000101")?].clone()
+            for body in [
+                // No such message, a value without columns, more rows than were asked for, too many columns, and a type that does not exist.
+                "ff", "0702c102", "${columns}060001010000000000${"0702c102".repeat(3)}", "100001640400ffff00", columns.replace("0002000a", "00ee000a")
+                // A size that no value can have, and bits for a row that is not there.
+                "${columns}07fe047fffffff", "${columns}1501010007"
+            ] { assert play(logged_in([.Hear, .Say(body.clone())]), ["select a from t"])?.out == "19.0.0: ${Error.Lost(STRANGE)} true" }
+            assert play(logged_in([.Hear, .Raw("7fffffff060000000000")]), ["select a from t"])?.out == "19.0.0: ${Error.Lost(STRANGE)} true"
+        }
+    }
+}
+
+test "what a statement is" {
+    for (sql, sort) in [
+        ("select 1 from dual", Sort.Query), ("  -- x\n /* y */ ((SELECT 1 from dual))", .Query), ("With a as (select 1 from dual) select * from a", .Query)
+        ("begin null; end;", .Block), ("DECLARE x number; begin null; end;", .Block), ("call p()", .Block), ("selection", .Other), ("update t set a = 1", .Other), ("", .Other), ("-- x", .Other), ("/* select", .Other)
+    ] { assert sort_of(sql) == sort }
+}

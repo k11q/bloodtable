@@ -1,0 +1,340 @@
+/// Reads what the server answers. An answer is a row of messages, and only the last one says that it is over.
+namespace oracle
+
+priv const GREETING: u8 = 1
+priv const TYPES_MESSAGE: u8 = 2
+priv const CALL: u8 = 3
+priv const OUTCOME: u8 = 4
+priv const ROW_HEADER: u8 = 6
+priv const ROW: u8 = 7
+priv const PARAMETERS: u8 = 8
+priv const STATUS: u8 = 9
+priv const LOB_DATA: u8 = 14
+priv const WARNING: u8 = 15
+priv const COLUMNS: u8 = 16
+priv const ALSO: u8 = 17
+priv const CHANGED: u8 = 21
+priv const NEWS: u8 = 23
+
+/// There are no more rows.
+priv const NO_MORE: u64 = 1403
+/// A table has at most 4096 columns.
+priv const MOST_COLUMNS: u64 = 4096
+
+/// `size` is in bytes. `precision` and `scale` are of a NUMBER, where a scale of -127 stands for none.
+@derive(Eq, Show) pub struct Column { pub name: str, pub kind: Kind, pub size: u64, pub precision: i64, pub scale: i64, pub nullable: bool, priv code: u8, priv form: u8 }
+
+/// What was asked, because the same message means something else after each.
+@derive(Copy, Eq) priv enum Ask { Greeting, Login, Statement, Lob(u64) }
+
+priv struct Heard {
+    ask: Ask
+    /// The version of the messages.
+    fields: u8
+    national: u64 = 0
+    asked: Asked = Asked { pairs: [], verifier: 0 }
+    columns: Option<Vec<Column>> = .None
+    /// How many rows were asked for, and the one before the first, because only what is different from it is sent.
+    most: u64 = 0
+    before: Vec<Value> = []
+    rows: Vec<Vec<Value>> = []
+    size: u64 = 0
+    /// A bit for each column that is sent in the next row.
+    sent: Option<Vec<u8>> = .None
+    data: Vec<u8> = []
+    code: u64 = 0
+    message: str = ""
+    at: Option<u64> = .None
+    cursor: u64 = 0
+    count: u64 = 0
+    open: bool = false
+    warning: Option<str> = .None
+    done: bool = false
+}
+
+/// Reads one message. If it is `Short`, nothing of it was kept, and it is read again when more has come.
+priv fn hear(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
+    match byte(b, mut at)? {
+        GREETING if h.ask == .Greeting => h.greeting(b, mut at)?
+        TYPES_MESSAGE if h.ask == .Greeting => {
+            while number(b, mut at, 2)? != 0 { if number(b, mut at, 2)? != 0 { let _ = take(b, mut at, 4)? } }
+            h.done = true
+        }
+        OUTCOME => h.outcome(b, mut at)?
+        STATUS => { let state = int(b, mut at)?; skip(b, mut at, 1)?; h.open = state & 2 != 0; h.done = true }
+        WARNING => {
+            let code = int(b, mut at)?
+            let size = int(b, mut at)?
+            skip(b, mut at, 1)?
+            if code != 0 && size > 0 { let said = field(b, mut at)? ?? []; h.warning = .Some(std.text.from_utf8_lossy(said).trim()) }
+        }
+        NEWS => news(b, mut at)?
+        PARAMETERS => match h.ask {
+            .Login => h.login(b, mut at)?
+            .Statement => parameters(b, mut at)?
+            .Lob(size) => { let _ = take(b, mut at, size)?; let _ = signed(b, mut at)? }
+            .Greeting => fail Bad {}
+        }
+        LOB_DATA if h.ask is .Lob(_) => { let more = field(b, mut at)? ?? []; if h.data.len() + more.len() > MOST { fail Bad {} }; h.data.push_bytes(more) }
+        COLUMNS if h.ask == .Statement => { let _ = field(b, mut at)?; let found = columns(b, mut at, h.fields)?; h.columns = .Some(found) }
+        ROW_HEADER if h.ask == .Statement => {
+            let _ = byte(b, mut at)?
+            skip(b, mut at, 4)?
+            // The size of the bits comes twice.
+            let size = int(b, mut at)?
+            let sent: Option<Vec<u8>> = .None
+            if size > 0 { let _ = byte(b, mut at)?; sent = .Some(take(b, mut at, size)?.to_vec()) }
+            let _ = sized(b, mut at)?
+            h.sent = sent
+        }
+        CHANGED if h.ask == .Statement => {
+            skip(b, mut at, 1)?
+            let .Some(all) = h.columns else { fail Bad {} }
+            let size = (all.len() + 7) / 8
+            h.sent = .Some(take(b, mut at, size)?.to_vec())
+        }
+        ROW if h.ask == .Statement => h.row(b, mut at)?
+        _ => fail Bad {}
+    }
+}
+
+priv fn Heard.greeting(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
+    let _ = take(b, mut at, 2)?
+    while byte(b, mut at)? != 0 {}
+    // The character set, flags, and a list that is not needed.
+    let _ = take(b, mut at, 3)?
+    let low = byte(b, mut at)?.to_u64()
+    let count = low + byte(b, mut at)?.to_u64() * 256
+    let _ = take(b, mut at, count * 5)?
+    let size = number(b, mut at, 2)?
+    let more = take(b, mut at, size)?
+    if size < 7 { fail Bad {} }
+    let mark = 9 + more[5].to_u64() + more[6].to_u64()
+    if mark + 2 > size { fail Bad {} }
+    let can = field(b, mut at)? ?? []
+    let _ = field(b, mut at)?
+    if can.len() < 8 { fail Bad {} }
+    h.national = more[mark].to_u64() * 256 + more[mark + 1].to_u64()
+    h.fields = std.num.min(h.fields, can[7])
+    h.done = true
+}
+
+/// The last message after a statement, also if it worked.
+priv fn Heard.outcome(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
+    let state = int(b, mut at)?
+    skip(b, mut at, 5)?
+    let cursor = int(b, mut at)?
+    let place = signed(b, mut at)?
+    let flags = take(b, mut at, 6)?[5]
+    skip(b, mut at, 2)?
+    let _ = byte(b, mut at)?
+    skip(b, mut at, 3)?
+    let _ = take(b, mut at, 2)?
+    skip(b, mut at, 2)?
+    let _ = sized(b, mut at)?
+    // Three lists about many statements at once, which are never sent.
+    for _ in 0..3 { if int(b, mut at)? != 0 { fail Bad {} } }
+    let code = int(b, mut at)?
+    let count = int(b, mut at)?
+    if code != 0 { let said = field(b, mut at)? ?? []; h.message = std.text.from_utf8_lossy(said).trim() }
+    if flags & 0x20 != 0 && h.warning is .None { h.warning = .Some("It was created, but with errors.") }
+    h.open = state & 2 != 0
+    h.cursor = cursor
+    h.at = if place > 0 { .Some(place.to_u64()) } else { .None }
+    h.code = code
+    h.count = count
+    h.done = true
+}
+
+priv fn Heard.login(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
+    let found = Asked { pairs: [], verifier: 0 }
+    for _ in 0..int(b, mut at)? {
+        let name = text(b, mut at)?
+        let value = text(b, mut at)?
+        let mark = int(b, mut at)?
+        if name == "AUTH_VFR_DATA" { found.verifier = mark }
+        found.pairs.push((name, value))
+    }
+    h.asked = found
+}
+
+/// What the server says about the session after a statement. Nothing of it is needed.
+priv fn parameters(b: [u8], mut at: u64) fails { Short, Bad } {
+    let count = int(b, mut at)?
+    skip(b, mut at, count)?
+    let size = int(b, mut at)?
+    let _ = take(b, mut at, size)?
+    let pairs = int(b, mut at)?
+    session_pairs(b, mut at, pairs)?
+    let size = int(b, mut at)?
+    let _ = take(b, mut at, size)?
+}
+
+priv fn session_pairs(b: [u8], mut at: u64, count: u64) fails { Short, Bad } { for _ in 0..count { for _ in 0..2 { let _ = sized(b, mut at)? }; skip(b, mut at, 1)? } }
+
+/// What the server tells without being asked. Nothing of it is needed.
+priv fn news(b: [u8], mut at: u64) fails { Short, Bad } {
+    let kind = byte(b, mut at)?
+    match kind {
+        // The number of a transaction, a cache, and a trace.
+        7 => { let _ = sized(b, mut at)? }
+        1 | 3 => {}
+        // The process of the server.
+        2 => { skip(b, mut at, 1)?; let _ = field(b, mut at)? }
+        5 => {
+            skip(b, mut at, 1)?
+            let _ = byte(b, mut at)?
+            let count = int(b, mut at)?
+            let _ = byte(b, mut at)?
+            session_pairs(b, mut at, count)?
+            skip(b, mut at, 1)?
+        }
+        9 => { skip(b, mut at, 1)?; let _ = byte(b, mut at)? }
+        8 => { skip(b, mut at, 1)?; let _ = byte(b, mut at)?; skip(b, mut at, 2)?; let _ = byte(b, mut at)?; let _ = sized(b, mut at)? }
+        4 => {
+            skip(b, mut at, 1)?
+            let _ = byte(b, mut at)?
+            let count = int(b, mut at)?
+            if count > 0 { let _ = byte(b, mut at)? }
+            session_pairs(b, mut at, count)?
+            skip(b, mut at, 3)?
+        }
+        10 => { skip(b, mut at, 1)?; let _ = byte(b, mut at)?; skip(b, mut at, 3)? }
+        _ => fail Bad {}
+    }
+}
+
+priv fn columns(b: [u8], mut at: u64, fields: u8) -> Vec<Column> fails { Short, Bad } {
+    skip(b, mut at, 1)?
+    let count = int(b, mut at)?
+    if count > MOST_COLUMNS { fail Bad {} }
+    if count > 0 { let _ = byte(b, mut at)? }
+    let out: Vec<Column> = []
+    for _ in 0..count { out.push(column(b, mut at, fields)?) }
+    let _ = sized(b, mut at)?
+    skip(b, mut at, 4)?
+    let _ = sized(b, mut at)?
+    out
+}
+
+priv fn column(b: [u8], mut at: u64, fields: u8) -> Column fails { Short, Bad } {
+    let head = take(b, mut at, 4)?
+    let size = int(b, mut at)?
+    skip(b, mut at, 2)?
+    let _ = sized(b, mut at)?
+    skip(b, mut at, 2)?
+    let form = byte(b, mut at)?
+    skip(b, mut at, if fields >= FIELDS_12_2 { 2 } else { 1 })?
+    let nullable = take(b, mut at, 2)?[0] != 0
+    let name = text(b, mut at)?
+    // The schema and the name of an object's type.
+    for _ in 0..2 { let _ = sized(b, mut at)? }
+    skip(b, mut at, 2)?
+    let kind: Kind = match head[0] {
+        1 | 96 => if form == 2 { .National } else { .Text }
+        2 | 3 => .Number
+        8 => .Long
+        11 => .Rowid
+        12 => .Date
+        23 => .Raw
+        24 => .LongRaw
+        100 => .Float
+        101 => .Double
+        102 => .Cursor
+        109 => .Object
+        112 => if form == 2 { .Nclob } else { .Clob }
+        113 => .Blob
+        114 => .Bfile
+        119 => .Json
+        127 => .Vector
+        180 => .Timestamp
+        181 => .Zoned
+        182 => .Months
+        183 => .Seconds
+        208 => .Urowid
+        231 => .Local
+        252 => .Boolean
+        // The bytes of a type that is not known could not be told from what follows them.
+        _ => fail Bad {}
+    }
+    Column { name, kind, size, precision: head[2].to_i8().to_i64(), scale: head[3].to_i8().to_i64(), nullable, code: head[0], form }
+}
+
+/// Whether the server sends these only after it was told how.
+priv fn needs_define(c: Column) -> bool { c.kind is .Clob | .Nclob | .Blob | .Json | .Vector }
+
+priv fn Heard.row(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
+    let .Some(all) = h.columns else { fail Bad {} }
+    if h.rows.len() >= h.most { fail Bad {} }
+    let row: Vec<Value> = []
+    let size: u64 = 0
+    for i in 0..all.len() {
+        let same = if h.sent is .Some(bits) { i / 8 >= bits.len() || bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 } else { false }
+        let value = if !same { value_of(all[i], b, mut at, h.fields, h.national)? } else {
+            let before = if h.rows.len() > 0 { h.rows[h.rows.len() - 1] } else { h.before }
+            if i >= before.len() { fail Bad {} }
+            before[i].clone()
+        }
+        // A few bytes can stand for a large value of the row before.
+        size += match value { .Bytes(raw) => raw.len(), .Large(lob) => lob.place.len(), _ => 1 }
+        if h.size + size > MOST { fail Bad {} }
+        row.push(value)
+    }
+    h.size += size
+    h.rows.push(row)
+    h.sent = .None
+}
+
+priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64) -> Value fails { Short, Bad } {
+    // For these, nothing is sent at all.
+    if c.size == 0 && !(c.kind is .Long | .LongRaw | .Urowid) { return .Null }
+    match c.kind {
+        .Rowid => {
+            if byte(b, mut at)? is 0 | 255 { return .Null }
+            let (object, file) = (int(b, mut at)?, int(b, mut at)?)
+            let _ = byte(b, mut at)?
+            let (block, row) = (int(b, mut at)?, int(b, mut at)?)
+            .Bytes(rowid(object, file, block, row))
+        }
+        // The first value only tells the size of the second.
+        .Urowid => if field(b, mut at)? is .None { .Null } else { .Bytes(urowid(field(b, mut at)? ?? [])?) }
+        .Clob | .Nclob | .Blob => {
+            if int(b, mut at)? == 0 { return .Null }
+            let size = int(b, mut at)?
+            skip(b, mut at, 1)?
+            let place = field(b, mut at)? ?? []
+            if place.len() < 8 { fail Bad {} }
+            .Large(Lob { size, kind: c.kind, place })
+        }
+        .Bfile => if sized(b, mut at)? is .None { .Null } else { .Hidden }
+        // All of it comes at once, and then the place where it is.
+        .Json | .Vector => {
+            if int(b, mut at)? == 0 { return .Null }
+            skip(b, mut at, 2)?
+            for _ in 0..2 { let _ = field(b, mut at)? }
+            .Hidden
+        }
+        .Object => {
+            for _ in 0..3 { let _ = sized(b, mut at)? }
+            skip(b, mut at, 1)?
+            let size = int(b, mut at)?
+            skip(b, mut at, 1)?
+            if size == 0 { return .Null }
+            let _ = field(b, mut at)?
+            .Hidden
+        }
+        .Cursor => {
+            let _ = byte(b, mut at)?
+            let _ = columns(b, mut at, fields)?
+            skip(b, mut at, 1)?
+            .Hidden
+        }
+        kind => {
+            let raw = field(b, mut at)?
+            if kind is .Long | .LongRaw { let _ = signed(b, mut at)?; skip(b, mut at, 1)? }
+            let .Some(all) = raw else { return .Null }
+            if kind != .National || national != UTF16 { return .Bytes(all) }
+            if utf16(all, false) is .Some(text) { .Bytes(std.bytes.of_str(text)) } else { .Hidden }
+        }
+    }
+}
