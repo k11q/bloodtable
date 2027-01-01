@@ -1,0 +1,82 @@
+namespace bloodtable.trinolook_tests
+
+priv fn orders() -> bloodtable.session.Table {
+    bloodtable.session.Table {
+        schema: "s", name: "t",
+        types: bloodtable.session.Types { all: [
+            bloodtable.session.Typed { name: "id", kind: "bigint" }
+            bloodtable.session.Typed { name: "name", kind: "varchar(25)" }
+            bloodtable.session.Typed { name: "price", kind: "double" }
+            bloodtable.session.Typed { name: "day", kind: "date" }
+            bloodtable.session.Typed { name: "at", kind: "timestamp(6) with time zone" }
+            bloodtable.session.Typed { name: "tags", kind: "array(varchar)" }
+            bloodtable.session.Typed { name: "raw", kind: "varbinary" }
+            bloodtable.session.Typed { name: "doc", kind: "json" }
+            bloodtable.session.Typed { name: "ok", kind: "boolean" }
+        ] }
+    }
+}
+
+priv fn filter(column: str, compare: bloodtable.look.Compare, value: str, second: str = "", path: str = "") -> str {
+    let look = bloodtable.look.Look {
+        conditions: [
+            bloodtable.look.Condition { column: column.clone(), path: path.clone(), compare, value: value.clone(), second: second.clone() }
+        ]
+    }
+    let sql = bloodtable.look.count_sql(orders(), look, .Trino)
+    sql["select count(*) from \"s\".\"t\" where ".len()..sql.len()].clone()
+}
+
+test "Trino gets values of the type that the column has" {
+    let all = [
+        (filter("id", .Equals, "5"), "\"id\" = 5"), (filter("id", .Between, "-1.5", "20"), "(\"id\" between -1.5 and 20)")
+        // Whole numbers as such end at 64 bits.
+        (filter("id", .Greater, "12345678901234567890"), "\"id\" > decimal '12345678901234567890'")
+        (filter("id", .Equals, "1 or 1=1"), "\"id\" = cast('1 or 1=1' as bigint)"), (filter("name", .Equals, "5"), "\"name\" = '5'")
+        (filter("day", .Less, "2024-01-01"), "\"day\" < date '2024-01-01'")
+        (filter("at", .AtLeast, "2024-01-01 00:00:00 UTC"), "\"at\" >= timestamp '2024-01-01 00:00:00 UTC'")
+        (filter("id", .InList, "1, 2"), "\"id\" in (1, 2)"), (filter("ok", .Equals, "true"), "\"ok\" = cast('true' as boolean)")
+        (filter("raw", .Equals, "a'b"), "\"raw\" = to_utf8('a''b')"), (filter("tags", .Equals, "[\"a\"]"), "json_format(cast(\"tags\" as json)) = '[\"a\"]'")
+        (filter("id", .IsNull, ""), "\"id\" is null")
+    ]
+    assert [got.clone() for (got, want) in all if got != want] == []
+}
+
+test "Trino compares text without large and small letters" {
+    let all = [
+        (filter("name", .Contains, "A_b"), "lower(\"name\") like lower('%A!_b%') escape '!'")
+        (filter("id", .StartsWith, "1"), "lower(cast(\"id\" as varchar)) like lower('1%') escape '!'")
+        // Otherwise this is 5.0E-1.
+        (filter("price", .NotContains, "0.5"), "lower(json_format(cast(\"price\" as json))) not like lower('%0.5%') escape '!'")
+        (filter("raw", .EndsWith, "x"), "lower(from_utf8(\"raw\")) like lower('%x') escape '!'")
+        (filter("name", .Matches, "^a"), "regexp_like(\"name\", '^a')"), (filter("day", .IsEmpty, ""), "(\"day\" is null or cast(\"day\" as varchar) = '')")
+        (filter("doc", .Equals, "x", "", "a.0"), "json_extract_scalar(cast(\"doc\" as json), '$$[\"a\"][0]') = 'x'")
+        (filter("doc", .Greater, "3", "", "a"), "try_cast(json_extract_scalar(cast(\"doc\" as json), '$$[\"a\"]') as double) > 3")
+    ]
+    assert [got.clone() for (got, want) in all if got != want] == []
+}
+
+test "a page of Trino begins before it ends, and all columns decide where a row is" {
+    let none = bloodtable.look.Look {}
+    assert bloodtable.look.page_sql(orders(), none, .Trino, 11, 0) == "select * from \"s\".\"t\" offset 0 limit 11"
+    let by_day = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "day", descending: true }] }
+    // Lists and JSON have no order.
+    assert bloodtable.look.page_sql(orders(), by_day, .Trino, 11, 20)
+        == "select * from \"s\".\"t\" order by \"day\" desc, \"id\", \"name\", \"price\", \"at\", \"raw\", \"ok\" offset 20 limit 11"
+    let by_tags = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "tags" }] }
+    assert bloodtable.look.page_sql(orders(), by_tags, .Trino, 11, 0).contains("order by json_format(cast(\"tags\" as json)), \"id\"")
+}
+
+test "spaces at the end of a char of Trino do not count" {
+    let t = bloodtable.session.Table {
+        name: "t", types: bloodtable.session.Types { all: [
+            bloodtable.session.Typed { name: "c", kind: "char(3)" }, bloodtable.session.Typed { name: "v", kind: "varchar(3)" }
+        ] }
+    }
+    for (column, compare, value, sql) in [
+        ("c", bloodtable.look.Compare.Equals, "a  ", "\"c\" = 'a'"), ("c", .InList, "a  ,b", "\"c\" in ('a', 'b')"), ("v", .Equals, "a  ", "\"v\" = 'a  '")
+    ] {
+        let look = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), compare, value: value.clone() }] }
+        assert bloodtable.look.as_filter(look, .Trino, t) == sql
+    }
+}

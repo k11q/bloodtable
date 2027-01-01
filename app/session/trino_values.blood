@@ -1,0 +1,98 @@
+/// What the values of Trino mean. It writes them as JSON, where much is only text: decimals, times, and bytes in base64.
+namespace bloodtable.session
+
+/// `signature` says of which types a list, a map or a row is made.
+priv struct TrinoColumn { name: str, kind: str, signature: std.json.Value }
+
+priv fn trino_column(v: std.json.Value) -> TrinoColumn {
+    TrinoColumn { name: trino_text_in(v, "name"), kind: trino_text_in(v, "type"), signature: v.get("typeSignature") ?? .Null }
+}
+
+/// The name of a type without what is in brackets.
+priv fn trino_base(kind: str) -> str { kind[0..kind.find("(") ?? kind.len()].clone() }
+
+pub fn trino_kind_of(kind: str) -> Kind {
+    match trino_base(kind) {
+        "tinyint" | "smallint" | "integer" | "bigint" | "real" | "double" | "decimal" | "number" => .Number
+        "boolean" => .Bool
+        "varbinary" => .Bytes
+        "date" | "time" | "timestamp" => .Date
+        _ => .Text
+    }
+}
+
+/// The bytes of a value of `varbinary`.
+priv fn trino_bytes(text: str) -> Option<Vec<u8>> { try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) }
+
+priv fn trino_cell(v: std.json.Value, c: TrinoColumn, cut: u64) -> Cell {
+    if v is .Null { return .Null }
+    if trino_base(c.kind) == "varbinary" && v is .Str { value } && trino_bytes(value) is .Some(bytes) { return blob_cell(bytes, bytes.len(), cut) }
+    full_cell(trino_plain(v, c), cut)
+}
+
+/// The same for a file, where nothing is cut.
+priv fn trino_value(v: std.json.Value, c: TrinoColumn) -> rowtext.Value {
+    if v is .Null { return .Null }
+    if trino_base(c.kind) == "varbinary" && v is .Str { value } && trino_bytes(value) is .Some(bytes) { return .Bytes(bytes) }
+    value_of(trino_kind_of(c.kind), trino_plain(v, c))
+}
+
+priv fn trino_plain(v: std.json.Value, c: TrinoColumn) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        .List { .. } | .Object { .. } => {
+            let out = ""
+            trino_json(v, c.signature, mut out)
+            out
+        }
+        _ => v.encode()
+    }
+}
+
+/// Lists, maps and rows as JSON that loses no digit, like the server casts them to JSON.
+priv fn trino_json(v: std.json.Value, signature: std.json.Value, mut out: str) {
+    let inner = trino_inner(signature)
+    let base = trino_text_in(signature, "rawType")
+    match v {
+        .Str { value } => if base is "decimal" | "number" && sqltext.is_number(value) { out.push(value) }
+            else if base == "varbinary" && trino_bytes(value) is .Some(bytes) { out.push("\"0x${std.enc.hex_str(bytes)}\"") }
+            else { out.push(std.json.encode(value)) }
+        .List { items } => {
+            let named = base == "row" && inner.len() == items.len() && ![name == "" for (name, _) in inner].contains(true)
+            let each = if base != "row" && !inner.is_empty() { inner[0].1.clone() } else { std.json.Value.Null }
+            out.push(if named { "{" } else { "[" })
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if named { out.push("${std.json.encode(inner[i].0)}:") }
+                if base == "row" && i < inner.len() { trino_json(items[i], inner[i].1, mut out) } else { trino_json(items[i], each, mut out) }
+            }
+            out.push(if named { "}" } else { "]" })
+        }
+        .Object { keys, values } => {
+            let each = if inner.len() == 2 { inner[1].1.clone() } else { std.json.Value.Null }
+            out.push("{")
+            for i in 0..keys.len() {
+                out.push("${if i == 0 { "" } else { "," }}${std.json.encode(keys.get(i))}:")
+                trino_json(values[i], each, mut out)
+            }
+            out.push("}")
+        }
+        _ => out.push(v.encode())
+    }
+}
+
+/// The types inside a type, each with its name in a row.
+priv fn trino_inner(signature: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Some(.List { items }) = signature.get_view("arguments") else { return out }
+    for i in 0..items.len() {
+        let value = items[i].get("value") ?? .Null
+        if (try value.get("typeSignature")) is .Ok(inner) {
+            out.push((trino_text_in(value.get("fieldName") ?? .Null, "name"), inner))
+        } else {
+            out.push(("", value))
+        }
+    }
+    out
+}

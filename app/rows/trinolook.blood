@@ -1,0 +1,113 @@
+/// Conditions for Trino, where no value turns into another type by itself.
+namespace bloodtable.look
+
+/// Kinds of types, by what has to be done to compare them.
+@derive(Copy, Eq) priv enum TrinoKind { Text, Bytes, Number, Date, Time, Timestamp, Nested, Other }
+
+/// Empty if it is not known.
+pub fn kind_in(t: bloodtable.session.Table, column: str) -> str {
+    for c in t.types.all { if c.name == column { return c.kind.clone() } }
+    ""
+}
+
+priv fn trino_kind(kind: str) -> TrinoKind {
+    match kind[0..kind.find("(") ?? kind.find(" ") ?? kind.len()] {
+        "" | "varchar" | "char" => .Text
+        "varbinary" => .Bytes
+        "tinyint" | "smallint" | "integer" | "bigint" | "real" | "double" | "decimal" | "number" => .Number
+        "date" => .Date
+        "time" => .Time
+        "timestamp" => .Timestamp
+        "array" | "map" | "row" | "json" => .Nested
+        _ => .Other
+    }
+}
+
+/// The value as one of the type of the column.
+priv fn trino_value(value: str, kind: str) -> str {
+    let text = sqltext.literal(value, .Trino)
+    match trino_kind(kind) {
+        // There, `'a  '` is not equal to the `char(3)` that is shown as that, and `'a'` is.
+        .Text if kind.starts_with("char") => sqltext.literal(std.text.trim_end(value), .Trino)
+        .Text | .Nested => text
+        .Bytes => "to_utf8(${text})"
+        .Number if is_plain_number(value) => if value.len() > 18 && !(kind is "real" | "double") { "decimal ${text}" } else { value.clone() }
+        .Date => "date ${text}"
+        .Time => "time ${text}"
+        .Timestamp => "timestamp ${text}"
+        .Number | .Other => "cast(${text} as ${kind})"
+    }
+}
+
+/// The column as the text that the rows show.
+priv fn trino_text(name: str, kind: str) -> str {
+    match trino_kind(kind) {
+        .Text => name.clone()
+        .Bytes => "from_utf8(${name})"
+        .Nested => "json_format(cast(${name} as json))"
+        // Otherwise 0.5 is 5.0E-1.
+        .Number if kind is "real" | "double" => "json_format(cast(${name} as json))"
+        _ => "cast(${name} as varchar)"
+    }
+}
+
+/// What to sort a column by. Maps and JSON have no order of their own, so their text decides.
+priv fn trino_order(column: str, table: bloodtable.session.Table) -> str {
+    let (name, kind) = (sqltext.quote(column, .Trino), kind_in(table, column))
+    if trino_kind(kind) == .Nested { trino_text(name, kind) } else { name }
+}
+
+priv fn trino_condition(whole: str, c: Condition, kind: str) -> str {
+    let (name, kind) = (whole.clone(), kind.clone())
+    if c.path != "" {
+        let steps = [if is_place(p) { "[${p}]" } else { "[\"${p.replace("\\", "\\\\").replace("\"", "\\\"")}\"]" } for p in std.text.split(c.path, ".")]
+        let json = if trino_kind(kind) == .Nested { "cast(${whole} as json)" } else { whole.clone() }
+        name = "json_extract_scalar(${json}, ${sqltext.literal("$$${std.text.join(steps, "")}", .Trino)})"
+        kind = "varchar"
+        if orders_numbers(c) {
+            name = "try_cast(${name} as double)"
+            kind = "double"
+        }
+    }
+    let text = trino_text(name, kind)
+    // Lists and the like are compared as the text that is shown.
+    let own = if trino_kind(kind) == .Nested { text.clone() } else { name.clone() }
+    let value = trino_value(c.value, kind)
+    let like = "lower(${text}) ${if c.compare == .NotContains { "not " } else { "" }}like lower(${trino_pattern(c)}) escape '!'"
+    let list = std.text.join([trino_value(v, kind) for v in split_list(c.value)], ", ")
+    match c.compare {
+        .Equals => "${own} = ${value}"
+        .NotEquals => "${own} <> ${value}"
+        .Greater => "${own} > ${value}"
+        .Less => "${own} < ${value}"
+        .AtLeast => "${own} >= ${value}"
+        .AtMost => "${own} <= ${value}"
+        .Between => "(${own} between ${value} and ${trino_value(c.second, kind)})"
+        .Contains | .NotContains | .StartsWith | .EndsWith => like
+        .InList => "${own} in (${list})"
+        .NotInList => "${own} not in (${list})"
+        .InListOrNull => "(${own} in (${list}) or ${own} is null)"
+        .IsNull => "${name} is null"
+        .NotNull => "${name} is not null"
+        .IsEmpty => "(${name} is null or ${text} = '')"
+        .NotEmpty => "${text} <> ''"
+        .Matches => "regexp_like(${text}, ${sqltext.literal(c.value, .Trino)})"
+    }
+}
+
+priv fn trino_pattern(c: Condition) -> str {
+    let (before, after) = (if c.compare == .StartsWith { "" } else { "%" }, if c.compare == .EndsWith { "" } else { "%" })
+    sqltext.literal("${before}${c.value.replace("!", "!!").replace("%", "!%").replace("_", "!_")}${after}", .Trino)
+}
+
+/// The other columns that have an order. No table has a key, so only all of them together tell rows apart.
+/// shortcut: rows that differ only in lists, maps or JSON can change places between pages, until Trino can sort those.
+priv fn trino_rest(table: bloodtable.session.Table, look: Look) -> Vec<str> {
+    let taken = [s.column.clone() for s in look.sort]
+    [c.name.clone() for c in table.types.all if !taken.contains(c.name) && has_order(c.kind)]
+}
+
+/// Whether values of this type can be compared as they are.
+pub fn has_order(kind: str) -> bool {
+    match trino_kind(kind) { .Nested => false, .Other => kind is "boolean" | "uuid" | "ipaddress", _ => true }
+}

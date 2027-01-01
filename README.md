@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, libSQL, Turso, Microsoft SQL Server, MongoDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, libSQL, Turso, Microsoft SQL Server, MongoDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB and Elasticsearch cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, Elasticsearch and Trino cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -946,6 +946,16 @@ an SSH server that leads to a socket, because there is only one server at the en
   refused, also in files. Nothing can be undone: if a save or a file fails in the middle, what came before stays, and the app says so.
   A change that someone else makes in the moment between the check and the save is not noticed. Columns of the sorting
   key, and lists, are changed with a query, and so are tables. Bytes that are not text cannot be exported; use `hex`.
+- Trino: the connection has a user, a catalog and a schema to begin with, such as `hive/web`. Without a catalog you choose one from the
+  list. The port is the one for HTTP, 8080. A password is only ever sent over TLS, also to this Mac, and never to another server than that of
+  the connection: behind a proxy, Trino needs `http-server.process-forwarded=true` to give its own address. Tables and views can be listed,
+  sorted, filtered, counted and exported, and everything else is SQL. Pages after the first need a sorted column, because without
+  one Trino gives the rows in any order. Rows that differ only in a list, a map or JSON can then still change places.
+  Rows and tables cannot be changed here without writing a statement: Trino has no keys, and each catalog can do something else. There is
+  also no import, no backup, no export as SQL, no search in all tables and no list of activity. **Stop** ends the statement on the server. A statement is
+  never sent twice, also if the connection breaks, and the app then says that it is not known what happened. `use` and `set session` stay until
+  you disconnect; transactions, `prepare`, `set role`, `set path` and `set session authorization` are refused. Log in with a name, or with a name and a password: there is
+  no Kerberos, OAuth or JWT, and no certificate of your own. Bytes inside a list or a row are shown as `0x…`. Answers over 32 MB for one page are refused.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.

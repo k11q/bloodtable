@@ -1,0 +1,338 @@
+/// Tests against a real Trino. `check.sh` starts it; without it these are skipped.
+namespace bloodtable.trino_server_tests
+
+priv fn url(name: str = "BLOODTABLE_TEST_TRINO") -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var(name) ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Trino(bloodtable.session.Address { url: url.clone() }) }
+
+/// The replies to `requests` after opening `url`, without the first list of tables.
+priv fn ask(url: str, requests: Vec<bloodtable.session.Request>, writable: bool = true) -> Vec<bloodtable.session.Reply>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable }, [r.clone() for r in requests])?
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    [all[i].clone() for i in 1..all.len()]
+}
+
+priv fn row(cells: [str]) -> Vec<bloodtable.session.Cell> { [.Text(c.clone()) for c in cells] }
+
+/// The first column of each row, or what went wrong.
+priv fn firsts(r: bloodtable.session.Reply) -> Vec<str> {
+    match r {
+        .Rows(rows) => [if r[0] is .Text(text) { text.clone() } else { "${r[0]}" } for r in rows.rows]
+        _ => ["${r}"]
+    }
+}
+
+/// The table `name` as the lists of the app have it.
+priv fn listed(url: str, name: str) -> bloodtable.session.Table
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable: false }, [])?
+    if all[0] is .Tables(tables) { for t in tables { if t.name == name { return t.clone() } } }
+    std.r#test.fail_msg("${name} is not there")
+    bloodtable.session.Table { name: "" }
+}
+
+@tag("local") test "Trino says what it is, or why not" {
+    provide { bloodtable.session.Machine } {
+        assert bloodtable.session_tests.ask(.Test(target(url())), [])?[0] is .Tested { server, .. } && server.starts_with("Trino 4")
+        let secure = url("BLOODTABLE_TEST_TRINO_TLS")
+        let trusted = "${secure}/memory?sslrootcert=app/testdata/ca.pem"
+        assert bloodtable.session_tests.ask(.Test(target(trusted)), [])?[0] is .Tested { .. }
+        // More than one page, each with the password.
+        assert firsts(ask(trusted, [.Run(["select count(*) from tpch.tiny.lineitem"])])?[0]) == ["60175"]
+        assert bloodtable.session_tests.ask(.Test(target(trusted.replace("s3cret", "wrong"))), [])?[0] is .Failed(m) && m.contains("password")
+        assert bloodtable.session_tests.ask(.Test(target(trusted.replace(":s3cret", ""))), [])?[0] is .Failed(m) && m.contains("wants a password")
+        // This Mac does not know who made the certificate, and the name can be wrong.
+        assert !(bloodtable.session_tests.ask(.Test(target(secure)), [])?[0] is .Tested { .. })
+        assert !(bloodtable.session_tests.ask(.Test(target(trusted.replace("localhost", "127.0.0.1"))), [])?[0] is .Tested { .. })
+    }
+}
+
+@tag("local") test "catalogs, schemas, tables and views of Trino are listed" {
+    provide { bloodtable.session.Machine } {
+        let _ = ask(url(), [
+            .Run(["drop table if exists memory.\"my data\".\"a b\"", "drop schema if exists memory.\"my data\" cascade", "create schema memory.\"my data\""])
+            .Run(["create table memory.\"my data\".\"it's \"\"x\" (id bigint comment 'the id', name varchar(9))"])
+            .Run(["create view memory.\"my data\".seen as select 1 as one"])
+        ])?
+        // Without a catalog, the user chooses one.
+        let all = bloodtable.session_tests.ask(.Open { target: target(url()), writable: false }, [.Databases])?
+        assert all[0] == .Tables([]) && all[1] is .Databases(names) && names.contains("memory") && names.contains("tpch")
+        let at = "${url()}/memory/my%20data"
+        let (t, seen) = (listed(at, "it's \"x")?, listed(at, "seen")?)
+        assert t.schema == "my data" && !t.is_view && seen.is_view
+            && [(c.name.clone(), c.kind.clone()) for c in t.types.all] == [("id", "bigint"), ("name", "varchar(9)")]
+        let replies = ask(at, [
+            .Structure(t.clone()), .Structure(seen), .Run(["insert into \"it's \"\"x\" values (1, 'a')"])
+            .Browse { table: t.clone(), look: bloodtable.look.Look {}, offset: 0 }, .Count { table: t, look: bloodtable.look.Look {}, exact: true, few: 0 }
+            .Run(["drop schema \"my data\" cascade"])
+        ])?
+        if replies.len() != 6 || [r is .Failed(_) for r in replies].contains(true) { std.r#test.fail_msg("${replies}") }
+        assert replies[0] is .Structure { found, sql } && [c.name.clone() for c in found.columns] == ["id", "name"] && sql.starts_with("CREATE TABLE")
+        assert replies[1] is .Structure { sql, .. } && sql.starts_with("CREATE VIEW")
+        assert replies[2] == .Done(1) && replies[3] is .Rows(rows) && rows.rows == [row(["1", "a"])] && rows.columns == ["id", "name"]
+        assert replies[4] is .Counted { total: .Some(.Exact(1)), .. } && replies[5] == .Done(0)
+    }
+}
+
+@tag("local") test "values of Trino keep every digit" {
+    provide { bloodtable.session.Machine } {
+        for (sql, want) in [
+            ("bigint '9223372036854775807'", bloodtable.session.Cell.Text("9223372036854775807"))
+            ("bigint '-9223372036854775808'", .Text("-9223372036854775808"))
+            ("decimal '12345678901234567890123456789012345.678'", .Text("12345678901234567890123456789012345.678")), ("decimal '1.10'", .Text("1.10"))
+            ("double '0.1'", .Text("0.1")), ("real '0.1'", .Text("0.1")), ("nan()", .Text("NaN")), ("-infinity()", .Text("-Infinity")), ("true", .Text("true"))
+            ("cast(null as integer)", .Null), ("'null'", .Text("null")), ("''", .Text("")), ("'ä 🐇'", .Text("ä 🐇"))
+            ("cast('a' as char(3))", .Text("a  "))
+            ("x'0001ff'", .Blob { start: [0, 1, 255], size: 3 }), ("x''", .Blob { start: [], size: 0 })
+            ("date '2026-02-28'", .Text("2026-02-28")), ("time '01:02:03.123456789'", .Text("01:02:03.123456789"))
+            ("timestamp '2026-01-02 03:04:05.123456789012'", .Text("2026-01-02 03:04:05.123456789012"))
+            ("timestamp '2026-01-02 03:04:05.123456 Europe/Berlin'", .Text("2026-01-02 03:04:05.123456 Europe/Berlin"))
+            ("time '01:02:03 +05:30'", .Text("01:02:03+05:30")), ("interval '2' day", .Text("2 00:00:00.000")), ("interval '3' month", .Text("0-3"))
+            ("array[1, null, 3]", .Text("[1,null,3]")), ("array[decimal '1.10']", .Text("[1.10]"))
+            ("map(array['a\"b'], array[9007199254740993])", .Text("{\"a\\\"b\":9007199254740993}"))
+            ("cast(row(1, x'00ff', null) as row(a integer, b varbinary, c varchar))", .Text("{\"a\":1,\"b\":\"0x00ff\",\"c\":null}"))
+            ("row(1, 'x')", .Text("[1,\"x\"]"))
+            ("json '{\"a\": 9007199254740993}'", .Text("{\"a\":9007199254740993}")), ("ipaddress '10.0.0.1'", .Text("10.0.0.1"))
+            ("uuid '12151fd2-7586-11e9-8f9e-2a86e4085a59'", .Text("12151fd2-7586-11e9-8f9e-2a86e4085a59"))
+        ] {
+            let got = ask(url(), [.Run(["select ${sql}"])])?[0]
+            if bloodtable.session_tests.cells(got) != [want.clone()] { std.r#test.fail_msg("${sql}: ${got}") }
+        }
+    }
+}
+
+/// A table with one column of each kind, and a row of NULL.
+priv const KINDS: [(str, str, str); 17] = [
+    ("big", "bigint '9007199254740993'", "9007199254740993"), ("dec", "decimal '12345678901234567890.10'", "12345678901234567890.10")
+    ("dbl", "double '0.5'", "0.5")
+    ("rl", "real '0.1'", "0.1"), ("ok", "true", "true"), ("txt", "'50% _it''s!'", "50% _it's!"), ("ch", "cast('a' as char(3))", "a  ")
+    ("bin", "to_utf8('bytes')", "bytes"), ("d", "date '2026-02-28'", "2026-02-28"), ("t", "time '01:02:03.123'", "01:02:03.123")
+    ("ts", "timestamp '2026-01-02 03:04:05.123456'", "2026-01-02 03:04:05.123456")
+    ("tz", "timestamp '2026-01-02 03:04:05.123 Europe/Berlin'", "2026-01-02 03:04:05.123 Europe/Berlin"), ("arr", "array[1, 2]", "[1,2]")
+    ("mp", "map(array['k'], array[1])", "{\"k\":1}"), ("rw", "cast(row(1, 'x') as row(a integer, b varchar))", "{\"a\":1,\"b\":\"x\"}")
+    ("js", "json '{\"a\": {\"b\": [5, 6]}}'", "{\"a\":{\"b\":[5,6]}}"), ("uu", "uuid '12151fd2-7586-11e9-8f9e-2a86e4085a59'"
+    "12151fd2-7586-11e9-8f9e-2a86e4085a59")
+]
+
+/// What does not work with the columns from `from` to `to`, in a table of their own.
+priv fn troubles(from: u64, to: u64) -> Vec<str>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let (at, table) = ("${url()}/memory/default", "kinds_${from}")
+    let columns = std.text.join(["${KINDS[i].1} as ${KINDS[i].0}" for i in from..to], ", ")
+    let nothing = std.text.join(["null" for _ in from..to], ", ")
+    let made = ask(at, [.Run(["drop table if exists ${table}", "create table ${table} as select ${columns}", "insert into ${table} select ${nothing}"])])?
+    assert made[made.len() - 1] == .Done(1)
+    let t = listed(at, table)?
+    // One statement with all conditions of a column. Two of them load rows, as the app does.
+    let (requests, wanted): (Vec<bloodtable.session.Request>, Vec<str>) = ([], [])
+    for i in from..to {
+        let (name, shown) = ("${KINDS[i].0}", "${KINDS[i].2}")
+        let filters: Vec<(bloodtable.look.Compare, str, u64)> = [
+            (.Equals, shown.clone(), 1), (.IsNull, "", 1), (.NotNull, "", 1), (.NotEmpty, "", 1), (.Contains, shown.clone(), 1)
+            (.StartsWith, shown[0..1].clone(), 1), (.EndsWith, "nowhere", 0), (.Matches, ".", 1), (.NotEquals, shown.clone(), 0)
+        ]
+        // A list of lists cannot be written, and has no use.
+        if !shown.contains(",") { filters.push((.InList, shown.clone(), 1)) }
+        let (parts, counts): (Vec<str>, Vec<str>) = ([], [])
+        for (compare, value, rows) in filters {
+            let look = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: name.clone(), compare, value: value.clone() }] }
+            parts.push("'${compare} ' || cast(count_if(${bloodtable.look.as_filter(look, .Trino, t)}) as varchar)")
+            counts.push("${compare} ${rows}")
+        }
+        requests.push(.Run(["select array_join(array[${std.text.join(parts, ", ")}], ', ') from ${table}"]))
+        wanted.push(std.text.join(counts, ", "))
+        let same = bloodtable.look.Condition { column: name.clone(), value: shown.clone() }
+        requests.push(.Browse { table: t.clone(), look: bloodtable.look.Look { conditions: [same] }, offset: 0 })
+        wanted.push("1")
+        requests.push(.Browse { table: t.clone(), look: bloodtable.look.Look { sort: [bloodtable.look.Sort { column: name.clone() }] }, offset: 0 })
+        wanted.push("2")
+        requests.push(.Values { column: name.clone(), sql: bloodtable.look.values_sql(t, name, bloodtable.look.Look {}, .Trino, 100) })
+        wanted.push("2")
+    }
+    let replies = ask(at, requests, false)?
+    let bad: Vec<str> = []
+    for i in 0..wanted.len() {
+        if i >= replies.len() { bad.push("${i}: no answer"); break }
+        let got = match replies[i] {
+            .Rows(_) if i % 4 == 0 => firsts(replies[i])[0].clone()
+            .Rows(r) | .Values { rows: r, .. } => "${r.rows.len()}"
+            _ => "${replies[i]}"
+        }
+        if got != wanted[i] { bad.push("${KINDS[from + i / 4].0} ${i % 4}: ${got}, and not ${wanted[i]}") }
+    }
+    let _ = ask(at, [.Run(["drop table ${table}"])])?
+    bad
+}
+
+@tag("local") test "columns of Trino with numbers and texts can be filtered, sorted and counted" {
+    provide { bloodtable.session.Machine } { assert std.text.join(troubles(0, 7)?, "\n") == "" }
+}
+
+@tag("local") test "columns of Trino with bytes, dates and times can be filtered, sorted and counted" {
+    provide { bloodtable.session.Machine } { assert std.text.join(troubles(7, 12)?, "\n") == "" }
+}
+
+@tag("local") test "columns of Trino with lists, maps and JSON can be filtered, sorted and counted" {
+    provide { bloodtable.session.Machine } {
+        assert std.text.join(troubles(12, 17)?, "\n") == ""
+        let at = "${url()}/memory/default"
+        let _ = ask(at, [
+            .Run(["drop table if exists inside", "create table inside as select 7 as id, ${KINDS[15].1} as js, ${KINDS[14].1} as rw"])
+        ])?
+        let t = listed(at, "inside")?
+        let inside = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "js", path: "a.b.1", compare: .Greater, value: "5" }] }
+        let in_row = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "rw", path: "b", value: "x" }] }
+        let replies = ask(at, [
+            .Browse { table: t.clone(), look: inside, offset: 0 }, .Browse { table: t, look: in_row, offset: 0 }, .Run(["drop table inside"])
+        ])?
+        assert firsts(replies[0]) == ["7"] && firsts(replies[1]) == ["7"]
+    }
+}
+
+@tag("local") test "pages of Trino have each row once" {
+    provide { bloodtable.session.Machine } {
+        let t = listed("${url()}/tpch/tiny", "lineitem")?
+        // Many rows have the same status.
+        let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "linestatus", descending: true }] }
+        let t = bloodtable.session.Table { schema: "tiny", ..t }
+        let replies = ask("${url()}/tpch/tiny", [.Browse { table: t.clone(), look: look.clone(), offset: o } for o in [0u64, 1000, 2000, 59000, 60000]])?
+        let (seen, total): (std.Set<str>, u64) = (std.Set.new(), 0)
+        for r in replies {
+            let .Rows(rows) = r else { std.r#test.fail_msg("${r}"); continue }
+            total += rows.rows.len()
+            for cells in rows.rows { let _ = seen.insert("${cells}") }
+        }
+        assert total == 4175 && seen.len() == total
+        assert ask("${url()}/tpch/tiny", [.Browse { table: t, look: bloodtable.look.Look {}, offset: 1000 }])?[0] is .Failed(m) && m.contains("Sort")
+    }
+}
+
+@tag("local") test "USE and SET SESSION of Trino stay, and a transaction is refused" {
+    provide { bloodtable.session.Machine } {
+        let replies = ask(url(), [
+            .Run(["create schema if not exists memory.\"two words\""]), .Run(["use memory.\"two words\""])
+            .Run(["select current_catalog || '/' || current_schema"])
+            .Run(["set session query_max_run_time = '7m'", "set session query_priority = 3"]), .Run(["show session like 'query_max_run_time'"])
+            .Run(["reset session query_max_run_time"]), .Run(["show session like 'query_max_run_time'"])
+            .Run(["use tpch.tiny", "select count(*) from nation"]), .Run(["start transaction"]), .Run(["prepare p from select 1"])
+            .Run(["select count(*) from nation"]), .Run(["drop schema memory.\"two words\""]), .Run(["set session query_max_run_time = 'a, b=c'"])
+            .Run(["select 1"])
+        ])?
+        let wanted = [r.clone() for r in replies if !(r is .Part { .. })]
+        assert firsts(wanted[2]) == ["memory/two words"]
+        assert wanted[4] is .Rows(rows) && rows.rows[0][1] == .Text("7m") && wanted[6] is .Rows(rows) && rows.rows[0][1] != .Text("7m")
+        assert firsts(wanted[7]) == ["25"] && wanted[8] is .Failed(_) && wanted[9] is .Failed(_) && firsts(wanted[10]) == ["25"] && wanted[11] == .Done(0)
+        assert wanted[12] is .Failed(_) && firsts(wanted[13]) == ["1"]
+    }
+}
+
+@tag("local") test "stopping a statement of Trino ends it on the server, and it was there once" {
+    provide { bloodtable.session.Machine } {
+        // The server remembers the statements of earlier runs too.
+        let run = std.sys.Clock.now()
+        let slow = "select count(*) /* stop ${run} */ from tpch.sf100.lineitem a, tpch.sf100.lineitem b where a.comment < b.comment"
+        assert bloodtable.route_tests.stopped(target(url()), slow)?
+        // Leaving in the middle of many rows ends it too.
+        let many = "select orderkey /* leave ${run} */ from tpch.sf10.lineitem"
+        assert ask(url(), [.RunSome { statements: [many], rows: 5 }])?[0] is .Rows(rows) && rows.more && rows.rows.len() == 5
+        for word in ["stop", "leave"] {
+            let sql = "select state, error_code from system.runtime.queries where query like '%/* ${word} ${run} */%' and query not like '%runtime%'"
+            let found = ask(url(), [.Run([sql])])?[0]
+            if !(found is .Rows(rows) && rows.rows == [row(["FAILED", "USER_CANCELED"])]) { std.r#test.fail_msg("${word}: ${found}") }
+        }
+    }
+}
+
+@tag("local") test "a read-only connection changes nothing in Trino" {
+    provide { bloodtable.session.Machine } {
+        let at = "${url()}/memory/default"
+        let _ = ask(at, [.Run(["drop table if exists locked", "create table locked (a integer)"])])?
+        for sql in [
+            "insert into locked values (1)", "drop table locked", "explain analyze insert into locked values (1)"
+            "with x as (select 1) select 1; drop table locked"
+            "/* */ delete from locked", "call system.runtime.kill_query('a', 'b')", "execute immediate 'drop table locked'", "create view v as select 1"
+        ] {
+            let replies = ask(at, [.Run([sql.clone()]), .Run(["select count(*) from locked"])], false)?
+            if !(replies[0] is .Failed(_)) || firsts(replies[1]) != ["0"] { std.r#test.fail_msg("${sql}: ${replies}") }
+        }
+        assert ask(at, [.Run(["drop table locked"])])?[0] == .Done(0)
+    }
+}
+
+@tag("local") test "Trino says how many rows were written, explains, and tells mistakes" {
+    provide { bloodtable.session.Machine } {
+        let at = "${url()}/memory/default"
+        let replies = ask(at, [
+            .Run(["drop table if exists counted"]), .Run(["create table counted as select nationkey from tpch.tiny.nation"])
+            .Run(["insert into counted values 1, 2, 3"])
+            .Explain { sql: "select count(*) from counted", measure: false }, .Explain { sql: "select count(*) from counted", measure: true }
+            .Run(["select nme from counted"]), .Run(["selec 1"]), .Whole("select rpad('x', 5000, 'x')"), .Ping, .Run(["drop table counted"])
+        ])?
+        assert replies[0] == .Done(0) && replies[1] == .Done(25) && replies[2] == .Done(3) && replies[9] == .Done(0)
+        for i in [3u64, 4] { assert replies[i] is .Rows(rows) && rows.rows.len() > 5 }
+        assert replies[5] is .Failed(m) && m.contains("nme") && m.contains("line 1:8") && replies[6] is .Failed(_) && replies[8] == .Alive
+        assert replies[7] == .Whole(.Some("x".repeat(5000)))
+        // A cut value is found by the rest of its row, with the SQL of the app.
+        let t = bloodtable.session.Table { schema: "default", name: "cut" }
+        let wanted = bloodtable.look.value_sql(t, "note", [bloodtable.look.Condition { column: "id", value: "a" }], .Trino)
+        let missing = bloodtable.look.value_sql(t, "note", [bloodtable.look.Condition { column: "id", value: "z" }], .Trino)
+        let found = ask(at, [
+            .Run(["drop table if exists cut", "create table cut as select 'a' as id, rpad('y', 5000, 'y') as note"]), .Whole(wanted.clone()), .Whole(missing)
+            .Run(["insert into cut values ('a', 'other')"]), .Whole(wanted), .Run(["drop table cut"])
+        ])?
+        let found = [r.clone() for r in found if !(r is .Part { .. })]
+        assert found[1] == .Whole(.Some("y".repeat(5000))) && found[2] is .Failed(_) && found[4] is .Failed(m) && m.contains("several rows")
+    }
+}
+
+@tag("local") test "the places that Trino gives are those of the words" {
+    provide { bloodtable.session.Machine } {
+        for (sql, start, word) in [("select a\n,     nme from (values 1) as t (a)", "line 2:7: ", "nme"), ("select 1\nfrm x", "line 2:", "")] {
+            let .Failed(m) = ask(url(), [.Run([sql.clone()])])?[0].clone() else { std.r#test.fail_msg("${sql} worked"); continue }
+            if !m.contains(start) { std.r#test.fail_msg("${sql}: ${m}") }
+            if word != "" {
+                assert bloodtable.place_of(m, sql) is .Some((from, to)) && sql[from..to] == word && (from, to) == (15, 18)
+                    && bloodtable.trouble_of(m) == .Unknown
+            } else { assert bloodtable.trouble_of(m) == .Syntax }
+        }
+        // The cause comes before the message, as the made-up server has it.
+        let wrong = "${url("BLOODTABLE_TEST_TRINO_TLS")}/memory?sslrootcert=app/testdata/ca.pem".replace(":s3cret", "")
+        let replies = bloodtable.session_tests.ask(.Open { target: target(wrong), writable: false }, [])?
+        assert replies == [.Cause(.Password), .Failed("Authentication failed: this server wants a password.")]
+    }
+}
+
+@tag("local") test "a large export of Trino is written page by page" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("a.csv")?
+        let sql = "select orderkey, comment from tpch.sf1.orders"
+        let replies = ask(url(), [.Export(bloodtable.session.Export { sql, format: .Csv, table: "t", path: path.clone() }), .Ping])?
+        // The app warns of texts that Excel runs. Trino counts them too.
+        let risky = firsts(ask(url(), [.Run(["select count(*) from tpch.sf1.orders where substr(comment, 1, 1) in ('=', '+', '-', '@')"])])?[0])[0].clone()
+        if !(replies[0] is .Noted(notes) && notes[0].starts_with("${risky} texts ") && replies[1] == .Exported(1500000) && replies[2] == .Alive) {
+            std.r#test.fail_msg("${risky} ${replies}")
+        }
+    }
+}

@@ -1,0 +1,308 @@
+/// Tests against a made-up server, which can also lie, break off and lead elsewhere.
+namespace bloodtable.trino_tests
+
+/// What the server hears, one text for each request: the method, the path, the headers and the body.
+priv struct Played { replies: Vec<bloodtable.session.Reply>, heard: Vec<str> }
+
+priv const QUIT: str = "QUIT"
+
+/// An answer. `SIZE` stands for its length, which is known once `BASE` is the address. `more` are further header lines.
+priv fn says(body: str, status: str = "200 OK", more: str = "") -> str { "HTTP/1.1 ${status}\r\n${more}Content-Length: SIZE\r\n\r\n${body}" }
+
+/// The last page of a statement with one column.
+priv fn rows(kind: str, data: str, more: str = "") -> str {
+    says("{\"id\":\"q\",\"columns\":[{\"name\":\"a\",\"type\":\"${kind}\",\"typeSignature\":${sig(kind)}}],\"data\":${data}}", "200 OK", more)
+}
+
+/// The end of a statement that has no rows.
+priv fn done(more: str) -> str { says("{\"id\":\"q\",\"updateType\":\"X\"}", "200 OK", more) }
+
+priv fn sig(kind: str) -> str { "{\"rawType\":\"${kind}\",\"arguments\":[]}" }
+
+/// A page that leads on to `path`. `BASE` stands for the address of the server.
+priv fn leads(path: str) -> str { says("{\"id\":\"q\",\"nextUri\":\"BASE${path}\"}") }
+
+/// Lets the app open a connection and ask. Each of `script` is used once, for the first request that has its first text in it.
+/// What opens the connection is answered anyway.
+priv fn play(
+    script: [(str, str)], requests: Vec<bloodtable.session.Request>, writable: bool = true, login: str = "ann", tail: str = "/hive/web",
+    start: bloodtable.session.Start = bloodtable.session.Start {}
+) -> Played
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { serve(listener, port, script) }
+        let target = bloodtable.session.Target.Trino(bloodtable.session.Address { url: "trino://${login}@127.0.0.1:${port}${tail}" })
+        let replies = try bloodtable.session_tests.ask(.Open { target, writable, start: start.clone() }, [r.clone() for r in requests])
+        quit(port)
+        let heard = playing.join_ok()
+        Played { replies: (move replies)?, heard }
+    }
+}
+
+priv fn quit(port: u16) needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) else { return }
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str("${QUIT} / HTTP/1.1\r\n\r\n"))) is .Ok(_)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve(listener: std.os.Fd, port: u16, script: [(str, str)]) -> Vec<str> needs { std.sys.Net } {
+    let (heard, used): (Vec<str>, Vec<u64>) = ([], [])
+    loop {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return heard }
+        defer std.sys.Net.close_quiet(move fd)
+        let text = request(fd)
+        if text.starts_with(QUIT) { return heard }
+        heard.push(text.clone())
+        let answer = usual(text)
+        for i in 0..script.len { if !used.contains(i) && text.contains(script[i].0) { answer = script[i].1.clone(); used.push(i); break } }
+        let whole = answer.replace("BASE", "http://127.0.0.1:${port}")
+        let body = whole.len() - std.num.min((whole.find("\r\n\r\n") ?? 0) + 4, whole.len())
+        let _ = (try std.sys.Net.send(fd, std.bytes.of_str(whole.replace("SIZE", "${body}")))) is .Ok(_)
+    }
+}
+
+priv fn request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(end) {
+            let from = (text.find("Content-Length: ") ?? 0) + "Content-Length: ".len()
+            let size = if text.contains("Content-Length: ") { std.num.parse_u64(text[from..from + (text[from..text.len()].find("\r") ?? 0)]) ?? 0 } else { 0 }
+            if got.len() >= end + 4 + size { return text }
+        }
+        if (try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0 { continue }
+        return text
+    }
+}
+
+/// What a well-behaved server says while a connection opens, and to everything that a test does not care about.
+priv fn usual(text: str) -> str {
+    if text.starts_with("DELETE") { return says("", "204 No Content") }
+    if text.contains("select version()") { return rows("varchar", "[[\"484\"]]") }
+    if text.contains("information_schema") { return says("{\"id\":\"q\",\"columns\":[],\"data\":[]}") }
+    rows("integer", "[[1]]")
+}
+
+/// The requests without what opens the connection, each as its first line.
+priv fn lines(p: Played) -> Vec<str> {
+    [h[0..h.find(" HTTP/") ?? 0].clone() for h in p.heard if !h.contains("version()") && !h.contains("information_schema")]
+}
+
+priv fn run(sql: str) -> Vec<bloodtable.session.Request> { [.Run([sql.clone()])] }
+
+priv fn last(p: Played) -> bloodtable.session.Reply { p.replies[p.replies.len() - 1].clone() }
+
+priv fn message(r: bloodtable.session.Reply) -> str { match r { .Failed(m) | .Lost(m) => m.clone(), _ => "" } }
+
+test "a statement is sent once, and its rows are fetched until there is no further address" {
+    provide { bloodtable.session.Machine } {
+        let p = play([
+            ("select 7", leads("/v1/statement/queued/q/y/1")), ("GET /v1/statement/queued/q/y/1", leads("/v1/statement/executing/q/z/2"))
+            ("GET /v1/statement/executing/q/z/2", rows("integer", "[[7],[8]]"))
+        ], run("select 7"))?
+        assert lines(p) == ["POST /v1/statement", "GET /v1/statement/queued/q/y/1", "GET /v1/statement/executing/q/z/2"]
+        assert bloodtable.session_tests.cells(last(p)) == [.Text("7"), .Text("8")]
+        let post = [h.clone() for h in p.heard if h.contains("select 7")][0].clone()
+        for line in ["X-Trino-User: ann\r\n", "X-Trino-Catalog: hive\r\n", "X-Trino-Schema: web\r\n", "X-Trino-Source: bloodtable\r\n", "PARAMETRIC_DATETIME"] {
+            assert post.contains(line)
+        }
+        assert !post.contains("Authorization")
+    }
+}
+
+test "only the fetching is repeated, and only if the server asks for that" {
+    provide { bloodtable.session.Machine } {
+        let next = "/v1/statement/executing/q/z/1"
+        let p = play([
+            ("select 7", leads(next)), ("GET", says("", "503 Service Unavailable")), ("GET", says("", "429 Too Many Requests", "Retry-After: 1\r\n"))
+            ("GET", says("", "502 Bad Gateway")), ("GET", rows("integer", "[[7]]"))
+        ], run("select 7"))?
+        assert lines(p) == ["POST /v1/statement", "GET ${next}", "GET ${next}", "GET ${next}", "GET ${next}"] && last(p) is .Rows(_)
+        for status in ["429 Too Many Requests", "502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout", "500 Oops"] {
+            let p = play([("insert", says("", status))], run("insert into a values (1)"))?
+            assert lines(p) == ["POST /v1/statement"] && last(p) is .Failed(m) && m.contains("not sent again")
+        }
+        // Another status is the end, also while rows come.
+        let p = play([("select 7", leads(next)), ("GET", says("no", "500 Oops"))], run("select 7"))?
+        assert lines(p) == ["POST /v1/statement", "GET ${next}", "DELETE ${next}"] && last(p) is .Failed(m) && m.contains("500")
+    }
+}
+
+test "a connection that breaks never sends a statement again" {
+    provide { bloodtable.session.Machine } {
+        let p = play([("insert", "")], run("insert into a values (1)"))?
+        assert lines(p) == ["POST /v1/statement"] && last(p) is .Lost(m) && m.contains("not sent again")
+        // In the middle of a page, and the statement is ended.
+        let next = "/v1/statement/executing/q/z/1"
+        let p = play([("insert", leads(next)), ("GET", "HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n{\"id\":")], run("insert into a values (1)"))?
+        assert lines(p) == ["POST /v1/statement", "GET ${next}", "DELETE ${next}"] && last(p) is .Lost(m) && m.contains("not sent again")
+    }
+}
+
+test "no answer leads the app to another server" {
+    provide { bloodtable.session.Machine } {
+        for next in [
+            "http://evil.example/v1/statement/x/1", "https://127.0.0.1:1/v1/statement/x/1", "http://127.0.0.1:1/v1/statement/x/1"
+            "http://a@127.0.0.1:1/v1/statement/x", "//evil.example/v1/statement/x", "BASE/other/x", "BASE.evil.example/v1/statement/x", "BASE/v1/statement/x y"
+            "BASE/v1/statement/x\\r\\nA: b", ""
+        ] {
+            let p = play([("select 7", says("{\"id\":\"q\",\"nextUri\":\"${next}\"}"))], run("select 7"))?
+            assert lines(p) == ["POST /v1/statement"] && last(p) is .Failed(m) && m.contains("another address")
+        }
+        let p = play([("select 7", says("", "307 Temporary Redirect", "Location: BASE/v1/statement/a\r\n"))], run("select 7"))?
+        assert lines(p) == ["POST /v1/statement"] && last(p) is .Failed(m) && m.contains("another address")
+    }
+}
+
+test "a password is never sent where others can read it" {
+    provide { bloodtable.session.Machine } {
+        // Not even to this Mac.
+        let p = play([], [], true, "ann:s3cret", "?sslmode=disable")?
+        assert p.heard.is_empty() && p.replies[0] is .Failed(m) && m.contains("nothing was sent") && !m.contains("s3cret")
+        // Without a choice it is encrypted, which this server does not understand.
+        let p = play([], [], true, "ann:s3cret")?
+        assert message(p.replies[0]) != "" && !message(p.replies[0]).contains("s3cret")
+        assert ![h.contains("HTTP/") || h.contains("Authorization") for h in p.heard].contains(true)
+        for (url, encrypted) in [("trino://a:b@localhost", true), ("trino://a@localhost", false), ("trino://a@db.example", true)
+            ("trino://a:b@db.example", true)] {
+            assert (try bloodtable.session.trino_config(url, .Direct)) is .Ok(t) && t.encrypted == encrypted
+            // Through SSH it goes to a port of this Mac, and a password is still encrypted.
+            assert (try bloodtable.session.trino_config(url, .Port(5))) is .Ok(t) && t.encrypted == url.contains(":b@")
+        }
+    }
+}
+
+test "what USE and SET SESSION change counts for the user, and nothing else of the kind" {
+    provide { bloodtable.session.Machine } {
+        let table = bloodtable.session.Table { schema: "s", name: "t" }
+        let p = play([
+            ("use a.b", done("X-Trino-Set-Catalog: other\r\nX-Trino-Set-Schema: there\r\n"))
+            ("set session x", done("x-trino-set-session: query_max_run_time=1%2C5m\r\n"))
+        ], [
+            .Run(["use a.b"]), .Run(["set session x"]), .Run(["select 7"]), .Browse { table, look: bloodtable.look.Look {}, offset: 0 }
+        ])?
+        let post = [h.clone() for h in p.heard if h.contains("select 7")][0].clone()
+        assert post.contains("X-Trino-Catalog: other\r\n") && post.contains("X-Trino-Schema: there\r\n")
+            && post.contains("X-Trino-Session: query_max_run_time=1%2C5m\r\n")
+        // The lists on the side are of the first catalog, so their rows are too.
+        let browse = [h.clone() for h in p.heard if h.contains("\"s\".\"t\"") && !h.contains("information_schema")][0].clone()
+        assert browse.contains("X-Trino-Catalog: hive\r\n")
+        for bad in [
+            "X-Trino-Added-Prepare: p=select+1", "X-Trino-Started-Transaction-Id: 5", "X-Trino-Set-Role: hive=ROLE%7Badmin%7D"
+            "X-Trino-Set-Authorization-User: root"
+            "X-Trino-Set-Session: a b=1", "X-Trino-Set-Session: a=1,b=2", "X-Trino-Set-Session: a", "X-Trino-Set-Path: x"
+        ] {
+            let p = play([("select 5", done("${bad}\r\n"))], [.Run(["select 5"]), .Run(["select 7"])])?
+            assert p.replies[1] is .Failed(_)
+            let post = [h.clone() for h in p.heard if h.contains("select 7")][0].clone()
+            assert !post.contains("X-Trino-Session") && !post.contains("Prepare") && !post.contains("Role") && !post.contains("root")
+        }
+        // A statement that failed changes nothing.
+        let error = says("{\"id\":\"q\",\"error\":{\"message\":\"no\"}}", "200 OK", "X-Trino-Set-Catalog: other\r\n")
+        let p = play([("use a.b", error)], [.Run(["use a.b"]), .Run(["select 7"])])?
+        assert p.replies[1] == .Failed("no") && [h.contains("X-Trino-Catalog: hive\r\n") for h in p.heard if h.contains("select 7")] == [true]
+    }
+}
+
+test "stopping ends the statement on the server" {
+    provide { bloodtable.session.Machine } {
+        // The time limit takes the same way as the button.
+        let next = "/v1/statement/executing/q/z/1"
+        let again: Vec<(str, str)> = [("select 7", leads(next))]
+        for _ in 0..100000 { again.push(("GET", leads(next))) }
+        let p = play(again, run("select 7"), true, "ann", "/hive/web", bloodtable.session.Start { limit: 1 })?
+        let all = lines(p)
+        assert all[all.len() - 1] == "DELETE ${next}" && last(p) == .Failed(bloodtable.session.TOO_LONG)
+        assert [l == "POST /v1/statement" for l in all if l.starts_with("POST")] == [true]
+    }
+}
+
+test "more rows than wanted are not fetched" {
+    provide { bloodtable.session.Machine } {
+        let next = "/v1/statement/executing/q/z/1"
+        let page = "{\"id\":\"q\",\"nextUri\":\"BASE${next}\",\"columns\":[{\"name\":\"a\",\"type\":\"integer\"}],\"data\":[[1],[2],[3]]"
+        let p = play([("select 7", says("${page}}"))], [.RunSome { statements: ["select 7"], rows: 2 }])?
+        assert lines(p) == ["POST /v1/statement", "DELETE ${next}"] && last(p) is .Rows(r) && r.more && r.rows.len() == 2
+        // What changes something goes on to its end.
+        let p = play([("insert", says("${page},\"updateType\":\"INSERT\"}"))], [.RunSome { statements: ["insert"], rows: 2 }])?
+        assert lines(p) == ["POST /v1/statement", "GET ${next}"]
+    }
+}
+
+/// A field of a row.
+priv fn part(name: str, kind: str) -> str {
+    "{\"kind\":\"NAMED_TYPE\",\"value\":{\"fieldName\":{\"name\":\"${name}\"},\"typeSignature\":${sig(kind)}}}"
+}
+
+test "values keep what they are" {
+    provide { bloodtable.session.Machine } {
+        let row = "{\"rawType\":\"row\",\"arguments\":[${part("n", "decimal")},${part("b", "varbinary")}]}"
+        let list = "{\"rawType\":\"array\",\"arguments\":[{\"kind\":\"TYPE\",\"value\":${row}}]}"
+        let map = "{\"rawType\":\"map\",\"arguments\":[{\"kind\":\"TYPE\",\"value\":${sig("varchar")}},{\"kind\":\"TYPE\",\"value\":${sig("bigint")}}]}"
+        let when = "2024-01-02 03:04:05.123456789012 Europe/Berlin"
+        for (kind, signature, value, want) in [
+            ("bigint", sig("bigint"), "9223372036854775807", bloodtable.session.Cell.Text("9223372036854775807"))
+            ("decimal(38,2)", sig("decimal"), "\"123456789012345678901234567890123456.10\"", .Text("123456789012345678901234567890123456.10"))
+            ("double", sig("double"), "0.1", .Text("0.1")), ("double", sig("double"), "\"NaN\"", .Text("NaN"))
+            ("boolean", sig("boolean"), "true", .Text("true"))
+            ("timestamp(12) with time zone", sig("timestamp with time zone"), "\"${when}\"", .Text(when.clone()))
+            ("varchar", sig("varchar"), "null", .Null), ("varchar", sig("varchar"), "\"null\"", .Text("null")), ("varchar", sig("varchar"), "\"\"", .Text(""))
+            ("varbinary", sig("varbinary"), "\"AAH/\"", .Blob { start: [0, 1, 255], size: 3 })
+            ("varbinary", sig("varbinary"), "\"\"", .Blob { start: [], size: 0 })
+            ("array(row(n decimal(3,2), b varbinary))", list, "[[\"1.10\",\"AAH/\"],null]", .Text("[{\"n\":1.10,\"b\":\"0x0001ff\"},null]"))
+            ("map(varchar,bigint)", map, "{\"a\\\"b\":9007199254740993}", .Text("{\"a\\\"b\":9007199254740993}"))
+            ("json", sig("json"), "\"{\\\"a\\\": 1}\"", .Text("{\"a\": 1}"))
+        ] {
+            let page = "{\"id\":\"q\",\"columns\":[{\"name\":\"a\",\"type\":\"${kind}\",\"typeSignature\":${signature}}],\"data\":[[${value}]]}"
+            let got = bloodtable.session_tests.cells(last(play([("select 7", says(page))], run("select 7"))?))
+            assert got == [want.clone()]
+        }
+    }
+}
+
+test "what is no answer of Trino is told as that" {
+    provide { bloodtable.session.Machine } {
+        for body in ["", "<html>", "[]", "{\"id\":\"q\",\"data\":[[1]]}"
+            "{\"id\":\"q\",\"columns\":[{\"name\":\"a\",\"type\":\"integer\"}],\"data\":[[1,2]]}"] {
+            let p = play([("select 7", says(body))], run("select 7"))?
+            assert last(p) is .Failed(m) && m.contains("not from Trino")
+        }
+        let p = play([("select version()", says("Who?", "401 Unauthorized"))], [])?
+        assert p.replies[0] == .Cause(.Password) && message(last(p)) == "Authentication failed: this server wants a password."
+    }
+}
+
+test "a read-only connection sends nothing that changes something" {
+    provide { bloodtable.session.Machine } {
+        let look = bloodtable.look.Look { sql: .Some("1 in (select * from table(pg.system.query('delete from a')))") }
+        let p = play([], [.Run(["drop table a"]), .Browse { table: bloodtable.session.Table { name: "t" }, look, offset: 0 }, .Run(["select 1"])], false)?
+        assert p.replies[1] == .Failed(bloodtable.session.READ_ONLY) && p.replies[2] == .Failed(bloodtable.session.READ_ONLY) && p.replies[3] is .Rows(_)
+        assert ![h.contains("drop") || h.contains("delete") for h in p.heard].contains(true)
+    }
+}
+
+test "further pages need an order" {
+    provide { bloodtable.session.Machine } {
+        let table = bloodtable.session.Table { schema: "s", name: "t" }
+        let p = play([], [.Browse { table, look: bloodtable.look.Look {}, offset: 1000 }])?
+        assert last(p) is .Failed(m) && m.contains("Sort") && lines(p) == []
+    }
+}
+
+test "writes say how many rows they wrote" {
+    provide { bloodtable.session.Machine } {
+        let body = "{\"id\":\"q\",\"columns\":[{\"name\":\"rows\",\"type\":\"bigint\"}],\"data\":[[3]],\"updateType\":\"INSERT\",\"updateCount\":3}"
+        assert last(play([("insert", says(body))], run("insert"))?) == .Done(3)
+        let body = "{\"id\":\"q\",\"columns\":[{\"name\":\"result\",\"type\":\"boolean\"}],\"data\":[[true]],\"updateType\":\"CREATE TABLE\"}"
+        assert last(play([("create", says(body))], run("create table a (b int)"))?) == .Done(0)
+        assert message(.Failed("x")) == "x"
+    }
+}
