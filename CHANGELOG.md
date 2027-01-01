@@ -5,6 +5,7 @@ The newest changes are first. A release has the lines below its version.
 ## Next
 
 - The settings open without a pause the first time
+- A new version is told by a small card at the bottom right, with the first things that are new, and no more by a button at the top. **Later** hides it until the next day or a newer version
 
 ## 0.1.1
 

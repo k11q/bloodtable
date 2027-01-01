@@ -30,9 +30,9 @@ You can also download the zip from the [releases](https://github.com/k11q/bloodt
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
-**Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
-work, and starts again with the connections that were open. **Updates** in Settings, General, can also download it beforehand, so that only the restart is
-left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
+A card at the bottom right then tells of it. **Update…** there or **Check for Updates…** in the app's menu shows what is new, and installs it after a click.
+**Later** hides the card until the next day or a newer version. The app asks about unsaved work, and starts again with the connections that were open.
+**Updates** in Settings, General, can also download it beforehand, so that only the restart is left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
 
 The app only installs an update that is signed with a key that is not on GitHub, so whoever takes over the GitHub account cannot send you one. If that key is ever
@@ -1111,6 +1111,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/shell/drop.blood` | Files that are dropped on the window |
 | `app/shell/opened.blood` | Files and links from the Finder and other apps |
 | `app/shell/update.blood`, `app/shell/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
+| `app/shell/draw_updatecard.blood` | The card that tells of a new version |
 | `app/connections/keychain.blood` | Removes passwords that another version saved |
 | `bin/boot` | How long the window takes to open, such as `bin/boot $PWD/build/bloodtable 20` |
 | `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
