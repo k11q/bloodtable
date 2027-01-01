@@ -2,7 +2,7 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.1.2
 
 - DynamoDB: tables and their indexes, items with filters and pages, PartiQL, and changes that are only made if the item is as it was loaded. The app asks before it reads a whole table. Log in with keys or a profile of AWS, or use DynamoDB Local
 - The settings open without a pause the first time
