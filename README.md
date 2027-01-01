@@ -1110,6 +1110,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/shell/opened.blood` | Files and links from the Finder and other apps |
 | `app/shell/update.blood`, `app/shell/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
 | `app/connections/keychain.blood` | Removes passwords that another version saved |
+| `bin/boot` | How long the window takes to open, such as `bin/boot $PWD/build/bloodtable 20` |
 | `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
 | `app/rows/rowleads.blood` | Rows of other tables, opened in the row as JSON |
 | `app/rows/scheme.blood` | The Avro or Protobuf schema of a column |
