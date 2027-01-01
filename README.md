@@ -288,8 +288,9 @@ When you come back to the window, a changed file loads again if you wrote nothin
 The same • is there for a saved query that you changed. Command-S writes to it, and **Save as New** in the window of Command-D
 makes another one.
 
-The sidebar shows the tables or your **saved queries**. A click on a query opens it without running it, in a tab that the next
-click takes over. A double click keeps that tab, and so does writing or running something there. The **+** beside the filter starts a query, saves the one in the editor or links a folder. The menu of a query also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
+The sidebar shows the tables, your **saved queries** or what ran. The database above the filter is the one they are about, and a click on it changes
+it. The menu beside the filter of the tables makes, imports, exports and backs up. A click on a query opens it without running it, in a tab that the next
+click takes over. A double click keeps that tab, and so does writing or running something there. The menu beside the filter starts a query, saves the one in the editor or links a folder. The menu of a query also puts it into the editor, runs it, or moves it to a folder. The folder is set where a query is saved. Right-click a folder to rename it,
 to have its queries in all connections, or to remove it with or without them. Tables can be in folders too: drag them there, or choose **Move to folder…** in the menu of a table.
 The partitions of a PostgreSQL table are folded below it. **View > List of Tables** can leave them out.
 **View > List of Tables > Show All Databases** adds the other databases of the server below the tables. One opens as a tab of its own.
@@ -706,7 +707,7 @@ panel (⌥⌘I), also for a function, sequence, type or trigger of PostgreSQL.
 
 Right-click a table, or press **⋯** beside it, to rename it, remove its rows, drop it, import a file into it, or edit a view.
 A new name is typed in the list: Return saves it, and Escape leaves it. The menu also copies the SQL that creates the table, and an insert statement with a name for each value, which you fill in before it runs. With several
-tables selected, this is for all of them. The **+** above the list makes a table, which starts with a number and a name for each row, a view, or
+tables selected, this is for all of them. The menu beside the filter makes a table, which starts with a number and a name for each row, a view, or
 what else the database can have. The **⋯** beside it loads the list again, and hides schemas that you do not need. **Find** still looks in those.
 
 The star beside a table makes it a favourite. Favourites are on top of the list, and each connection keeps its own. **Only recent ones** in the **⋯** above the list shows only the tables
