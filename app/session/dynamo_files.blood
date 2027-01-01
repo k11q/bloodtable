@@ -1,0 +1,52 @@
+/// Writes the items of DynamoDB to a file.
+namespace bloodtable.session
+
+/// Writes each page before it asks for the next. A file with columns has to know all attributes first, so the items are read twice for it.
+priv fn dyn_export(d: Dyn, talk: Talk, x: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DynError } {
+    let out = try { export_out(x, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = x.outlets(.Dynamo)
+    for i in 0..outlets.len() {
+        x.each(talk, i)
+        let (sql, format) = (outlets[i].sql.clone(), outlets[i].format)
+        let source = sqltext.partiql_source(sql) ?? ("", "")
+        let columns: Vec<str> = if (try d.parts.get(source.0)) is .Ok(key) && source.1 == "" { [key.clone()] } else { [] }
+        let as_items = format is .Json | .JsonLines
+        if !as_items {
+            let known = std.Set.new<str>()
+            for c in columns { let _ = known.insert(c.clone()) }
+            let _ = dyn_each(d, sql, "", 0) { item, _, _ =>
+                if item is .Object { keys, .. } { for k in 0..keys.len() { if known.insert(keys[k].clone()) { columns.push(keys[k].clone()) } } }
+                columns.len() <= MONGO_WIDEST
+            }?
+            if columns.len() > MONGO_WIDEST {
+                out.abort()
+                return .Failed("These items have more than ${MONGO_WIDEST} different attributes. Export them as JSON.")
+            }
+        }
+        out.start(format, columns, outlets[i].options)
+        let (odd, unread) = (false, false)
+        let _ = dyn_each(d, sql, "", 0) { v, _, _ =>
+            let .Ok(item) = try dynamo.item_of(v) else { unread = true; return false }
+            if as_items { out.document(item.to_text()) } else {
+                odd = [!columns.contains(name) for (name, _) in item.fields].contains(true)
+                if !odd { out.row([if item.get(c) is .Some(one) { dyn_value(one) } else { .Null } for c in columns]) }
+            }
+            !odd && !out.is_broken()
+        }?
+        if unread { out.abort(); return .Failed("An item cannot be read, so there is no file.") }
+        if odd { out.abort(); return .Failed("Someone added an attribute while the items were read. Export them again, or as JSON.") }
+    }
+    out.finish()
+}
+
+priv fn dyn_value(v: dynamo.Value) -> rowtext.Value {
+    match v {
+        .Null => .Null
+        .Number(n) => .Number(n.clone())
+        .Bool(b) => .Bool(b)
+        .Bytes(b) => .Bytes(b.clone())
+        _ => .Text(bloodtable.items.shown(v) ?? "")
+    }
+}

@@ -1,0 +1,85 @@
+/// What is sent to DynamoDB, with a server on this Mac that only plays it.
+namespace bloodtable.dynamo_tests
+
+priv const ABOUT: str = "{\"Table\":{\"TableName\":\"T\",\"ItemCount\":7,
+    \"AttributeDefinitions\":[{\"AttributeName\":\"id\",\"AttributeType\":\"S\"}],\"KeySchema\":[{\"AttributeName\":\"id\",\"KeyType\":\"HASH\"}]}}"
+priv const NAMES: str = "{\"TableNames\":[\"T\"]}"
+priv const BUSY: str = "{\"__type\":\"com.amazonaws.dynamodb.v20120810#ThrottlingException\",\"message\":\"Slow down\"}"
+
+/// The replies to `requests` after the tables, and what the server heard after those.
+priv fn played(requests: [bloodtable.session.Request], answers: [(u16, str)], writable: bool = true) -> (Vec<bloodtable.session.Reply>, Vec<str>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let all: Vec<(u16, str)> = [(200, NAMES), (200, NAMES), (200, ABOUT)]
+    for (status, body) in answers { all.push((status, body.clone())) }
+    let replies: Vec<bloodtable.session.Reply> = []
+    let heard = bloodtable.fakeweb_tests.with_site(all) { site =>
+        let url = "dynamodb://AKID:S3CRET@localhost:${site.port}/eu-west-1?sslmode=require&sslrootcert=app/testdata/ca.pem"
+        let target = bloodtable.session.Target.Dynamo(bloodtable.session.Address { url, token: "TOKEN" })
+        let found: Option<Vec<bloodtable.session.Reply>> = try bloodtable.session_tests.ask(.Open { target, writable }, requests.to_vec())
+        replies = found ?? []
+    }?
+    assert !replies.is_empty() && replies[0] is .Tables(t) && t.len() == 1 && t[0].key == ["id"]
+    for one in heard { assert !one.contains("S3CRET") }
+    ([r.clone() for r in replies[1..replies.len()] if r != .Apart], heard[std.num.min(3, heard.len())..heard.len()].to_vec())
+}
+
+priv fn change() -> bloodtable.session.Request {
+    .Save([bloodtable.session.Change { sql: "DeleteItem\n{\"TableName\":\"T\",\"Key\":{\"id\":{\"S\":\"a\"}}}" }])
+}
+
+test "a request is signed, and the secret key stays here" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([.Run(["select * from \"T\""])], [(200, "{\"Items\":[{\"id\":{\"S\":\"a\"}}]}")])?
+        assert replies[0] is .Rows(r) && r.rows == [[.Text("a")]] && heard.len() == 1
+        let low = std.text.lower(heard[0])
+        assert low.contains("x-amz-target: dynamodb_20120810.executestatement") && low.contains("x-amz-security-token: token")
+        assert heard[0].contains("Credential=AKID/") && heard[0].contains("/eu-west-1/dynamodb/aws4_request")
+    }
+}
+
+test "something that reads is asked again when the server is busy, and a change never" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([.Run(["select * from \"T\""])], [(400, BUSY), (500, "{}"), (200, "{\"Items\":[]}")])?
+        assert replies[0] is .Rows(_) && heard.len() == 3
+        // That it was slowed down says that it did not run.
+        let (replies, heard) = played([change()], [(400, BUSY), (200, "{}")])?
+        assert replies[0] is .Failed(m) && m.contains("too much to do") && m.contains("Nothing was saved") && heard.len() == 1
+        // With any of these it can have run.
+        for bad in [(500u16, "{\"message\":\"Oops\"}"), (503, ""), (200, "no json")] {
+            let (replies, heard) = played([change()], [(bad.0, "${bad.1}"), (200, "{}")])?
+            assert (replies[0] is .Failed(m) | .Lost(m)) && m.contains("not known whether this was saved") && !m.contains("Nothing was saved")
+                && heard.len() == 1
+        }
+        let (replies, heard) = played([.Run(["delete from \"T\" where id = 'a'"])], [(500, "{}"), (200, "{}")])?
+        assert replies[0] is .Failed(m) && m.contains("not sent again") && heard.len() == 1
+    }
+}
+
+test "read-only changes nothing, whatever asks for it" {
+    provide { bloodtable.session.Machine } {
+        for request in [change(), .Run(["insert into \"T\" value {'id': 'a'}"]), .Run(["exists(select * from \"T\")"])] {
+            let (replies, heard) = played([request.clone()], [(200, "{}")], false)?
+            assert replies[0] is .Failed(_) && heard.is_empty()
+        }
+    }
+}
+
+test "keys that ended are no reason to ask forever" {
+    provide { bloodtable.session.Machine } {
+        let old = "{\"__type\":\"com.amazon.coral.service#ExpiredTokenException\",\"message\":\"The security token included in the request is expired\"}"
+        let (replies, heard) = played([.Run(["select * from \"T\""])], [(400, "${old}")])?
+        assert replies[0] is .Lost(m) && m.contains("expired") && heard.len() == 1
+    }
+}
+
+test "items go to another computer only encrypted" {
+    provide { bloodtable.session.Machine } {
+        let target = bloodtable.session.Target.Dynamo(bloodtable.session.Address { url: "dynamodb://a:b@db.example:8000/eu-west-1?sslmode=disable" })
+        assert bloodtable.session_tests.ask(.Test(target), [])?[0] is .Failed(m) && m.contains("nothing was sent")
+    }
+}

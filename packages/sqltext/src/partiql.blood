@@ -1,0 +1,71 @@
+/// What is different in PartiQL, as DynamoDB has it.
+namespace sqltext
+
+/// Nothing there drops a table or changes more than one item.
+priv fn partiql_effect(words: [Word]) -> Effect { if words.is_empty() || words[0].text == "select" { .Reads } else { .Changes } }
+
+/// A word, with how many brackets it is in.
+priv struct Deep { text: str, kind: Kind, depth: u64 }
+
+priv fn partiql_parts(sql: str) -> Vec<Deep> {
+    let out: Vec<Deep> = []
+    let depth: u64 = 0
+    for t in tokens(sql, .Dynamo) {
+        if t.kind is .Space | .Comment { continue }
+        let text = sql[t.start..t.end].clone()
+        if t.kind == .Symbol && (text is ")" | "]" | "}") { depth = depth.saturating_sub(1) }
+        out.push(Deep { text: if t.kind == .Keyword { std.text.lower(text) } else { text.clone() }, kind: t.kind, depth })
+        if t.kind == .Symbol && (text is "(" | "[" | "{") { depth += 1 }
+    }
+    out
+}
+
+/// The table that a query reads, and its index or nothing.
+pub fn partiql_source(sql: str) -> Option<(str, str)> {
+    let all = partiql_parts(sql)
+    for i in 1..all.len() {
+        if all[i].kind != .Name || all[i].depth > 0 || all[i - 1].text != "from" || all[i - 1].kind != .Keyword { continue }
+        let index = if i + 2 < all.len() && all[i + 1].text == "." && all[i + 2].kind == .Name { bare(all[i + 2].text) } else { "" }
+        return .Some((bare(all[i].text), index))
+    }
+    .None
+}
+
+/// Whether a query has a condition.
+pub fn partiql_filters(sql: str) -> bool { [p.text == "where" && p.kind == .Keyword for p in partiql_parts(sql)].contains(true) }
+
+/// Whether a query says which values the partition key `key` has. If not, DynamoDB reads the whole table for its condition.
+pub fn partiql_finds(sql: str, key: str) -> bool {
+    let all = partiql_parts(sql)
+    let from = ([i for i in 0..all.len() if all[i].depth == 0 && all[i].kind == .Keyword && all[i].text == "where"].get(0) ?? return false) + 1
+    let found = false
+    for i in from..all.len() {
+        if all[i].depth > 0 { continue }
+        if all[i].kind == .Keyword && all[i].text == "or" { return false }
+        let starts = i == from || all[i - 1].kind == .Keyword && all[i - 1].text == "and"
+        if !starts || all[i].kind != .Name || bare(all[i].text) != key || i + 2 >= all.len() { continue }
+        let end = if all[i + 1].text == "=" { i + 3 } else if all[i + 1].text == "in" && (all[i + 2].text is "[" | "(") { list_end(all, i + 2) } else { 0 }
+        let plain = ![p.is_value() for p in all[i + 2..std.num.max(end, i + 2)]].contains(false)
+        // Something behind a value would make another one of it.
+        let whole = end == all.len() || end < all.len() && all[end].kind == .Keyword && (all[end].text is "and" | "order")
+        found = found || end > 0 && plain && whole
+    }
+    found
+}
+
+/// Whether it is written out, or what holds such values together.
+priv fn Deep.is_value(p: Deep) -> bool { (p.kind is .Text | .Number) || p.kind == .Symbol && (p.text is "[" | "(" | "," | "]" | ")" | "-") }
+
+/// The place behind the brackets that open at `at`, or 0.
+priv fn list_end(all: [Deep], at: u64) -> u64 {
+    for i in at + 1..all.len { if all[i].depth == all[at].depth && (all[i].text is "]" | ")") { return i + 1 } }
+    0
+}
+
+/// The words that DynamoDB knows.
+priv fn partiql_words() -> Vec<str> {
+    [
+        "select", "from", "where", "and", "or", "not", "in", "between", "is missing", "is not missing", "null", "true", "false", "order by", "asc", "desc",
+        "insert into", "value", "update", "set", "remove", "delete from", "returning all old *", "returning all new *"
+    ]
+}
