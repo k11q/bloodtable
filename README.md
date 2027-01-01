@@ -983,7 +983,7 @@ an SSH server that leads to a socket, because there is only one server at the en
     The key of an item and the items of an index cannot be changed.
   - Something that changes items is never sent twice, also if DynamoDB is busy or the connection breaks, and the app then says if it is not known whether it ran. What only reads is asked for up to six times.
   - Tables and indexes are made and changed in the console of AWS or with its CLI. There is no import, backup, export as SQL, transaction that stays open, plan, list of activity or search in all
-    tables. Keys with a session token only work through a profile.
+    tables. What reads a whole table does not run by itself on a board or again every few seconds, and nothing runs by the clock. Keys with a session token only work through a profile.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
