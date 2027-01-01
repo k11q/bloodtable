@@ -10,6 +10,7 @@ The newest changes are first. A release has the lines below its version.
 - The database is chosen in the side panel, above the list that it decides. One menu beside the filter makes things, imports, exports and backs up
 - The bar at the top says which connection is open, how it is and what Safe Mode does. Beside it are New query, the search, the diagram, the activity of the server, the terminal and the panel of the row
 - Rows start right below the tabs. How they are shown, Add row, the pages, Filter and Columns are in one bar below them, and what is not saved has its own bar above that
+- Each filter is a line with its own Apply, and green if the rows follow it. Apply All uses all that are ticked. ⌘F shows the filters, and ⇧⌘F finds text in the loaded rows
 
 ## 0.1.1
 
