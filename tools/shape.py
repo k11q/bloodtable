@@ -8,7 +8,7 @@ import collections, glob, os, re, sys
 
 LIMITS = {
     # Lines with three or more statements.
-    "crowded": 1,
+    "crowded": 0,
     # Functions of more than 50 lines.
     "long": 0,
     # Functions with something six or more steps in.
