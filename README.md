@@ -849,8 +849,8 @@ style of macOS.
 **Keys of…** in Settings, Keys, gives the commands keys like those of TablePlus, as far as they are free here, or the usual ones again. Keys
 that you changed yourself are replaced, which is asked first.
 
-**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. The **+** above the list copies the theme that
-you see, or imports a file of this app or of VS Code. Click on a colour to write another one, like `#0b1e2d`. Each change is saved at once, and the arrow takes back all since you opened it.
+**Themes…** in Settings, Appearance, gives the app other colours, one theme for light and one for dark. Catppuccin, GitHub, Gruvbox, One,
+Solarized, Tokyo Night, Dracula and Nord are ready to use. The **+** above the list copies the theme that you see, or imports a file of this app or of VS Code. Click on a colour to write another one, like `#0b1e2d`. Each change is saved at once, and the arrow takes back all since you opened it.
 A theme is a small file in `~/Library/Application Support/bloodtable/themes`, which you can also change with another app. What it does not
 name stays as it is in the app.
 
