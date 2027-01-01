@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## 0.1.0
 
+- A map of the points, lines and areas in the rows, without asking any server for it
 - `bloodtable query -c Shop "select …"` in Terminal, in scripts and in Shortcuts, with the connections of the app
 - The menu of a right click opens once, where the pointer is, and a right click elsewhere opens the menu of what is there
 - Connect to MongoDB replica sets and `mongodb+srv://`, Redis and Valkey Sentinel and Cluster, and OpenSearch
