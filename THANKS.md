@@ -14,7 +14,7 @@ to do with bloodtable. Their colours were changed where they could not be read.
 - PostgreSQL, MySQL (only the dolphin), MariaDB, SQLite, DuckDB, Turso (for libSQL), CockroachDB (the mark of Cockroach Labs), TiDB, Redis,
   ClickHouse, MongoDB and Elasticsearch are from [Simple Icons](https://simpleicons.org) 16.42.0, CC0
 - Microsoft SQL Server is from [Simple Icons](https://github.com/simple-icons/simple-icons/tree/12.0.0) 12, CC0, because newer ones do not have it
-- The rabbit for Trino was drawn for this app
+- The rabbit for Trino, the eye for Cassandra and the sea monster for ScyllaDB were drawn for this app
 - PGlite is from [its repository](https://github.com/electric-sql/pglite), Apache License 2.0
 
 The drivers for [MySQL](https://github.com/k11q/mysql), [SQL Server](https://github.com/k11q/tds), [MongoDB](https://github.com/k11q/mongo)
