@@ -1,0 +1,83 @@
+/// How the user and the server prove to each other that they know the password, which is never sent readable. Oracle calls this O5LOGON.
+namespace oracle
+
+/// What the server says about the password it has.
+@derive(Eq) priv struct Asked { pairs: Vec<(str, str)>, verifier: u64 }
+
+/// What to answer, and the key that encrypts it.
+priv struct Proof { half: str, speedy: str, password: str, key: Vec<u8> }
+
+/// How many random bytes `prove` needs.
+priv const DICE: u64 = 80
+/// The server says how often to hash. Fewer times would make guessing easier, and more would keep this Mac busy for long.
+priv const LEAST: u64 = 4096
+priv const MOST_TIMES: u64 = 1_000_000
+
+/// The two ways in which servers since 11g keep a password, and a third that older ones used and newer ones can still have.
+priv const SHA1: [u64; 2] = [0xb152, 0x1b25]
+priv const SHA512: u64 = 0x4815
+
+priv const ODD: str = "The server asks for the password in a way that is not safe or not known."
+
+priv fn pair_of(a: Asked, name: str) -> str {
+    for (key, value) in a.pairs { if key == name { return value.clone() } }
+    ""
+}
+
+priv fn bytes_of(a: Asked, name: str) -> Vec<u8> { std.enc.hex_decode_vec(pair_of(a, name)) ?? [] }
+
+priv fn Asked.times(a: Asked, name: str, least: u64) -> u32 fails { Error } {
+    let n = std.num.parse_u64(pair_of(a, name)) ?? 0
+    if n < least || n > MOST_TIMES { fail Error.Refused(ODD) }
+    n.to_u32()
+}
+
+priv fn capital(b: [u8]) -> str { std.text.upper(std.enc.hex_str(b)) }
+
+priv fn hashed(password: [u8], salt: [u8], times: u32, size: u64) -> Vec<u8> fails { Error } {
+    try { std.crypto.pbkdf2_hmac_sha512(password, salt, times, size)? } catch { _ => fail Error.Refused(ODD) }
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> { let out = a.to_vec(); out.push_bytes(b); out }
+
+/// Answers with `dice`, which must be random.
+priv fn prove(password: str, asked: Asked, dice: [u8]) -> Proof fails { Error } {
+    let secret = std.bytes.of_str(password)
+    let salt = bytes_of(asked, "AUTH_VFR_DATA")
+    let theirs = bytes_of(asked, "AUTH_SESSKEY")
+    let newer = asked.verifier == SHA512
+    if !newer && asked.verifier != SHA1[0] && asked.verifier != SHA1[1] {
+        fail Error.Refused("The server keeps this password in a way that is too old. Setting the password again there helps.")
+    }
+    if salt.len() == 0 || theirs.len() != (if newer { 32 } else { 48 }) { fail Error.Refused(ODD) }
+    let strong: Vec<u8> = []
+    let lock = if newer {
+        strong = hashed(secret, joined(salt, std.bytes.of_str("AUTH_PBKDF2_SPEEDY_KEY")), asked.times("AUTH_PBKDF2_VGEN_COUNT", LEAST)?, 64)?
+        std.crypto.sha512(joined(strong, salt))[0..32].to_vec()
+    } else { joined(std.crypto.sha1(joined(secret, salt)), [0, 0, 0, 0]) }
+    let first = decrypt(lock, theirs)
+    let second = dice[0..theirs.len()]
+    let key = if newer {
+        let mixed = std.bytes.of_str(capital(joined(second, first)))
+        hashed(mixed, bytes_of(asked, "AUTH_PBKDF2_CSK_SALT"), asked.times("AUTH_PBKDF2_SDER_COUNT", 3)?, 32)?
+    } else {
+        let mixed: Vec<u8> = [first[i] ^ second[i] for i in 16..40]
+        joined(std.crypto.md5(mixed[0..16]), std.crypto.md5(mixed[16..24]))[0..24].to_vec()
+    }
+    let plain = joined(dice[64..80], secret)
+    // Bytes that say how many they are fill the last block.
+    let more = 16 - plain.len() % 16
+    for _ in 0..more { plain.push(more.to_u8()) }
+    Proof {
+        half: capital(encrypt(lock, second))
+        speedy: if newer { capital(encrypt(key, joined(dice[48..64], strong))) } else { "" }
+        password: capital(encrypt(key, plain))
+        key
+    }
+}
+
+/// Whether the server knows the password too.
+priv fn is_proven(key: [u8], answer: [u8]) -> bool {
+    if answer.len < 32 || answer.len % 16 != 0 { return false }
+    std.crypto.ct_eq(decrypt(key, answer)[16..32], std.bytes.of_str("SERVER_TO_CLIENT"))
+}
