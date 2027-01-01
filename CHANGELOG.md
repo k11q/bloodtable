@@ -13,6 +13,7 @@ The newest changes are first. A release has the lines below its version.
 - Each filter is a line with its own Apply, and green if the rows follow it. Apply All uses all that are ticked. ⌘F shows the filters, and ⇧⌘F finds text in the loaded rows
 - The panel of a row has each value below its name and type, with a menu of what fits, such as a calendar. **Linked rows** in it lists what the row belongs to, and what belongs to the row. Space shows the panel
 - The structure of a table is one page: columns, and below them indexes, foreign keys, checks and triggers. It has the same bar at the bottom as rows, with the definition one click away
+- The list of connections has groups, tags and favourites with their numbers at the left, and New connection, Edit and Open below it. A new connection starts with all databases at a glance, and Return in the form saves and opens
 
 ## 0.1.1
 
