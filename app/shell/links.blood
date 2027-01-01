@@ -1,0 +1,120 @@
+/// Links that name a saved connection, and in it a table or some SQL. Anybody can write one, so all of it is only text until the user says yes.
+namespace bloodtable
+
+priv const TARGET: str = "bloodtable://open?"
+
+priv const LINK_BYTES: u64 = 200_000
+priv const LINK_SQL_BYTES: u64 = 50_000
+priv const LINK_NAME_BYTES: u64 = 300
+priv const LINK_VALUE_BYTES: u64 = 1_000
+priv const LINK_CONDITIONS: u64 = 20
+
+/// What a link leads to. `connection` is a name, and `kept` has a table with conditions, or SQL with its name, or nothing. Without a `database`, it is the one
+/// that is saved with the connection.
+@derive(Eq, Show) pub struct LinkTarget { pub connection: str, pub database: str = "", pub kept: Kept = Kept {} }
+
+/// The filter of a link. It has no place for a condition that is written as SQL.
+@derive(std.Json) priv struct LinkFilter { priv any: bool = false, priv conditions: Vec<bloodtable.look.Condition> }
+
+priv fn bad_link(why: str) -> connections.BadUrl { connections.BadUrl { message: why.clone() } }
+
+pub fn write_target(t: LinkTarget) -> str {
+    let parts: Vec<(str, str)> = [("connection", t.connection.clone()), ("database", t.database.clone())]
+    if t.kept.table is .Some(table) {
+        parts.push(("schema", table.schema.clone()))
+        parts.push(("table", table.name.clone()))
+        if !t.kept.look.conditions.is_empty() {
+            parts.push(("filter", std.json.encode(LinkFilter { any: t.kept.look.any, conditions: t.kept.look.conditions.clone() })))
+        }
+    }
+    parts.push(("name", t.kept.name.clone()))
+    parts.push(("sql", t.kept.sql.clone()))
+    let out = TARGET.clone()
+    for (key, value) in parts {
+        if value == "" { continue }
+        if !out.ends_with("?") { out.push("&") }
+        out.push("${key}=")
+        std.url.encode_component(mut out, value)
+    }
+    out
+}
+
+/// Reads such a link, or says why not. What it does not know it refuses, because the user would not hear of it.
+pub fn read_target(link: str) -> LinkTarget fails { connections.BadUrl } {
+    if link.len() > LINK_BYTES { fail bad_link("The link is too long. It may have ${grouped(LINK_BYTES)} bytes.") }
+    let query = link[TARGET.len()..link.len()].clone()
+    let (out, table, filter, seen, at): (LinkTarget, bloodtable.session.Table, str, Vec<str>, u64) = (
+        LinkTarget { connection: "" }, bloodtable.session.Table { name: "" }, "", [], 0
+    )
+    loop {
+        let p = try { std.url.next_param(query, mut at)? } catch {
+            NotFound => break
+            std.Malformed { .. } => fail bad_link("The link is damaged.")
+        }
+        let most = match p.key {
+            "connection" => { out.connection = p.value.clone(); LINK_NAME_BYTES }
+            "database" => { out.database = p.value.clone(); LINK_NAME_BYTES }
+            "schema" => { table.schema = p.value.clone(); LINK_NAME_BYTES }
+            "table" => { table.name = p.value.clone(); LINK_NAME_BYTES }
+            "name" => { out.kept.name = p.value.clone(); LINK_NAME_BYTES }
+            "sql" => { out.kept.sql = p.value.clone(); LINK_SQL_BYTES }
+            "filter" => { filter = p.value.clone(); LINK_BYTES }
+            _ => fail bad_link("This version does not know what the link means with “${first_chars(unhidden(p.key), 60)}”.")
+        }
+        if seen.contains(p.key) { fail bad_link("The link says twice what “${p.key}” is.") }
+        if p.value == "" || p.value.contains("\u{0}") { fail bad_link("The link does not say what “${p.key}” is.") }
+        if p.value.len() > most { fail bad_link("What the link has as “${p.key}” is too long. It may have ${grouped(most)} bytes.") }
+        seen.push(p.key.clone())
+    }
+    if out.connection == "" { fail bad_link("The link does not name a connection.") }
+    if table.name == "" && (table.schema != "" || filter != "") { fail bad_link("The link does not name a table.") }
+    if out.kept.sql == "" && out.kept.name != "" || out.kept.sql != "" && table.name != "" {
+        fail bad_link("A link is for a table, or for a query with its SQL.")
+    }
+    if table.name != "" { out.kept.table = .Some(table) }
+    if filter != "" { out.kept.look = read_filter(filter)? }
+    out
+}
+
+priv fn read_filter(text: str) -> bloodtable.look.Look fails { connections.BadUrl } {
+    let .Ok(f) = try std.json.decode<LinkFilter>(text) else { fail bad_link("This version cannot read the filter of the link.") }
+    // Something more in it would not be in the question.
+    let whole = std.json.Value.parse(text) ?? .Null
+    let known = has_only(whole, ["any", "conditions"])
+    if (try whole.get("conditions")) is .Ok(.List { items }) {
+        for i in 0..items.len() { known = known && has_only(items[i], ["column", "path", "compare", "value", "second", "on"]) }
+    }
+    if !known { fail bad_link("The filter of a link can only have conditions.") }
+    if f.conditions.is_empty() || f.conditions.len() > LINK_CONDITIONS { fail bad_link("The filter of a link has one to ${LINK_CONDITIONS} conditions.") }
+    for c in f.conditions {
+        for text in [c.column.clone(), c.path.clone(), c.value.clone(), c.second.clone()] {
+            if text.len() > LINK_VALUE_BYTES { fail bad_link("A value in the filter is too long. It may have ${grouped(LINK_VALUE_BYTES)} bytes.") }
+            if text.contains("\u{0}") { fail bad_link("The filter of the link is damaged.") }
+        }
+        // MongoDB would take it for an operator, and `$where` runs a program.
+        if [n.starts_with("$$") for n in "${c.column}.${c.path}".split(".")].contains(true) { fail bad_link("A link cannot filter by a name that starts with $$.") }
+        if c.column == "" || !c.on || !c.is_complete() { fail bad_link("A condition in the filter of the link is not complete.") }
+    }
+    bloodtable.look.Look { any: f.any, conditions: f.conditions }
+}
+
+priv fn has_only(v: std.json.Value, known: [str]) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() { if !known.to_vec().contains(keys[i]) { return false } }
+    true
+}
+
+/// `text` with a name for each sign that cannot be seen, looks like a usual space, or turns the line around. Of `many` lines, the ends stay, and tabs.
+pub fn unhidden(text: str, many: bool = false) -> str {
+    let out = ""
+    for c in (if many { text.replace("\r\n", "\n") } else { text.clone() }).chars() {
+        if hides(c) && !(many && c is 9 | 10) { out.push("⟨U+${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}⟩") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn hides(c: std.text.Char) -> bool {
+    is_hidden(c) || c is 0xa0 | 0xad | 0x34f | 0x61c | 0x115f | 0x1160 | 0x1680 | 0x17b4 | 0x17b5 | 0x202f | 0x205f | 0x2800 | 0x3000 | 0x3164 | 0xffa0
+        || c >= 0x180b && c <= 0x180f || c >= 0x2000 && c <= 0x200a || c >= 0x206a && c <= 0x206f || c >= 0xfe00 && c <= 0xfe0f || c >= 0xfff0 && c <= 0xfffb
+        || c >= 0xe0000 && c <= 0xe0fff
+}
