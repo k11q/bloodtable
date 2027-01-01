@@ -1,0 +1,280 @@
+/// Debugs functions on a real server that has the extension `pldbgapi`. Without one these are skipped.
+namespace bloodtable.session_debug_tests
+
+/// The two sessions of a test, each with a worker.
+priv struct Pair {
+    /// Each test has its own, which stands for "dbg" in its SQL.
+    pub schema: str
+    pub asks: Vec<std.sync.Channel<bloodtable.session.Request>>
+    pub answers: Vec<std.sync.Channel<bloodtable.session.Answer>>
+}
+
+priv const RUNS: u64 = 0
+priv const STEPS: u64 = 1
+/// Looks at what the others left.
+priv const LOOKS: u64 = 2
+
+priv fn Pair.ask(p: Pair, who: u64, move ask: bloodtable.session.DebugAsk) { let _ = p.asks[who].send(.Debug(ask)) }
+
+/// The next answer, without what the server said before it.
+priv fn Pair.hear(p: Pair, who: u64) -> bloodtable.session.Reply {
+    loop {
+        match bloodtable.session_tests.next(p.answers[who]) {
+            .Ok(a) => if !(a.reply is .Said(_) | .Reached(_) | .Alive) { return a.reply.clone() }
+            .Err(_) => return .Lost("no more answers")
+        }
+    }
+}
+
+priv fn Pair.sql(p: Pair, sql: str) -> bloodtable.session.Reply {
+    let _ = p.asks[LOOKS].send(.Run([sql.replace("dbg", p.schema)]))
+    bloodtable.session_tests.plain(p.hear(LOOKS))
+}
+
+priv fn Pair.value(p: Pair, sql: str) -> str {
+    if p.sql(sql) is .Rows(r) && !r.rows.is_empty() && r.rows[0][0] is .Text(text) { text.clone() } else { "?" }
+}
+
+priv fn Pair.stand(p: Pair) -> bloodtable.session.Stand needs { std.r#test.Asserts } {
+    let r = p.hear(STEPS)
+    if r is .Debugged(.At(s)) { return s.clone() }
+    std.r#test.fail_msg("${r}")
+    bloodtable.session.Stand { calls: [] }
+}
+
+/// Gets ready, and calls `sql` once the other one is on its way.
+priv fn Pair.begin(p: Pair, name: str, args: str, sql: str) -> Option<bloodtable.session.Runner> needs { std.r#test.Asserts } {
+    let r = p.ready(name, args)
+    let .Debugged(.Ready(runner)) = r else { std.r#test.fail_msg("${r}"); return .None }
+    p.ask(STEPS, .Attach(runner.clone()))
+    p.ask(RUNS, .Call(sql.replace("dbg", p.schema)))
+    .Some(runner.clone())
+}
+
+priv fn Pair.ready(p: Pair, name: str, args: str) -> bloodtable.session.Reply {
+    let kind: bloodtable.session.ThingKind = if name == "commits" { .Procedure } else { .Function }
+    let thing = bloodtable.session.Thing { kind, schema: p.schema.clone(), name: name.clone(), args: args.clone() }
+    let _ = p.asks[LOOKS].send(.Thing(thing.clone()))
+    let found = p.hear(LOOKS)
+    let .Thing(was) = found else { return found }
+    p.ask(RUNS, .Ready { thing, was: was.clone() })
+    p.hear(RUNS)
+}
+
+/// The sessions of such a runner that are still there, and its locks.
+priv fn Pair.left(p: Pair, r: bloodtable.session.Runner) -> str {
+    let locks = p.value("select count(*) from pg_locks where pid = ${r.pid} or locktype = 'advisory' and objid = ${r.pid}")
+    "${p.value("select count(*) from pg_stat_activity where pid = ${r.pid}")} ${locks}"
+}
+
+priv const OUTER_ONE: str = "create function dbg.outer_one(k int, name text) returns int language plpgsql as 'declare\n t int := 1;\nbegin\n insert into dbg.t values (k);\n t := dbg.inner_one(k);\n t := t + 1;\n return t;\nend'"
+priv const MAKES: [str; 9] = [
+    "drop schema if exists dbg cascade", "create schema dbg", "create table dbg.t(a int)",
+    "create function dbg.inner_one(a int) returns int language plpgsql as 'begin\n raise notice ''in it'';\n return a * 2;\nend'",
+    OUTER_ONE,
+    "create function dbg.fails(k int) returns int language plpgsql as 'begin\n insert into dbg.t values (k);\n return 1 / k;\nend'",
+    "create procedure dbg.commits() language plpgsql as 'begin\n insert into dbg.t values (1);\n commit;\nend'",
+    "create function dbg.plain(a int) returns int language sql as 'select a'",
+    "create function dbg.sleeps(s float8) returns int language plpgsql as 'begin\n insert into dbg.t values (1);\n perform pg_sleep(s);\n return 1;\nend'"
+]
+
+priv fn Pair.work(p: Pair, i: u64, target: bloodtable.session.Target, stop: bloodtable.session.Stop)
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } {
+    bloodtable.session.work(
+        bloodtable.session.Talk { link: bloodtable.session_tests.LINK, requests: p.asks[i], replies: p.answers[i], stop },
+        .Open { target: target.clone(), writable: true, start: bloodtable.session.Start { quiet: true } }
+    )
+    p.answers[i].close()
+}
+
+/// Runs `f` with three sessions.
+@inline
+priv fn with_pair(schema: str, f: |Pair| -> ())
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_DEBUGGER") else { std.r#test.skip("no test server"); return }
+    let target: bloodtable.session.Target = .Postgres(bloodtable.session.Address { url })
+    let first = bloodtable.session.Stop.new(78000)?
+    let stops = [bloodtable.session.Stop { token: 78000 + i, ..first } for i in 0u64..3]
+    let p = Pair {
+        schema: schema.clone(),
+        asks: [std.sync.Channel.unbounded<bloodtable.session.Request>() for _ in 0..3],
+        answers: [std.sync.Channel.unbounded<bloodtable.session.Answer>() for _ in 0..3]
+    }
+    scope {
+        let one = fork { p.work(0, target, stops[0]) }
+        let two = fork { p.work(1, target, stops[1]) }
+        let three = fork { p.work(2, target, stops[2]) }
+        for sql in MAKES { let r = p.sql(sql); if r is .Failed(why) | .Lost(why) { std.r#test.fail_msg(why) } }
+        f(p)
+        for i in 0u64..3 { p.asks[i].close() }
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+    }
+    let Pair { asks, answers, .. } = move p
+    for a in move asks { (move a).release() }
+    for a in move answers { (move a).release() }
+}
+
+@tag("local") test "a function runs line by line, and is kept at its end" {
+    provide { bloodtable.session.Machine } {
+        with_pair("dbg_1") { p =>
+            let .Some(r) = p.begin("outer_one", "integer, text", "select * from dbg.outer_one(21::integer, 'a | b')") else { return }
+            let at = p.stand()
+            assert at.calls.len() == 1 && at.calls[0].at == bloodtable.session.Mark { routine: r.routine, line: 4 }
+            assert at.source.contains("insert into")
+            assert [(v.name.clone(), v.kind.clone(), v.value.clone(), v.is_arg) for v in at.variables] == [
+                ("k", "integer", "21", true), ("name", "text", "a | b", true), ("t", "integer", "1", false)
+            ]
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Over, marks: [] })
+            assert p.stand().calls[0].at.line == 5
+            // Nobody else sees it yet.
+            assert p.value("select count(*) from dbg.t") == "0"
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Into, marks: [] })
+            let inside = p.stand()
+            assert [c.at.line for c in inside.calls] == [2, 5] && inside.calls[0].name.contains("inner_one") && inside.source.contains("in it")
+            p.ask(STEPS, .Frame { runner: r.clone(), level: 1 })
+            let out = p.stand()
+            assert out.level == 1 && out.variables.len() == 3 && out.source.contains("insert into")
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Go, marks: [bloodtable.session.Mark { routine: r.routine, line: 7 }] })
+            let last = p.stand()
+            assert last.calls[0].at.line == 7 && last.variables[2].value == "43"
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Go, marks: [] })
+            let .Rows(found) = p.hear(RUNS) else { assert false; return }
+            assert found.rows == [[.Text("43")]]
+            p.ask(RUNS, .Keep)
+            assert p.hear(RUNS) == .Debugged(.Kept)
+            assert p.value("select sum(a) from dbg.t") == "21"
+            p.asks[RUNS].close()
+            assert p.hear(STEPS) is .Failed(_)
+        }?
+    }
+}
+
+@tag("local") test "ending one that stands leaves nothing" {
+    provide { bloodtable.session.Machine } {
+        for by in [STEPS, LOOKS] {
+            with_pair("dbg_2") { p =>
+                let .Some(r) = p.begin("outer_one", "integer, text", "select * from dbg.outer_one(1, '')") else { return }
+                let _ = p.stand()
+                p.ask(STEPS, .Step { runner: r.clone(), way: .Over, marks: [] })
+                let _ = p.stand()
+                // Nobody can attach a second time, so the one that steps has to go first.
+                if by == LOOKS { assert p.value("select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = ${r.pid}") == "t" }
+                p.ask(by, .Quit(r.clone()))
+                assert p.hear(by) == .Debugged(.Gone)
+                // Without the one that steps, it may run on to its end before it is ended.
+                let ended = p.hear(RUNS)
+                assert ended is .Lost(_) | .Failed(_) || by == LOOKS && ended is .Rows(_)
+                if by == STEPS { p.asks[STEPS].close(); let _ = p.hear(STEPS) }
+                assert p.left(r) == "0 0" && p.value("select count(*) from dbg.t") == "0"
+            }?
+        }
+    }
+}
+
+@tag("local") test "one that waits for a debugger, or is busy, ends over another session" {
+    provide { bloodtable.session.Machine } {
+        with_pair("dbg_3") { p =>
+            let r = p.ready("sleeps", "double precision")
+            let .Debugged(.Ready(runner)) = r else { std.r#test.fail_msg("${r}"); return }
+            // Somebody else has the lock, and nobody attaches.
+            assert p.value("select pg_advisory_lock(1651272546, ${runner.pid}) is null") == "f"
+            p.ask(RUNS, .Call("select * from ${p.schema}.sleeps(0)"))
+            assert p.value("select pg_sleep(0.5) is null") == "f"
+            assert p.value("select pg_terminate_backend(${runner.pid})") == "t"
+            assert p.value("select pg_sleep(0.5) is null") == "f"
+            assert p.value("select count(*) from pg_stat_activity where pid = ${runner.pid}") == "1"
+            p.ask(STEPS, .Quit(runner.clone()))
+            assert p.hear(STEPS) == .Debugged(.Gone)
+            assert p.hear(RUNS) is .Lost(_) | .Failed(_)
+        }?
+        with_pair("dbg_4") { p =>
+            let .Some(r) = p.begin("sleeps", "double precision", "select * from dbg.sleeps(30)") else { return }
+            let _ = p.stand()
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Go, marks: [] })
+            assert p.value("select pg_sleep(0.3) is null") == "f"
+            p.ask(LOOKS, .Quit(r.clone()))
+            assert p.hear(LOOKS) == .Debugged(.Gone)
+            assert p.hear(RUNS) is .Lost(_) | .Failed(_) && p.hear(STEPS) is .Failed(_)
+            assert p.value("select count(*) from dbg.t") == "0"
+        }?
+    }
+}
+
+@tag("local") test "nothing is kept after an error, without the session that steps, or if the function commits itself" {
+    provide { bloodtable.session.Machine } {
+        with_pair("dbg_5") { p =>
+            let .Some(r) = p.begin("fails", "integer", "select * from dbg.fails(0)") else { return }
+            let _ = p.stand()
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Go, marks: [] })
+            assert p.hear(RUNS) is .Failed(why) && why.contains("division by zero")
+            p.ask(RUNS, .Keep)
+            assert p.hear(RUNS) is .Failed(_) && p.value("select count(*) from dbg.t") == "0"
+        }?
+        with_pair("dbg_6") { p =>
+            let .Some(r) = p.begin("sleeps", "double precision", "select * from dbg.sleeps(0)") else { return }
+            let _ = p.stand()
+            assert p.value("select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = ${r.pid}") == "t"
+            assert p.hear(RUNS) is .Rows(_)
+            p.ask(RUNS, .Keep)
+            assert p.hear(RUNS) is .Failed(why) && why.contains("nothing was kept")
+            assert p.value("select count(*) from dbg.t") == "0"
+        }?
+        with_pair("dbg_7") { p =>
+            let .Some(r) = p.begin("commits", "", "call dbg.commits()") else { return }
+            let _ = p.stand()
+            p.ask(STEPS, .Step { runner: r.clone(), way: .Go, marks: [] })
+            assert p.hear(RUNS) is .Failed(why) && why.contains("invalid transaction termination")
+            assert p.value("select count(*) from dbg.t") == "0"
+        }?
+    }
+}
+
+@tag("local") test "what cannot be debugged says why" {
+    provide { bloodtable.session.Machine } {
+        with_pair("dbg_8") { p =>
+            assert p.ready("plain", "integer") is .Failed(why) && why.contains("this one is in sql")
+            let _ = p.sql("create function dbg.any_one(a anyelement) returns int language plpgsql as 'begin return 1; end'")
+            assert p.ready("any_one", "anyelement") is .Failed(why) && why.contains("any type")
+            let _ = p.sql("alter function dbg.fails(int) set statement_timeout = 5")
+            assert p.ready("fails", "integer") is .Failed(why) && why.contains("statement_timeout")
+            let was = bloodtable.session.Definition { sql: "something else" }
+            p.ask(RUNS, .Ready { thing: bloodtable.session.Thing { kind: .Function, schema: p.schema.clone(), name: "inner_one", args: "integer" }, was })
+            assert p.hear(RUNS) == .Failed(bloodtable.session.THING_CHANGED)
+        }?
+    }
+}
+
+/// What a connection that only reads says when it is asked to begin.
+priv fn read_only_says() -> Option<Vec<bloodtable.session.Reply>>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_DEBUGGER") else { std.r#test.skip("no test server"); return .None }
+    let thing = bloodtable.session.Thing { kind: .Function, schema: "dbg", name: "inner_one", args: "integer" }
+    .Some(
+        bloodtable.session_tests.ask(
+            .Open { target: .Postgres(bloodtable.session.Address { url }), writable: false, start: bloodtable.session.Start { quiet: true } },
+            [.Debug(.Ready { thing, was: bloodtable.session.Definition { sql: "" } })]
+        )?
+    )
+}
+
+@tag("local") test "a connection that only reads refuses all of it" {
+    provide { bloodtable.session.Machine } {
+        let .Some(replies) = read_only_says()? else { return }
+        assert replies.contains(.Failed(bloodtable.session.READ_ONLY))
+    }
+}

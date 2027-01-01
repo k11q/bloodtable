@@ -1,0 +1,186 @@
+/// Runs a function of PostgreSQL line by line, with the extension `pldbgapi`. One session runs it and another one steps.
+namespace bloodtable.session
+
+/// `Ready`, `Call` and `Keep` are for the session that runs the function. `Keep` is the only one that commits.
+@derive(Eq, Show) pub enum DebugAsk {
+    /// Looks whether it can run, and begins a transaction. It must still be this.
+    Ready { thing: Thing, was: Definition }
+    /// Runs the function, which waits at its first line for the other session.
+    Call(str)
+    /// Commits, if the other session was there up to the end.
+    Keep
+    Attach(Runner)
+    /// Goes on up to the next stop. The answer may never come if there is none.
+    Step { runner: Runner, way: DebugWay, marks: Vec<Mark> }
+    /// Looks at the call at this place.
+    Frame { runner: Runner, level: u64 }
+    /// Ends the session that runs the function, whatever it does. Any session can do that.
+    Quit(Runner)
+}
+
+@derive(Copy, Eq, Show) pub enum DebugWay { Into, Over, Go }
+
+/// A line of a function, which is known by its number on the server. It counts from the one where its body begins.
+@derive(Copy, Eq, Show) pub struct Mark { pub routine: u64, pub line: u64 }
+
+/// The session that runs the function `routine`. `port` is what the other one attaches to, and `start` tells that `pid` is still the same.
+@derive(Eq, Show) pub struct Runner { pub port: u64, pub pid: u64, pub start: str, pub routine: u64, pub schema: str }
+
+@derive(Eq, Show) pub enum DebugNews {
+    Ready(Runner)
+    /// The server has no debugger. `sql` is what an administrator can run.
+    Lacks { why: str, sql: str }
+    At(Stand)
+    Kept
+    /// The session that ran the function is gone, and all it did with it.
+    Gone
+}
+
+/// Where a function stands. The `calls` have the newest first, and `variables` and `source` are those of the one at place `level`.
+@derive(Eq, Show) pub struct Stand { pub calls: Vec<DebugCall>, pub level: u64 = 0, pub variables: Vec<Variable> = [], pub source: str = "" }
+
+@derive(Eq, Show) pub struct DebugCall { pub name: str, pub at: Mark, pub args: str = "" }
+
+/// `value` is the text that the debugger gives. It writes NULL like the text `NULL`.
+@derive(Eq, Show) pub struct Variable { pub name: str, pub kind: str, pub value: str, pub is_arg: bool = false }
+
+/// The first number of the locks that tell who steps. The second is the process that runs the function.
+priv const DEBUG_LOCK: str = "1651272546"
+priv const NOT_LOADED: str = "This server does not load its debugger. Install the package pldebugger on it, such as postgresql-17-pldebugger, let an administrator run this, and restart the server."
+priv const NOT_MADE: str = "This database has no debugger. An administrator can add it with this, once the package pldebugger is installed on the server."
+pub const NOT_KEPT: str = "The session that steps was gone before the end, so nothing was kept."
+/// Settings of a function that would end it while it stands, or hide it from the other session.
+priv const DEBUG_BARS: [str; 5] = ["role", "session_authorization", "client_min_messages", "statement_timeout", "transaction_timeout"]
+
+/// Standing can take hours. A server that looks whether its client is there ends a function that runs for nobody.
+priv const DEBUG_SETTINGS: str = "select set_config(name, '0', false) from pg_settings where name in ('statement_timeout', 'transaction_timeout', 'idle_in_transaction_session_timeout', 'idle_session_timeout')"
+priv const DEBUG_ALIVE: str = "select set_config(v.name, v.val, false) from (values ('tcp_keepalives_idle', '30'), ('tcp_keepalives_interval', '10'), ('tcp_keepalives_count', '3')) v(name, val) where exists (select from pg_settings s where s.name = v.name)"
+priv const DEBUG_WATCH: str = "select set_config(name, '2s', false) from pg_settings where name = 'client_connection_check_interval'"
+priv const DEBUG_ROUTINE: str = "select p.oid::text, l.lanname, exists (select from unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) a(kind) join pg_type t on t.oid = a.kind where t.typtype = 'p'), coalesce(array_to_string(p.proconfig, chr(10)), '') from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang where n.nspname = SCHEMA and p.proname = NAME and oidvectortypes(p.proargtypes) = ARGS"
+/// The library is NULL if this user may not see it.
+priv const DEBUG_PLACE: str = "select (select n.nspname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.proname = 'pldbg_oid_debug' limit 1), (select setting from pg_settings where name = 'shared_preload_libraries')"
+/// In a transaction, its number is in all locks of the session.
+priv const DEBUG_ME: str = "select (select split_part(l.virtualtransaction, '/', 1) from pg_locks l where l.pid = pg_backend_pid() limit 1), a.pid::text, START from pg_stat_activity a where a.pid = pg_backend_pid()"
+
+priv fn postgres_debug(mut conn: pg.Conn, talk: Talk, ask: DebugAsk) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    match ask {
+        .Ready { thing, was } => debug_ready(mut conn, thing, was)?
+        .Call(sql) => {
+            let _ = conn.simple_query(DEBUG_WAIT.replace("LOCK", DEBUG_LOCK))?
+            let _ = conn.drain_notices()
+            let r: Result<Reply, pg.Error> = try postgres_run(mut conn, sql, QUERY_ROWS, talk.cut)
+            say(talk, [notice_text(n) for n in conn.drain_notices() if !n.message.starts_with("PLDBGBREAK:")])
+            r?
+        }
+        .Keep => {
+            let _ = conn.simple_query(debug_do(DEBUG_GUARD.replace("LOCK", DEBUG_LOCK).replace("WHY", sqltext.literal(NOT_KEPT, .Postgres))))?
+            // The server ends a transaction that failed in the same way, but says what it did.
+            if conn.simple_query("commit")?[0].command_tag == "COMMIT" { .Debugged(.Kept) } else { .Failed(NOT_KEPT) }
+        }
+        .Attach(r) => {
+            for sql in [DEBUG_SETTINGS, DEBUG_ALIVE, debug_do(debug_words(DEBUG_ATTACH, r))] { let _ = conn.simple_query(sql)? }
+            debug_stand(mut conn, r, 0, talk.cut)?
+        }
+        .Step { runner, way, marks } => {
+            let stops = std.text.join(["(${m.routine}, ${m.line})" for m in marks], ", ")
+            let body = match way {
+                .Into => DEBUG_ONE.replace("STEP", "into")
+                .Over => DEBUG_ONE.replace("STEP", "over")
+                .Go => if marks.is_empty() { DEBUG_FREE } else { DEBUG_GO.replace("STOPS", stops) }
+            }
+            let _ = conn.simple_query(debug_do(debug_words(body, runner)))?
+            debug_stand(mut conn, runner, 0, talk.cut)?
+        }
+        .Frame { runner, level } => debug_stand(mut conn, runner, level, talk.cut)?
+        .Quit(r) => {
+            let _ = conn.simple_query(debug_do(debug_words(DEBUG_QUIT, r)))?
+            .Debugged(.Gone)
+        }
+    }
+}
+
+/// Looks for all that could go wrong before anything runs.
+priv fn debug_ready(mut conn: pg.Conn, thing: Thing, was: Definition) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if is_cockroach(conn) { return .Failed("CockroachDB has no debugger for functions.") }
+    if differs(was, postgres_thing(mut conn, thing)?) { return .Failed(THING_CHANGED) }
+    let found = postgres_texts(mut conn, about_thing(DEBUG_ROUTINE, thing))?
+    if found.is_empty() { return .Failed(NO_THING) }
+    let routine = found[0]
+    if routine[1] != "plpgsql" { return .Failed("Only functions in PL/pgSQL can be debugged, and this one is in ${routine[1]}.") }
+    if routine[2] == "t" { return .Failed("The debugger cannot run functions that take any type, such as anyelement or record.") }
+    for setting in routine[3].split("\n") {
+        let name = setting[0..setting.find("=") ?? setting.len()]
+        if DEBUG_BARS.to_vec().contains(name) { return .Failed("This function sets ${name} for itself, and the debugger cannot run it then.") }
+    }
+    let place = conn.simple_query(DEBUG_PLACE)?[0].rows[0].clone()
+    let loaded = cell_text(place[1])
+    if loaded is .Some(list) && !list.contains("plugin_debugger") {
+        let all = if list == "" { "plugin_debugger" } else { "${list},plugin_debugger" }
+        let names = std.text.join([sqltext.literal(std.text.trim(name), .Postgres) for name in all.split(",")], ", ")
+        let make = if place[0] is .None { "create extension pldbgapi;" } else { "" }
+        return .Debugged(.Lacks { why: NOT_LOADED, sql: std.text.trim("alter system set shared_preload_libraries = ${names};\n${make}").clone() })
+    }
+    let .Some(schema) = cell_text(place[0]) else { return .Debugged(.Lacks { why: NOT_MADE, sql: "create extension pldbgapi;" }) }
+    for sql in [DEBUG_SETTINGS, DEBUG_ALIVE] { let _ = conn.simple_query(sql)? }
+    // Not every system can do that.
+    if (try conn.simple_query(DEBUG_WATCH)) is .Err(e) && !(e is .Server(_)) { fail e }
+    let _ = conn.simple_query("begin")?
+    // Another role may not see when the session began.
+    let role = postgres_texts(mut conn, "select current_setting('role'), set_config('role', 'none', true)")?[0][0]
+    let me = postgres_texts(mut conn, DEBUG_ME.replace("START", POSTGRES_START))?[0]
+    let _ = conn.simple_query("select set_config('role', ${sqltext.literal(role, .Postgres)}, true)")?
+    let numbers: Vec<u64> = []
+    for text in [me[0].clone(), me[1].clone(), routine[0].clone()] { let n: Option<u64> = try std.num.parse_u64(text); if n is .Some(n) { numbers.push(n) } }
+    if numbers.len() != 3 { return .Failed("The server did not say which session this is.") }
+    let runner = Runner { port: numbers[0], pid: numbers[1], start: me[2].clone(), routine: numbers[2], schema: sqltext.quote(schema, .Postgres) }
+    let _ = conn.simple_query("select ${runner.schema}.pldbg_oid_debug(${runner.routine})")?
+    .Debugged(.Ready(runner))
+}
+
+priv fn debug_stand(mut conn: pg.Conn, r: Runner, level: u64, cut: u64) -> Reply needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let all = conn.simple_query(debug_words(DEBUG_STAND, r).replace("LEVEL", "${level}"))?
+    let calls = [
+        DebugCall {
+            name: c[0].clone(), at: Mark { routine: std.num.parse_u64(c[1]) ?? 0, line: std.num.parse_u64(c[2]) ?? 0 }, args: bloodtable.shortened(c[3], cut)
+        }
+        for c in texts_of(all[1].rows)
+    ]
+    if level >= calls.len() { return .Failed("This call is over.") }
+    let variables = [
+        Variable { name: v[0].clone(), kind: v[1].clone(), value: bloodtable.shortened(v[2], cut), is_arg: v[3] == "A" } for v in texts_of(all[2].rows)
+    ]
+    let source = postgres_texts(mut conn, debug_words(DEBUG_SOURCE, r).replace("OID", "${calls[level].at.routine}"))?[0][0].clone()
+    .Debugged(.At(Stand { level, variables, source, calls }))
+}
+
+/// The body goes in as a text, because names can have anything in them.
+priv fn debug_do(body: str) -> str { "do ${sqltext.literal(body, .Postgres)}" }
+
+/// The schema comes last, because its name could have the other words in it.
+priv fn debug_words(body: str, r: Runner) -> str {
+    let words = [
+        ("LOCK", DEBUG_LOCK), ("PID", "${r.pid}"), ("PORT", "${r.port}"), ("ROUTINE", "${r.routine}"), ("START", POSTGRES_START),
+        ("BEGUN", sqltext.literal(r.start, .Postgres)), ("HANDLE", "current_setting('bloodtable.debug')::int"), ("PLACE", r.schema.clone())
+    ]
+    let out = body.clone()
+    for (word, with) in words { out = out.replace(word, with) }
+    out
+}
+
+/// Waits for the other session, because without one the function would wait for ever.
+priv const DEBUG_WAIT: str = "do 'begin for i in 1..1000 loop if exists (select from pg_locks where locktype = ''advisory'' and classid = LOCK and objid = pg_backend_pid() and granted) then return; end if; perform pg_sleep(0.01); end loop; raise exception ''The session that steps did not come, so nothing ran.''; end'"
+/// Whoever steps waits for the end of the function, so it is not idle. Another role may not see that.
+priv const DEBUG_GUARD: str = "declare me text := current_setting('role'); begin perform pg_stat_clear_snapshot(), set_config('role', 'none', true); if not exists (select from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = LOCK and l.objid = pg_backend_pid() and l.granted and a.state = 'active') then raise exception using message = WHY; end if; perform set_config('role', me, true); end"
+/// It is under way before the function is called, so that this one still frees it if the app is gone by then. A breakpoint that stays would
+/// make the function wait for the next debugger once this one is gone, and nothing could end it then.
+priv const DEBUG_ATTACH: str = "declare h int; b record; begin perform pg_advisory_lock(LOCK, PID); for i in 1..750 loop begin h := PLACE.pldbg_attach_to_port(PORT); exit; exception when insufficient_privilege then raise; when others then perform pg_sleep(0.02); end; end loop; if h is null then raise exception 'The function did not stop at its first line.'; end if; select * into b from PLACE.pldbg_wait_for_breakpoint(h); perform PLACE.pldbg_drop_breakpoint(h, ROUTINE, -1); perform set_config('bloodtable.debug', h::text, false); if b.func is distinct from ROUTINE then raise exception 'Another function stopped there.'; end if; end"
+priv const DEBUG_ONE: str = "begin perform PLACE.pldbg_step_STEP(HANDLE); end"
+priv const DEBUG_FREE: str = "begin perform PLACE.pldbg_continue(HANDLE); end"
+/// The line of a step is one more than that of a call.
+priv const DEBUG_GO: str = "declare b record; begin loop select * into b from PLACE.pldbg_step_into(HANDLE); exit when b.func is null or (b.func, b.linenumber - 1) in (STOPS); end loop; end"
+/// Records are not among the variables. Those of a trigger are always NULL there, which would be wrong.
+priv const DEBUG_STAND: str = "select * from PLACE.pldbg_select_frame(HANDLE, LEVEL); select targetname, func::text, linenumber::text, args from PLACE.pldbg_get_stack(HANDLE) order by level; select name, format_type(dtype, null), value, varclass from PLACE.pldbg_get_variables(HANDLE) where name not in ('tg_name', 'tg_when', 'tg_level', 'tg_op', 'tg_relid', 'tg_relname', 'tg_table_name', 'tg_table_schema', 'tg_nargs', 'tg_argv', 'tg_event', 'tg_tag')"
+priv const DEBUG_SOURCE: str = "select PLACE.pldbg_get_source(HANDLE, OID)"
+/// A function that stands, or that waits for a debugger, notices nothing until one tells it to go on. Only the user who connected may end it,
+/// and only the one it runs as may attach.
+priv const DEBUG_QUIT: str = "declare h int := nullif(current_setting('bloodtable.debug', true), '')::int; me text := current_setting('role'); begin perform set_config('role', 'none', true); perform pg_terminate_backend(a.pid) from pg_stat_activity a where a.pid = PID and START = BEGUN; for i in 1..100 loop perform pg_stat_clear_snapshot(); exit when not exists (select from pg_stat_activity a where a.pid = PID and START = BEGUN); begin perform set_config('role', me, true); if h is null then h := PLACE.pldbg_attach_to_port(PORT); end if; perform PLACE.pldbg_abort_target(h); exception when others then h := null; end; perform set_config('role', 'none', true); perform pg_sleep(0.05); end loop; if exists (select from pg_stat_activity a where a.pid = PID and START = BEGUN) then raise exception 'The session that runs the function did not end. Its process is PID.'; end if; perform set_config('role', me, true); end"

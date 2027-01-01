@@ -5,6 +5,8 @@ The newest changes are first. A release has the lines below its version.
 ## 0.1.0
 
 - Trino: its catalogs, schemas, tables and views, rows with filters and pages, and queries that stop on the server
+- Debug functions and procedures of PostgreSQL line by line, with breakpoints, variables and calls
+- **Services** in the app's menu gives the selected SQL to other apps
 - A map of the points, lines and areas in the rows, without asking any server for it
 - `bloodtable query -c Shop "select …"` in Terminal, in scripts and in Shortcuts, with the connections of the app
 - The menu of a right click opens once, where the pointer is, and a right click elsewhere opens the menu of what is there
@@ -33,6 +35,7 @@ The newest changes are first. A release has the lines below its version.
 - Projects, linked folders and encrypted exports for connections, and passwords of other apps
 - Hide values until they are revealed
 - Keys like those of TablePlus, and other icons for the Dock
+- New versions download by themselves if you want, say what is new, and bring back the connections that were open
 - Themes: well-known ones, your own, and those of VS Code
 - Folders of SQL files in the list of queries, with Git
 - Join tables without writing SQL

@@ -1,0 +1,181 @@
+/// The whole way of debugging: the tab, the lines with their workers, and a real server that has the extension `pldbgapi`.
+namespace bloodtable.debugging_flow_tests
+
+/// How many of the lines have a worker here.
+priv const WORKERS: u64 = 5
+priv const WAIT: u64 = 20
+
+/// What the first value is after these statements, over a connection of its own.
+priv fn value(statements: Vec<str>) -> str
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let url = std.sys.Env.var("BLOODTABLE_TEST_DEBUGGER") ?? ""
+    let replies = bloodtable.session_tests.ask(
+        .Open { target: .Postgres(bloodtable.session.Address { url }), writable: true, start: bloodtable.session.Start { quiet: true } },
+        [.Run(statements.clone())]
+    )?
+    for r in replies { if r is .Rows(rows) && rows.rows[0][0] is .Text(text) { return text.clone() } }
+    "${replies}"
+}
+
+/// What a test does next, once the tab is this far.
+@derive(Copy) priv enum Move { Step(bloodtable.session.DebugWay), Stop, CloseTab, Leave, Crash }
+
+priv fn stage(w: bloodtable.Workspace) -> bloodtable.DebugStage { w.debug_stage() ?? .Over }
+
+/// Debugs `dbgflow_N.add(1)` with these moves, and gives the outcome and the process that ran it. `None` when there is no test server.
+priv fn run(schema: str, body: str, marks: [u64], moves: [(bloodtable.DebugStage, Move)]) -> Option<(str, u64)>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_DEBUGGER") else { std.r#test.skip("no test server"); return .None }
+    let text = "'begin\n insert into ${schema}.t values (a);\n ${body}\n return a + 1;\nend'"
+    let _ = value([
+        "drop schema if exists ${schema} cascade", "create schema ${schema}", "create table ${schema}.t(a int)",
+        "create function ${schema}.add(a integer) returns integer language plpgsql as ${text}",
+        "select 1"
+    ])?
+    let sql = value(["select pg_get_functiondef('${schema}.add(integer)'::regprocedure)"])?
+    let w = bloodtable.things_tests.holding()
+    let thing = bloodtable.session.Thing { kind: .Function, schema: schema.clone(), name: "add", args: "integer" }
+    w.receive(.Things([thing.clone()]))
+    w.open_thing(thing)
+    w.receive(
+        .Thing(
+            bloodtable.session.Definition {
+                sql, args: "integer", about: ["plpgsql", "owned by me"], inputs: [bloodtable.session.Input { name: "a", kind: "integer" }]
+            }
+        )
+    )
+    w.calls = []
+    if w.tab.purpose.clone() is .Thing(x) { x.marks = [bloodtable.session.Mark { routine: 0, line: m } for m in marks]; w.tab.purpose = .Thing(x) }
+    w.start_debug("select * from ${schema}.add(1);")
+
+    let board = bloodtable.lines.Board.new(79000)?
+    let stops = [board.stop(i) for i in 0..WORKERS]
+    let orders: Vec<std.sync.Channel<bloodtable.lines.Order>> = []
+    for _ in 0..bloodtable.lines.LINES { orders.push(std.sync.Channel.unbounded<bloodtable.lines.Order>()) }
+    let answers = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    let halts = std.sync.Channel.unbounded<bloodtable.session.Halt>()
+    let meter = std.sync.Shared.new(bloodtable.traffic.Meter.new())
+    let (pid, next, outcome): (u64, u64, str) = (0, 0, "")
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..WORKERS { workers.push(fork { bloodtable.lines.keep(orders[i], answers, stops[i], meter) }) }
+        let end = std.sys.Clock.now() + WAIT * 1_000_000_000
+        loop {
+            for call in std.mem.take(mut w.calls) {
+                let sent = if call is .Start { link, job: .Open { manual, start, .. } } {
+                    bloodtable.lines.Call.Start {
+                        link, job: .Open { target: .Postgres(bloodtable.session.Address { url: url.clone() }), writable: true, manual, start: start.clone() }
+                    }
+                } else { call.clone() }
+                board.place(sent, orders, answers, halts)
+            }
+            for r in w.jobs.debug.open { if r.runner is .Some(x) { pid = x.pid } }
+            if w.tab.purpose is .Thing(x) && x.debug is .Some(d) { outcome = d.outcome.clone() }
+            if std.sys.Clock.now() > end { std.r#test.fail_msg("it hangs at ${stage(w)}"); break }
+            if !w.is_debugging() { break }
+            if next < moves.len && moves[next].0 == stage(w) && pid > 0 {
+                match moves[next].1 {
+                    .Step(way) => w.on(.Debug(.Step(way)))
+                    .Stop => w.on(.Debug(.Stop))
+                    .CloseTab => w.on(.Tabs(.Close(0)))
+                    .Leave => w.leave()
+                    .Crash => for part in [1u64 << 41, 1 << 42] { w.calls.push(.Cut(bloodtable.session.Link { work: w.link.work + part, attempt: 1 })) }
+                }
+                if moves[next].1 is .Crash { w.jobs.debug.open = [] }
+                next += 1
+                continue
+            }
+            if answers.try_recv() is .Ok(a) { if w.debugs_over(a.link) { w.receive_debug(a.link, a.reply.clone()) }; continue }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        for o in orders { o.close() }
+        for t in move workers { (move t).join_ok() }
+    }
+    for o in move orders { (move o).release() }
+    halts.release()
+    meter.release()
+    answers.release()
+    .Some((outcome, pid))
+}
+
+/// The rows that were kept, and whether the session is still there after at most so many seconds.
+priv fn left(schema: str, pid: u64, seconds: u64) -> str
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let there = "select count(*) from pg_stat_activity where pid = ${pid} or query like '%${schema}%' and pid <> pg_backend_pid()"
+    let n = value([there.clone()])?
+    for _ in 0..seconds * 10 {
+        if n == "0" { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        n = value([there.clone()])?
+    }
+    let locks = value(["select count(*) from pg_locks where relation = '${schema}.t'::regclass or pid = ${pid}"])?
+    "${value(["select count(*) from ${schema}.t"])?} rows, ${n} sessions, ${locks} locks"
+}
+
+@tag("local") test "a run from the tab is kept at its end, and a breakpoint stops it on the way" {
+    provide { bloodtable.session.Machine } {
+        let .Some((said, pid)) = run("dbgflow_1", "perform 1;", [4], [(.Standing, .Step(.Go)), (.Standing, .Step(.Go))])? else { return }
+        assert said == "Finished, and everything it did is kept."
+        assert left("dbgflow_1", pid, 2)? == "1 rows, 0 sessions, 0 locks"
+    }
+}
+
+@tag("local") test "Stop undoes everything while it stands, and while it runs" {
+    provide { bloodtable.session.Machine } {
+        let .Some((said, pid)) = run("dbgflow_2", "perform 1;", [], [(.Standing, .Step(.Over)), (.Standing, .Stop)])? else { return }
+        assert said.contains("undone") && left("dbgflow_2", pid, 2)? == "0 rows, 0 sessions, 0 locks"
+        let .Some((also, other)) = run("dbgflow_2", "perform pg_sleep(60);", [], [(.Standing, .Step(.Go)), (.Going, .Stop)])? else { return }
+        assert also.contains("undone") && left("dbgflow_2", other, 2)? == "0 rows, 0 sessions, 0 locks"
+        // With breakpoints it steps on the server, through a loop without an end.
+        let .Some((looped, third)) = run("dbgflow_2", "loop a := a; end loop;", [9], [(.Standing, .Step(.Go)), (.Going, .Stop)])? else { return }
+        assert looped.contains("undone") && left("dbgflow_2", third, 2)? == "0 rows, 0 sessions, 0 locks"
+    }
+}
+
+@tag("local") test "closing the tab or the app while it stands or runs leaves no session and no lock" {
+    provide { bloodtable.session.Machine } {
+        for how in [Move.CloseTab, .Leave] {
+            let .Some((_, pid)) = run("dbgflow_3", "perform 1;", [], [(.Standing, .Step(.Over)), (.Standing, how)])? else { return }
+            assert left("dbgflow_3", pid, 2)? == "0 rows, 0 sessions, 0 locks"
+            let .Some((_, other)) = run("dbgflow_3", "perform pg_sleep(60);", [], [(.Standing, .Step(.Go)), (.Going, how)])? else { return }
+            assert left("dbgflow_3", other, 2)? == "0 rows, 0 sessions, 0 locks"
+        }
+    }
+}
+
+@tag("local") test "a crash at any moment leaves no session and no lock" {
+    provide { bloodtable.session.Machine } {
+        let all: Vec<Vec<(bloodtable.DebugStage, Move)>> = [
+            [(.Starting, .Crash)], [(.Standing, .Crash)], [(.Standing, .Step(.Over)), (.Standing, .Crash)],
+            [(.Standing, .Step(.Go)), (.Going, .Crash)]
+        ]
+        for moves in all {
+            let .Some((_, pid)) = run("dbgflow_4", "perform pg_sleep(60);", [], moves)? else { return }
+            assert left("dbgflow_4", pid, 30)? == "0 rows, 0 sessions, 0 locks"
+        }
+    }
+}
+
+@tag("local") test "an error and a commit of its own keep nothing" {
+    provide { bloodtable.session.Machine } {
+        let .Some((said, pid)) = run("dbgflow_5", "a := a / 0;", [], [(.Standing, .Step(.Go))])? else { return }
+        assert said.contains("division by zero") && left("dbgflow_5", pid, 2)? == "0 rows, 0 sessions, 0 locks"
+        let .Some((also, other)) = run("dbgflow_5", "commit;", [], [(.Standing, .Step(.Go))])? else { return }
+        assert also.contains("by itself") && left("dbgflow_5", other, 2)? == "0 rows, 0 sessions, 0 locks"
+    }
+}

@@ -41,6 +41,39 @@ static BOOL files_dropped(id self, SEL name, id<NSDraggingInfo> info) {
     return YES;
 }
 
+// The text that Services can have, because the toolkit does not know what is selected in the app's own editor.
+static NSString *g_offered;
+
+static id service_for(id self, SEL name, NSPasteboardType sends, NSPasteboardType takes) {
+    (void)name;
+    if ([sends isEqualToString:NSPasteboardTypeString] && takes.length == 0 && g_offered.length > 0) return self;
+    return [[self nextResponder] validRequestorForSendType:sends returnType:takes];
+}
+
+static BOOL give_to_service(id self, SEL name, NSPasteboard *board, NSArray<NSPasteboardType> *types) {
+    (void)self, (void)name;
+    if (g_offered.length == 0 || ![types containsObject:NSPasteboardTypeString]) return NO;
+    [board declareTypes:@[NSPasteboardTypeString] owner:nil];
+    return [board setString:g_offered forType:NSPasteboardTypeString];
+}
+
+void blood_macshell_offer(const uint8_t *text, uint64_t len) {
+    @autoreleasepool { g_offered = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding]; }
+}
+
+static void add_services(NSMenu *app) {
+    Class view = NSClassFromString(@"UiMetalView");
+    if (!view) return;
+    class_addMethod(view, @selector(validRequestorForSendType:returnType:), (IMP)service_for, "@@:@@");
+    class_addMethod(view, @selector(writeSelectionToPasteboard:types:), (IMP)give_to_service, "B@:@@");
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Services" action:nil keyEquivalent:@""];
+    item.submenu = [[NSMenu alloc] initWithTitle:@"Services"];
+    [app insertItem:item atIndex:2];
+    [app insertItem:NSMenuItem.separatorItem atIndex:3];
+    NSApp.servicesMenu = item.submenu;
+    [NSApp registerServicesMenuSendTypes:@[NSPasteboardTypeString] returnTypes:@[]];
+}
+
 static NSMutableArray<NSString *> *g_opened;
 
 // Only one link can wait, so that a web page cannot pile them up.
@@ -310,6 +343,7 @@ static void complete_menus(void) {
     NSString *about = [NSString stringWithFormat:@"About %@", app.title];
     [app insertItemWithTitle:about action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@"" atIndex:0];
     [app insertItem:NSMenuItem.separatorItem atIndex:1];
+    add_services(app);
     [NSApp.windowsMenu addItem:NSMenuItem.separatorItem];
     [NSApp.windowsMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
 }
