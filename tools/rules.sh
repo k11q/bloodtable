@@ -12,9 +12,9 @@ LARGE='app/shell/app.blood 714
 app/workspace/workspace_tests.blood 870
 app/connections/home_tests.blood 1191
 app/structure/design_tests.blood 1057
-app/shell/commands.blood 944
+app/shell/commands.blood 939
 app/structure/maintain_tests.blood 815
-app/session/session.blood 823'
+app/session/session.blood 817'
 
 bad=0
 say() { echo "$1"; bad=1; }
