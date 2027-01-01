@@ -29,7 +29,8 @@ such a copy the first time: open **System Settings**, **Privacy & Security**, an
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
 **Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
-work, and starts again. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
+work, and starts again with the connections that were open. **Updates** in Settings, General, can also download it beforehand, so that only the restart is
+left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
 
 The app only installs an update that is signed with a key that is not on GitHub, so whoever takes over the GitHub account cannot send you one. If that key is ever
@@ -219,6 +220,7 @@ into the app instead.
 | Option-Command-/ | Show all keys |
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
+**Services** in the app's menu gives the selected SQL to other apps, for example into a new note.
 
 The search in the settings looks through all of them, and **Reset all…** at the bottom gives everything its usual value again. SQL and data can have
 their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
