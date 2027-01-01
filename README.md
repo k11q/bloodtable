@@ -30,9 +30,10 @@ You can also download the zip from the [releases](https://github.com/k11q/bloodt
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
-**Update** in the bar at the top or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
-work, and starts again with the connections that were open. **Updates** in Settings, General, can also download it beforehand, so that only the restart is
-left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
+A card at the bottom right then tells of it. **Update…** there or **Check for Updates…** in the app's menu shows what is new, and installs it after a click.
+**Later** hides the card until the next day or a newer version. The app asks about unsaved work, and starts again with the connections that were open.
+**Updates** in Settings, General, can also download it beforehand, so that only the restart is left, or never look. After any update, macOS asks once for
+each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
 
 The app only installs an update that is signed with a key that is not on GitHub, so whoever takes over the GitHub account cannot send you one. If that key is ever
@@ -183,7 +184,7 @@ into the app instead.
 | Option-Command-N | Set the selected cells to NULL. The menu Data also has empty text and the default |
 | Backspace or Delete | Delete the selected rows when saving. Again keeps them |
 | Click a value in the panel with the whole row | Change it there for all selected rows |
-| Space | On a foreign key, look at the row that it means |
+| Space | Show or hide the panel with the whole row. On a foreign key, look at the row that it means |
 | Option-Return | Edit a cell with more room. Text with several lines opens there by itself |
 | Control-Space or Option-Escape | Show what can come next. Return or Tab takes it |
 | Command-F, Option-Command-F | Find, or find and replace. Command-G goes to the next place, with Shift back. In rows, Command-F finds in those that are loaded |
@@ -571,15 +572,15 @@ Click on the name of a column to sort by it, again to turn the order around, and
 Hold Option to sort by several columns.
 
 **Filter** shows only some rows of the whole table, not just of the page you see. For a column with JSON, a condition
-can be about a field inside it, such as `address.city`. Combine conditions, or
-press **Write as SQL** and write what comes after `where`. Like other SQL, a written filter follows the rules of
-Safe Mode, and suggests columns and words while you type: Tab takes one. **Turn off** keeps the filter for later.
+can be about a field inside it, such as `address.city`. Each filter is a line: press **Apply** to use only that one, or **Apply All**
+for all that are ticked. What the rows follow is green and says **Applied**. Press **SQL** to write what comes after `where`. Like other SQL, a written filter follows the rules of
+Safe Mode, and suggests columns and words while you type: Tab takes one. **View > Use the Filter** turns it off and keeps it for later.
 
-With two or more, **Match** above them says whether all or any must be true. The menu of a condition uses only that one, duplicates it or moves it. The menu of the bar clears all of them, and saves a filter under a
-name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
+With two or more, the arrow beside **Apply All** chooses whether all or any must be true. **⌘F** shows the filters, **⌘I** adds one, **⇧⌘I** removes it, **⌘B** ticks it,
+**⌘↑** and **⌘↓** go to the next, and **⌘↩** applies all. Right-click a line to duplicate or move it. The menu at the left saves a filter under a name, for every table of the connection that has its columns. **Not applied** means that the rows do not follow the bar yet, and
 Escape first takes such changes back.
 
-**⌘F** finds text in the loaded rows, or in the SQL if the cursor is there. Its menu looks for whole words, for a regular expression or in one column only. **⌥⌘F** also replaces:
+**⇧⌘F** finds text in the loaded rows of a table. In the SQL and in the result of a query, **⌘F** does. Its menu looks for whole words, for a regular expression or in one column only. **⌥⌘F** also replaces:
 the new text is taken as it is, and nothing is saved until you save. **Search all rows** asks the database, in place of the filter.
 
 **Colour…** in the menu of a cell colours all rows, or only the cells, with the same value. **Colour rules…** there lists the rules of the
@@ -612,8 +613,9 @@ cell to open it in a new tab. **Space** shows the row without leaving. **Return*
 choose one: search them, and pick the column that is shown beside the key.
 
 The panel with the whole row shows each value in full, with JSON laid out, and changes one column of all selected rows
-at once. It can also show the row as JSON, a tree to search and to copy parts from, where the arrow of a foreign key opens the row that it means
-right there, only what is changed, or facts about the table, such as its size.
+at once. The arrow in a value has what fits its type: a calendar, now, NULL, the default, or the values of an enum. **Linked rows** lists the rows that
+this one belongs to, and the tables with rows that belong to it. The menu beside the search copies the row, and shows it as JSON, a tree to search and
+to copy parts from, where the arrow of a foreign key opens the row that it means right there, only what is changed, or facts about the table, such as its size.
 
 ## Change values
 
@@ -622,7 +624,7 @@ other columns, text that was JSON and is not any more is kept only with **Keep a
 several lines, Return adds a line and Command-Return keeps the text. Right-click a cell to set NULL, the default, the
 time now or a new UUID, random or by time (v7). **Custom…** below the values of an enum takes any other text.
 
-**Restore Previous Values…** in the Data menu, and in the menu above the rows, puts back what the last save of a table replaced, also deleted rows. It shows
+**Restore Previous Values…** in the Data menu, and in the menu below the rows, puts back what the last save of a table replaced, also deleted rows. It shows
 all of it first, and changes nothing if one of the rows was changed since. The app forgets it when the connection is closed.
 
 ## Look at whole values
@@ -685,7 +687,7 @@ Right-click a part, or press **⋯** below the list, to duplicate it, to copy it
 to go to the table of a foreign key. In MySQL, MariaDB, TiDB and SQLite, drag a column by its number to another place. New columns
 can be dragged everywhere. Select several cells to give them one value: type it, or paste it. The panel at the right (⌥⌘I) shows and
 changes all fields of the selected parts at once. The lists can be
-filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
+filtered by text or by the values of a column, sorted by a click on a header, frozen up to a column, searched with ⇧⌘F, and copied as CSV, JSON and other text. **Privileges** has who may do what with the table,
 and leads to that user. The SQL of a table can have its owner and privileges too. Indexes that are never used, or not valid, have a note. A table of MySQL and all its
 columns can change to another character set. **Review** shows every change and
 all SQL before anything runs, and says what gets lost. Double-click a long value there to read all of it. If something is missing, it says what, and a click goes there.
@@ -1140,6 +1142,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/shell/drop.blood` | Files that are dropped on the window |
 | `app/shell/opened.blood` | Files and links from the Finder and other apps |
 | `app/shell/update.blood`, `app/shell/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
+| `app/shell/draw_updatecard.blood` | The card that tells of a new version |
 | `app/connections/keychain.blood` | Removes passwords that another version saved |
 | `bin/boot` | How long the window takes to open, such as `bin/boot $PWD/build/bloodtable 20` |
 | `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
