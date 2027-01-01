@@ -1,0 +1,261 @@
+/// The plan of a database as DBML: a diagram becomes one, and a file with one becomes SQL that makes the tables.
+namespace bloodtable
+
+pub fn is_dbml_path(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".dbml") }
+
+/// Names of the first schema are as good as names without one.
+priv fn own_schema(schema: str) -> str { if is_usual(schema) { "" } else { schema.clone() } }
+
+/// The tables of a diagram with all of their columns, however much of them the picture shows.
+pub fn Workspace.plan_of(w: Workspace, d: Diagram) -> dbml.Model {
+    let full = w.diagram_of(Drawn { keys: false, compact: false, joined: false, ..d.scope.clone() }, d.drafts)
+    let m = dbml.Model { engine: w.connection.engine.info().label.clone() }
+    for b in full.boxes {
+        let shape = w.catalog.find(b.schema, b.name) ?? sqltext.Shape { name: b.name.clone() }
+        let key = [l.name.clone() for l in b.lines if l.primary]
+        let t = dbml.Table { schema: own_schema(b.schema), name: b.name.clone(), key, note: shape.facts.comment.clone() }
+        for l in b.lines {
+            // Only SQLite has columns without a type, and it treats them like this one.
+            let c = dbml.Column { name: l.name.clone(), kind: if l.kind == "" { "blob" } else { l.kind.clone() }, nullable: !l.primary }
+            for known in shape.columns {
+                if known.name != l.name { continue }
+                if known.required { c.nullable = false }
+                if !known.values.is_empty() { c.kind = m.take_enum(known, "${b.name}_${l.name}") }
+            }
+            t.columns.push(c)
+        }
+        m.tables.push(t)
+    }
+    for t in full.ties {
+        let (from, to) = (full.boxes[t.link.from].clone(), full.boxes[t.link.to].clone())
+        if t.columns.is_empty() || t.columns.len() != t.to.len() { continue }
+        m.refs.push(
+            dbml.Ref {
+                from: dbml.End { schema: own_schema(from.schema), table: from.name.clone(), columns: t.columns.clone() },
+                to: dbml.End { schema: own_schema(to.schema), table: to.name.clone(), columns: t.to.clone() }, bond: if t.one { .One } else { .Many }
+            }
+        )
+    }
+    m
+}
+
+/// Adds the list of values of a column, and gives the type that means it. Only PostgreSQL has a name for it.
+priv fn dbml.Model.take_enum(mut m: dbml.Model, c: sqltext.Column, name: str) -> str {
+    let e = dbml.Enum { name: name.clone(), values: c.values.clone() }
+    if !c.kind.contains("(") {
+        let parts = [p.replace("\"", "") for p in c.kind.split(".")]
+        e.name = parts[parts.len() - 1].clone()
+        if parts.len() > 1 { e.schema = own_schema(parts[parts.len() - 2]) }
+    }
+    if m.enum_of(e.label()) is .None { m.enums.push(e.clone()) }
+    e.label()
+}
+
+/// Opens the SQL for a plan in a new tab. Nothing runs.
+pub fn Workspace.open_plan(mut w: Workspace, name: str, text: str) {
+    if !w.dialect().has_sql() { w.warn("${w.connection.engine.info().label} has no tables, so ${name} cannot be opened here."); return }
+    let sql = try { plan_sql(dbml.read(text)?, name, w.dialect())? } catch {
+        dbml.Problem { line, why } => { w.warn(if line == 0 { "${name}: ${why}" } else { "${name}, line ${line}: ${why}" }); return }
+    }
+    w.open_query(Kept { name: name.clone(), title: name.clone(), sql })
+}
+
+/// The database that the types of the file are from.
+priv fn dialect_named(engine: str) -> Option<sqltext.Dialect> {
+    let low = std.text.lower(engine).replace(" ", "")
+    for (part, dialect) in [
+        ("postgres", sqltext.Dialect.Postgres), ("cockroach", .Postgres), ("mysql", .Mysql), ("mariadb", .Mysql), ("tidb", .Mysql),
+        ("sqlite", .Sqlite), ("libsql", .Sqlite), ("sqlserver", .Mssql), ("mssql", .Mssql), ("duckdb", .DuckDb), ("clickhouse", .Clickhouse)
+    ] {
+        if low.contains(part) { return .Some(dialect) }
+    }
+    .None
+}
+
+/// The statements that make all of `plan`, after comments about what is not the same.
+pub fn plan_sql(plan: dbml.Model, name: str, to: sqltext.Dialect) -> str fails { dbml.Problem } {
+    let known = dialect_named(plan.engine)
+    let from = known ?? sqltext.Dialect.Postgres
+    let m = unfolded(plan)
+    let notes = m.skipped.clone()
+    if known is .None && to != .Postgres { notes.push("The file does not say for which database it is, so its types are read as those of PostgreSQL") }
+    let (out, links): (Vec<str>, Vec<str>) = (makes_places(m, to), [])
+    for t in tables_first(m.tables, m.refs, to)? {
+        let made = structure.translate(plain_table(m, t, from), from, to, plan_place(t.schema, t.name, to), from == to)
+        let s = made.table.clone()
+        for n in made.notes { notes.push("${t.name}: ${n}") }
+        for i in 0..s.columns.len() {
+            if m.enum_of(t.columns[i].kind) is .Some(e) { s.name_values(i, e, to) }
+        }
+        // It only lets others lead to columns that are unique in the table itself.
+        if to == .DuckDb { for i in 0..s.indexes.len() { s.indexes[i].inline = s.indexes[i].unique } }
+        for r in m.refs {
+            if r.from.schema != t.schema || r.from.table != t.name { continue }
+            // DuckDB has none between two schemas.
+            if to == .Clickhouse || to == .DuckDb && r.from.schema != r.to.schema {
+                notes.push("${t.name}: The foreign key to ${r.to.table} is left out")
+                continue
+            }
+            let link = link_for(r, s.name, to)
+            if to is .Sqlite | .DuckDb { s.links.push(link) } else { links.push(s.add_link(link, to)) }
+        }
+        let wrong = structure.flaws(s, to)
+        if !wrong.is_empty() { fail dbml.Problem { line: 0, why: "${t.name}: ${wrong[0].message}" } }
+        for sql in structure.create(s, to) { out.push(sql.clone()) }
+    }
+    for sql in links { out.push(sql.clone()) }
+    let head = ["-- ${n.replace("\n", " ").replace("\r", " ")}.\n" for n in notes]
+    "-- The tables of ${name.replace("\n", " ")}. Run this to make them.\n${std.text.join(head, "")}\n${std.text.join(out, ";\n\n")};\n"
+}
+
+/// The same with a table for each reference between many rows of both sides.
+priv fn unfolded(plan: dbml.Model) -> dbml.Model {
+    let m = dbml.Model { refs: [r.clone() for r in plan.refs if r.bond != .Both], ..plan.clone() }
+    for r in plan.refs {
+        if r.bond != .Both { continue }
+        let t = dbml.Table { schema: r.from.schema.clone(), name: if r.name == "" { "${r.from.table}_${r.to.table}" } else { r.name.clone() } }
+        for (side, end) in [(1u64, r.from.clone()), (2, r.to.clone())] {
+            let own: Vec<str> = []
+            for x in plan.tables {
+                if x.schema != end.schema || x.name != end.table { continue }
+                for c in x.columns {
+                    if !end.columns.contains(c.name) { continue }
+                    let name = "${end.table}_${c.name}${if r.from.table == r.to.table && side == 2 { "_2" } else { "" }}"
+                    own.push(name.clone())
+                    t.columns.push(dbml.Column { name, kind: counted_kind(c.kind) ?? c.kind, nullable: false })
+                }
+            }
+            for name in own { t.key.push(name.clone()) }
+            m.refs.push(dbml.Ref { from: dbml.End { schema: t.schema.clone(), table: t.name.clone(), columns: own }, to: end.clone() })
+        }
+        m.tables.push(t)
+    }
+    m
+}
+
+/// The type of the numbers that a type counts with, if it counts.
+priv fn counted_kind(kind: str) -> Option<str> {
+    match std.text.lower(kind) { "serial" => .Some("integer"), "bigserial" => .Some("bigint"), "smallserial" => .Some("smallint"), _ => .None }
+}
+
+/// Where a table is. SQLite has no schemas, so there the name begins with it.
+priv fn plan_place(schema: str, name: str, to: sqltext.Dialect) -> structure.Structure {
+    if to == .Sqlite && schema != "" { return structure.Structure { name: "${schema}_${name}" } }
+    structure.Structure { schema: schema.clone(), name: name.clone() }
+}
+
+/// What makes the schemas, and the types with a list of values.
+priv fn makes_places(m: dbml.Model, to: sqltext.Dialect) -> Vec<str> {
+    let (out, schemas): (Vec<str>, Vec<str>) = ([], [])
+    let has_types = to is .Postgres | .DuckDb
+    for t in m.tables { if t.schema != "" && !schemas.contains(t.schema) { schemas.push(t.schema.clone()) } }
+    if has_types { for e in m.enums { if e.schema != "" && !schemas.contains(e.schema) { schemas.push(e.schema.clone()) } } }
+    for s in schemas {
+        let name = sqltext.name_as(s, to)
+        match to {
+            .Sqlite => {}
+            .Mssql => out.push("if schema_id(${sqltext.literal(s, to)}) is null exec(${sqltext.literal("create schema ${sqltext.quote(s, to)}", to)})")
+            .Postgres | .DuckDb => out.push("create schema if not exists ${name}")
+            _ => out.push("create database if not exists ${name}")
+        }
+    }
+    if has_types { for e in m.enums { out.push("create type ${plan_place(e.schema, e.name, to).named(to)} as enum (${values_of(e, to)})") } }
+    out
+}
+
+priv fn values_of(e: dbml.Enum, to: sqltext.Dialect) -> str { std.text.join([sqltext.literal(v, to) for v in e.values], ", ") }
+
+/// Lets a column have only these values, as each database says it.
+priv fn structure.Structure.name_values(mut s: structure.Structure, i: u64, e: dbml.Enum, to: sqltext.Dialect) {
+    match to {
+        .Postgres | .DuckDb => s.columns[i].kind = plan_place(e.schema, e.name, to).named(to)
+        .Mysql => s.columns[i].kind = "enum(${values_of(e, to)})"
+        .Clickhouse => s.columns[i].kind = "Enum(${values_of(e, to)})"
+        _ => s.checks.push(structure.Check { name: "", sql: "${sqltext.name_as(s.columns[i].name, to)} in (${values_of(e, to)})" })
+    }
+}
+
+/// The tables, for DuckDB with those first that others lead to, because it cannot add a foreign key later.
+priv fn tables_first(tables: Vec<dbml.Table>, refs: Vec<dbml.Ref>, to: sqltext.Dialect) -> Vec<dbml.Table> fails { dbml.Problem } {
+    if to != .DuckDb { return tables.clone() }
+    let (out, left): (Vec<dbml.Table>, Vec<dbml.Table>) = ([], tables.clone())
+    while !left.is_empty() {
+        let ready = [
+            t.clone() for t in left
+            if ![r.from.names(t) && [r.to.names(x) && !r.to.names(t) for x in left].contains(true) for r in refs].contains(true)
+        ]
+        if ready.is_empty() { fail dbml.Problem { line: 0, why: "${left[0].name} and other tables lead to each other in a circle, which DuckDB cannot have." } }
+        left = [t.clone() for t in left if !ready.contains(t)]
+        for t in ready { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn dbml.End.names(e: dbml.End, t: dbml.Table) -> bool { e.schema == t.schema && e.table == t.name }
+
+/// A table as someone would write it for `from`.
+priv fn plain_table(m: dbml.Model, t: dbml.Table, from: sqltext.Dialect) -> structure.Structure {
+    let s = structure.Structure { schema: t.schema.clone(), name: t.name.clone(), key: t.key.clone(), comment: t.note.clone() }
+    let indexes = t.indexes.clone()
+    let counting = match from { .Postgres => "generated by default as identity", .Mysql => "auto_increment", .Mssql => "identity(1,1)", _ => "" }
+    for c in t.columns {
+        let counts = c.counts || counted_kind(c.kind) is .Some(_)
+        // Many write it for any database, but PostgreSQL has another word.
+        let kind = if m.enum_of(c.kind) is .Some(_) { "varchar(255)" } else if from == .Postgres && std.text.lower(c.kind) == "datetime" { "timestamp" }
+            else if from == .Sqlite && counts { "integer" } else { counted_kind(c.kind) ?? c.kind }
+        s.columns.push(
+            structure.Column {
+                name: c.name.clone(), kind, nullable: c.nullable, key: t.key.contains(c.name), comment: c.note.clone(),
+                default: if c.default is .Some(v) && !counts { default_sql(v, from) } else { "" },
+                more: if counts { counting.clone() } else { "" }
+            }
+        )
+        if c.unique && t.key != [c.name.clone()] { indexes.push(dbml.Index { parts: [dbml.Part { text: c.name.clone() }], unique: true }) }
+    }
+    // One row for one also means that no two can lead to the same.
+    for r in m.refs {
+        let parts = [dbml.Part { text: c.clone() } for c in r.from.columns]
+        let is_unique = r.from.columns == t.key || [i.unique && i.parts == parts for i in indexes].contains(true)
+        if r.bond == .One && r.from.names(t) && !is_unique { indexes.push(dbml.Index { parts, unique: true }) }
+    }
+    let used: Vec<str> = []
+    for i in indexes {
+        let columns = std.text.join([part_sql(p, from) for p in i.parts], ", ")
+        let base = "${t.name}_${std.text.join([if p.is_sql { "value" } else { p.text.clone() } for p in i.parts], "_")}_index"
+        let name = if i.name != "" { i.name.clone() } else { base.clone() }
+        let n: u64 = 2
+        while used.contains(name) { name = "${base}_${n}"; n += 1 }
+        used.push(name.clone())
+        // The usual kind needs no word, and not every database has one for it.
+        s.indexes.push(structure.Index { name, unique: i.unique, columns, kind: if i.kind == "btree" { "" } else { i.kind.clone() } })
+    }
+    for c in t.checks { s.checks.push(structure.Check { name: c.name.clone(), sql: c.sql.clone() }) }
+    s
+}
+
+priv fn part_sql(p: dbml.Part, dialect: sqltext.Dialect) -> str {
+    "${if p.is_sql { "(${p.text})" } else { sqltext.name_as(p.text, dialect) }}${if p.down { " desc" } else { "" }}"
+}
+
+/// These two want brackets around what is more than a word.
+priv fn default_sql(v: dbml.Value, dialect: sqltext.Dialect) -> str {
+    match v {
+        .Text(text) => sqltext.literal(text, dialect)
+        .Word(word) => word.clone()
+        .Sql(sql) => {
+            let bare = std.text.lower(sql).starts_with("current_") || sql.starts_with("(") || dialect == .Mysql && std.text.lower(sql).starts_with("now(")
+            if (dialect is .Sqlite | .Mysql) && !bare { "(${sql})" } else { sql.clone() }
+        }
+    }
+}
+
+priv fn link_for(r: dbml.Ref, table: str, to: sqltext.Dialect) -> structure.Link {
+    let other = plan_place(r.to.schema, r.to.table, to)
+    let tie = structure.Tie {
+        columns: r.from.columns.clone(), schema: other.schema.clone(), table: other.name.clone(), to: r.to.columns.clone(), on_delete: r.on_delete.clone(),
+        on_update: r.on_update.clone()
+    }
+    let link = tie.link(table, other.named(to), to)
+    if r.name != "" { link.name = r.name.clone() }
+    link
+}

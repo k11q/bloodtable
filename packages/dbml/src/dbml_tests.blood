@@ -1,0 +1,141 @@
+namespace dbml.dbml_tests
+
+priv fn wrong(text: str) -> (u64, str) { try { let _ = dbml.read(text)?; (0u64, "nothing is wrong") } catch { p => (p.line, p.why.clone()) } }
+
+priv const SHOP: str = "
+// A shop
+Project shop { database_type: 'PostgreSQL'  Note: 'A { in a text' }
+
+Enum v2.status as S { new [note: 'x'] \"on its way\" done }
+
+Table core.customers as C [headercolor: #3498DB, note: 'Who buys'] {
+  id integer [primary key, increment]
+  name varchar(255) [not null, unique, default: 'it\\'s']
+  born \"timestamp with time zone\" [default: `now() - interval '5 days'`]
+  tags text[]
+  money decimal(10, 2) [default: -1.5, check: `money >= 0`, note: 'In euros']
+}
+/* The orders,
+   of all */
+table orders {
+  id int [pk]
+  customer int [not null, ref: > C.id]
+  state S
+  indexes {
+    (customer, state) [unique, name: 'one']
+    state [type: BTREE]
+    (`lower(state)` [desc], id)
+  }
+  checks { `id > 0` [name: 'positive'] }
+  Note: '''
+    Two
+      lines
+  '''
+}
+TableGroup all { orders }
+"
+
+test "tables with all that they can have are read" {
+    let m = dbml.read(SHOP)?
+    assert m.engine == "PostgreSQL" && m.skipped.is_empty()
+    assert m.enums == [dbml.Enum { schema: "v2", name: "status", values: ["new", "on its way", "done"] }]
+    let c = m.tables[0]
+    assert c.schema == "core" && c.name == "customers" && c.key == ["id"] && c.note == "Who buys"
+    assert [x.kind.clone() for x in c.columns] == ["integer", "varchar(255)", "timestamp with time zone", "text[]", "decimal(10, 2)"]
+    assert c.columns[0].counts && !c.columns[0].nullable && c.columns[1].unique && !c.columns[1].nullable && c.columns[2].nullable
+    assert c.columns[1].default == .Some(.Text("it's")) && c.columns[2].default == .Some(.Sql("now() - interval '5 days'"))
+    assert c.columns[4].default == .Some(.Word("-1.5")) && c.columns[4].note == "In euros" && c.checks == [dbml.Check { sql: "money >= 0" }]
+    let o = m.tables[1]
+    assert o.columns[2].kind == "v2.status" && m.enum_of(o.columns[2].kind) is .Some(_) && o.note == "Two\n  lines"
+    assert o.checks == [dbml.Check { name: "positive", sql: "id > 0" }]
+    assert o.indexes.len() == 3 && o.indexes[0].unique && o.indexes[0].name == "one" && o.indexes[1].kind == "btree"
+    assert o.indexes[2].parts == [dbml.Part { text: "lower(state)", is_sql: true, down: true }, dbml.Part { text: "id" }]
+    assert m.refs.len() == 1 && m.refs[0].from == dbml.End { table: "orders", columns: ["customer"] }
+    assert m.refs[0].to == dbml.End { schema: "core", table: "customers", columns: ["id"] }
+}
+
+test "each way to write a reference finds the side with the foreign key" {
+    let tables = "Table a { id int [pk] }\nTable b { id int [pk]\n a int\n x int }\n"
+    for (text, bond) in [
+        ("Ref: b.a > a.id", dbml.Bond.Many), ("Ref: a.id < b.a", .Many), ("Ref: a.id - b.a", .One), ("Ref { b.a ?> a.id }", .Many), ("Ref: b.a <> a.id", .Both),
+        ("Ref: public.b.a > public.a.id", .Many)
+    ] {
+        let r = dbml.read("${tables}${text}")?.refs[0].clone()
+        assert r.from.table == "b" && r.from.columns == ["a"] && r.to.table == "a" && r.bond == bond
+    }
+    let long = dbml.read("${tables}Ref both [color: #fff] {\n b.(a, x) > b.(id, a) [delete: Set Null, update: no action]\n}")?.refs[0].clone()
+    assert long.name == "both" && long.from.columns == ["a", "x"] && long.on_delete == "set null" && long.on_update == "no action"
+    // The same from both sides is one.
+    let m = dbml.read("Table a { id int [pk, ref: < b.a] }\nTable b { a int [ref: > a.id]\n c int [ref: - a.id] }")?
+    assert m.refs.len() == 2 && m.refs[1].from.columns == ["c"] && m.refs[1].bond == .One
+}
+
+test "a table takes in its partials, and what it says itself wins" {
+    let m = dbml.read(
+        "Table t { ~base\n name text\n ~late\n id bigint [pk] }
+TablePartial base { id int [pk]\n at date\n indexes { at } }
+TablePartial late { at timestamp [not null] }"
+    )?
+    let t = m.tables[0]
+    assert ["${c.name} ${c.kind}" for c in t.columns] == ["name text", "at timestamp", "id bigint"] && t.key == ["id"] && t.indexes.len() == 1
+}
+
+test "columns can be called like parts of the language" {
+    let t = dbml.read("Table \"Table\" { note text\n indexes int\n ref int\n records int\n Note { 'n' }\n owner: 'data' }")?.tables[0].clone()
+    assert t.name == "Table" && [c.name.clone() for c in t.columns] == ["note", "indexes", "ref", "records"] && t.note == "n"
+}
+
+test "a key of several columns keeps its order" {
+    let t = dbml.read("Table t { a int\n b int\n indexes { (b, a) [pk] } }")?.tables[0].clone()
+    assert t.key == ["b", "a"] && t.indexes.is_empty() && ![c.nullable for c in t.columns].contains(true)
+}
+
+test "what is left out is said" {
+    let m = dbml.read("use { table x } from './other'\nTable t { id int\n records { 1\n 2 } }\nrecords t(id) { 3 }\nLayer x { y { z } }")?
+    assert m.tables.len() == 1 && m.skipped == ["What comes from the file ./other is left out", "Rows of the file are left out", "Layer is left out"]
+}
+
+test "a mistake is told with its line" {
+    assert wrong("Table a {\n id\n}") == (2u64, "The column id has no type.")
+    assert wrong("Table a {\n id int") == (2u64, "Expected the name of a column, but there is the end of the file.")
+    assert wrong("Table a { id int }\n\nRef: a.id > b.id") == (3u64, "There is no table b.")
+    assert wrong("Table a { id int }\nRef: a.id > a.x") == (2u64, "The table a has no column x.")
+    assert wrong("Table a { id int }\nTable a { id int }") == (2u64, "The table a is there twice.")
+    assert wrong("Table a { id int\n id int }") == (2u64, "The column id is there twice.")
+    assert wrong("Table a { }").1 == "The table a has no columns."
+    assert wrong("Table a { ~b }").1 == "There is no TablePartial b."
+    assert wrong("\nTable a { id int [pk }").0 == 2 && wrong("Table a { x text [default: 'y] }").1 == "What begins with ' here has no end."
+    assert wrong("Table a { id int }\nRef: a.id = a.id").0 == 2 && wrong("{").0 == 1 && wrong("/* x").0 == 1 && wrong("Enum e { a").0 == 1
+    assert wrong("Table a { id int }\nRef: a.id > a.id [delete: drop table a]").0 == 2
+}
+
+test "no cut of a file breaks the reader" {
+    for n in 0..SHOP.len() { for cut in [SHOP[0..n].clone(), SHOP[n..].clone()] { assert wrong(cut).0 <= 40 } }
+}
+
+test "what is written is read as the same" {
+    let m = dbml.read(SHOP)?
+    assert dbml.read(m.text())? == m
+    let odd = "a \"b\" `c` 'd' \\ {\n\t[é]"
+    let name = dbml.End { schema: "my schema", table: odd.clone(), columns: [odd.clone(), "2"] }
+    let hostile = dbml.Model {
+        enums: [dbml.Enum { name: odd.clone(), values: [odd.clone(), "-"] }],
+        tables: [
+            dbml.Table {
+                schema: "my schema", name: odd.clone(), key: ["2", odd.clone()], note: odd.clone(),
+                columns: [
+                    dbml.Column { name: odd.clone(), kind: "x) [pk] //", nullable: false, default: .Some(.Text(odd.clone())), note: odd.clone() },
+                    dbml.Column { name: "2", kind: "enum('a','b')", nullable: false, default: .Some(.Sql(odd.clone())) }
+                ],
+                indexes: [
+                    dbml.Index { name: odd.clone(), parts: [dbml.Part { text: odd.clone(), is_sql: true }, dbml.Part { text: odd.clone(), down: true }] }
+                ],
+                checks: [dbml.Check { name: odd.clone(), sql: odd.clone() }]
+            }
+        ],
+        refs: [
+            dbml.Ref { name: odd.clone(), from: name.clone(), to: name.clone(), on_delete: "set null" },
+        ]
+    }
+    assert dbml.read(hostile.text())? == hostile
+}
