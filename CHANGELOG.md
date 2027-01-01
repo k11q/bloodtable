@@ -4,16 +4,21 @@ The newest changes are first. A release has the lines below its version.
 
 ## Next
 
+- The structure of a table has its parts as tabs, with the definition as the last one, and the same bar at the bottom as rows. That bar adds, removes and filters
+- The list of connections has groups, tags and favourites with their numbers at the left, and New connection, Edit and Open below it. A new connection starts with all databases at a glance, and Return in the form saves and opens
+
+## 0.1.2
+
+- DynamoDB: tables and their indexes, items with filters and pages, PartiQL, and changes that are only made if the item is as it was loaded. The app asks before it reads a whole table. Log in with keys or a profile of AWS, or use DynamoDB Local
 - The settings open without a pause the first time
 - A new look: the window is one surface of graphite, buttons are raised and fields set in. The main action is blue, and what destroys is red with a sign
 - Tables, views, functions, queries and the other things of a database have icons in colour, in the lists, on tabs and in the search
 - The database is chosen in the side panel, above the list that it decides. One menu beside the filter makes things, imports, exports and backs up
 - The bar at the top says which connection is open, how it is and what Safe Mode does. Beside it are New query, the search, the diagram, the activity of the server, the terminal and the panel of the row
+- A new version is told by a small card at the bottom right, with the first things that are new, and no more by a button at the top. **Later** hides it until the next day or a newer version
 - Rows start right below the tabs. How they are shown, Add row, the pages, Filter and Columns are in one bar below them, and what is not saved has its own bar above that
 - Each filter is a line with its own Apply, and green if the rows follow it. Apply All uses all that are ticked. ⌘F shows the filters, and ⇧⌘F finds text in the loaded rows
 - The panel of a row has each value below its name and type, with a menu of what fits, such as a calendar. **Linked rows** in it lists what the row belongs to, and what belongs to the row. Space shows the panel
-- The structure of a table is one page: columns, and below them indexes, foreign keys, checks and triggers. It has the same bar at the bottom as rows, with the definition one click away
-- The list of connections has groups, tags and favourites with their numbers at the left, and New connection, Edit and Open below it. A new connection starts with all databases at a glance, and Return in the form saves and opens
 
 ## 0.1.1
 
