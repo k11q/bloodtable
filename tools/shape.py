@@ -173,7 +173,6 @@ MANY = {
     "ask": WIDGET,
     "draw_ends": WIDGET,
     "draw_nothing": WIDGET,
-    "side_row": WIDGET,
     "draw_sql": WIDGET,
     "choices": WIDGET,
     "draw_picks": WIDGET,
