@@ -85,7 +85,7 @@ priv fn listed(url: str, name: str) -> bloodtable.session.Table
         assert replies[0] is .Structure { found, sql } && [c.name.clone() for c in found.columns] == ["id", "name"] && sql.starts_with("CREATE TABLE")
         assert replies[1] is .Structure { sql, .. } && sql.starts_with("CREATE VIEW")
         assert replies[2] == .Done(1) && replies[3] is .Rows(rows) && rows.rows == [row(["1", "a"])] && rows.columns == ["id", "name"]
-        assert replies[4] is .Counted { .. } && replies[5] == .Done(0)
+        assert replies[4] is .Counted { total: .Some(.Exact(1)), .. } && replies[5] == .Done(0)
     }
 }
 
@@ -143,7 +143,8 @@ priv fn troubles(from: u64, to: u64) -> Vec<str>
     let made = ask(at, [.Run(["drop table if exists ${table}", "create table ${table} as select ${columns}", "insert into ${table} select ${nothing}"])])?
     assert made[made.len() - 1] == .Done(1)
     let t = listed(at, table)?
-    let (requests, wanted): (Vec<bloodtable.session.Request>, Vec<(str, u64)>) = ([], [])
+    // One statement with all conditions of a column. Two of them load rows, as the app does.
+    let (requests, wanted): (Vec<bloodtable.session.Request>, Vec<str>) = ([], [])
     for i in from..to {
         let (name, shown) = ("${KINDS[i].0}", "${KINDS[i].2}")
         let filters: Vec<(bloodtable.look.Compare, str, u64)> = [
@@ -152,29 +153,37 @@ priv fn troubles(from: u64, to: u64) -> Vec<str>
         ]
         // A list of lists cannot be written, and has no use.
         if !shown.contains(",") { filters.push((.InList, shown.clone(), 1)) }
+        let (parts, counts): (Vec<str>, Vec<str>) = ([], [])
         for (compare, value, rows) in filters {
             let look = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: name.clone(), compare, value: value.clone() }] }
-            requests.push(.Browse { table: t.clone(), look, offset: 0 })
-            wanted.push(("${name} ${compare}", rows))
+            parts.push("'${compare} ' || cast(count_if(${bloodtable.look.as_filter(look, .Trino, t)}) as varchar)")
+            counts.push("${compare} ${rows}")
         }
-        let sorted = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: name.clone() }] }
-        requests.push(.Browse { table: t.clone(), look: sorted, offset: 0 })
-        wanted.push(("${name} sorted", 2))
+        requests.push(.Run(["select array_join(array[${std.text.join(parts, ", ")}], ', ') from ${table}"]))
+        wanted.push(std.text.join(counts, ", "))
+        let same = bloodtable.look.Condition { column: name.clone(), value: shown.clone() }
+        requests.push(.Browse { table: t.clone(), look: bloodtable.look.Look { conditions: [same] }, offset: 0 })
+        wanted.push("1")
+        requests.push(.Browse { table: t.clone(), look: bloodtable.look.Look { sort: [bloodtable.look.Sort { column: name.clone() }] }, offset: 0 })
+        wanted.push("2")
         requests.push(.Values { column: name.clone(), sql: bloodtable.look.values_sql(t, name, bloodtable.look.Look {}, .Trino, 100) })
-        wanted.push(("${name} values", 2))
+        wanted.push("2")
     }
     let replies = ask(at, requests, false)?
     let bad: Vec<str> = []
     for i in 0..wanted.len() {
-        if i >= replies.len() { bad.push("${wanted[i].0}: no answer"); break }
-        let rows: Option<u64> = match replies[i] { .Rows(r) | .Values { rows: r, .. } => .Some(r.rows.len()), _ => .None }
-        if rows != .Some(wanted[i].1) { bad.push("${wanted[i].0}: ${replies[i]}") }
+        if i >= replies.len() { bad.push("${i}: no answer"); break }
+        let got = match replies[i] {
+            .Rows(_) if i % 4 == 0 => firsts(replies[i])[0].clone()
+            .Rows(r) | .Values { rows: r, .. } => "${r.rows.len()}"
+            _ => "${replies[i]}"
+        }
+        if got != wanted[i] { bad.push("${KINDS[from + i / 4].0} ${i % 4}: ${got}, and not ${wanted[i]}") }
     }
     let _ = ask(at, [.Run(["drop table ${table}"])])?
     bad
 }
 
-// Three tests, because each column is asked for a dozen times.
 @tag("local") test "columns of Trino with numbers and texts can be filtered, sorted and counted" {
     provide { bloodtable.session.Machine } { assert std.text.join(troubles(0, 7)?, "\n") == "" }
 }
@@ -239,13 +248,15 @@ priv fn troubles(from: u64, to: u64) -> Vec<str>
 
 @tag("local") test "stopping a statement of Trino ends it on the server, and it was there once" {
     provide { bloodtable.session.Machine } {
-        let slow = "select count(*) /* stop me */ from tpch.sf100.lineitem a, tpch.sf100.lineitem b where a.comment < b.comment"
+        // The server remembers the statements of earlier runs too.
+        let run = std.sys.Clock.now()
+        let slow = "select count(*) /* stop ${run} */ from tpch.sf100.lineitem a, tpch.sf100.lineitem b where a.comment < b.comment"
         assert bloodtable.route_tests.stopped(target(url()), slow)?
         // Leaving in the middle of many rows ends it too.
-        let many = "select orderkey /* leave me */ from tpch.sf10.lineitem"
+        let many = "select orderkey /* leave ${run} */ from tpch.sf10.lineitem"
         assert ask(url(), [.RunSome { statements: [many], rows: 5 }])?[0] is .Rows(rows) && rows.more && rows.rows.len() == 5
         for word in ["stop", "leave"] {
-            let sql = "select state, error_code from system.runtime.queries where query like '%/* ${word} me */%' and query not like '%runtime%'"
+            let sql = "select state, error_code from system.runtime.queries where query like '%/* ${word} ${run} */%' and query not like '%runtime%'"
             let found = ask(url(), [.Run([sql])])?[0]
             if !(found is .Rows(rows) && rows.rows == [row(["FAILED", "USER_CANCELED"])]) { std.r#test.fail_msg("${word}: ${found}") }
         }
@@ -275,12 +286,22 @@ priv fn troubles(from: u64, to: u64) -> Vec<str>
             .Run(["drop table if exists counted"]), .Run(["create table counted as select nationkey from tpch.tiny.nation"])
             .Run(["insert into counted values 1, 2, 3"])
             .Explain { sql: "select count(*) from counted", measure: false }, .Explain { sql: "select count(*) from counted", measure: true }
-            .Run(["select nme from counted"]), .Run(["selec 1"]), .Whole("select repeat('x', 5000)"), .Ping, .Run(["drop table counted"])
+            .Run(["select nme from counted"]), .Run(["selec 1"]), .Whole("select rpad('x', 5000, 'x')"), .Ping, .Run(["drop table counted"])
         ])?
         assert replies[0] == .Done(0) && replies[1] == .Done(25) && replies[2] == .Done(3) && replies[9] == .Done(0)
         for i in [3u64, 4] { assert replies[i] is .Rows(rows) && rows.rows.len() > 5 }
         assert replies[5] is .Failed(m) && m.contains("nme") && m.contains("line 1:8") && replies[6] is .Failed(_) && replies[8] == .Alive
-        assert replies[7] is .Failed(_) || replies[7] is .Whole(_)
+        assert replies[7] == .Whole(.Some("x".repeat(5000)))
+        // A cut value is found by the rest of its row, with the SQL of the app.
+        let t = bloodtable.session.Table { schema: "default", name: "cut" }
+        let wanted = bloodtable.look.value_sql(t, "note", [bloodtable.look.Condition { column: "id", value: "a" }], .Trino)
+        let missing = bloodtable.look.value_sql(t, "note", [bloodtable.look.Condition { column: "id", value: "z" }], .Trino)
+        let found = ask(at, [
+            .Run(["drop table if exists cut", "create table cut as select 'a' as id, rpad('y', 5000, 'y') as note"]), .Whole(wanted.clone()), .Whole(missing)
+            .Run(["insert into cut values ('a', 'other')"]), .Whole(wanted), .Run(["drop table cut"])
+        ])?
+        let found = [r.clone() for r in found if !(r is .Part { .. })]
+        assert found[1] == .Whole(.Some("y".repeat(5000))) && found[2] is .Failed(_) && found[4] is .Failed(m) && m.contains("several rows")
     }
 }
 
