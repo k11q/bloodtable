@@ -1,0 +1,111 @@
+/// The protocol between Oracle and its clients, TNS with TTC inside. Oracle does not publish it, so this follows what python-oracledb does:
+/// https://github.com/oracle/python-oracledb. Everything that a server sends is checked against the bytes that are there before it is used.
+namespace oracle
+
+/// The bytes do not mean what they should.
+@derive(Copy, Eq, Show) pub struct Bad {}
+
+/// The rest has not come yet.
+@derive(Copy, Eq, Show) priv struct Short {}
+
+/// The most of one answer.
+pub const MOST: u64 = 64_000_000
+/// The longest value that is sent in one piece.
+priv const SHORT: u64 = 252
+priv const PIECE: u64 = 32767
+
+/// The next `count` bytes.
+priv fn take(b: [u8], mut at: u64, count: u64) -> [u8] fails { Short } {
+    if at > b.len || count > b.len - at { fail Short {} }
+    at += count
+    b[at - count..at]
+}
+
+priv fn byte(b: [u8], mut at: u64) -> u8 fails { Short } { take(b, mut at, 1)?[0] }
+
+/// A number of `size` bytes, the highest first.
+priv fn number(b: [u8], mut at: u64, size: u64) -> u64 fails { Short } {
+    let out: u64 = 0
+    for c in take(b, mut at, size)? { out = (out << 8) | c.to_u64() }
+    out
+}
+
+/// A number with its size before it.
+priv fn int(b: [u8], mut at: u64) -> u64 fails { Short, Bad } {
+    let size = byte(b, mut at)?.to_u64()
+    if size > 8 { fail Bad {} }
+    number(b, mut at, size)?
+}
+
+/// The first bit of the size says that it is negative.
+priv fn signed(b: [u8], mut at: u64) -> i64 fails { Short, Bad } {
+    let size = byte(b, mut at)?.to_u64()
+    if size & 127 > 8 { fail Bad {} }
+    let n = number(b, mut at, size & 127)?
+    if n > std.i64.MAX.to_u64() { fail Bad {} }
+    if size > 127 { -n.to_i64() } else { n.to_i64() }
+}
+
+priv fn skip(b: [u8], mut at: u64, count: u64) fails { Short, Bad } { for _ in 0..count { let _ = int(b, mut at)? } }
+
+/// A value, in one piece or in many, or `None` for NULL.
+priv fn field(b: [u8], mut at: u64) -> Option<Vec<u8>> fails { Short, Bad } {
+    let size = byte(b, mut at)?.to_u64()
+    if size == 0 || size == 255 { return .None }
+    if size != 254 { return .Some(take(b, mut at, size)?.to_vec()) }
+    let out: Vec<u8> = []
+    loop {
+        let size = int(b, mut at)?
+        if size == 0 { return .Some(out) }
+        if size > MOST - out.len() { fail Bad {} }
+        out.push_bytes(take(b, mut at, size)?)
+    }
+}
+
+/// The same with its size once more before it, where 0 means that nothing follows.
+priv fn sized(b: [u8], mut at: u64) -> Option<Vec<u8>> fails { Short, Bad } { if int(b, mut at)? == 0 { .None } else { field(b, mut at)? } }
+
+priv fn text(b: [u8], mut at: u64) -> str fails { Short, Bad } { std.text.from_utf8_lossy(sized(b, mut at)? ?? []) }
+
+priv fn push_int(mut out: std.bytes.Bytes, n: u64) {
+    let size: u64 = 0
+    while size < 8 && n >> (size * 8) != 0 { size += 1 }
+    out.push_byte(size.to_u8())
+    for i in 0..size { out.push_byte(((n >> ((size - 1 - i) * 8)) & 255).to_u8()) }
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, value: [u8]) {
+    if value.len <= SHORT { out.push_byte(value.len.to_u8()); out.push_bytes(value); return }
+    out.push_byte(254)
+    let at: u64 = 0
+    while at < value.len {
+        let end = std.num.min(at + PIECE, value.len)
+        push_int(mut out, end - at)
+        out.push_bytes(value[at..end])
+        at = end
+    }
+    out.push_byte(0)
+}
+
+priv fn push_sized(mut out: std.bytes.Bytes, value: str) {
+    push_int(mut out, value.len())
+    if value != "" { push_field(mut out, std.bytes.of_str(value)) }
+}
+
+/// Text in UTF-16, or `None` if it is damaged. `low` says that the lower byte comes first.
+priv fn utf16(b: [u8], low: bool) -> Option<str> {
+    if b.len % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let high: u32 = 0
+    for i in 0..b.len / 2 {
+        let (one, two) = (b[i * 2].to_u32(), b[i * 2 + 1].to_u32())
+        let c = if low { (two << 8) | one } else { (one << 8) | two }
+        let (first, second) = (c >= 0xd800 && c < 0xdc00, c >= 0xdc00 && c < 0xe000)
+        // The two halves of a character only come together.
+        if (high != 0) != second { return .None }
+        if first { high = c; continue }
+        out.push_scalar(if second { 0x10000 + ((high - 0xd800) << 10) + (c - 0xdc00) } else { c })
+        high = 0
+    }
+    if high != 0 { .None } else { .Some(std.text.from_utf8_lossy(out)) }
+}
