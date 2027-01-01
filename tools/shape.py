@@ -21,7 +21,7 @@ LIMITS = {
     "copies": 0,
 }
 # How many fields the largest structs may have. `Settings` stays flat, because it is the file with the settings.
-FIELDS = {"App": 39, "Workspace": 38, "Tab": 38, "Settings": 79}
+FIELDS = {"App": 39, "Workspace": 38, "Tab": 38, "Settings": 78}
 GIVEN = ("vim_cases",)
 # Functions that may be long or deep, and why splitting them would make them harder to follow.
 LISTS = "One entry for each command, in the order of the menu."

@@ -30,7 +30,7 @@ You can also download the zip from the [releases](https://github.com/k11q/bloodt
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
-**Update** in the title bar or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
+**Update** in the bar at the top or **Check for Updates…** in the app's menu shows what is new, and installs it after a click. The app asks about unsaved
 work, and starts again with the connections that were open. **Updates** in Settings, General, can also download it beforehand, so that only the restart is
 left, or never look. After any update, macOS asks once for each saved password, when it is first needed, because without a certificate the new version is another app to it.
 Choose **Always Allow**.
@@ -409,7 +409,7 @@ in a list at the bottom, where you review all of them before they run. PostgreSQ
 gets a scrambled form of the password, so that must be made of English letters, digits and signs.
 
 **This Database…** in the Database menu makes the open database a favourite, for development, staging or production if you like. Its name in
-the menu of the title bar then says so.
+the menu of the connection in the bar at the top then says so.
 
 **Databases…** and **Schemas…** in the Database menu list them, and make, rename and drop them. Two clicks open a database. PostgreSQL, CockroachDB,
 ClickHouse and SQL Server can rename a database, and MySQL, MariaDB and TiDB cannot. Schemas are for PostgreSQL,

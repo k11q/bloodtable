@@ -8,6 +8,7 @@ The newest changes are first. A release has the lines below its version.
 - A new look: the window is one surface of graphite, buttons are raised and fields set in. The main action is blue, and what destroys is red with a sign
 - Tables, views, functions, queries and the other things of a database have icons in colour, in the lists, on tabs and in the search
 - The database is chosen in the side panel, above the list that it decides. One menu beside the filter makes things, imports, exports and backs up
+- The bar at the top says which connection is open, how it is and what Safe Mode does. Beside it are New query, the search, the diagram, the activity of the server, the terminal and the panel of the row
 
 ## 0.1.1
 
