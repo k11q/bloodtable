@@ -219,6 +219,7 @@ into the app instead.
 | Option-Command-/ | Show all keys |
 
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
+**Services** in the app's menu gives the selected SQL to other apps, for example into a new note.
 
 The search in the settings looks through all of them, and **Reset all…** at the bottom gives everything its usual value again. SQL and data can have
 their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
