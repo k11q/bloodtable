@@ -2,7 +2,12 @@
 namespace bloodtable
 
 pub const UPDATES: u64 = std.u64.MAX - 2
+priv const HOUR_NS: u64 = 3600 * SECOND_NS
 priv const BREW: str = "brew upgrade bloodtable"
+
+/// What is kept about versions. `looked` is when it last asked, in seconds since 1970, and `ran` the version that started last. With `fetches`, a new
+/// one is downloaded without a click.
+@derive(Eq, Show, std.Json) pub struct Upkeep { pub looked: u64 = 0, pub ran: str = "", pub fetches: bool = false }
 
 pub struct Updates {
     /// Where this app runs from. `main` finds out.
@@ -12,10 +17,14 @@ pub struct Updates {
     pub shown: bool = false
     /// The number of times something was asked for. Only the last one counts.
     pub tries: u64 = 0
-    /// When to look by itself, on the clock of `main`.
+    /// When to see whether a day is over, on the clock of `main`.
     pub due: Option<u64> = .None
     /// Everything is there, so the app should quit now and start again.
     pub restarts: bool = false
+    /// Nobody asked for the download, so it does not restart the app.
+    pub quiet: bool = false
+    /// This version runs for the first time, after another one.
+    pub is_new: bool = false
 }
 
 @derive(Eq, Show) pub enum UpdateStep {
@@ -35,10 +44,20 @@ pub struct Updates {
     Restart
     CopyCommand
     ShowPage
+    /// What is new in this version.
+    ShowNews
 }
 
 /// Whether it is time to look without being asked.
-pub fn App.looks_today(app: App) -> bool { app.settings.updates && app.updates.place is .Here(_) && app.stamp.now >= app.settings.looked + DAY }
+pub fn App.looks_today(app: App) -> bool { app.settings.updates && app.updates.place is .Here(_) && app.stamp.now >= app.settings.upkeep.looked + DAY }
+
+/// Notes that this version runs. After an update there is something new to say, but not at the very first start.
+pub fn App.note_version(mut app: App) {
+    let ran = app.settings.upkeep.ran.clone()
+    if ran == bloodtable.update.VERSION { return }
+    app.updates.is_new = ran != ""
+    app.keep_settings(Settings { upkeep: Upkeep { ran: bloodtable.update.VERSION.clone(), ..app.settings.upkeep.clone() }, ..app.settings.clone() })
+}
 
 pub fn App.on_update(mut app: App, msg: UpdateMsg) {
     let (step, place) = (app.updates.step.clone(), app.updates.place.clone())
@@ -48,20 +67,28 @@ pub fn App.on_update(mut app: App, msg: UpdateMsg) {
             if step is .None | .Newest | .Failed(_) { app.ask_update(.Look); app.updates.step = .Looking }
         }
         .Daily => {
-            app.updates.due = .None
+            app.updates.due = .Some(app.stamp.clock_ns + HOUR_NS)
             if step is .None && app.looks_today() { app.ask_update(.Look); app.updates.step = .Looking }
         }
         .Show => app.updates.shown = true
         .Close => app.updates.shown = false
-        .Install => if step is .Found(r) && place is .Here(path) {
-            app.ask_update(.Get { release: r.clone(), app: path.clone() })
-            app.updates.step = .Getting { release: r.clone(), done: 0 }
-        }
+        .Install => if step is .Found(r) { app.updates.quiet = false; app.fetch_update(r) }
         .Stop => if step is .Getting { release, .. } { app.calls.push(.Cut(app.update_link())); app.updates.step = .Found(release.clone()) }
-        .Restart => if step is .Ready(_) { app.updates.shown = false; app.updates.restarts = true }
+        .Restart => if step is .Ready(_) {
+            app.updates.shown = false
+            app.updates.quiet = false
+            app.updates.restarts = true
+        }
         .CopyCommand => { app.for_mac.copied = .Some(BREW); app.updates.shown = false }
-        .ShowPage => if step is .Found(r) { app.wishes.push(.OpenPage(bloodtable.update.page_of(r))); app.updates.shown = false }
+        .ShowPage => if step is .Found(r) { app.wishes.push(.OpenPage(bloodtable.update.page_of(r.version))); app.updates.shown = false }
+        .ShowNews => { app.updates.is_new = false; app.wishes.push(.OpenPage(bloodtable.update.page_of(bloodtable.update.VERSION))) }
     }
+}
+
+priv fn App.fetch_update(mut app: App, r: bloodtable.update.Release) {
+    let .Here(path) = app.updates.place.clone() else { return }
+    app.ask_update(.Get { release: r.clone(), app: path })
+    app.updates.step = .Getting { release: r.clone(), done: 0 }
 }
 
 priv fn App.ask_update(mut app: App, wish: bloodtable.update.Wish) {
@@ -78,6 +105,8 @@ pub fn App.got_update(mut app: App, attempt: u64, reply: bloodtable.session.Repl
     if app.updates.step.clone() is .Getting { release, .. } && reply is .Moved(n) { app.updates.step = .Getting { release: release.clone(), done: n }; return }
     app.calls.push(.End(app.update_link()))
     let was_looking = app.updates.step is .Looking
+    let wanted: Option<bloodtable.update.Release> = .None
+    if app.updates.step.clone() is .Getting { release, .. } && app.updates.quiet { wanted = .Some(release) }
     app.updates.step = match reply {
         .Update(.Newest) => .Newest
         .Update(.Newer(r)) => .Found(r.clone())
@@ -87,11 +116,17 @@ pub fn App.got_update(mut app: App, attempt: u64, reply: bloodtable.session.Repl
     }
     if app.updates.step is .Ready(_) {
         app.updates.shown = false
-        app.updates.restarts = true
+        app.updates.restarts = !app.updates.quiet
         return
     }
+    // The user can still ask for what could not be downloaded in silence.
+    if wanted is .Some(r) && !app.updates.shown { app.updates.step = .Found(r) }
     if !was_looking { return }
-    // Without internet, it looks again at the next start.
-    if !(app.updates.step is .Failed(_)) { app.keep_settings(Settings { looked: app.stamp.now, ..app.settings.clone() }) }
-    if !app.updates.shown && !(app.updates.step is .Found(_)) { app.updates.step = .None }
+    // Without internet, it looks again in an hour.
+    if !(app.updates.step is .Failed(_)) {
+        app.keep_settings(Settings { upkeep: Upkeep { looked: app.stamp.now, ..app.settings.upkeep.clone() }, ..app.settings.clone() })
+    }
+    if app.updates.shown { return }
+    let .Found(r) = app.updates.step.clone() else { app.updates.step = .None; return }
+    if app.settings.upkeep.fetches { app.updates.quiet = true; app.fetch_update(r) }
 }
