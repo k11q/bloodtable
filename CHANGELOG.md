@@ -4,11 +4,11 @@ The newest changes are first. A release has the lines below its version.
 
 ## Next
 
+- Cassandra and ScyllaDB: keyspaces, tables, views and types, rows with filters and pages, and changes that are only made if the row is as it was loaded. The app asks before a filter reads the whole cluster
 - The window opens in less than half the time, and the logos of the databases are there from the first moment
 
 ## 0.1.0
 
-- Cassandra and ScyllaDB: keyspaces, tables, views and types, rows with filters and pages, and changes that overwrite nobody. The app asks before a filter reads the whole cluster
 - Trino: its catalogs, schemas, tables and views, rows with filters and pages, and queries that stop on the server
 - Links to a saved connection, a table with its filter, a query or a page of the settings. The app shows what a link wants, and waits for you
 - A link to a server that is saved already says so, and a file with exported connections opens from the Finder
