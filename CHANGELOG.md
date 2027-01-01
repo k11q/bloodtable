@@ -2,7 +2,7 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.1.2
 
 - InfluxDB 1, 2 and 3: measurements and tables with a range of time that you choose, filters, and queries in InfluxQL, Flux and SQL. The app asks before it reads the points of all times. Points are only read
 - DynamoDB: tables and their indexes, items with filters and pages, PartiQL, and changes that are only made if the item is as it was loaded. The app asks before it reads a whole table. Log in with keys or a profile of AWS, or use DynamoDB Local
