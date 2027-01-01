@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- The settings open without a pause the first time
+
 ## 0.1.1
 
 - A new look: the window is one surface of graphite, buttons are raised and fields set in. The main action is blue, and what destroys is red with a sign
