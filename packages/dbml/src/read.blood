@@ -1,0 +1,365 @@
+/// Reads a DBML file.
+namespace dbml
+
+/// Goes through the words. The last one is always `End`, and `at` never leaves it behind.
+priv struct Reader { text: str, all: Vec<Token>, at: u64 = 0 }
+
+priv struct Setting { key: str, line: u64, value: Vec<Token> }
+
+/// The end of a reference as it is written, where the name of the table can be an alias.
+priv struct Place { schema: str, table: str, columns: Vec<str> }
+
+priv struct RawRef { name: str = "", left: Option<Place> = .None, right: Place, sign: str, line: u64, on_delete: str = "", on_update: str = "" }
+
+/// A column with the references and checks that stand in its line. `rank` says who wins if a table and what it takes in have the same column.
+priv struct Field { column: Column, key: bool, refs: Vec<RawRef>, checks: Vec<Check>, line: u64, rank: u64 = 0 }
+
+priv enum Item { Own(Field), Partial { name: str, line: u64 } }
+
+/// A table, or a part that tables take in.
+priv struct Body { table: Table, alias: str, line: u64, items: Vec<Item> = [] }
+
+priv struct Found { bodies: Vec<Body> = [], partials: Vec<Body> = [], refs: Vec<RawRef> = [], aliases: Vec<(str, str)> = [], model: Model = Model {} }
+
+pub fn read(text: str) -> Model fails { Problem } {
+    let r = Reader { text: text.clone(), all: tokens(text)? }
+    let found = Found {}
+    while r.now().sort != .End { r.element(mut found)? }
+    finished(found)?
+}
+
+priv fn Reader.now(r: Reader) -> Token { r.all[r.at].clone() }
+
+priv fn Reader.after(r: Reader) -> Token { r.all[std.num.min(r.at + 1, r.all.len() - 1)].clone() }
+
+priv fn Reader.next(mut r: Reader) -> Token {
+    let t = r.now()
+    if t.sort != .End { r.at += 1 }
+    t
+}
+
+/// Goes past `symbol` if it is next.
+priv fn Reader.skip(mut r: Reader, symbol: str) -> bool {
+    let there = r.now().has(symbol)
+    if there { r.at += 1 }
+    there
+}
+
+priv fn Reader.need(mut r: Reader, symbol: str) fails { Problem } {
+    if !r.skip(symbol) { fail Problem { line: r.now().line, why: "Expected ${symbol}, but there is ${r.now().shown()}." } }
+}
+
+priv fn Reader.name(mut r: Reader, what: str) -> str fails { Problem } {
+    let t = r.next()
+    if !(t.sort is .Word | .Name) || t.text == "" { fail Problem { line: t.line, why: "Expected ${what}, but there is ${t.shown()}." } }
+    t.text
+}
+
+/// A name with its schema. One before that is the database.
+priv fn Reader.path(mut r: Reader, what: str) -> (str, str) fails { Problem } {
+    let parts: Vec<str> = [r.name(what)?]
+    while r.skip(".") { parts.push(r.name(what)?) }
+    let n = parts.len()
+    (if n > 1 { schema_of(parts[n - 2]) } else { "" }, parts[n - 1].clone())
+}
+
+priv fn schema_of(name: str) -> str { if name == "public" { "" } else { name.clone() } }
+
+/// Goes past all that is between two brackets.
+priv fn Reader.block(mut r: Reader) fails { Problem } {
+    let line = r.now().line
+    let depth: u64 = 0
+    while true {
+        let t = r.next()
+        if t.sort == .End { fail Problem { line, why: "This block is never closed." } }
+        if t.has("{") { depth += 1 }
+        if t.has("}") { depth -= 1; if depth == 0 { return } }
+    }
+}
+
+priv fn Reader.settings(mut r: Reader) -> Vec<Setting> fails { Problem } {
+    let out: Vec<Setting> = []
+    let line = r.now().line
+    if !r.skip("[") { return out }
+    while !r.skip("]") {
+        let s = Setting { key: "", line: r.now().line, value: [] }
+        let (words, depth, valued): (Vec<str>, u64, bool) = ([], 0, false)
+        while true {
+            let t = r.now()
+            if t.sort == .End { fail Problem { line, why: "These settings have no ] at their end." } }
+            if depth == 0 && (t.has(",") || t.has("]")) { break }
+            if t.has("(") || t.has("[") { depth += 1 }
+            if (t.has(")") || t.has("]")) && depth > 0 { depth -= 1 }
+            r.at += 1
+            if valued { s.value.push(t) } else if t.has(":") { valued = true } else { words.push(std.text.lower(t.text)) }
+        }
+        let _ = r.skip(",")
+        s.key = std.text.join(words, " ")
+        if s.key != "" { out.push(s) }
+    }
+    out
+}
+
+/// The value as it is in the file, or without its quotes.
+priv fn Setting.text(s: Setting, r: Reader) -> str {
+    if s.value.is_empty() { return "" }
+    if s.value.len() == 1 { return s.value[0].text.clone() }
+    r.text[s.value[0].start..s.value[s.value.len() - 1].end].clone()
+}
+
+priv fn Setting.default(s: Setting, r: Reader) -> Option<Value> {
+    if s.value.is_empty() { return .None }
+    match s.value[0].sort { .Text | .Name => .Some(.Text(s.text(r))), .Sql => .Some(.Sql(s.text(r))), _ => .Some(.Word(s.text(r))) }
+}
+
+priv fn Reader.element(mut r: Reader, mut found: Found) fails { Problem } {
+    let t = r.next()
+    match t.low() {
+        "project" => { found.model.engine = r.project()? }
+        "table" => {
+            let b = r.body(t.line)?
+            if b.alias != "" { found.aliases.push((b.alias.clone(), "")) }
+            found.bodies.push(b)
+        }
+        "tablepartial" => { found.partials.push(r.body(t.line)?) }
+        "enum" => {
+            let (e, alias) = r.enumeration()?
+            if found.model.enum_of(e.label()) is .Some(_) { fail Problem { line: t.line, why: "The enum ${e.name} is there twice." } }
+            if alias != "" { found.aliases.push((alias, e.label())) }
+            found.model.enums.push(e)
+        }
+        "ref" => r.long_ref(mut found.refs)?
+        // They only say how a picture looks.
+        "tablegroup" | "diagramview" | "note" | "dep" | "metadata" => r.past()?
+        "records" => { r.past()?; found.model.skip("Rows of the file are left out") }
+        "use" | "reuse" => {
+            while !(r.now().sort is .Text | .End) { let _ = r.next() }
+            found.model.skip("What comes from the file ${r.next().text} is left out")
+        }
+        _ => {
+            if t.sort != .Word { fail Problem { line: t.line, why: "Expected Table, Ref or Enum, but there is ${t.shown()}." } }
+            r.past()?
+            found.model.skip("${t.text} is left out")
+        }
+    }
+}
+
+priv fn Model.skip(mut m: Model, what: str) { if !m.skipped.contains(what) { m.skipped.push(what.clone()) } }
+
+/// Goes past an element that says nothing about tables: its block, or the rest of its line.
+priv fn Reader.past(mut r: Reader) fails { Problem } {
+    let line = r.all[r.at - 1].line
+    while r.now().line == line && r.now().sort != .End && !r.now().has("{") { let _ = r.next() }
+    if r.now().has("{") { r.block()? } else if r.all[r.at - 1].line == line && r.at < 2 { fail Problem { line, why: "Expected Table, Ref or Enum." } }
+}
+
+priv fn Reader.project(mut r: Reader) -> str fails { Problem } {
+    let engine = ""
+    while !r.now().has("{") { let t = r.next(); if t.sort == .End { fail Problem { line: t.line, why: "Expected { after Project." } } }
+    let start = r.at
+    r.block()?
+    for i in start..r.at - 2 { if r.all[i].low() == "database_type" && r.all[i + 1].has(":") { engine = r.all[i + 2].text.clone() } }
+    engine
+}
+
+priv fn Reader.enumeration(mut r: Reader) -> (Enum, str) fails { Problem } {
+    let (schema, name) = r.path("the name of an enum")?
+    let alias = r.alias()?
+    let e = Enum { schema, name, values: [] }
+    r.need("{")?
+    while !r.skip("}") {
+        e.values.push(r.name("a value")?)
+        let _ = r.settings()?
+    }
+    (e, alias)
+}
+
+priv fn Reader.alias(mut r: Reader) -> str fails { Problem } {
+    if r.now().low() != "as" { return "" }
+    r.at += 1
+    r.name("an alias")?
+}
+
+priv fn Reader.body(mut r: Reader, line: u64) -> Body fails { Problem } {
+    let (schema, name) = r.path("the name of a table")?
+    let b = Body { table: Table { schema, name }, alias: r.alias()?, line }
+    for s in r.settings()? { if s.key == "note" { b.table.note = s.text(r) } }
+    r.need("{")?
+    while !r.skip("}") {
+        let (t, after) = (r.now(), r.after())
+        if r.skip("~") { b.items.push(.Partial { name: r.name("the name of a TablePartial")?, line: t.line }); continue }
+        let opens = after.has("{") || after.has("(") || after.has("[")
+        match t.low() {
+            "indexes" if after.has("{") => { r.at += 2; while !r.skip("}") { r.index(mut b.table)? } }
+            "checks" if after.has("{") => {
+                r.at += 2
+                while !r.skip("}") {
+                    let c = r.next()
+                    if c.sort != .Sql { fail Problem { line: c.line, why: "Expected a condition in backticks, but there is ${c.shown()}." } }
+                    b.table.checks.push(Check { name: named(r.settings()?, r), sql: c.text })
+                }
+            }
+            "note" if after.has("{") => {
+                r.at += 2
+                b.table.note = r.next().text
+                r.need("}")?
+            }
+            "records" if opens => {
+                while !r.now().has("{") && r.now().sort != .End { r.at += 1 }
+                r.block()?
+            }
+            _ => if after.has(":") {
+                r.at += 2
+                let value = r.next()
+                if t.low() == "note" { b.table.note = value.text }
+                while r.now().line == value.line && !r.now().has("}") && r.now().sort != .End { r.at += 1 }
+            } else { b.items.push(.Own(r.field()?)) }
+        }
+    }
+    b
+}
+
+priv fn named(settings: Vec<Setting>, r: Reader) -> str {
+    for s in settings { if s.key == "name" { return s.text(r) } }
+    ""
+}
+
+priv fn Reader.index(mut r: Reader, mut t: Table) fails { Problem } {
+    let line = r.now().line
+    let i = Index { parts: [] }
+    if r.skip("(") {
+        while !r.skip(")") {
+            i.parts.push(r.part()?)
+            if !r.now().has(")") { r.need(",")? }
+        }
+    } else { let one = r.next(); i.parts.push(one.part()?) }
+    if i.parts.is_empty() { fail Problem { line, why: "An index needs a column." } }
+    for s in r.settings()? {
+        match s.key {
+            "pk" | "primary key" => {
+                if [p.is_sql for p in i.parts].contains(true) { fail Problem { line, why: "A primary key can only have columns." } }
+                t.key = [p.text.clone() for p in i.parts]
+                return
+            }
+            "unique" => i.unique = true
+            "name" => i.name = s.text(r)
+            "type" => i.kind = std.text.lower(s.text(r))
+            _ => {}
+        }
+    }
+    t.indexes.push(i)
+}
+
+/// One of several, which can say in which order it is sorted.
+priv fn Reader.part(mut r: Reader) -> Part fails { Problem } {
+    let one = r.next()
+    let p = one.part()?
+    for s in r.settings()? { if s.key == "desc" { p.down = true } }
+    p
+}
+
+priv fn Reader.field(mut r: Reader) -> Field fails { Problem } {
+    let line = r.now().line
+    let f = Field { column: Column { name: r.name("the name of a column")? }, key: false, refs: [], checks: [], line }
+    f.column.kind = r.kind(f.column.name)?
+    for s in r.settings()? {
+        match s.key {
+            "pk" | "primary key" => { f.key = true; f.column.nullable = false }
+            "not null" => f.column.nullable = false
+            "unique" => f.column.unique = true
+            "increment" => f.column.counts = true
+            "default" => f.column.default = s.default(r)
+            "note" => f.column.note = s.text(r)
+            "check" => f.checks.push(Check { sql: s.text(r) })
+            "ref" => {
+                let inner = s.reader(r)
+                let sign = inner.sign()?
+                f.refs.push(RawRef { sign, right: inner.place()?, line: s.line })
+            }
+            _ => {}
+        }
+    }
+    f
+}
+
+/// Reads on in the value.
+priv fn Setting.reader(s: Setting, r: Reader) -> Reader {
+    let all = s.value.clone()
+    all.push(Token { sort: .End, text: "", line: s.line, start: 0, end: 0 })
+    Reader { text: r.text.clone(), all }
+}
+
+/// The type of a column, with its size and with `[]` after it.
+priv fn Reader.kind(mut r: Reader, column: str) -> str fails { Problem } {
+    let first = r.now()
+    if !(first.sort is .Word | .Name) || first.line != r.all[r.at - 1].line {
+        fail Problem { line: r.all[r.at - 1].line, why: "The column ${column} has no type." }
+    }
+    let out = r.next().text
+    while true {
+        let (t, last) = (r.now(), r.all[r.at - 1].clone())
+        if t.line != last.line { break }
+        // Settings are in the same brackets as the size of a list.
+        let is_list = t.has("[") && t.start == last.end && r.after().is_size()
+        if t.has(".") { r.at += 1; out.push(".${r.name("a type")?}") }
+        else if t.sort == .Word { r.at += 1; out.push(" ${t.text}") }
+        else if t.has("(") || is_list {
+            let end = if is_list { "]" } else { ")" }
+            while !r.now().has(end) { if r.next().sort == .End { fail Problem { line: t.line, why: "The type of ${column} has no ${end} at its end." } } }
+            out.push(r.text[t.start..r.next().end])
+        } else { break }
+    }
+    out
+}
+
+/// `<`, `>`, `-` or `<>`. A `?` beside it only says that the column can be empty, which the column says too.
+priv fn Reader.sign(mut r: Reader) -> str fails { Problem } {
+    let line = r.now().line
+    let out = ""
+    while r.now().sort == .Symbol && (r.now().text is "<" | ">" | "-" | "?") { let t = r.next(); if t.text != "?" { out.push(t.text) } }
+    if !(out is "<" | ">" | "-" | "<>") { fail Problem { line, why: "Expected <, >, - or <> between two columns, but there is ${r.now().shown()}." } }
+    out
+}
+
+/// A column with its table, or several of them in brackets.
+priv fn Reader.place(mut r: Reader) -> Place fails { Problem } {
+    let line = r.now().line
+    let parts: Vec<str> = [r.name("a table")?]
+    let columns: Vec<str> = []
+    while columns.is_empty() && r.skip(".") {
+        if !r.skip("(") { parts.push(r.name("a column")?); continue }
+        while !r.skip(")") {
+            columns.push(r.name("a column")?)
+            if !r.now().has(")") { r.need(",")? }
+        }
+    }
+    if columns.is_empty() { columns = [parts[parts.len() - 1].clone()]; parts = parts[0..parts.len() - 1].to_vec() }
+    let n = parts.len()
+    if n == 0 { fail Problem { line, why: "Expected a table and a column, such as users.id." } }
+    Place { schema: if n > 1 { schema_of(parts[n - 2]) } else { "" }, table: parts[n - 1].clone(), columns }
+}
+
+/// A reference with a line of its own, or several in a block.
+priv fn Reader.long_ref(mut r: Reader, mut refs: Vec<RawRef>) fails { Problem } {
+    let name = if r.now().sort is .Word | .Name { r.name("a name")? } else { "" }
+    let _ = r.settings()?
+    if r.skip(":") { refs.push(r.one_ref(name)?); return }
+    r.need("{")?
+    while !r.skip("}") { refs.push(r.one_ref(name)?) }
+}
+
+priv fn Reader.one_ref(mut r: Reader, name: str) -> RawRef fails { Problem } {
+    let line = r.now().line
+    let left = r.place()?
+    let sign = r.sign()?
+    let out = RawRef { name: name.clone(), left: .Some(left), sign, right: r.place()?, line }
+    for s in r.settings()? {
+        if s.key == "delete" { out.on_delete = std.text.lower(s.text(r)) }
+        if s.key == "update" { out.on_update = std.text.lower(s.text(r)) }
+    }
+    for a in [out.on_delete.clone(), out.on_update.clone()] {
+        let is_known = a is "" | "cascade" | "restrict" | "set null" | "set default" | "no action"
+        if !is_known { fail Problem { line, why: "“${a}” is nothing that a reference can do." } }
+    }
+    out
+}

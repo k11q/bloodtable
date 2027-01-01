@@ -51,7 +51,7 @@ build/bloodtable                                           # or with a file or a
 build/bloodtable shop.db
 build/bloodtable postgres://user@localhost/shop
 build/bloodtable mysql://user@localhost/shop
-build/bloodtable "Shop production" report.sql              # a saved connection, and a file for its editor
+build/bloodtable "Shop production" report.sql              # a saved connection, and a file for a tab, also .dbml or .board
 ```
 
 **Use in Terminal…** in the Help menu shows the line that makes `bloodtable` a command there.
@@ -150,7 +150,7 @@ into the app instead.
 | Command-L | Show the saved connections |
 | Command-Delete, in the list of connections | Ask to remove the selected ones |
 | Control-Command-Up and Down | Go to the open connection before or after |
-| Command-O | Open a SQLite or DuckDB file, or a `.sql` file in a tab |
+| Command-O | Open a SQLite or DuckDB file, or a `.sql` or `.dbml` file in a tab |
 | Command-Return | Run the selected SQL, or the statement at the cursor |
 | Shift-Command-Return | Run everything in the editor |
 | Option-Command-Return | Run without the limit of 10,000 rows |
@@ -185,7 +185,7 @@ into the app instead.
 | Control-Option-Up and Down | Move the line between the editor and the results. A double-click on it moves it back |
 | Command-S | Save changed rows, a changed structure, the `.sql` file or the saved query of the tab, or name a new query. Marked tables come after those |
 | Shift-Command-S | Save the SQL of the tab as a `.sql` file, and stay with that file |
-| Option-Command-1 to 4 | Show data, structure, the rows as JSON, or a chart |
+| Option-Command-1 to 5 | Show data, structure, the rows as JSON, a chart or a map |
 | Option-Command-I | Show the whole row beside the grid |
 | Option-Shift-Command-D | Show who is connected to the server |
 | Option-Shift-Command-U | Show its users and roles |
@@ -508,7 +508,7 @@ foreign keys, and you can choose another one or another kind of join. The query 
 
 **Link a Folder of SQL Files…** in the File menu shows a folder in the list of queries, with all SQL files below it. They open in tabs and
 are saved where they are. If the folder belongs to a Git repository, each file says whether it is new or changed, and you can commit, pull,
-push, look at earlier versions and take back changes. The first lines of a file can say what it is:
+push, look at earlier versions and put one back, and take back changes. The first lines of a file can say what it is:
 
 ```sql
 -- name: Late orders
@@ -642,6 +642,19 @@ and one that splits the rows into series. The pointer or the arrow keys show the
 added up. At most 2,000 points and 20 series are drawn; the bar at the bottom says what was left out. Dates have the same distance
 from each other, in the order of the rows.
 
+## Maps
+
+If a column of the loaded rows has points, lines or areas, **⌥⌘5** or **Map** beside **Chart** shows them on a map. It reads PostGIS, the points and polygons of
+PostgreSQL itself, MySQL, MariaDB, ClickHouse, GeoJSON, `geo_point` of Elasticsearch, and WKT or WKB from anywhere. Two columns with latitude and longitude work too, such as `lat` and
+`lng`, or `pickup_latitude` and `pickup_longitude`. If there are several, **Places** chooses.
+
+Drag or scroll to move the map, and hold ⌘ while you scroll to zoom. Click a shape to select its row, and double-click it to go to that row in the table. The
+arrow keys go from row to row. The bar at the bottom says how many rows are not on the map, and why. Values up to 32,000 bytes are loaded whole for this, but
+only 1,000 bytes of a text in SQLite and DuckDB. A hidden column has no map until you reveal the whole column.
+
+The land is part of the app, so a map asks no server, and nobody learns what you look at. It is coarse: it has no streets, borders or names. Coordinates in
+degrees (such as WGS 84) and Web Mercator are on that map. All others are drawn flat, without land. Curves are not drawn. The panel at the right (⌥⌘I) has a small map of each shape in the row.
+
 ## Change tables
 
 **Structure** shows the columns, indexes, foreign keys, checks and triggers of a table, and the SQL that makes
@@ -696,8 +709,11 @@ There PostgreSQL can take along what depends on the tables, and MySQL and MariaD
 table and those it is linked with, right-click it and choose **Show links in a diagram**. Drag boxes to where you want them: each connection
 keeps that, and a button in the bar arranges them automatically again. The bar also chooses whether a table shows its columns, only its keys, or only its name. Scroll or drag to move, and hold Command while you scroll to zoom. Click a table to
 see what it is linked with, double-click it for its rows, and right-click it for its structure. Hold Shift or Command to pick several tables,
-and join them in a query with the menu of a right click. **⋯** starts a new table, exports a PNG, PDF, SVG, Mermaid or Graphviz file, and says what is
+and join them in a query with the menu of a right click. **⋯** starts a new table, exports a PNG, PDF, SVG, Mermaid, Graphviz or DBML file, and says what is
 shown: views, lines from table to table instead of column to column, and tables that only link two others as lines.
+
+DBML is the text of dbdiagram.io. Such a file has all columns, whatever the diagram shows. The other way round, open a `.dbml` file or drop it on the window:
+a new tab has the SQL that makes its tables in the database of this connection. Comments at the top say what is different there. Nothing runs before you run it.
 
 The diagram changes tables too. The panel at the right shows the columns and foreign keys of the picked table, and a click opens one of them. The menu
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
@@ -1073,6 +1089,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/masking.blood` | Which values are hidden, and what the user revealed |
 | `app/rows/viewer.blood` | Whole values that no cell can show: hex, pictures and JSON |
 | `app/boards/chart.blood` | A chart of the loaded rows |
+| `app/maps/maps.blood` | The map of the loaded rows: which columns have places, and what is selected |
+| `app/ui/camera.blood` | Moving and zooming the diagram and the map |
 | `app/boards/tiles.blood`, `app/boards/tilelook.blood`, `app/boards/boardfilters.blood`, `app/boards/boardfile.blood` | Boards: when tiles run, what they show, their filters and their files |
 | `app/boards/shapes.blood` | Pictures as shapes, which the window paints and a file gets as SVG |
 | `app/rows/elements.blood` | The elements of a list in a cell |
@@ -1109,8 +1127,10 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
+| `packages/dbml/` | Reads and writes DBML, the plan of a database as text |
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
+| `packages/shapes/` | Reads points, lines and areas as databases write them, and lays them out for a map. `tools/land.py` makes its outline of the land |
 | `packages/textdiff/` | Compares two texts line by line |
 | `packages/lists/` | Reads and writes lists as each database does |
 | `packages/jsontree/` | JSON as a tree whose parts open and close |

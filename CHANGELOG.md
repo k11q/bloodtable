@@ -5,6 +5,7 @@ The newest changes are first. A release has the lines below its version.
 ## 0.1.0
 
 - Debug functions and procedures of PostgreSQL line by line, with breakpoints, variables and calls
+- A map of the points, lines and areas in the rows, without asking any server for it
 - `bloodtable query -c Shop "select …"` in Terminal, in scripts and in Shortcuts, with the connections of the app
 - The menu of a right click opens once, where the pointer is, and a right click elsewhere opens the menu of what is there
 - Connect to MongoDB replica sets and `mongodb+srv://`, Redis and Valkey Sentinel and Cluster, and OpenSearch
@@ -26,7 +27,8 @@ The newest changes are first. A release has the lines below its version.
 - Drop files on the window, and drag rows to other apps
 - Terminal tabs with a shell, the client of the database, or a shell on its SSH server
 - Numbers of the server, slow queries and tiles beside its sessions, and live messages of PostgreSQL, Redis and Valkey
-- Change tables in the diagram, and export it as a picture, Mermaid or DOT
+- Change tables in the diagram, and export it as a picture, Mermaid, DOT or DBML
+- Open a DBML file as the SQL that makes its tables
 - Save several databases at once
 - Projects, linked folders and encrypted exports for connections, and passwords of other apps
 - Hide values until they are revealed

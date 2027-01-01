@@ -21,7 +21,7 @@ LIMITS = {
     "copies": 0,
 }
 # How many fields the largest structs may have. `Settings` stays flat, because it is the file with the settings.
-FIELDS = {"App": 39, "Workspace": 38, "Tab": 37, "Settings": 79}
+FIELDS = {"App": 39, "Workspace": 38, "Tab": 38, "Settings": 79}
 GIVEN = ("vim_cases",)
 # Functions that may be long or deep, and why splitting them would make them harder to follow.
 LISTS = "One entry for each command, in the order of the menu."
@@ -100,6 +100,7 @@ APART = {
     "app/session/compare.blood app/session/dump.blood": DRIVERS,
     "app/workspace/workspace.blood packages/connections/src/model.blood": "One arm for each database.",
     "packages/connections/src/draft.blood packages/connections/src/model.blood": "What is typed in the form, and what is kept.",
+    "packages/dbml/src/dbml.blood packages/structure/src/structure.blood": "A plan says less about a table than a database does, and the package knows nothing of SQL.",
     "packages/elastic/src/tokens.blood packages/mongosh/src/statements.blood": "Two packages that know nothing of each other.",
     "packages/httpwire/src/wire.blood packages/httpwire/src/wire.blood": "The stream is moved out and must be put back, which only the same function can do.",
     "packages/sqltext/src/elastic.blood packages/sqltext/src/mongo.blood": "One arm for each kind of token.",

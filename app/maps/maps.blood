@@ -1,0 +1,374 @@
+/// A map of the places in the loaded rows, instead of the rows.
+namespace bloodtable
+
+/// A column with shapes, or one with the latitude and `across` with the longitude.
+@derive(Eq, Show) pub struct PlaceColumns { pub column: str, pub across: str = "" }
+
+pub struct MapView {
+    pub from: PlaceColumns
+    /// What is drawn. Its rows are in order.
+    pub layout: shapes.Layout = shapes.Layout {}
+    /// The land, if the shapes are on the earth.
+    pub land: Vec<Vec<shapes.Point>> = []
+    pub camera: Camera = Camera { x: 0.0, y: 0.0 }
+    /// How many rows are not on the map, and why.
+    pub left: Vec<str> = []
+    /// The shape below the pointer.
+    pub near: Option<u64> = .None
+    pub hold: Option<Hold> = .None
+    pub choosing: bool = false
+    /// It is of the rows that are here now, with these changes.
+    pub is_fresh: bool = false
+    pub edits: bloodtable.edits.Edits = bloodtable.edits.Edits {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum MapMsg {
+    /// Shows the map, or the rows again.
+    Toggle
+    /// Opens the menu with the columns, or closes it.
+    Choose(bool)
+    Pick(u64)
+    Near(Option<u64>)
+    Scroll { dx: f64, dy: f64, view: datagrid.Size }
+    /// Zooms around a point of the view.
+    Zoom { by: f64, x: f64, y: f64, view: datagrid.Size }
+    /// Shows all of it.
+    Fit
+    Press { x: f64, y: f64 }
+    Drag { x: f64, y: f64, view: datagrid.Size }
+    /// Lets go. Without a move, that picks what is there.
+    Drop(datagrid.Size)
+    /// Goes to the shape of the next row that has one, or of the one before.
+    Step { back: bool, view: datagrid.Size }
+}
+
+/// So many rows are enough to know what a column has, because this is asked each time the window is drawn.
+priv const LOOKED_AT: u64 = 50
+/// How many columns of a row are shown beside the pointer.
+priv const MAP_FACTS: u64 = 4
+/// How far from the pointer a shape can be, in points of the view.
+priv const MAP_REACH: f64 = 8.0
+/// How many points of the view a degree can have: in all, and if everything is shown. A lone place shows what is around it.
+priv const LEAST_EARTH: f64 = 0.2
+priv const MOST_EARTH: f64 = 4_000_000.0
+priv const CLOSE_EARTH: f64 = 20_000.0
+priv const LONE_EARTH: f64 = 8.0
+/// Names of columns for both, which can stand alone or after another word.
+/// What one press of a button zooms by.
+priv const MAP_STEP: f64 = 2.0
+priv const LAT_NAMES: [str; 2] = ["latitude", "lat"]
+priv const LON_NAMES: [str; 4] = ["longitude", "long", "lng", "lon"]
+
+pub fn PlaceColumns.label(p: PlaceColumns) -> str { if p.across == "" { p.column.clone() } else { "${p.column} and ${p.across}" } }
+
+/// What is left of a name without the word for the latitude or longitude.
+priv fn without_word(name: str, words: [str]) -> Option<str> {
+    let low = std.text.lower(name)
+    for word in words {
+        if low == word { return .Some("") }
+        for mark in ["_", "-", " ", "."] {
+            if low.ends_with("${mark}${word}") { return .Some(low[0..low.len() - word.len() - 1].clone()) }
+            if low.starts_with("${word}${mark}") { return .Some(low[word.len() + 1..low.len()].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn Workspace.has_shapes(w: Workspace, col: u64) -> bool {
+    for row in 0..std.num.min(w.tab.rows.rows.len(), LOOKED_AT) {
+        match w.tab.rows.rows[row][col] {
+            .Null | .Missing => {}
+            .Text(text) | .Partial(text) => return shapes.is_likely(text)
+            .Blob { start, size } => return size > 20 && shapes.is_likely_bytes(start)
+        }
+    }
+    false
+}
+
+/// The columns from which a map can be drawn.
+pub fn Workspace.place_columns(w: Workspace) -> Vec<PlaceColumns> {
+    let out: Vec<PlaceColumns> = []
+    let names = w.tab.rows.columns
+    for col in 0..names.len() { if w.has_shapes(col) && !w.hides_column(col) { out.push(PlaceColumns { column: names[col].clone() }) } }
+    for lat in 0..names.len() {
+        let .Some(rest) = without_word(names[lat], LAT_NAMES) else { continue }
+        for lon in 0..names.len() {
+            if without_word(names[lon], LON_NAMES) == .Some(rest.clone()) && !w.hides_column(lat) && !w.hides_column(lon) {
+                out.push(PlaceColumns { column: names[lat].clone(), across: names[lon].clone() })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Whether the map is what the user sees.
+pub fn Workspace.shows_map(w: Workspace) -> bool { w.tab.map is .Some(_) && w.can_chart() }
+
+/// Whether there is something to draw a map of.
+pub fn Workspace.can_map(w: Workspace) -> bool { w.tab.map is .Some(_) || !w.place_columns().is_empty() }
+
+/// Whether the rows still have these columns, and may show them.
+priv fn Workspace.may_place(w: Workspace, p: PlaceColumns) -> bool {
+    for name in [p.column.clone(), p.across.clone()] {
+        if name == "" { continue }
+        let found: Option<u64> = try w.tab.rows.columns.index_of(name)
+        let .Some(col) = found else { return false }
+        if w.hides_column(col) { return false }
+    }
+    p.column != ""
+}
+
+pub fn Workspace.on_map(mut w: Workspace, msg: MapMsg) {
+    if msg == .Toggle {
+        w.tab.map = if w.tab.map is .None && w.can_chart() { .Some(MapView { from: PlaceColumns { column: "" } }) } else { .None }
+        w.wants.focus = .Some(.Grid)
+        return
+    }
+    let .Some(m) = std.mem.replace(mut w.tab.map, .None) else { return }
+    match msg {
+        .Toggle => {}
+        .Choose(on) => m.choosing = on
+        .Pick(i) => {
+            let all = w.place_columns()
+            m.choosing = false
+            if i < all.len() && all[i] != m.from { m.from = all[i].clone(); m.is_fresh = false }
+        }
+        .Near(near) => m.near = near
+        .Scroll { dx, dy, view } => { let c = m.seen(view); m.look_at(Camera { x: c.x + dx / c.zoom, y: c.y + dy / c.zoom, ..c }, view) }
+        .Zoom { by, x, y, view } => m.look_at(m.stage().zoomed(m.seen(view), by, tablemap.Point { x, y }, view), view)
+        .Fit => m.camera = m.stage().whole()
+        .Press { x, y } => m.hold = .Some(Hold { box: .None, x, y })
+        .Drag { x, y, view } => if m.hold is .Some(h) { m.drag(h, x, y, view) }
+        .Drop(view) => {
+            if m.hold is .Some(h) && !h.moved && m.at(h.x, h.y, view) is .Some(i) { w.pick_place(m, i) }
+            m.hold = .None
+        }
+        .Step { back, view } => if m.beside(w.picked_place(m), back) is .Some(i) {
+            w.pick_place(m, i)
+            m.show(i, view)
+        }
+    }
+    w.tab.map = .Some(move m)
+}
+
+priv fn MapView.drag(mut m: MapView, h: Hold, x: f64, y: f64, view: datagrid.Size) {
+    let (dx, dy) = (x - h.x, y - h.y)
+    if !h.moved && std.f64.abs(dx) + std.f64.abs(dy) < DRAG_FROM { return }
+    let c = m.seen(view)
+    m.look_at(Camera { x: c.x - dx / c.zoom, y: c.y - dy / c.zoom, ..c }, view)
+    m.hold = .Some(Hold { x, y, moved: true, ..h })
+    m.near = .None
+}
+
+priv fn MapView.beside(m: MapView, now: Option<u64>, back: bool) -> Option<u64> {
+    let count = m.layout.shapes.len()
+    if count == 0 { return .None }
+    let .Some(i) = now else { return .Some(0) }
+    if back { if i == 0 { .None } else { .Some(i - 1) } } else if i + 1 < count { .Some(i + 1) } else { .None }
+}
+
+/// Brings a shape into the middle if it is not in sight.
+priv fn MapView.show(mut m: MapView, i: u64, view: datagrid.Size) {
+    let (low, high) = (m.layout.shapes[i].low, m.layout.shapes[i].high)
+    let (x, y) = ((low.x + high.x) / 2.0, (low.y + high.y) / 2.0)
+    let lens = Lens { camera: m.seen(view), view }
+    let inside = lens.x(x) >= 0.0 && lens.x(x) <= view.w && lens.y(y) >= 0.0 && lens.y(y) <= view.h
+    if !inside { m.look_at(Camera { x, y, ..lens.camera }, view) }
+}
+
+/// Selects the row of a shape, which the table shows when it comes back.
+priv fn Workspace.pick_place(mut w: Workspace, m: MapView, i: u64) {
+    let cell = datagrid.Cell { row: m.layout.shapes[i].row, col: w.tab.grid.cursor.col }
+    w.tab.grid.apply(.Select(cell), w.tab.view)
+}
+
+/// The shape of the selected row.
+pub fn Workspace.picked_place(w: Workspace, m: MapView) -> Option<u64> {
+    for i in 0..m.layout.shapes.len() { if m.layout.shapes[i].row == w.tab.grid.cursor.row { return .Some(i) } }
+    .None
+}
+
+priv fn stage_of(l: shapes.Layout) -> Stage {
+    let none = shapes.Point { x: 0.0, y: 0.0 }
+    let (a, b) = l.extent() ?? (none, none)
+    let (low, high) = (tablemap.Point { x: a.x, y: a.y }, tablemap.Point { x: b.x, y: b.y })
+    let size = std.f64.max(b.x - a.x, b.y - a.y)
+    if l.is_earth { return Stage { low, high, least: LEAST_EARTH, most: MOST_EARTH, close: if size > 0.0 { CLOSE_EARTH } else { LONE_EARTH } } }
+    // Nobody knows how large the steps of these are, so the shapes themselves say what is near.
+    if size > 0.0 { Stage { low, high, least: 20.0 / size, most: 10_000_000.0 / size, close: 10_000_000.0 / size } }
+        else { Stage { low, high, least: 0.01, most: 10_000.0, close: 1.0 } }
+}
+
+pub fn MapView.stage(m: MapView) -> Stage { stage_of(m.layout) }
+
+/// What a view of this size shows, with the zoom as it really is.
+pub fn MapView.seen(m: MapView, view: datagrid.Size) -> Camera { if m.camera.fits { m.stage().seen(m.camera, view) } else { m.camera } }
+
+/// Moves the view. On the earth, one can look around, also far from the shapes.
+priv fn MapView.look_at(mut m: MapView, c: Camera, view: datagrid.Size) {
+    let world = tablemap.Point { x: shapes.WORLD, y: shapes.WORLD }
+    let s = m.stage()
+    m.camera = (if m.layout.is_earth { Stage { low: tablemap.Point { x: 0.0 - world.x, y: 0.0 - world.y }, high: world, ..s } } else { s }).held(c, view)
+}
+
+/// The shape at a point of the view.
+pub fn MapView.at(m: MapView, x: f64, y: f64, view: datagrid.Size) -> Option<u64> {
+    let c = m.seen(view)
+    let p = c.point(x, y, view)
+    m.layout.at(shapes.Point { x: p.x, y: p.y }, MAP_REACH / c.zoom)
+}
+
+/// Draws the map again if the rows or what the user chose changed.
+pub fn Workspace.renew_map(mut w: Workspace) {
+    let .Some(m) = std.mem.replace(mut w.tab.map, .None) else { return }
+    if (!m.is_fresh || m.edits != w.tab.edits) && !w.tab.rows.columns.is_empty() {
+        if !w.may_place(m.from) {
+            let all = w.place_columns()
+            // Without places, the rows are there again.
+            if all.is_empty() { return }
+            m.from = all[0].clone()
+        }
+        w.read_places(mut m)
+        // A change is no reason to look elsewhere.
+        if !m.is_fresh { m.camera = m.stage().whole() }
+        m.edits = w.tab.edits.clone()
+        m.near = .None
+        m.hold = .None
+        m.is_fresh = true
+    }
+    w.tab.map = .Some(move m)
+}
+
+/// Why rows are not on the map: nothing is there, it cannot be read, only its start is here, or nobody could look at it.
+priv struct Left { none: u64 = 0, broken: u64 = 0, cut: u64 = 0, curved: u64 = 0, large: u64 = 0 }
+
+priv fn Workspace.read_places(w: Workspace, mut m: MapView) {
+    let found: Vec<(u64, shapes.Shape)> = []
+    let left = Left {}
+    let col = w.tab.rows.columns.index_of(m.from.column) ?? 0
+    let across: Option<u64> = try w.tab.rows.columns.index_of(m.from.across)
+    for row in 0..w.tab.grid.layout.rows() {
+        match if across is .Some(x) { try w.pair_at(row, col, x) } else { try w.shape_at(row, col) } {
+            .Ok(shape) => found.push((row, shape.clone()))
+            .Err(why) => left.add(why)
+        }
+    }
+    m.layout = shapes.lay_out(found)
+    m.land = if m.layout.is_earth { shapes.land() } else { [] }
+    m.left = left.notes(m.layout)
+}
+
+/// Why a cell has no shape.
+priv enum NoPlace { Nothing, Cut, Shape(shapes.Problem) }
+
+priv fn Left.add(mut l: Left, why: NoPlace) {
+    match why {
+        .Nothing | .Shape(.Empty) => l.none += 1
+        .Cut => l.cut += 1
+        .Shape(.Curved) => l.curved += 1
+        .Shape(.TooLarge) => l.large += 1
+        .Shape(.Unknown) | .Shape(.Broken) => l.broken += 1
+    }
+}
+
+priv fn Left.notes(l: Left, layout: shapes.Layout) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, one, more) in [
+        (l.none, "has no place", "have no place"), (l.broken, "cannot be read", "cannot be read"),
+        (l.cut, "is too long and only here in part", "are too long and only here in part"), (l.curved, "has curves", "have curves"),
+        (l.large, "has too many points", "have too many points"), (layout.outside, "is not on the earth", "are not on the earth"),
+        (layout.others, "has other coordinates", "have other coordinates")
+    ] {
+        if n > 0 { out.push("${grouped(n)} ${if n == 1 { one } else { more }}") }
+    }
+    out
+}
+
+/// The cell as it is now, with unsaved changes.
+priv fn Workspace.place_cell(w: Workspace, row: u64, col: u64) -> bloodtable.session.Cell {
+    if w.tab.edits.is_empty() { w.tab.rows.rows[row][col].clone() } else { w.stored_at(datagrid.Cell { row, col }) }
+}
+
+priv fn Workspace.shape_at(w: Workspace, row: u64, col: u64) -> shapes.Shape fails { NoPlace } { shape_in(w.place_cell(row, col))? }
+
+priv fn shape_in(cell: bloodtable.session.Cell) -> shapes.Shape fails { NoPlace } {
+    match cell {
+        .Null | .Missing | .Text("") => fail NoPlace.Nothing
+        .Partial(_) => fail NoPlace.Cut
+        .Text(text) => try { shapes.read(text)? } catch { why => fail NoPlace.Shape(why) }
+        .Blob { start, size } => {
+            if start.len() < size { fail NoPlace.Cut }
+            try { shapes.read_bytes(start)? } catch { why => fail NoPlace.Shape(why) }
+        }
+    }
+}
+
+priv fn Workspace.pair_at(w: Workspace, row: u64, lat: u64, lon: u64) -> shapes.Shape fails { NoPlace } {
+    let (.Some(y), .Some(x)) = (text_in(w.place_cell(row, lat)), text_in(w.place_cell(row, lon))) else { fail NoPlace.Nothing }
+    let (.Some(y), .Some(x)) = (shapes.number(y), shapes.number(x)) else { fail NoPlace.Shape(.Broken) }
+    shapes.Shape { parts: [.Spot(shapes.Point { x, y })], system: .Some(shapes.DEGREES) }
+}
+
+/// The map of one value, if it looks like a shape and can be read.
+pub fn map_of(cell: bloodtable.session.Cell) -> Option<shapes.Layout> {
+    let likely = match cell {
+        .Text(text) => shapes.is_likely(text)
+        .Blob { start, size } => size > 20 && start.len() == size && shapes.is_likely_bytes(start)
+        _ => false
+    }
+    if !likely { return .None }
+    let shape: Option<shapes.Shape> = try shape_in(cell)
+    let l = shapes.lay_out([(0u64, shape?)])
+    if l.shapes.is_empty() { .None } else { .Some(l) }
+}
+
+/// What is on the map and what is not, for the status bar.
+pub fn Workspace.map_says(w: Workspace, view: datagrid.Size) -> str {
+    let .Some(m) = w.tab.map else { return "" }
+    let out = "${count(m.layout.shapes.len(), "row")} on the map"
+    if w.tab.rows.more { out.push(", of the ${count(w.tab.rows.rows.len(), "loaded row")}") }
+    out.push(".")
+    if !m.left.is_empty() { out.push(" Not on it: ${std.text.join(m.left, ", ")}.") }
+    let lens = Lens { camera: m.seen(view), view }
+    if !map_parts(m.layout, lens, m.near, w.picked_place(m)).is_all() { out.push(" Zoom in to see all of them.") }
+    out
+}
+
+/// The same for the map or the chart, if one of them is shown. `size` is the room for the rows.
+pub fn Workspace.picture_says(w: Workspace, size: datagrid.Size) -> str {
+    if w.shows_map() { w.map_says(map_view(size)) } else if w.shows_chart() && w.tab.edits.is_empty() { w.chart_says() } else { "" }
+}
+
+/// The first columns of the row of a shape.
+pub fn Workspace.map_facts(w: Workspace, m: MapView, i: u64) -> Vec<(str, str)> {
+    if i >= m.layout.shapes.len() { return [] }
+    let out: Vec<(str, str)> = []
+    for col in 0..w.tab.rows.columns.len() {
+        let name = w.tab.rows.columns[col].clone()
+        if out.len() == MAP_FACTS || name == m.from.column && m.from.across == "" { continue }
+        out.push((name, match w.cell_at(datagrid.Cell { row: m.layout.shapes[i].row, col }) {
+            .Text(text) | .Partial(text) => text.clone()
+            .Null => "NULL"
+            .Missing => "No field"
+            .Blob { size, .. } => count(size, "byte")
+        }))
+    }
+    out
+}
+
+/// How long the line of the scale is, and what it stands for. `step` is how much one point of the view is.
+pub fn scale_line(step: f64, is_earth: bool) -> (str, f64) {
+    let most = step * 120.0
+    let ten = std.f64.pow(10.0, std.f64.floor(std.f64.log10(most)))
+    let size = if most >= 5.0 * ten { 5.0 * ten } else if most >= 2.0 * ten { 2.0 * ten } else { ten }
+    let label = if !is_earth { scale_number(size) } else if size >= 1000.0 { "${scale_number(size / 1000.0)} km" } else { "${scale_number(size)} m" }
+    (label, size / step)
+}
+
+/// Such as 0.05 or 2,000.
+priv fn scale_number(n: f64) -> str {
+    if n >= 1.0e15 || n < 1.0e-6 { return "${n}" }
+    if n >= 1.0 { grouped(std.f64.round(n).to_u64()) } else { charts.number(n, std.f64.ceil(0.0 - std.f64.log10(n) - 1.0e-9).to_u64()) }
+}

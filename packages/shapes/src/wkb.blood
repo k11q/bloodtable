@@ -1,0 +1,106 @@
+/// Shapes as bytes: WKB and EWKB of both byte orders, and what MySQL keeps. Every count is checked against what is left of the bytes.
+namespace shapes
+
+/// Its marks for height, measure and a system.
+priv const HAS_Z: u32 = 0x8000_0000
+priv const HAS_M: u32 = 0x4000_0000
+priv const HAS_SYSTEM: u32 = 0x2000_0000
+
+priv struct Bytes { bytes: Vec<u8>, at: u64 = 0, is_little: bool = true, parts: Parts = Parts {} }
+
+priv fn Bytes.take(mut b: Bytes, size: u64) -> u64 fails { Problem } {
+    if size > b.bytes.len() - b.at { fail Problem.Broken }
+    let out: u64 = 0
+    for k in 0..size {
+        let byte = b.bytes[b.at + k].to_u64()
+        out = if b.is_little { out | byte << (k * 8) } else { out << 8 | byte }
+    }
+    b.at += size
+    out
+}
+
+priv fn Bytes.real(mut b: Bytes) -> f64 fails { Problem } { std.f64.from_bits(b.take(8)?) }
+
+/// How many things of at least `size` bytes come now.
+priv fn Bytes.count(mut b: Bytes, size: u64) -> u64 fails { Problem } {
+    let n = b.take(4)?
+    if n > (b.bytes.len() - b.at) / size { fail Problem.Broken }
+    n
+}
+
+/// `more` is how many numbers follow the first two of each point.
+priv fn Bytes.points(mut b: Bytes, more: u64) -> Vec<Point> fails { Problem } {
+    let out: Vec<Point> = []
+    for _ in 0..b.count(16 + 8 * more)? {
+        let (x, y) = (b.real()?, b.real()?)
+        b.at += 8 * more
+        out.push(b.parts.point(x, y)?)
+    }
+    out
+}
+
+/// Reads one shape, and gives its system.
+priv fn Bytes.shape(mut b: Bytes, depth: u64) -> Option<u32> fails { Problem } {
+    if depth > MAX_DEPTH { fail Problem.TooLarge }
+    let order = b.take(1)?
+    if order > 1 { fail Problem.Broken }
+    b.is_little = order == 1
+    let word = b.take(4)?.to_u32()
+    let kind = word & 0x0fff_ffff
+    let iso = kind / 1000
+    if iso > 3 { fail Problem.Broken }
+    let more: u64 = (if word & HAS_Z != 0 || iso == 1 || iso == 3 { 1 } else { 0 }) + (if word & HAS_M != 0 || iso >= 2 { 1 } else { 0 })
+    let system: Option<u32> = if word & HAS_SYSTEM != 0 { .Some(b.take(4)?.to_u32()) } else { .None }
+    match kind % 1000 {
+        1 => {
+            let (x, y) = (b.real()?, b.real()?)
+            for _ in 0..more { let _ = b.real()? }
+            // An empty point has no other form here.
+            if !(std.f64.is_nan(x) && std.f64.is_nan(y)) { let p = b.parts.point(x, y)?; b.parts.line([p]) }
+        }
+        2 => { let p = b.points(more)?; b.parts.line(p) }
+        3 | 17 => {
+            let rings: Vec<Vec<Point>> = []
+            for _ in 0..b.count(4)? { rings.push(b.points(more)?) }
+            b.parts.area(rings)
+        }
+        4 | 5 | 6 | 7 | 15 | 16 => {
+            let little = b.is_little
+            for _ in 0..b.count(9)? { let _ = b.shape(depth + 1)? }
+            b.is_little = little
+        }
+        8 | 9 | 10 | 11 | 12 | 13 | 14 => fail Problem.Curved
+        _ => fail Problem.Broken
+    }
+    system
+}
+
+priv fn read_wkb(bytes: [u8]) -> Shape fails { Problem } {
+    let b = Bytes { bytes: bytes.to_vec() }
+    let system = b.shape(0)?
+    if b.at != b.bytes.len() { fail Problem.Broken }
+    b.parts.shape(system)?
+}
+
+/// Reads WKB, or four bytes with the number of the system and then WKB, as MySQL has it. Only one of both can use up all bytes.
+pub fn read_bytes(bytes: [u8]) -> Shape fails { Problem } {
+    let plain = try read_wkb(bytes)
+    match move plain {
+        .Ok(shape) => return shape
+        .Err(problem) => if problem != .Broken || bytes.len < 9 { fail problem }
+    }
+    let system = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    let shape = read_wkb(bytes[4..bytes.len])?
+    Shape { system: if system == 0 { .None } else { .Some(system) }, parts: shape.parts }
+}
+
+/// The same for bytes as `is_likely` for a text.
+pub fn is_likely_bytes(bytes: [u8]) -> bool { begins_wkb(bytes) || bytes.len >= 9 && begins_wkb(bytes[4..bytes.len]) }
+
+priv fn begins_wkb(bytes: [u8]) -> bool {
+    if bytes.len < 5 || bytes[0] > 1 { return false }
+    let b = Bytes { bytes: bytes[0..5].to_vec(), at: 1, is_little: bytes[0] == 1 }
+    let word: Option<u64> = try b.take(4)
+    let kind = (word ?? 0).to_u32() & 0x0fff_ffff
+    kind / 1000 <= 3 && kind % 1000 >= 1 && kind % 1000 <= 17
+}
