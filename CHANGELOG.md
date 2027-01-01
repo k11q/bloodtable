@@ -2,7 +2,7 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.1.1
 
 - Cassandra and ScyllaDB: keyspaces, tables, views and types, rows with filters and pages, and changes that are only made if the row is as it was loaded. The app asks before a filter reads the whole cluster
 - The window opens in less than half the time, and the logos of the databases are there from the first moment
