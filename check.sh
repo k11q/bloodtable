@@ -29,7 +29,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${dynamo:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${dynamo:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -114,6 +114,22 @@ if docker info >/dev/null 2>&1; then
     dynamo=$(docker run -d --rm -m 700m -p 127.0.0.1::8000 amazon/dynamodb-local:3.3.2)
     wait_for "$dynamo" curl -s "http://$(docker port "$dynamo" 8000/tcp)"
     export BLOODTABLE_TEST_DYNAMO="dynamodb://$(docker port "$dynamo" 8000/tcp)"
+
+    # Each version has a login of its own, and the third makes its token itself.
+    influx1=$(docker run -d --rm -m 300m -p 127.0.0.1::8086 -e INFLUXDB_HTTP_AUTH_ENABLED=true -e INFLUXDB_ADMIN_USER=ann -e INFLUXDB_ADMIN_PASSWORD=s3cret \
+        -e INFLUXDB_DB=metrics influxdb:1.13.2-alpine)
+    influx2=$(docker run -d --rm -m 400m -p 127.0.0.1::8086 -e DOCKER_INFLUXDB_INIT_MODE=setup -e DOCKER_INFLUXDB_INIT_USERNAME=ann -e DOCKER_INFLUXDB_INIT_PASSWORD=s3cret-password \
+        -e DOCKER_INFLUXDB_INIT_ORG=home -e DOCKER_INFLUXDB_INIT_BUCKET=metrics -e DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=s3cret-token influxdb:2.10.3-alpine)
+    influx3=$(docker run -d --rm -m 700m -p 127.0.0.1::8181 influxdb:3.12.4-core influxdb3 serve --node-id n --object-store memory)
+    # The first two start for themselves before they have the login, and then again.
+    wait_for "$influx1" curl -sf -u ann:s3cret "http://$(docker port "$influx1" 8086/tcp)/query?q=show%20databases"
+    wait_for "$influx2" curl -sf -H 'Authorization: Token s3cret-token' "http://$(docker port "$influx2" 8086/tcp)/api/v2/buckets?org=home&name=metrics"
+    wait_for "$influx3" curl -s "http://$(docker port "$influx3" 8181/tcp)/ping"
+    influx3_token=$(docker exec "$influx3" influxdb3 create token --admin | grep -o 'apiv3_[A-Za-z0-9_-]*' | head -n 1)
+    docker exec "$influx3" influxdb3 create database --token "$influx3_token" metrics >/dev/null
+    export BLOODTABLE_TEST_INFLUX1="influxdb://ann:s3cret@$(docker port "$influx1" 8086/tcp)/metrics"
+    export BLOODTABLE_TEST_INFLUX2="influxdb2://home:s3cret-token@$(docker port "$influx2" 8086/tcp)/metrics"
+    export BLOODTABLE_TEST_INFLUX3="influxdb3://:$influx3_token@$(docker port "$influx3" 8181/tcp)/metrics"
 
     # Servers that belong together tell their addresses, so these have the same ports on this Mac as in the container.
     spread=$(docker run -d --rm -m 300m -p 127.0.0.1:27101-27103:27101-27103 -p 127.0.0.1:27111-27112:27111-27112 -p 127.0.0.1:27121-27122:27121-27122 -v "$PWD/app/testdata:/testdata:ro" --entrypoint sh redis:8-alpine /testdata/redis.sh)

@@ -1,0 +1,285 @@
+/// Tests against real servers of InfluxDB 1, 2 and 3. `check.sh` starts them; without them these are skipped. Each has measurements of its own.
+namespace bloodtable.influx_server_tests
+
+/// The servers that there are.
+priv fn servers() -> Vec<(str, sqltext.Dialect)> needs { std.r#test.Asserts, std.sys.Env } {
+    let all: Vec<(str, sqltext.Dialect)> = [
+        (std.sys.Env.var("BLOODTABLE_TEST_INFLUX1") ?? "", .InfluxQl), (std.sys.Env.var("BLOODTABLE_TEST_INFLUX2") ?? "", .Flux)
+        (std.sys.Env.var("BLOODTABLE_TEST_INFLUX3") ?? "", .DataFusion)
+    ]
+    for (url, _) in all { if url == "" { std.r#test.skip("no test server") } }
+    all
+}
+
+/// The tables, and the replies to `requests`.
+priv fn ask(
+    url: str, d: sqltext.Dialect, requests: Vec<bloodtable.session.Request>, writable: bool = true,
+    start: bloodtable.session.Start = bloodtable.session.Start {}
+) -> (Vec<bloodtable.session.Table>, Vec<bloodtable.session.Reply>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let target = bloodtable.session.Target.Influx(bloodtable.session.Address { url: url.clone() }, d)
+    let all = [r.clone() for r in bloodtable.session_tests.ask(.Open { target, writable, start: start.clone() }, [r.clone() for r in requests])? if r != .Apart]
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${d}: ${all}") }
+    (if all[0] is .Tables(tables) { tables.clone() } else { [] }, [all[i].clone() for i in 1..all.len()])
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / bloodtable.SECOND_NS * bloodtable.SECOND_NS + 123456789 }
+
+/// Writes points, which the app itself never does.
+priv fn write(url: str, d: sqltext.Dialect, lines: str)
+    needs { std.r#test.Asserts, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails {
+        httpwire.Error, connections.BadUrl
+    } {
+    let found = connections.read_url(url)?
+    let .Host { host, port } = found.connection.place else { return }
+    let db = found.connection.database
+    let (path, login) = match d {
+        .InfluxQl => ("/write?db=${db}", "Basic ${std.enc.base64_str(std.bytes.of_str("${found.connection.user}:${found.password}"), .Standard)}")
+        .Flux => ("/api/v2/write?org=home&bucket=metrics", "Token ${found.password}")
+        _ => ("/api/v3/write_lp?db=metrics", "Bearer ${found.password}")
+    }
+    let request = httpwire.Request { path: path.clone(), headers: [("Authorization", login)], body: lines.clone() }
+    let answer = httpwire.send(httpwire.Server { host, port }, .None, .None, request)?
+    defer answer.close()
+    let raw = std.bytes.Bytes.new()
+    while answer.read(mut raw)? {}
+    if answer.status >= 300 { std.r#test.fail_msg("${d}: ${answer.status} ${std.text.from_utf8_lossy(raw.view_of())}") }
+}
+
+/// A name that no earlier run used.
+priv fn fresh(name: str) -> str needs { std.sys.Clock } { "${name}_${std.sys.Clock.wall().ns.to_u64() / 1_000_000}" }
+
+/// Two points of now and one that is ten days old. Returns the name of their measurement.
+priv fn fill(url: str, d: sqltext.Dialect) -> str
+    needs { std.r#test.Asserts, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails {
+        httpwire.Error, connections.BadUrl
+    } {
+    let (at, name) = (now() - 60 * bloodtable.SECOND_NS, fresh("m"))
+    write(url, d, "${name},host=a,region=eu\\ west load=1.5,n=9223372036854775807i,on=true,note=\"it's 5% \\\"x\\\"\" ${at}
+${name},host=b load=2,n=-9223372036854775808i ${at - 1}
+${name},host=a load=3 ${at - 864000 * bloodtable.SECOND_NS}
+")?
+    name
+}
+
+priv fn named(all: [bloodtable.session.Table], name: str) -> bloodtable.session.Table {
+    for t in all { if t.name == name && t.schema == "" { return t.clone() } }
+    bloodtable.session.Table { name: "missing" }
+}
+
+priv fn rows_of(r: bloodtable.session.Reply) -> bloodtable.session.Rows {
+    if r is .Rows(rows) { rows.clone() } else { bloodtable.session.Rows { columns: ["${r}"] } }
+}
+
+priv fn column(rows: bloodtable.session.Rows, name: str) -> Vec<bloodtable.session.Cell> {
+    for k in 0..rows.columns.len() { if rows.columns[k] == name { return [row[k].clone() for row in rows.rows] } }
+    [.Text("no ${name} in ${rows.columns}")]
+}
+
+priv fn browse(t: bloodtable.session.Table, look: bloodtable.look.Look, offset: u64 = 0, rows: u64 = 100) -> bloodtable.session.Request {
+    .Browse { table: t.clone(), look: look.clone(), offset, rows }
+}
+
+@tag("local")
+test "a table has its columns, and its rows keep their nanoseconds and digits" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let name = fill(url, d)?
+            let t = named(ask(url, d, [])?.0, name)
+            let kinds = ["${c.name} ${c.kind}" for c in t.types.all]
+            for c in ["host tag", "region tag"] { if !kinds.contains(c) { std.r#test.fail_msg("${d}: ${kinds}") } }
+            let (_, all) = ask(url, d, [browse(t, bloodtable.look.Look {})])?
+            let .Text(at) = column(rows_of(all[0]), "time")[0].clone() else { return std.r#test.fail_msg("${d}: ${all[0]}") }
+            let same = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "time", value: at }] }
+            let (_, all) = ask(url, d, [browse(t, same)])?
+            if rows_of(all[0]).rows.len() != 1 { std.r#test.fail_msg("${d}: ${all[0]}") }
+            let (_, all) = ask(url, d, [browse(t, bloodtable.look.Look {}),
+                browse(t, bloodtable.look.Look { span: .All }), browse(t, bloodtable.look.Look {}, 1, 1), .Structure(t.clone())
+            ])?
+            let rows = rows_of(all[0])
+            if rows.rows.len() != 2 { std.r#test.fail_msg("${d}: ${all[0]}") }
+            assert column(rows, "host") == [.Text("a"), .Text("b")] && column(rows, "region") == [.Text("eu west"), .Null]
+            assert column(rows, "n") == [.Text("9223372036854775807"), .Text("-9223372036854775808")] && column(rows, "on") == [.Text("true"), .Null]
+            assert column(rows, "note") == [.Text("it's 5% \"x\""), .Null]
+            let times = column(rows, "time")
+            assert times[0] is .Text(a) && a.contains(".123456789") && a.ends_with("Z") && times[1] is .Text(b) && b.contains(".123456788")
+            assert rows_of(all[1]).rows.len() == 3 && !rows_of(all[1]).more
+            assert column(rows_of(all[2]), "host") == [.Text("b")] && !rows_of(all[2]).more
+            assert all[3] is .Structure { found, .. } && found.columns.len() == 7
+        }
+    }
+}
+
+@tag("local")
+test "every condition is understood by its server, and finds what it says" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let name = fill(url, d)?
+            let t = named(ask(url, d, [])?.0, name)
+            let cases: Vec<(str, bloodtable.look.Compare, str, str)> = [
+                ("host", .Equals, "a", "a"), ("host", .NotEquals, "a", "b"), ("host", .InList, "a, x", "a"), ("host", .NotInList, "a, x", "b")
+                ("note", .Contains, "5%", "a"), ("note", .Contains, "IT'S", "a"), ("note", .StartsWith, "it's", "a"), ("note", .EndsWith, "\"x\"", "a")
+                ("note", .Contains, "5_", ""), ("note", .Matches, "[0-9]%", "a"), ("note", .Equals, "it's 5% \"x\"", "a"), ("region", .IsEmpty, "", "b")
+                ("region", .NotEmpty, "", "a"), ("load", .Greater, "1.7", "b"), ("load", .AtMost, "1.5", "a"), ("n", .Equals, "9223372036854775807", "a")
+                ("on", .Equals, "true", "a")
+            ]
+            let asked = [
+                browse(t, bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: c.0.clone(), compare: c.1, value: c.2.clone() }] })
+                for c in cases
+            ]
+            let (_, all) = ask(url, d, asked)?
+            for k in 0..cases.len() {
+                let found = [if c is .Text(text) { text.clone() } else { "-" } for c in column(rows_of(all[k]), "host")]
+                let wanted: Vec<str> = if cases[k].3 == "" { [] } else { [cases[k].3.clone()] }
+                if !rows_of(all[k]).rows.is_empty() && found != wanted || rows_of(all[k]).rows.is_empty() && !(all[k] is .Rows(_) && wanted.is_empty()) {
+                    std.r#test.fail_msg("${d} ${cases[k]}: ${all[k]}")
+                }
+            }
+        }
+    }
+}
+
+@tag("local")
+test "counting, a beginning of one's own, and a sorted page" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let name = fill(url, d)?
+            let t = named(ask(url, d, [])?.0, name)
+            let old = bloodtable.look.Look {
+                conditions: [bloodtable.look.Condition { column: "time", compare: .AtLeast, value: "2020-01-02 03:04" }]
+                sort: [bloodtable.look.Sort { column: "time" }]
+            }
+            let mine = bloodtable.look.Look { sql: .Some("(time > now() - ${if d == .DataFusion { "interval '30 days'" } else { "30d" }}) and host = 'a'") }
+            let counts = [bloodtable.look.Look {}, bloodtable.look.Look { span: .All }, old.clone(), mine.clone()]
+            let requests: Vec<bloodtable.session.Request> = [.Count { table: t.clone(), look: l.clone(), exact: true, few: 1000 } for l in counts]
+            requests.push(browse(t, old))
+            let (_, all) = ask(url, d, requests)?
+            let found = [if r is .Counted { total: .Some(.Exact(n)), .. } { "${n}" } else { "${r}" } for r in all[0..4]]
+            if found != ["2", "3", "3", "2"] { std.r#test.fail_msg("${d}: ${found}") }
+            if column(rows_of(all[4]), "load")[0] != .Text("3") && column(rows_of(all[4]), "load")[0] != .Text("3.0") { std.r#test.fail_msg("${d}: ${all[4]}") }
+        }
+    }
+}
+
+@tag("local")
+test "statements run in the language of each version, and an error is that of the server" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let name = fill(url, d)?
+            let run: Vec<str> = match d {
+                .InfluxQl => ["select mean(load) from ${name} where time > now() - 1h group by host", "show databases", "select nonsense("
+                    "explain select load from ${name}"]
+                .Flux => [
+                    "from(bucket: \"metrics\") |> range(start: -1h) |> filter(fn: (r) => r._measurement == \"${name}\" and r._field == \"load\")
+                    |> group(columns: [\"host\"])"
+                    "select mean(load) from ${name} where time > now() - 1h group by host", "from(bucket: \"none\") |> range(start: -1h)", "buckets()"
+                ]
+                _ => ["select host, avg(load) as load from ${name} where time > now() - interval '1 hour' group by host order by host", "show tables"
+                    "select nonsense(", "explain select 1"]
+            }
+            let (_, all) = ask(url, d, [.Run([s.clone()]) for s in run])?
+            assert column(rows_of(all[0]), "host") == [.Text("a"), .Text("b")]
+            let bad = [k for k in 0..run.len() if run[k].contains("nonsense") || run[k].contains("none")][0]
+            for k in 0..run.len() {
+                let fine = if k == bad { all[k] is .Failed(_) } else { !rows_of(all[k]).rows.is_empty() }
+                if !fine { std.r#test.fail_msg("${d} ${run[k]}: ${all[k]}") }
+            }
+        }
+    }
+}
+
+@tag("local")
+test "the databases are listed, and values where SQL can" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let name = fill(url, d)?
+            let t = named(ask(url, d, [])?.0, name)
+            let (_, all) = ask(url, d, [.Databases, .Values { column: "host", sql: bloodtable.look.values_sql(t, "host", bloodtable.look.Look {}, d, 10) }])?
+            assert all[0] is .Databases(names) && names.contains("metrics")
+            if all[1] is .Failed(_) == (d == .DataFusion) { std.r#test.fail_msg("${d}: ${all[1]}") }
+        }
+    }
+}
+
+@tag("local")
+test "a file gets every row, in the order of the columns" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let (at, name) = (now() - 60 * bloodtable.SECOND_NS, fresh("six"))
+            write(url, d, std.text.join(["${name},host=h${i % 3} n=${i}i ${at - i}" for i in 0..3000], "\n"))?
+            write(url, d, "${name},host=z n=7i,late=\"a,b\" ${at - 5000}")?
+            let t = named(ask(url, d, [])?.0, name)
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = dir.join("six.csv")?
+            let sql = bloodtable.look.all_sql(t, bloodtable.look.Look {}, d)
+            let (_, all) = ask(url, d, [.Export(bloodtable.session.Export { table: "six", sql, path: path.clone(), format: .Csv })])?
+            let text = std.sys.Fs.read_text(path)?
+            let lines = [l.clone() for l in text.split("\n") if l != ""]
+            if lines.len() != 3002 || !lines[3001].contains("\"a,b\"") { std.r#test.fail_msg("${d}: ${all} ${lines.len()} ${lines[0]}") }
+        }
+    }
+}
+
+@tag("local")
+test "a change runs only where it may, and version 3 has none" {
+    provide { bloodtable.session.Machine } {
+        for (server, d) in servers() {
+            let url = server.clone()
+            // Version 1 can lose sight of other points while it drops some, and the other tests run at the same time.
+            if d == .InfluxQl { let _ = ask(url, d, [.Run(["create database drops"])])?; url = url.replace("/metrics", "/drops") }
+            let name = fill(url, d)?
+            let sql = if d == .DataFusion { "delete from ${name}" } else { "drop measurement ${name}" }
+            let (_, all) = ask(url, d, [.Run([sql.clone()])], false)?
+            assert all[0] is .Failed(_) && named(ask(url, d, [])?.0, name).name == name
+            let (_, all) = ask(url, d, [.Run([sql.clone()])])?
+            if (all[0] is .Done(_)) == (d == .DataFusion) { std.r#test.fail_msg("${d}: ${all[0]}") }
+            assert (named(ask(url, d, [])?.0, name).name == "missing") == (d != .DataFusion)
+        }
+    }
+}
+
+@tag("local")
+test "a measurement of another retention policy is listed under it" {
+    provide { bloodtable.session.Machine } {
+        let (url, d) = servers()[0].clone()
+        let name = fill(url, d)?
+        let (_, all) = ask(url, d, [
+            .Run(["create retention policy \"long one\" on metrics duration 3000h replication 1"])
+            .Run(["select load into \"long one\".${name} from ${name} group by *"])
+        ])?
+        let tables = ask(url, d, [])?.0
+        let own = [t.clone() for t in tables if t.name == name && t.schema == "long one"]
+        if own.len() != 1 { std.r#test.fail_msg("${all} ${[t.schema.clone() for t in tables]}") }
+        let (_, all) = ask(url, d, [browse(own[0], bloodtable.look.Look {})])?
+        assert rows_of(all[0]).rows.len() == 2
+    }
+}
+
+@tag("local")
+test "a wrong token or version is refused, and never said" {
+    provide { bloodtable.session.Machine } {
+        for (url, d) in servers() {
+            let secret = connections.read_url(url)?.password
+            let target = bloodtable.session.Target.Influx(bloodtable.session.Address { url: url.replace(secret, "wr0ng") }, d)
+            let all = bloodtable.session_tests.ask(.Open { target, writable: true }, [])?
+            assert all[all.len() - 1] is .Failed(m) && m.contains("Authentication failed") && !m.contains("wr0ng")
+        }
+    }
+}
+
+@tag("local")
+test "a statement that takes too long ends, and the connection goes on" {
+    provide { bloodtable.session.Machine } {
+        let (url, d) = servers()[2].clone()
+        let slow = "select count(*) from generate_series(1, 1000000000000) as s(n) where n % 7 = 3"
+        let (_, all) = ask(url, d, [.Run([slow]), .Run(["select 1 as n"])], true, bloodtable.session.Start { limit: 1 })?
+        if !(all[0] is .Failed(m) && m.contains("long")) { std.r#test.fail_msg("${all}") }
+        assert column(rows_of(all[1]), "n") == [.Text("1")]
+    }
+}
