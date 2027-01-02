@@ -1,0 +1,99 @@
+/// Tests against a real server, which `check.sh` starts. Without it, these are skipped.
+namespace bolt
+
+priv fn server_url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let url = std.sys.Env.var("BLOODTABLE_TEST_NEO4J") ?? ""
+    if url == "" { std.r#test.skip("no test server") }
+    url
+}
+
+priv fn dialled(url: str, password: str = "test-1234", move roots: Option<tls.TrustStore> = .None) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let port = std.num.parse_u64(url[(url.find("localhost:") ?? 0) + 10..url.len()]) ?? 7687
+    let private = roots is .None
+    Conn.open(httpwire.Server { host: "localhost", port: port.to_u16() }, .None, move roots, Client { name: "bloodtable", login: .Some(Login { user: "neo4j", password: password.clone() }), is_private: private }) { => true }?
+}
+
+/// The first row of a statement, or its error.
+priv fn first(mut c: Conn, cypher: str, way: Way = Way {}) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = ""
+    try {
+        let _ = c.run(cypher, [], way) { => true }?
+        while (c.next { => true })? is .Some(row) { if out == "" { out = std.text.join([told(v, 1000).text.clone() for v in row], " | ") } }
+    } catch { e => out = "${e}" }
+    out
+}
+
+@tag("local")
+test "a real server takes this login, also with TLS, and no wrong one" {
+    provide { std.sys.Host } {
+        let url = server_url()
+        let c = dialled(url)?
+        assert c.version == (6, 1) && c.server == "Neo4j/2026.11.0"
+        c.close()
+        let roots = tls.TrustStore.from_pem(std.sys.Fs.read("app/testdata/ca.pem")?)?
+        let safe = dialled(url, "test-1234", .Some(move roots))?
+        assert first(mut safe, "return 1") == "1"
+        safe.close()
+        // Nobody vouches for this one.
+        let stranger = try { let c = dialled(url, "test-1234", .Some(tls.TrustStore.new()))?; c.close(); "open" } catch { e => "${e}" }
+        assert stranger.starts_with("Error.Tls")
+        let wrong = try { let c = dialled(url, "wr0ng")?; c.close(); "open" } catch { e => "${e}" }
+        assert wrong.starts_with("Error.Refused") && !wrong.contains("wr0ng")
+    }
+}
+
+@tag("local")
+test "a real server shows its values without loss" {
+    provide { std.sys.Host } {
+        let url = server_url()
+        let c = dialled(url)?
+        defer c.close()
+        for (cypher, want) in [
+            ("9223372036854775807", "9223372036854775807"), ("-9223372036854775808", "-9223372036854775808"), ("0.1 + 0.2", "0.30000000000000004"), ("'é😀'", "é😀")
+            ("[1, null, {a: 'x'}]", "[1, null, {a: 'x'}]"), ("date('-0044-03-15')", "-0044-03-15"), ("time('10:00:00.000000001+01:00')", "10:00:00.000000001+01:00")
+            ("datetime('2020-07-01T10:00[Europe/Paris]')", "2020-07-01T08:00:00Z[Europe/Paris]"), ("datetime('1900-01-01T00:00-03:30')", "1900-01-01T00:00:00-03:30")
+            ("duration('P14M3DT-0.5S')", "P1Y2M3DT-0.5S"), ("point({longitude: 1, latitude: 2, height: 3})", "point({srid: 4979, x: 1.0, y: 2.0, z: 3.0})")
+            ("vector([1.1, 2], 2, FLOAT32)", "vector([1.1, 2.0], 2, FLOAT32)"), ("uuid('550e8400-e29b-41d4-a716-446655440000')", "550e8400-e29b-41d4-a716-446655440000")
+        ] { assert first(mut c, "return ${cypher}") == want }
+        // What is written inside other values means the same to the server.
+        for cypher in [
+            "[date('+12345-01-01'), localtime('10:00:01'), datetime('2020-07-01T10:00[Europe/Paris]'), duration('P1M-2DT-3.25S'), 'a\\\\b\\'c']", "[vector([1, 2], 2, INTEGER8), uuid('550e8400-e29b-41d4-a716-446655440000')]"
+            "{`a b`: point({x: 1, y: 2}), c: -0.5}"
+        ] {
+            let text = first(mut c, "return ${cypher}")
+            assert first(mut c, "return ${text} = ${cypher}") == "true"
+        }
+        // No name can end early and become a part of the statement.
+        for odd in ["a\\u0060, 2 as b", "a`b", "\\", "a b"] {
+            let names = c.run("return 1 as ${name(odd)}", [], Way {}) { => true }?
+            c.finish({ => true })?
+            assert names == [odd.clone()]
+        }
+    }
+}
+
+@tag("local")
+test "a real server ends a statement at once, and refuses changes where only reading is allowed" {
+    provide { std.sys.Host } {
+        let url = server_url()
+        let c = dialled(url)?
+        defer c.close()
+        let until = std.sys.Clock.now() + 300000000
+        let _ = c.run("unwind range(1, 1000000000000) as x return count(x)", [], Way {}) { => true }?
+        let ended = try c.next { => std.sys.Clock.now() < until }
+        assert ended == .Err(.Stopped { finished: false }) && std.sys.Clock.now() - until < 2000000000
+        assert first(mut c, "return 2") == "2" && first(mut c, "show transactions yield currentQuery where currentQuery contains 'range(1, 1000000000000)' and not currentQuery contains 'show' return count(*)") == "0"
+        for change in ["create (:DriverTest)", "create index driver_test for (n:DriverTest) on (n.a)", "call { create (:DriverTest) } in transactions", "call db.createLabel('DriverTest')"] {
+            assert first(mut c, change, Way { only_reads: true }).contains("AccessMode")
+        }
+        // This is why it cannot be the only guard.
+        assert !first(mut c, "call db.clearQueryCaches()", Way { only_reads: true }).contains("Error")
+        // A change is kept once its rows are read, and not if it is stopped.
+        c.begin(Way {}) { => true }?
+        assert first(mut c, "create (n:DriverTest) return 1") == "1"
+        let _ = c.stop()?
+        assert first(mut c, "match (n:DriverTest) return count(n)") == "0"
+        assert first(mut c, "return '😀' as a, nope").contains("column: 19")
+    }
+}
