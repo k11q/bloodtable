@@ -1,0 +1,111 @@
+/// Values of a file that are no number where one belongs, and the rows that are shown before they are imported.
+namespace bloodtable
+
+priv const MISFITS: [bloodtable.session.Misfit; 3] = [.Skip, .Null, .Send]
+
+pub fn misfit_label(m: bloodtable.session.Misfit) -> str {
+    match m { .Skip => "Leave these rows out", .Null => "Import them without it", .Send => "Let the server decide" }
+}
+
+/// The columns of the file that go somewhere, each with the name that its values get.
+pub fn Intake.arriving(i: Intake) -> Vec<(u64, str)> {
+    let .Some(p) = i.peek else { return [] }
+    if i.fresh is .Some(f) && !f.columns.is_empty() { return [(c, f.columns[c].name.clone()) for c in 0..f.columns.len() if !f.columns[c].gone] }
+    if i.takes.is_empty() { return [(c, p.columns[c].name.clone()) for c in 0..p.columns.len()] }
+    let out: Vec<(u64, str)> = []
+    for c in 0..std.num.min(i.takes.len(), p.columns.len()) {
+        if i.takes[c] is .Some(to) { out.push((c, if to < i.columns.len() { i.columns[to].clone() } else { p.columns[c].name.clone() })) }
+    }
+    out
+}
+
+/// The columns of the file that go where only numbers can be.
+pub fn Workspace.number_columns(w: Workspace, i: Intake) -> Vec<u64> {
+    if w.dialect().has_documents() { return [] }
+    if i.fresh is .Some(f) { return [c for c in 0..f.columns.len() if !f.columns[c].gone && is_number_kind(f.columns[c].kind)] }
+    let .Some(table) = i.table else { return [] }
+    [c for (c, name) in i.arriving() if is_number_kind(w.kind_of(table, name))]
+}
+
+/// How many rows have a value that does not fit, and whether there can be more than that.
+pub fn Workspace.misfits(w: Workspace, i: Intake) -> (u64, bool) {
+    let .Some(p) = i.peek else { return (0, false) }
+    let (rows, more) = (std.Set.new<u64>(), false)
+    for c in w.number_columns(i) {
+        for row in p.columns[c].odds { let _ = rows.insert(row) }
+        if p.columns[c].odds.len() >= bloodtable.files.ODDS { more = true }
+    }
+    (rows.len(), more)
+}
+
+/// How many rows go to the server, as far as that is known.
+pub fn Workspace.arriving_rows(w: Workspace, i: Intake) -> u64 {
+    let .Some(p) = i.peek else { return 0 }
+    let (n, more) = w.misfits(i)
+    if i.misfit == .Skip && !more { p.count.saturating_sub(n) } else { p.count }
+}
+
+/// What does not fit, in words: how much of what, and where it begins.
+pub fn Workspace.misfit_text(w: Workspace, i: Intake) -> (str, str) {
+    let .Some(p) = i.peek else { return ("", "") }
+    let own = [c for c in w.number_columns(i) if !p.columns[c].odds.is_empty()]
+    if own.is_empty() { return ("", "") }
+    let (n, more) = w.misfits(i)
+    let first = p.columns[own[0]].odds[0]
+    for c in own { first = std.num.min(first, p.columns[c].odds[0]) }
+    let names = [name.clone() for (c, name) in i.arriving() if own.contains(c)]
+    let whose = if names.len() == 1 { names[0].clone() } else { "${names.len()} columns" }
+    let start = if more { "More than ${count(n, "row")}" } else { count(n, "row") }
+    ("${start} ${if n == 1 { "has" } else { "have" }} no number for ${whose}.", "The first is row ${grouped(first)}.")
+}
+
+/// Whether the value that is shown in this cell does not fit.
+pub fn Intake.is_misfit(i: Intake, numbers: Vec<u64>, row: u64, col: u64) -> bool {
+    let .Some(p) = i.peek else { return false }
+    if !numbers.contains(col) || row >= p.rows.len() { return false }
+    (try p.columns[col].odds.index_of(p.rows[row].0)) is .Ok(_)
+}
+
+/// Makes the grid anew once other rows or columns are shown.
+pub fn Workspace.fit_intake(mut w: Workspace) {
+    let .Some(i) = w.jobs.intake.clone() else { return }
+    let .Some(p) = i.peek else { return }
+    let all = i.arriving()
+    if i.grid.layout.rows() == p.rows.len() && i.grid.layout.cols() == all.len() + 1 { return }
+    let widths: Vec<f64> = [std.f64.max(datagrid.fit_width(["${if p.rows.is_empty() { 0 } else { p.rows[p.rows.len() - 1].0 }}"]), 56.0)]
+    for (c, name) in all {
+        let texts: Vec<str> = [name.clone()]
+        for (_, row) in p.rows { if c < row.len() { texts.push(row[c].clone() ?? "NULL") } }
+        widths.push(std.f64.min(datagrid.fit_width(texts), MISFIT_COLUMN_W))
+    }
+    i.grid = datagrid.Grid.new(datagrid.Layout.new(widths, p.rows.len(), ROW_H))
+    i.grid.frozen = 1
+    i.grid.cursor = datagrid.Cell { row: 0, col: if all.is_empty() { 0 } else { 1 } }
+    i.grid.anchor = i.grid.cursor
+    w.jobs.intake = .Some(i)
+}
+
+/// Long texts are cut there.
+priv const MISFIT_COLUMN_W: f64 = 260.0
+
+/// Moves through the rows that are shown. Nothing there can be changed.
+pub fn Workspace.look_around(mut w: Workspace, move i: Intake, msg: IntakeMsg) {
+    match msg {
+        .Grid { action, view } => i.grid.apply(action, view)
+        .NextMisfit(view) => if i.peek is .Some(p) {
+            let (all, numbers) = (i.arriving(), w.number_columns(i))
+            let cols = all.len()
+            if cols == 0 || p.rows.is_empty() { return }
+            let now = i.grid.cursor.row * cols + i.grid.cursor.col.saturating_sub(1)
+            for step in 1..p.rows.len() * cols + 1 {
+                let at = (now + step) % (p.rows.len() * cols)
+                if i.is_misfit(numbers, at / cols, all[at % cols].0) {
+                    i.grid.apply(.Select(datagrid.Cell { row: at / cols, col: at % cols + 1 }), view)
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    w.jobs.intake = .Some(i)
+}

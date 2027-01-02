@@ -176,6 +176,7 @@ MANY = {
     "draw_split": WIDGET,
     "draw_sql": WIDGET,
     "choices": WIDGET,
+    "draw_task_page": WIDGET,
     "draw_picks": WIDGET,
     "view": WIDGET,
     "Structure.set": CELL,
