@@ -10,7 +10,10 @@ pub fn with_site(answers: Vec<(u16, str)>, client: |bloodtable.web.Site| -> ()) 
     let site = bloodtable.web.Site { host: "localhost", port: std.sys.Net.local_port(listener)?, trusts: std.sys.Fs.read("app/testdata/ca.pem")? }
     let heard = std.sync.Channel.unbounded<str>()
     scope {
-        let playing = fork { play(listener, answers, heard) }
+        let playing = fork {
+            let next: u64 = 0
+            play(listener, heard, answers.len()) { _ => next += 1; .Some((answers[next - 1].0, answers[next - 1].1.clone())) }
+        }
         client(site)
         // Those that never came.
         playing.cancel()
@@ -19,14 +22,17 @@ pub fn with_site(answers: Vec<(u16, str)>, client: |bloodtable.web.Site| -> ()) 
     heard.into_vec()
 }
 
-priv fn play(listener: std.os.Fd, answers: [(u16, str)], heard: std.sync.Channel<str>) needs { std.sys.Net, std.sys.Fs } {
+/// Takes so many connections, and gives each request what `answer` says, until that is `None`.
+pub fn play(listener: std.os.Fd, heard: std.sync.Channel<str>, most: u64, answer: |str| -> Option<(u16, str)>) needs { std.sys.Net, std.sys.Fs } {
     let made: Option<tls.TlsServer> = try {
         let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read("app/testdata/server.pem")?, std.sys.Fs.read("app/testdata/server.key")?, ["localhost"])?
         tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
     }
     let server = match move made { .Some(s) => s, .None => return }
     defer server.close()
-    for (status, body) in answers {
+    let ended = false
+    for _ in 0..most {
+        if ended { return }
         let _: Option<()> = try {
             let first = tls.io.Handshake.server_manual(server, std.sys.Net.accept(listener)?, [7; 32])
             let stream = loop (hs = first) { match move hs.advance()? { .Open { stream } => break stream, .Waiting { hs: next } => continue(next) } }
@@ -37,7 +43,11 @@ priv fn play(listener: std.os.Fd, answers: [(u16, str)], heard: std.sync.Channel
                 if !(flow is .Moved { .. }) { break next }
                 continue(next)
             }
-            let _ = heard.send(std.text.from_utf8_lossy(got.view_of()))
+            let request = std.text.from_utf8_lossy(got.view_of())
+            let _ = heard.send(request.clone())
+            let found = answer(request)
+            ended = found is .None
+            let (status, body) = found ?? (200u16, "")
             let (last, _) = last.write(
                 std.bytes.of_str("HTTP/1.1 ${status} X\r\nContent-Length: ${body.len()}\r\nLocation: https://elsewhere.example/\r\n\r\n${body}")
             )
