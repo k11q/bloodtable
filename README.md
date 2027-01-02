@@ -62,7 +62,8 @@ address like `postgres://` that another app hands over, only fills in the form, 
 There is no download for Linux yet, but the app can be built there. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
 
 - Control is the key that these pages and the menus call ⌘, and the Super key is ⌃. There is no menu bar: the search finds all commands
-- Passwords are never saved, so the app asks each time. They can also come from a variable, a file or a command. Sentinels with their own password do not work
+- Passwords are kept by the keyring of the desktop, such as GNOME Keyring or KWallet, where these pages say Keychain. If it is locked, the desktop asks you to unlock it. If you do not, the app asks for the password
+- Without a keyring, the app says so and asks for passwords each time. They are never written into a file, but can come from a variable, a file or a command. Sentinels with their own password then do not work
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
 - Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
 - Updates, runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
@@ -1186,6 +1187,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/shell/update.blood`, `app/shell/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
 | `app/shell/draw_updatecard.blood` | The card that tells of a new version |
 | `app/connections/keychain.blood` | Removes passwords that another version saved |
+| `app/connections/keyring.blood` | What has the Keychain's place on Linux, and waits there until it is unlocked |
 | `bin/boot` | How long the window takes to open, such as `bin/boot $PWD/build/bloodtable 20` |
 | `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
 | `app/rows/rowleads.blood` | Rows of other tables, opened in the row as JSON |
@@ -1248,6 +1250,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
 | `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back |
+| `packages/dbus/` | Speaks with the session bus of Linux, and with the keyring of the desktop on it |
 | `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/bolt/` | Speaks Bolt, the protocol of Neo4j, and writes its values as text |
 | `packages/passwordfield/` | A text field that shows dots |
