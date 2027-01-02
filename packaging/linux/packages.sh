@@ -24,7 +24,7 @@ ln -s bloodtable "$image/AppRun"; ln -s bloodtable.png "$image/.DirIcon"
 cat packaging/linux/runtime_licenses.txt /usr/share/common-licenses/LGPL-2.1 >> "$image/LICENSES.txt"
 curl -fsSL --retry 3 -o "$work/runtime" https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
 echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $work/runtime" | sha256sum -c
-mksquashfs "$image" "$work/squashfs" -quiet -no-progress -root-owned -comp zstd -Xcompression-level 22
+mksquashfs "$image" "$work/squashfs" -quiet -no-progress -root-owned -b 1M -comp zstd -Xcompression-level 22
 cat "$work/runtime" "$work/squashfs" > "$file.AppImage"; chmod 755 "$file.AppImage"
 
 root=$work/root; lib=$root/usr/lib/bloodtable
@@ -40,6 +40,7 @@ about=' Shows the tables and rows of databases such as PostgreSQL, MySQL, SQLite
 # It finds what a file needs only if that may be run. It would also strip the program, and offer the library to other packages.
 cat > "$work/bloodtable.spec" <<SPEC
 %global debug_package %{nil}
+%global _build_id_links none
 %global __os_install_post %{nil}
 %global __provides_exclude ^libwgpu_native
 %global __requires_exclude ^libwgpu_native

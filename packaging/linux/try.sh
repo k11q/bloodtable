@@ -36,7 +36,8 @@ tar -C /root -xf $file.tar.gz
 cmp /usr/lib/bloodtable/bloodtable /root/bloodtable/bloodtable
 
 find /root/.config/bloodtable -type f | sort > /tmp/before
-grep bloodtable /tmp/files > /tmp/own
+# Folders of the system stay.
+while read -r f; do [ -d "$f" ] && [[ $f != *bloodtable* ]] || echo "$f"; done < /tmp/files > /tmp/own
 if [ "$ID" = ubuntu ]; then quiet apt-get purge -yq bloodtable; else quiet rpm -e bloodtable; fi
 while read -r f; do [ ! -e "$f" ] && [ ! -L "$f" ] || { echo "$f is still there"; exit 1; }; done < /tmp/own
 find /root/.config/bloodtable -type f | sort | diff /tmp/before -
