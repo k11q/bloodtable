@@ -305,6 +305,9 @@ pub struct In {
     pub tally: bloodtable.session.Tally = bloodtable.session.Tally {}
     /// Those of the table that the rows have.
     pub columns: Vec<str> = []
+    /// The columns of the file that need a number, and what becomes of other values.
+    priv numbers: Vec<u64> = []
+    priv misfit: bloodtable.session.Misfit = .Send
     priv as_text: bool = false
     priv reader: rowtext.Reader
     priv inserts: rowtext.Inserts
@@ -380,6 +383,12 @@ pub const CHANGED: str = "The file has changed since you looked at it, so nothin
 /// How much of a file is shown.
 pub const SAMPLES: u64 = 3
 pub const SAMPLE_BYTES: u64 = 40
+/// So many rows with a value that is no number are known by their places.
+pub const ODDS: u64 = 1000
+/// How many rows are shown, and how many more with such a value.
+pub const SHOWN_ROWS: u64 = 200
+priv const SHOWN_ODDS: u64 = 20
+pub const SHOWN_BYTES: u64 = 200
 priv const PEEK_STATEMENTS: u64 = 100
 priv const PEEK_BYTES: u64 = 400
 
@@ -411,16 +420,20 @@ pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect
         let row = try { reader.next()? } catch { e => { p.problem = e.message; return .Peeked(p) } }
         let .Some(values) = row else { break }
         p.count += 1
+        let shows = p.count <= SHOWN_ROWS
         if id is .Some(i) && !ids.insert(std.text.lower(rowtext.plain(values[i]))) { id = .None }
         for i in 0..values.len() {
             guesses[i].add(values[i], !(format is .Csv | .Tsv))
             let text = if values[i] == .Null { "NULL" } else { rowtext.plain(values[i]) }
             if p.count <= SAMPLES { p.columns[i].samples.push(bloodtable.shortened(text, SAMPLE_BYTES)) }
             if values[i] == .Null { if p.columns[i].empty is .None { p.columns[i].empty = .Some(p.count) } }
-            else if p.columns[i].odd is .None && !(values[i] is .Bool(_)) && !is_number(text) {
-                p.columns[i].odd = .Some((p.count, bloodtable.shortened(text, SAMPLE_BYTES)))
+            else if is_odd(values[i]) {
+                if p.columns[i].odd is .None { p.columns[i].odd = .Some((p.count, bloodtable.shortened(text, SAMPLE_BYTES))) }
+                if p.columns[i].odds.len() < ODDS { p.columns[i].odds.push(p.count) }
+                if p.columns[i].odds.len() <= SHOWN_ODDS { shows = true }
             }
         }
+        if shows { p.rows.push((p.count, [if v == .Null { .None } else { .Some(bloodtable.shortened(rowtext.plain(v), SHOWN_BYTES)) } for v in values])) }
     }
     for i in 0..p.columns.len() { p.columns[i].kind = guesses[i].kind(dialect, p.columns.len() > WIDE) }
     // MySQL and SQL Server have no keys that are long texts.
@@ -430,6 +443,9 @@ pub fn peek(path: str, format: Option<rowtext.Format>, how: rowtext.How, dialect
     }
     .Peeked(p)
 }
+
+/// Whether it is no number, and not a yes or no or NULL either.
+priv fn is_odd(v: rowtext.Value) -> bool { !(v is .Null | .Bool(_)) && !is_number(rowtext.plain(v)) }
 
 /// Whether it looks like a number to most databases.
 priv fn is_number(text: str) -> bool {
@@ -477,7 +493,8 @@ pub fn In.new(i: bloodtable.session.Import, data: [u8], dialect: sqltext.Dialect
     }
     In {
         has_rows: true, picks, by, mode: into.mode, table: into.table.clone(), dialect, upset: i.upset, empties: into.empties, makes: into.makes.clone(),
-        columns: columns.clone(), reader: move reader, inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect })
+        columns: columns.clone(), numbers: into.numbers.clone(), misfit: into.misfit, reader: move reader,
+        inserts: rowtext.Inserts.new(columns, rowtext.Options { table: into.table.clone(), dialect })
     }
 }
 
@@ -501,7 +518,7 @@ pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
     // The row that did not fit any more belongs to the next statement.
     let last = i.count
     loop {
-        let row = try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } }
+        let row = i.read()?
         last = i.count
         let .Some(all) = row else { full = i.inserts.finish(); break }
         let values = [all[at].clone() for at in i.picks]
@@ -516,9 +533,27 @@ pub fn In.next(mut i: In) -> Option<str> fails { bloodtable.store.Error } {
     full
 }
 
+/// The next row of the file that goes to the server. What is no number where one belongs is taken care of here.
+priv fn In.read(mut i: In) -> Option<Vec<rowtext.Value>> fails { bloodtable.store.Error } {
+    loop {
+        let row = try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } }
+        let .Some(values) = row else { return .None }
+        if i.misfit == .Send { return .Some(values) }
+        let odd = [c for c in i.numbers if c < values.len() && is_odd(values[c])]
+        if odd.is_empty() { return .Some(values) }
+        if i.misfit == .Skip {
+            i.count += 1
+            i.tally.refuse(i.count, "“${bloodtable.shortened(rowtext.plain(values[odd[0]]), SAMPLE_BYTES)}” is not a number", values)
+            continue
+        }
+        for c in odd { values[c] = .Null }
+        return .Some(values)
+    }
+}
+
 /// The next row, or `None` after the last.
 pub fn In.row(mut i: In) -> Option<Vec<rowtext.Value>> fails { bloodtable.store.Error } {
-    let .Some(feed) = i.feed.clone() else { return try { i.reader.next()? } catch { e => fail bloodtable.store.Error { message: e.message } } }
+    let .Some(feed) = i.feed.clone() else { return i.read()? }
     while i.at == i.rows.len() {
         if i.ended { return .None }
         match order(i.talk) {
