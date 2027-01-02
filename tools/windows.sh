@@ -23,7 +23,8 @@ tools_of_microsoft() {
 }
 # Windows lets only the first window come to the front by itself, so the others are put away and its title is clicked.
 start() { powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"; "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
-quit() { act keys '^q'; for _ in {1..20}; do kill -0 $p 2>/dev/null || return 0; sleep 1; done; act shot app-stays; return 1; }
+# The first time leads from a connection to the list.
+quit() { for _ in 1 2 3; do act keys '%{F4}'; kill -0 $p 2>/dev/null || return 0; done; act shot app-stays; return 1; }
 # A real server and the real Credential Manager: a password is typed once, is there after a new start, is in no file, and goes with its connection.
 keeps_passwords() {
     local secret=hunter2hunter2 own=$work/own
@@ -39,10 +40,11 @@ keeps_passwords() {
     if saved; then exit 1; fi
     start; act keys 127.0 keys '{ENTER}' shot password-asks keys $secret keys '{TAB}' keys ' ' shot password-typed keys '{ENTER}' shot password-opened
     opened; saved; quit; if opened; then exit 1; fi
-    start; act shot password-again; opened
+    start; act keys 127.0 keys '{ENTER}' shot password-again; opened
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Format-List Name, CommandLine" > "$out/programs.txt"
     act keys '^+p' keys 'Edit Connection' keys '{ENTER}' shot password-form keys '{ESC}'
-    act keys '^+w' keys '{DOWN}' shot password-list keys '^{BACKSPACE}' shot password-remove
+    act keys '^+w' keys '{DOWN}' shot password-list keys '^{BACKSPACE}' shot password-remove click 320 408 shot password-removed
+    if saved; then exit 1; fi
     quit
     # As UTF-8, and as Windows writes text.
     if LC_ALL=C grep -rlaP "$secret|$(sed 's/./&\\x00/g' <<< $secret)" "$own" "$LOCALAPPDATA" "$out"; then echo "The password is in a file"; exit 1; fi
