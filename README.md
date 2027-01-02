@@ -2,7 +2,7 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Cloudflare D1, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Cloudflare D1, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, Convex, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
@@ -796,7 +796,7 @@ The diagram changes tables too. The panel at the right shows the columns and for
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
 tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
 
-Redis, etcd, MongoDB, DynamoDB, Neo4j, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
+Redis, etcd, MongoDB, DynamoDB, Convex, Neo4j, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -1137,6 +1137,21 @@ an SSH server that leads to a socket, because there is only one server at the en
   statement by hanging up. If the server then does not answer, the app says that it cannot tell, and connects again. After a few seconds without use
   the server forgets settings that you made with `pragma`, except those under **Run after connecting**. `attach`, `vacuum` and
   temporary tables do not exist there. A table cannot be built again while a view uses it, or while any view is broken: drop the view first.
+- Convex: **tested with a self-hosted Convex on this Mac (release `precompiled-2026-12-30-498db5e`), and never with an account at Convex.** Enter the URL of the deployment and a
+  deploy key, or paste `convex://:KEY@happy-animal-123.convex.cloud`, where the signs `|`, `:` and `=` of the key are written as `%7C`, `%3A` and `%3D`. The key is in the dashboard, under
+  **Settings** of the deployment. For your own server, `./generate_admin_key.sh` makes one, and the address is such as `http://localhost:3210`. **A deploy key can do everything in
+  the deployment.** It is kept in the Keychain, and only sent over TLS 1.3, to this Mac, or through SSH.
+  - **Documents are only read.** Convex changes them only with the functions of a deployment. The way in that this app uses refuses mutations, and the import of Convex cannot check
+    whether somebody else changed a document meanwhile. This app never adds or changes functions.
+  - **It uses two things that Convex does not document**: the request behind `npx convex run --inline-query`, and the list of tables behind `npx convex data`. Convex may change them.
+    The app then says that it does not know the answer, and shows no rows. Each answer is checked for that, because the server does not tell its version.
+  - Opening a table reads one page, and one page only leads to the next. Each page is as the table is at that moment. Sorting is by `_creationTime` only. Filters compare whole values, and `30` finds the number, the whole number of 64 bits and the text;
+    `30n` is only the second. Greater and less compare numbers with numbers and texts with texts. There is no "contains". A filter other than by `_id`, counting and exporting can read
+    the whole table, which counts towards the limits of the deployment, so the app asks first.
+  - The editor takes JavaScript with `ctx`: an expression such as `await ctx.db.query("users").withIndex("by_age").take(20)`, or several lines with a `return`. All of the text is one
+    query. One that is only `await ctx.db.query(…)….collect()` is read in parts, so it also works for large tables. Any other has the limits of Convex: 32,000 documents, 16 MiB and one second.
+  - Whole numbers of 64 bits, `NaN`, `Infinity` and `-0` are shown exactly. In lists, objects and JSON files they are `{"$int64":"5"}` and `{"$float64":"NaN"}`, and bytes are `{"$bytes":"…"}`.
+    Indexes, schemas, functions, files and scheduled functions are not listed.
 - Cloudflare D1: **tested with a server on this Mac that answers as the documents of Cloudflare say, and not yet with a real account.** Enter the ID of the account and a
   token, and choose a database, or paste `d1://:TOKEN@ACCOUNT_ID/DATABASE`. The ID is in the dashboard under **Workers & Pages**, and a token with the right
   **Account, D1, Edit** is made at `dash.cloudflare.com/profile/api-tokens`. It is only sent to `api.cloudflare.com`, always encrypted.
@@ -1272,6 +1287,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/oraclelook.blood`, `app/rows/oracleedits.blood` | Filters and changes for Oracle, with values written as the type of the column wants them |
 | `app/session/neo4j.blood`, `app/session/neo4j_wire.blood` | Asks Neo4j, and makes rows of its nodes and relationships |
 | `app/rows/cypherlook.blood`, `packages/sqltext/src/cypher.blood` | Which nodes a label shows, and what Cypher does |
+| `app/session/convex.blood`, `app/session/convex_wire.blood` | Asks Convex with queries that only read, and makes rows of its documents |
+| `app/documents/convexlook.blood`, `packages/sqltext/src/convex.blood` | Filters and pages in the JavaScript of Convex, and what the editor knows of it |
 | `app/session/d1.blood` | Asks Cloudflare D1, and sends what belongs together as one batch |
 | `app/session/etcd.blood`, `app/session/etcd_wire.blood`, `app/session/etcd_run.blood` | Asks etcd for keys and members, logs in, and runs commands |
 | `app/session/etcdkeys.blood`, `packages/sqltext/src/etcd.blood` | Keys as rows with filters and changes, and what each command does |
@@ -1336,6 +1353,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
+| `packages/convex/` | The requests and answers of Convex, and its values as text |
 | `packages/d1/` | The requests and answers of Cloudflare D1, and what it refuses, in words |
 | `packages/dbml/` | Reads and writes DBML, the plan of a database as text |
 | `packages/tablemap/` | Places tables, and the lines between them |
