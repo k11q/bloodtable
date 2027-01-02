@@ -42,8 +42,9 @@ keeps_passwords() {
     opened; saved; quit; if opened; then exit 1; fi
     start; act keys 127.0 keys '{ENTER}' shot password-again; opened
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Format-List Name, CommandLine" > "$out/programs.txt"
-    act keys '^+p' keys 'Edit Connection' keys '{ENTER}' shot password-form keys '{ESC}'
-    act keys '^+w' keys '{DOWN}' shot password-list keys '^{BACKSPACE}' shot password-remove click 320 408 shot password-removed
+    act keys '^+w' click 916 688 shot password-form keys '{ESC}'
+    act click 998 136 shot password-menu keys '{ESC}'
+    act click 600 136 keys '^{BACKSPACE}' shot password-remove click 320 408 shot password-removed
     if saved; then exit 1; fi
     quit
     # As UTF-8, and as Windows writes text.
