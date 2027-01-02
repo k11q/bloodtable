@@ -2,7 +2,7 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.2.1
 
 - The names of the columns are in a raised bar like the others, and stand at the right above numbers, with the arrow for sorting beside the name
 - Rows look as they were designed: a faint stripe on every second one instead of lines, the row of the chosen cell is lighter, a deleted one is struck through, and NULL is in italics. Without **A stripe on every second row** in the settings, there are lines again
