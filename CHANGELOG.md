@@ -9,6 +9,7 @@ The newest changes are first. A release has the lines below its version.
 - Oracle: tables, views, functions, packages and sequences by schema, rows with filters and pages, SQL and programs, plans, transactions, and changes that are only made if the row is as it was loaded. The app says where an empty text becomes NULL, and asks before a statement that saves everything done before it. Encrypted connections need TLS 1.3, which Oracle has since 23ai; reach older servers through SSH
 - In a small window, the buttons below the rows keep their size and place when the panel of the row opens
 - CockroachDB: after a read that fails partway, the connection works again. Before, it stayed stuck in a transaction
+- SQL Server: the cache hits in the server activity are never above 100%
 
 ## 0.2.0
 
