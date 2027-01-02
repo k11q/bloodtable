@@ -1,0 +1,310 @@
+/// Answers requests from Convex. All that it sends are queries, which the server does not let change anything. `convex_wire.blood` sends them.
+namespace bloodtable.session
+
+/// How much one query may look at. The server itself stops at 32,000 documents and 16 MiB, so what is longer comes in parts.
+priv const CVX_ROWS: u64 = 8000
+priv const CVX_BYTES: u64 = 8_000_000
+pub const CONVEX_READS: str = "Documents of Convex can only be read here. Only the functions of a deployment change them, and this app never adds any."
+pub const CONVEX_VALUES: str = "Convex cannot list the values of a field. Add a condition instead."
+
+/// Where the pages of a table begin that were loaded before, as the server calls these places.
+priv struct CvxPages { source: str, marks: Vec<(u64, str)> = [] }
+
+/// A part of what a query finds: its documents or only their number, and where the rest begins.
+priv struct CvxPart { docs: Vec<std.json.Value>, count: u64, next: Option<str> }
+
+pub fn convex_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let c = cvx_config(url, door)?
+        let .Serve { talk, writable, start, .. } = errand else {
+            let _ = cvx_tables(c)?
+            return .Some(.Tested { server: "Convex", ms: 0 })
+        }
+        c.stop = .Some(talk.stop.sqlite)
+        c.limit = start.limit
+        let bad = run_start(talk, start) { sql => c.started = std.sys.Clock.now(); try { cvx_run(c, talk, sql, 1)? } catch { e => cvx_failure(e) } }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        c.started = std.sys.Clock.now()
+        if start.quiet { reply(talk, .Alive) } else { reply(talk, cvx_lists(c, talk)?) }
+        serve(talk) { request => (guarded(writable, request, .Convex) { cvx_answer(mut c, talk, request) }, .None) }
+    } catch { e => {
+        let r = cvx_failure(e)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+priv fn cvx_answer(mut c: Cvx, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    c.started = std.sys.Clock.now()
+    if request is .Browse { look, .. } | .Count { look, .. } && bloodtable.look.refusal(look, .Convex) is .Some(why) { return .Failed(why) }
+    try {
+        match request {
+            .Tables => cvx_lists(c, talk)?
+            .Browse { table, look, offset, rows } => cvx_browse(mut c, bloodtable.convexlook.source(table, look), offset, rows)?
+            // The server keeps no number, so it has to read all of them.
+            .Count { table, look, exact, .. } => {
+                let total: Option<Total> = if exact { .Some(.Exact(cvx_count(c, bloodtable.convexlook.source(table, look))?)) } else { .None }
+                .Counted { table: table.clone(), look: look.clone(), total, exact }
+            }
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                c.started = std.sys.Clock.now()
+                try { cvx_run(c, talk, sql, request.most())? } catch { e => cvx_failure(e) }
+            }
+            .Export(x) => cvx_export(c, talk, x)?
+            .Whole(sql) => cvx_whole(c, sql)?
+            .Ping => { let _ = cvx_ask(c, "1")?; .Alive }
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Save(_) | .Import(_) | .Alter { .. } => .Failed(CONVEX_READS)
+            .Values { .. } => .Failed(CONVEX_VALUES)
+            _ => usual(talk, request, .Convex)
+        }
+    } catch { e => cvx_failure(e) }
+}
+
+priv fn cvx_lists(c: Cvx, talk: Talk) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let tables = cvx_tables(c)?
+    reply(talk, .Tables(tables.clone()))
+    typed_catalog(tables)
+}
+
+/// The tables, as `npx convex data` asks for them.
+priv fn cvx_tables(c: Cvx) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let (names, mark): (Vec<str>, str) = ([], "null")
+    loop {
+        let v = cvx_ask(c, "await ctx.runQuery(\"_system/cli/tables\", { paginationOpts: { cursor: ${mark}, numItems: 1000 } })")?.value
+        let (.Some(.List { items }), .Some(.Bool { value: done })) = (v.get_view("page"), v.get_view("isDone")) else { fail CvxError.Said(CVX_STRANGE) }
+        for i in 0..items.len() { let name = elastic_text(items[i], "name"); if name != "" && !name.starts_with("_") { names.push(name) } }
+        let next = std.json.encode(elastic_text(v, "continueCursor"))
+        if done || next == mark { break }
+        mark = next
+    }
+    names.sort()
+    [Table { name: name.clone(), key: [bloodtable.convexlook.ID] } for name in names]
+}
+
+/// Up to `most` documents of `source`, from `mark` on. It can be fewer or none although there are more, because only so many are looked at.
+priv fn cvx_part(c: Cvx, source: str, mark: Option<str>, most: u64, counts: bool) -> CvxPart
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let cursor = if mark is .Some(m) { std.json.encode(m) } else { "null" }
+    let limits = "cursor: ${cursor}, numItems: ${std.num.min(most, CVX_ROWS)}, maximumRowsRead: ${CVX_ROWS}, maximumBytesRead: ${CVX_BYTES}"
+    let wanted = if counts { "count: p.page.length" } else { "page: p.page" }
+    let v = cvx_ask(c, "const p = await ${source}.paginate({ ${limits} });\nreturn { ${wanted}, done: p.isDone, next: p.continueCursor };")?.value
+    let (.Some(.Bool { value: done }), next) = (v.get_view("done"), elastic_text(v, "next")) else { fail CvxError.Said(CVX_STRANGE) }
+    let out = CvxPart { docs: [], count: 0, next: if done { .None } else { .Some(next.clone()) } }
+    if counts {
+        let .Some(.Number { value }) = v.get_view("count") else { fail CvxError.Said(CVX_STRANGE) }
+        out.count = (std.num.parse_f64(value.text) ?? 0.0).to_u64()
+    } else {
+        let .Some(.List { items }) = v.get_view("page") else { fail CvxError.Said(CVX_STRANGE) }
+        out.docs = [items[i].clone() for i in 0..items.len()]
+        out.count = items.len()
+    }
+    // Otherwise the pages would be wrong, or it would never end.
+    let stays = !done && (next == "" || mark == .Some(next))
+    if out.count > most || stays { fail CvxError.Said(CVX_STRANGE) }
+    out
+}
+
+priv fn cvx_count(c: Cvx, source: str) -> u64
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let (n, mark): (u64, Option<str>) = (0, .None)
+    loop {
+        let part = cvx_part(c, source, mark, CVX_ROWS, true)?
+        n += part.count
+        if part.next is .None { return n }
+        mark = part.next
+    }
+}
+
+/// The documents of one page. Goes on from the nearest place that is known.
+priv fn cvx_browse(mut c: Cvx, source: str, offset: u64, rows: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let known = std.mem.replace(mut c.pages, .None)
+    let pages = if known is .Some(p) && p.source == source && offset > 0 { p } else { CvxPages { source: source.clone() } }
+    let (at, mark, ended): (u64, Option<str>, bool) = (0, .None, false)
+    for (place, m) in pages.marks { if place <= offset && place > at { at = place; mark = .Some(m.clone()) } }
+    while at < offset && !ended {
+        let part = cvx_part(c, source, mark, offset - at, true)?
+        at += part.count
+        ended = part.next is .None
+        mark = part.next
+    }
+    let (found, left) = (CvxRows {}, rows)
+    while left > 0 && !ended {
+        let part = cvx_part(c, source, mark, left, false)?
+        for doc in part.docs { found.add(doc)? }
+        left -= part.count
+        ended = part.next is .None
+        mark = part.next
+    }
+    if !ended {
+        // The server only knows that it is at the end once it looked for more.
+        let next = cvx_part(c, source, mark, 1, true)?
+        found.rows.more = next.count > 0 || next.next is .Some(_)
+        if mark is .Some(m) && ![place == offset + rows for (place, _) in pages.marks].contains(true) { pages.marks.push((offset + rows, m)) }
+    }
+    c.pages = .Some(pages)
+    .Rows(found.done())
+}
+
+/// Documents as rows, with a column for each field that any of them has.
+pub struct CvxRows { rows: MongoRows = MongoRows {} }
+
+pub fn CvxRows.add(mut r: CvxRows, v: std.json.Value) fails { CvxError } {
+    let row: Vec<Cell> = [.Missing for _ in r.rows.columns]
+    let rest: Vec<str> = []
+    for (name, one) in cvx_fields(v)? {
+        if (try r.rows.places.get(name)) is .Err(_)
+        && r.rows.columns.len() >= MONGO_FIELDS { rest.push("${std.json.encode(name.clone())}:${convex.json(one)}"); continue }
+        let (cell, kind) = cvx_cell(one)
+        r.rows.put(mut row, name, cell, kind)
+    }
+    if !rest.is_empty() { r.rows.put(mut row, MONGO_REST, .Partial(bloodtable.shortened("{${std.text.join(rest, ",")}}", MAX_VALUE_BYTES)), .Text) }
+    r.rows.rows.push(row)
+}
+
+pub fn CvxRows.done(r: CvxRows) -> Rows {
+    let out = r.rows.done()
+    // Without them, no filter could be chosen.
+    if out.columns.is_empty() { out.columns = [bloodtable.convexlook.ID, bloodtable.convexlook.MADE]; out.kinds = [.Text, .Number] }
+    out
+}
+
+/// The fields of a document, those of Convex itself first. Anything else is one field called `value`.
+pub fn cvx_fields(v: std.json.Value) -> Vec<(str, convex.Value)> fails { CvxError } {
+    let .Object { keys, .. } = v else { return [("value", cvx_value(v)?)] }
+    if !cvx_is_document(v) { return [("value", cvx_value(v)?)] }
+    let own = [bloodtable.convexlook.ID, bloodtable.convexlook.MADE]
+    let names = [name.clone() for name in own if v.get_view(name) is .Some(_)]
+    for i in 0..keys.len() { if !names.contains(keys[i]) { names.push(keys[i].clone()) } }
+    [(name.clone(), cvx_value(v.get(name) ?? .Null)?) for name in names]
+}
+
+/// Numbers of 64 bits and bytes are objects too where they are sent.
+priv fn cvx_is_document(v: std.json.Value) -> bool { v is .Object { keys, .. } && !(keys.len() == 1 && keys[0].starts_with("$$")) }
+
+priv fn cvx_value(v: std.json.Value) -> convex.Value fails { CvxError } { try { convex.value(v)? } catch { f => fail CvxError.Said(f.message) } }
+
+/// What the grid shows of a value.
+priv fn cvx_cell(v: convex.Value) -> (Cell, Kind) {
+    match v {
+        .Null => (.Null, .Text)
+        .Bool(b) => (.Text("${b}"), .Bool)
+        .Int(n) | .Float(n) => (.Text(n.clone()), .Number)
+        .Bytes(b) => (blob_cell(b, b.len()), .Bytes)
+        .Text(t) | .Nested(t) => (full_cell(t), .Text)
+    }
+}
+
+/// Runs a query of the user and keeps up to `limit` rows. A plain query for all documents only reads as many as are kept.
+priv fn cvx_run(c: Cvx, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let found = CvxRows {}
+    for v in cvx_found(c, talk, sql, limit.saturating_add(1))? {
+        if found.rows.rows.len() == limit { found.rows.more = true; break }
+        found.add(v)?
+    }
+    .Rows(found.done())
+}
+
+/// Up to `most` documents of a plain query, or what any other query gave.
+priv fn cvx_found(c: Cvx, talk: Talk, sql: str, most: u64) -> Vec<std.json.Value>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let out: Vec<std.json.Value> = []
+    if sqltext.convex_source(sql) is .Some(source) {
+        let mark: Option<str> = .None
+        loop {
+            let part = cvx_part(c, source, mark, most - out.len(), false)?
+            for doc in part.docs { out.push(doc.clone()) }
+            if part.next is .None || out.len() == most { return out }
+            mark = part.next
+        }
+    }
+    let a = cvx_ask(c, sql)?
+    say(talk, a.logs)
+    // Documents become rows with their fields, and a list of anything else one column.
+    if a.value is .List { items } { [items[i].clone() for i in 0..items.len()] } else { [a.value.clone()] }
+}
+
+priv fn cvx_whole(c: Cvx, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    match cvx_value(cvx_ask(c, sql)?.value)? {
+        .Null => .Failed(NO_ROW)
+        .Bool(b) => whole("${b}")
+        .Bytes(b) => whole_bytes(b)
+        .Int(t) | .Float(t) | .Text(t) | .Nested(t) => whole(t)
+    }
+}
+
+/// Writes each part before it asks for the next. A file with columns has to know all fields first, so the documents are read twice for it.
+priv fn cvx_export(c: Cvx, talk: Talk, x: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let out = try { export_out(x, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = x.outlets(.Convex)
+    for i in 0..outlets.len() {
+        x.each(talk, i)
+        let (sql, format) = (outlets[i].sql.clone(), outlets[i].format)
+        // A document that is written as a whole cannot leave out what is hidden.
+        let as_documents = (format is .Json | .JsonLines) && x.hide.is_empty()
+        let (columns, known): (Vec<str>, std.Set<str>) = ([], std.Set.new())
+        if !as_documents {
+            cvx_all(c, talk, sql) { fields =>
+                for (name, _) in fields { if known.insert(name.clone()) { columns.push(name.clone()) } }
+                columns.len() <= MONGO_WIDEST
+            }?
+            if columns.len() > MONGO_WIDEST {
+                out.abort()
+                return .Failed("These documents have more than ${MONGO_WIDEST} different fields. Export them as JSON.")
+            }
+        }
+        out.start(format, columns, outlets[i].options)
+        let odd = false
+        cvx_all(c, talk, sql) { fields =>
+            if as_documents { out.document("{${std.text.join(["${std.json.encode(name.clone())}:${convex.json(v)}" for (name, v) in fields],
+                ",")}}"); return !out.is_broken() }
+            odd = [!known.contains(name) for (name, _) in fields].contains(true)
+            if !odd { out.row([cvx_file_value(fields, name) for name in columns]) }
+            !odd && !out.is_broken()
+        }?
+        if odd { out.abort(); return .Failed("Someone added a field while the documents were read. Export them again, or as JSON.") }
+    }
+    out.finish()
+}
+
+/// Gives `on` the fields of everything that `sql` finds.
+@inline
+priv fn cvx_all(c: Cvx, talk: Talk, sql: str, on: |Vec<(str, convex.Value)>| -> bool)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let (source, mark): (Option<str>, Option<str>) = (sqltext.convex_source(sql), .None)
+    loop {
+        let part = if source is .Some(s) { cvx_part(c, s, mark, CVX_ROWS, false)? } else { CvxPart { docs: cvx_found(c, talk, sql, 0)?, count: 0,
+            next: .None } }
+        for doc in part.docs { if !on(cvx_fields(doc)?) { return } }
+        if part.next is .None { return }
+        mark = part.next
+    }
+}
+
+priv fn cvx_file_value(fields: Vec<(str, convex.Value)>, name: str) -> rowtext.Value {
+    for (other, v) in fields {
+        if other != name { continue }
+        return match v {
+            .Null => .Null
+            .Bool(b) => .Bool(b)
+            .Int(n) => .Number(n.clone())
+            // JSON and SQL have no such numbers.
+            .Float(n) => if n is "NaN" | "Infinity" | "-Infinity" { .Text(n.clone()) } else { .Number(n.clone()) }
+            .Bytes(b) => .Bytes(b.clone())
+            .Text(t) | .Nested(t) => .Text(t.clone())
+        }
+    }
+    .Null
+}

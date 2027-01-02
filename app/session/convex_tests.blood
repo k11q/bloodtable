@@ -1,0 +1,111 @@
+/// What is sent to Convex, with a server on this Mac that only plays it.
+namespace bloodtable.convex_tests
+
+priv const KEY: str = "happy|S3CRET="
+
+priv fn good(value: str) -> (u16, str) { (200, "{\"status\":\"success\",\"value\":${value},\"logLines\":[]}") }
+
+priv fn tables() -> (u16, str) { good("{\"page\":[{\"name\":\"users\"},{\"name\":\"_hidden\"}],\"isDone\":true,\"continueCursor\":\"end\"}") }
+
+priv fn part(docs: str, next: str) -> (u16, str) { good("{\"page\":[${docs}],\"done\":${next == ""},\"next\":\"${next}\"}") }
+
+/// The replies to `requests`, and the queries that the server heard after that for the tables.
+priv fn played(requests: [bloodtable.session.Request], answers: [(u16, str)], writable: bool = true) -> (Vec<bloodtable.session.Reply>, Vec<str>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let all: Vec<(u16, str)> = [tables()]
+    for one in answers { all.push(one.clone()) }
+    let replies: Vec<bloodtable.session.Reply> = []
+    let heard = bloodtable.fakeweb_tests.with_site(all) { site =>
+        let url = "convex://:happy%7CS3CRET%3D@localhost:${site.port}?sslmode=require&sslrootcert=app/testdata/ca.pem"
+        let target = bloodtable.session.Target.Convex(bloodtable.session.Address { url })
+        let found: Option<Vec<bloodtable.session.Reply>> = try bloodtable.session_tests.ask(.Open { target, writable }, requests.to_vec())
+        replies = [r.clone() for r in found ?? [] if r != .Apart]
+    }?
+    for r in replies { assert !"${r}".contains("S3CRET") }
+    for one in heard {
+        assert one.starts_with("POST /api/run_test_function HTTP/1.1\r\n") && one.contains("Authorization: Convex ${KEY}\r\n")
+            && one.contains("\"adminKey\":\"${KEY}\"")
+        // The address of the request can be written down on its way, so the key is not in it.
+        assert !one.split("\r\n")[0].contains("S3CRET")
+    }
+    (replies, if heard.is_empty() { [] } else { heard[1..heard.len()].to_vec() })
+}
+
+priv fn users() -> bloodtable.session.Table { bloodtable.session.Table { name: "users", key: ["_id"] } }
+
+priv fn browse(offset: u64, rows: u64) -> bloodtable.session.Request { .Browse { table: users(), look: bloodtable.look.Look {}, offset, rows } }
+
+test "pages follow the marks of the server, and a short part is not the end" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([browse(0, 2), browse(2, 2)], [
+            part("{\"_creationTime\":1.5,\"_id\":\"a\",\"n\":{\"$$integer\":\"BQAAAAAAAAA=\"}}", "m1"), part("", "m2"),
+            part("{\"_creationTime\":2.0,\"_id\":\"b\",\"z\":null}", "m3")
+            good("{\"count\":1.0,\"done\":false,\"next\":\"m4\"}"), part("{\"_creationTime\":3.0,\"_id\":\"c\"}", "")
+        ])?
+        assert replies[0] == .Tables([users()])
+        let i = replies.len() - 2
+        assert replies[i] is .Rows(r) && r.more && r.columns == ["_id", "_creationTime", "n", "z"] && r.rows == [
+            [bloodtable.session.Cell.Text("a"), .Text("1.5"), .Text("5"), .Missing], [.Text("b"), .Text("2"), .Missing, .Null]
+        ]
+        assert replies[i + 1] is .Rows(r) && !r.more && r.rows.len() == 1
+        assert heard.len() == 5 && heard[0].contains("cursor: null, numItems: 2,") && heard[1].contains("cursor: \\\"m1\\\", numItems: 1,")
+        // The second page begins where the first one ended, and not where the look for more did.
+        assert heard[4].contains("cursor: \\\"m3\\\", numItems: 2,")
+    }
+}
+
+test "a text that is no expression is sent as a body, and only then" {
+    provide { bloodtable.session.Machine } {
+        let bad = (400u16, "{\"code\":\"InvalidModules\",\"message\":\"Failed to analyze testQuery.js: Uncaught SyntaxError: Unexpected token 'const'\\n\"}")
+        let failed = (200u16, "{\"status\":\"error\",\"errorMessage\":\"[Request ID: 1] Server Error\\nUncaught Error: boom\\n\"}")
+        let (replies, heard) = played([.Run(["const a = 1; return [a, \"x\"]"]), .Run(["f()"])], [bad, good("[1.0,\"x\"]"), failed])?
+        assert heard.len() == 3 && heard[0].contains("return (\\nconst a") && !heard[1].contains("return (")
+        assert replies[replies.len() - 2] is .Rows(r) && r.columns == ["value"] && r.rows == [[.Text("1")], [.Text("x")]]
+        assert replies[replies.len() - 1] == .Failed("Error: boom")
+    }
+}
+
+test "what fails for a moment is asked again, and the rest is not" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([.Run(["1"])], [(500, "{\"code\":\"InternalServerError\",\"message\":\"Try again later.\"}"), good("1.0")])?
+        assert heard.len() == 2 && heard[0].split("\r\n\r\n")[1] == heard[1].split("\r\n\r\n")[1] && replies[replies.len() - 1] is .Rows(_)
+    }
+}
+
+test "nothing that changes something is ever sent" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([.Save([bloodtable.session.Change { sql: "x" }]), .Alter { statements: ["x"] }], [])?
+        assert heard.is_empty() && replies[replies.len() - 1] is .Failed(_) && replies[replies.len() - 2] == .Failed(bloodtable.session.CONVEX_READS)
+    }
+}
+
+test "an answer that is not from Convex is no result" {
+    provide { bloodtable.session.Machine } {
+        for answer in [good("{\"page\":[]}"), part("{\"_id\":\"a\"},{\"_id\":\"b\"}", ""), part("", "m\",\"x\":\""), (200u16, "<html>"), (502u16, "")] {
+            let (replies, _) = played([browse(0, 1)], [answer.clone(), part("", "m")])?
+            assert replies[replies.len() - 1] is .Failed(_)
+        }
+    }
+}
+
+test "a wrong key says so, and no key goes where others can read it" {
+    provide { bloodtable.session.Machine } {
+        let replies: Vec<bloodtable.session.Reply> = []
+        let heard = bloodtable.fakeweb_tests.with_site([(401,
+            "{\"code\":\"BadAdminKey\",\"message\":\"The provided admin key was invalid for this instance\"}")]) { site =>
+            let url = "convex://:S3CRET@localhost:${site.port}?sslmode=require&sslrootcert=app/testdata/ca.pem"
+            let found: Option<Vec<bloodtable.session.Reply>> = try bloodtable.session_tests.ask(.Open { target: .Convex(bloodtable.session.Address { url }),
+                writable: true }, [])
+            replies = found ?? []
+        }?
+        assert heard.len() == 1 && replies[replies.len() - 1] is .Failed(why) && why.contains("accept this key") && !why.contains("S3CRET")
+        let url = "convex://:S3CRET@convex.example:3210?sslmode=disable"
+        let replies = bloodtable.session_tests.ask(.Open { target: .Convex(bloodtable.session.Address { url }), writable: true }, [])?
+        assert replies[replies.len() - 1] is .Failed(why) && why.contains("nothing was sent")
+    }
+}
