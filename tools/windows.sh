@@ -62,7 +62,8 @@ app)
     sleep 12; act shot app; kill -0 $p || { cat "$out/app-run.log"; exit 1; }
     act click 753 409 shot app-sample
     act keys '^+o' keys orders shot app-find keys '{ENTER}' shot app-table
-    act keys '^t' keys 'select count(*) as many, 7 as seven from orders' keys '^{ENTER}' shot app-query
+    act keys '^t' keys 'select status, max{(}id{)} as last from orders group by status' keys '^{ENTER}' shot app-query
+    act keys '^,' shot app-settings keys '{ESC}'
     kill -0 $p || { cat "$out/app-run.log"; exit 1; }
     kill $p; (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt";;
 tests)
