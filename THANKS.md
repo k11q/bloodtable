@@ -11,6 +11,8 @@ bloodtable is under the MIT licence. It is built with:
 - [wgpu-native](https://github.com/gfx-rs/wgpu-native) 29.0.1.1, which comes with the files for Linux, MIT licence, which is below too
 - the [runtime](https://github.com/AppImage/type2-runtime) 20251108 that starts the AppImage, MIT licence. In it are musl, mimalloc (both MIT), squashfuse, Zstandard
   (both BSD), zlib (zlib licence) and libfuse (LGPL 2.1). All of these licences are in the AppImage, and in `packaging/linux/runtime_licenses.txt`
+- [Inno Setup](https://jrsoftware.org/isinfo.php) 6, which makes the installer for Windows and is in it, [its own licence](https://jrsoftware.org/files/is/license.txt)
+- `vcruntime140.dll` of Microsoft Visual C++, which comes with the files for Windows. Microsoft's terms for Visual Studio allow to pass it on
 
 The logos of the databases in `app/ui/logos.blood` are only there to say which database is meant. They are trademarks of their owners, who have nothing
 to do with bloodtable. Their colours were changed where they could not be read.

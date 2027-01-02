@@ -1,5 +1,5 @@
 #!/bin/bash
-# What is checked on Windows, in Git Bash: `tools/windows.sh window`, `packages`, `app` or `tests`. What it finds goes to build/windows.
+# What is checked on Windows, in Git Bash: `tools/windows.sh window`, `packages`, `app`, `package` or `tests`. What it finds goes to build/windows.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD; out=$root/build/windows; mkdir -p "$out"
@@ -21,8 +21,9 @@ tools_of_microsoft() {
     export INCLUDE="$(cygpath -w "$root/tools/windows");$(sed -n 's/^INCLUDE=//p' "$work/vars")"
     export LIB="$(cygpath -w "$work/lib");$(sed -n 's/^LIB=//p' "$work/vars")"
 }
+program=$work/bloodtable.exe
 # Windows lets only the first window come to the front by itself, so the others are put away and its title is clicked.
-start() { powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"; "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
+start() { powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"; "$program" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
 quit() { act keys '^q'; if kill -0 $p 2>/dev/null; then act shot app-stays; return 1; fi; }
 # A real server and the real Credential Manager: a password is typed once, is there after a new start, is in no file, and goes with its connection.
 keeps_passwords() {
@@ -54,6 +55,41 @@ keeps_passwords() {
     printf %s $secret > "$work/plain"; iconv -t UTF-16LE "$work/plain" > "$work/wide"
     leaks "$work/plain"; leaks "$work/wide"
     if leaks "$own" "$LOCALAPPDATA" "$out"; then echo "The password is in a file"; exit 1; fi
+}
+# starts NAME FOLDER: the program there says its version and shows its window, and what Windows may not have comes from that folder.
+starts() {
+    program=$2/bloodtable.exe
+    [ "$("$program" --version)" = "bloodtable $version" ]
+    start; act shot "$1"
+    powershell -NoProfile -Command "(Get-Process bloodtable).Modules.FileName" | tr -d '\r' > "$out/$1-libraries.txt"
+    grep -qi 'bloodtable.vcruntime140\.dll' "$out/$1-libraries.txt"
+    if grep -viE '^C:\\Windows\\|\\bloodtable\\' "$out/$1-libraries.txt" || grep -iE '^C:.Windows.*(vcruntime|msvcp|concrt)[0-9]' "$out/$1-libraries.txt"; then exit 1; fi
+    quit
+}
+installs() {
+    local own programs menu key old
+    own="$(cygpath "$APPDATA")/bloodtable"; programs="$(cygpath "$LOCALAPPDATA")/Programs"; menu="$(cygpath "$APPDATA")/Microsoft/Windows/Start Menu/Programs"
+    key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.k11q.bloodtable_is1'
+    [ ! -e "$programs/bloodtable" ]; find "$menu" | sort > "$work/before"
+    "$file-setup.exe" //VERYSILENT //SUPPRESSMSGBOXES //LOG="$(cygpath -w "$out/install.log")"
+    reg query "$key"
+    cmp "$work/unpacked/bloodtable/bloodtable.exe" "$programs/bloodtable/bloodtable.exe"
+    [ -f "$menu/bloodtable.lnk" ]
+    starts installed "$programs/bloodtable"
+    find "$own" -type f | sort > "$work/mine"; [ -s "$work/mine" ]
+    old=$(reg query "$key" //v QuietUninstallString | sed -n 's/.*REG_SZ *"\(.*\)".*/\1/p')
+    # While the app is open, it is neither replaced nor removed.
+    start; ls -l "$programs/bloodtable" > "$work/files"
+    if "$file-setup.exe" //VERYSILENT //SUPPRESSMSGBOXES; then exit 1; fi
+    "$old" //VERYSILENT //SUPPRESSMSGBOXES || true; sleep 5
+    kill -0 $p; ls -l "$programs/bloodtable" | diff "$work/files" -; reg query "$key" > /dev/null
+    quit
+    "$old" //VERYSILENT //SUPPRESSMSGBOXES
+    # It goes on as a copy of itself, which can also remove itself.
+    for _ in $(seq 30); do [ -e "$programs/bloodtable" ] || break; sleep 1; done
+    [ ! -e "$programs/bloodtable" ]; if reg query "$key" 2> /dev/null; then exit 1; fi
+    find "$menu" | sort | diff "$work/before" -
+    find "$own" -type f | sort | diff "$work/mine" -
 }
 case "$1" in
 window)
@@ -106,6 +142,26 @@ app)
     grep 'max(id)' "$work/roaming/bloodtable/history.jsonl" | grep -v '"failed":true'
     (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt"
     keeps_passwords;;
+package)
+    tools_of_microsoft
+    version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' app/shell/update.blood); [ -n "$version" ]
+    # The version in the properties of the program is that of its package, so it is built from a copy that has it.
+    mkdir "$work/src"; cp -R app packages package.lock workspace.blood "$work/src"
+    sed -i "s/^    name: \"bloodtable\"$/&\n    version: \"$version\"/" "$work/src/app/package.blood"
+    (cd "$work/src"; blood pkg fetch
+        blood build bloodtable.main -o "$work/bloodtable.exe" --release --opt s > "$out/release.log" 2>&1 || { grep -v advice "$out/release.log" | tail -120; exit 1; })
+    redist=$(sed -n 's/^VCToolsRedistDir=//p' "$work/vars")
+    packaging/windows/packages.sh "$work/bloodtable.exe" "$(echo "$(cygpath "$redist")"/x64/Microsoft.VC*.CRT/vcruntime140.dll)"
+    file=$root/build/bloodtable-windows-x86_64
+    act about "$(cygpath -w "$work/bloodtable.exe")" | tee "$out/about.txt"; grep -q "ProductVersion *: $version" "$out/about.txt"
+    dumpbin=$(echo "$(cygpath "$(sed -n 's/^VCToolsInstallDir=//p' "$work/vars")")"/bin/Hostx64/x64/dumpbin.exe)
+    "$dumpbin" //nologo //headers //dependents "$(cygpath -w "$work/bloodtable.exe")" > "$out/imports.txt"
+    grep -q 'subsystem (Windows GUI)' "$out/imports.txt"; grep -i '\.dll' "$out/imports.txt"
+    mkdir "$work/unpacked"; /c/Windows/System32/tar.exe -xf "$(cygpath -w "$file.zip")" -C "$(cygpath -w "$work/unpacked")"
+    ls -l "$work/unpacked/bloodtable" "$file"*
+    starts unpacked "$work/unpacked/bloodtable"
+    installs
+    cp "$file"* "$out";;
 tests)
     tools_of_microsoft
     blood pkg fetch

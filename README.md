@@ -26,6 +26,8 @@ The [releases](https://github.com/k11q/bloodtable/releases) have these files, ea
 | `bloodtable-linux-x86_64.rpm` | Fedora, and others with `.rpm` and glibc 2.38 or later, such as openSUSE Tumbleweed |
 | `bloodtable-linux-x86_64.AppImage` | Any other Linux with glibc 2.38 or later, such as Arch. One file that starts without being installed |
 | `bloodtable-linux-x86_64.tar.gz` | The same as a folder |
+| `bloodtable-windows-x86_64-setup.exe` | Windows 10 or later on x86-64, only tried on Windows Server 2025. Installs the app for you alone. **Windows** below says what Windows warns about |
+| `bloodtable-windows-x86_64.zip` | The same as a folder |
 
 On a Mac, it needs macOS 15 or later on Apple silicon. This installs the newest release, and can also update it:
 
@@ -125,8 +127,22 @@ damaged download. The files themselves are not signed, so that does not protect 
 
 ## Windows
 
-The app starts on Windows, and that is an early step: there is no download, and nobody has used it there for real work. `.github/workflows/windows.yml` builds it
-on a machine of GitHub with Windows Server 2025, and `tools/windows.sh` takes pictures of it there. The keys are those of **Linux** above.
+This is an early version for x86-64, and nobody has used it there for real work. It was only tried by a machine of GitHub with Windows Server 2025, and not by hand
+on Windows 11.
+
+`bloodtable-windows-x86_64-setup.exe` installs the app for you alone, without an administrator, and puts it into the Start menu. For a newer one, close the app and run
+it in the same way. To remove it, close the app, and open **Settings**, **Apps**, **Installed apps**. Your settings and passwords stay. The `.zip` needs no
+installation: unpack it, and start `bloodtable.exe` in its folder.
+
+**Windows warns about both.** They have no certificate, which costs money each year, so Windows does not know who made them. It says "Windows protected your PC" and
+"Unknown publisher". If you trust the file, press **More info** and then **Run anyway**. That a file is the one from the releases, you can see by its checksum:
+`Get-FileHash bloodtable-windows-x86_64-setup.exe` in PowerShell has to show what is in its `.sha256`. That does not protect you from somebody who takes over the
+GitHub account. Where Smart App Control is on, or a company decides what runs, there may be no **Run anyway**.
+
+Once a day, the app looks for a newer version, if **Updates** in Settings, General, allows it, and shows its page. It does not install it.
+
+`.github/workflows/windows.yml` builds it, `packaging/windows/packages.sh` makes the files, and `tools/windows.sh` tries them and takes pictures. The keys are those
+of **Linux** above.
 
 - Passwords and tokens are kept by the Credential Manager, where these pages say Keychain. They belong to your account of Windows, stay on this computer, and are never
   written into a file of the app. Other programs that you run can read them there. It takes 2560 bytes at most, and the app refuses what is longer. If you change one there
@@ -135,7 +151,7 @@ on a machine of GitHub with Windows Server 2025, and `tools/windows.sh` takes pi
   you, administrators and Windows itself can read them. The app does not check the rights of a `pgpass.conf`
 - A command of a connection starts only programs that end with `.exe`, and its paths need `/`, because a backslash is a sign of its own there, as in a shell
 - SQLite is the one that comes with Windows. DuckDB files cannot be opened yet
-- Not there yet: terminals, the `bloodtable` command, AI apps, Unix sockets, Kerberos, runs by the clock, notifications, updates, fonts beyond the four that
+- Not there yet: terminals, the `bloodtable` command, AI apps, Unix sockets, Kerberos, runs by the clock, notifications, fonts beyond the four that
   come with Windows, and following light and dark. What only works on a Mac, as **Linux** says, does not work here either
 
 ## Build
