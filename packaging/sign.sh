@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 REPO=k11q/bloodtable
 ID=io.github.k11q.bloodtable
 ZIP=bloodtable-macos-arm64.zip
+IMAGE=bloodtable-macos-arm64.dmg
 MANIFEST=bloodtable-update.txt
 
 stop() { echo "Nothing was signed or published. $1" >&2; exit 1; }
@@ -30,7 +31,7 @@ commit=$(git rev-parse HEAD)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-gh release download "$tag" --repo "$REPO" --dir "$work" --pattern "$ZIP" --pattern "$ZIP.sha256" || stop "The draft could not be downloaded."
+gh release download "$tag" --repo "$REPO" --dir "$work" --pattern "$ZIP" --pattern "$ZIP.sha256" --pattern "$IMAGE" --pattern "$IMAGE.sha256" || stop "The draft could not be downloaded."
 sum=$(shasum -a 256 "$work/$ZIP" | cut -d' ' -f1)
 [ "$(cut -d' ' -f1 "$work/$ZIP.sha256")" = "$sum" ] || stop "The checksum is wrong."
 ditto -x -k "$work/$ZIP" "$work/new" || stop "The zip could not be unpacked."
@@ -43,6 +44,8 @@ echo "$about" | grep -q '^CodeDirectory .*flags=0x10002(adhoc,runtime)' || stop 
 public=$($sign public)
 grep -q "$public" "$app/Contents/MacOS/bloodtable" || stop "The app does not know this key, so it could never be updated."
 cdhash=$(echo "$about" | sed -n 's/^CDHash=//p')
+[ "$(cut -d' ' -f1 "$work/$IMAGE.sha256")" = "$(shasum -a 256 "$work/$IMAGE" | cut -d' ' -f1)" ] || stop "The checksum of the image is wrong."
+packaging/same.sh "$work/$IMAGE" "$app" || stop "The app in the image is not the one in the zip."
 
 printf 'bloodtable update 1\nversion %s\nsha256 %s\nsize %s\ncdhash %s\n' "$version" "$sum" "$(stat -f %z "$work/$ZIP")" "$cdhash" > "$work/$MANIFEST"
 echo "Commit $commit: $(git log -1 --format=%s)"

@@ -104,8 +104,8 @@ priv fn sqlite_serve(move db: Lite, errand: Errand) -> Option<Reply>
                 loop {
                     let .Some(request) = db.next(talk) else { return .None }
                     let lost = answer_one(talk, request) { request =>
-                        // A libSQL server cannot refuse changes itself.
-                        let r = guarded(writable || !(db is .Hrana(_)), request, .Sqlite) { sqlite_answer(mut db, talk, manual, request) }
+                        // A libSQL server and D1 cannot refuse changes themselves.
+                        let r = guarded(writable || !(db is .Hrana(_) | .D1(_)), request, .Sqlite) { sqlite_answer(mut db, talk, manual, request) }
                         if request is .Tables || r == .Alive {
                             let now = try { sqlite_version_of(mut db)? } catch { e => return (sqlite_failure(e), Transaction.None) }
                             if request is .Tables { seen = now } else if now != seen { r = .Stale }
@@ -116,6 +116,7 @@ priv fn sqlite_serve(move db: Lite, errand: Errand) -> Option<Reply>
                 }
             }
             // Reads the file too, because SQLite opens any file without looking inside.
+            .Version if db is .D1(_) => .Some(.Tested { server: db.at_cloud({ mut d => try d.greeting() })?, ms: 0 })
             .Version => {
                 let kind = if db is .Hrana(_) { "libSQL with " } else { "" }
                 let version = db.read(Query { sql: "select sqlite_version() from (select count(*) from sqlite_schema)" })?.rows[0][0].text
@@ -134,6 +135,8 @@ priv fn sqlite_transaction(mut db: Lite) -> Transaction
 priv fn sqlite_answer(mut db: Lite, talk: Talk, manual: bool, request: Request) -> Reply
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if !(request is .Ping) && (try db.wake()) is .Err(e) { return sqlite_failure(e) }
+    // It has no transactions that stay open, so what belongs together is sent together.
+    if db is .D1(_) { return sqlite_do(mut db, talk, request) }
     let links = match try unlink(mut db, request) { .Ok(links) => links, .Err(e) => return sqlite_failure(e) }
     let transaction = sqlite_transaction(mut db)
     let r = within(transaction, manual, request, .Sqlite) { sql =>
@@ -166,6 +169,11 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
                 let found = sqlite_texts(mut db, "explain query plan ${sql}", "")?
                 sqlite_plan(mut db, plans.sqlite([(row[0].clone(), row[1].clone(), row[3].clone()) for row in found]), sql)
             }
+            .Save(changes) if db is .D1(_) => db.at_cloud({ mut d => try d.save(changes) })?
+            .RunTogether(statements) | .RunSome { statements, together: true, .. } if db is .D1(_) => db.at_cloud({ mut d =>
+                try d.together(talk, statements, request.most())
+            })?
+            .Databases => .Databases(if db is .D1(_) { [one.name.clone() for one in db.at_cloud({ mut d => try d.databases() })?] } else { [] })
             .Run(statements) | .RunFully(statements) | .RunTogether(statements) | .RunSome { statements, .. } => run_each(talk, statements) { _, sql =>
                 try { sqlite_run(mut db, sql, request.most(), talk.cut)? } catch { e => sqlite_failure(e) }
             }
@@ -185,17 +193,16 @@ priv fn sqlite_do(mut db: Lite, talk: Talk, request: Request) -> Reply
             .Store(s) => try { .Stored(bloodtable.datafile.store(s)?) } catch { e => .Failed(e.message) }
             .Ping => { db.ping()?; .Alive }
             .Structure(table) => sqlite_structure(mut db, table)?
-            .Alter { statements, kind } => if kind is .Match { .. } && unlike(kind, sqlite_all_shapes(mut db)?) {
-                .Failed(CHANGED)
-            } else if kind is .Thing { thing, was: .Some(was), .. } && differs(was, sqlite_thing(mut db, thing)?) {
-                .Failed(THING_CHANGED)
-            } else {
-                sqlite_alter(mut db, statements, kind)?
+            .Alter { statements, kind } => {
+                let made = if db is .D1(_) { db.at_cloud({ mut d => try d.made() })? } else { "" }
+                if kind is .Match { .. } && unlike(kind, sqlite_all_shapes(mut db)?) { return .Failed(CHANGED) }
+                if kind is .Thing { thing, was: .Some(was), .. } && differs(was, sqlite_thing(mut db, thing)?) { return .Failed(THING_CHANGED) }
+                if db is .D1(_) { d1_alter(mut db, statements, kind, made)? } else { sqlite_alter(mut db, statements, kind)? }
             }
             .Thing(thing) => sqlite_thing(mut db, thing)?
             .Shapes { .. } => sqlite_compare(mut db)?
             .Whole(sql) => {
-                let found = db.read(Query { sql: sql.clone(), most: .Some(1), cut: .Some(MAX_BYTES + 1) })?
+                let found = db.read(Query { sql: sql.clone(), most: .Some(1), cut: .Some(MAX_BYTES + 1), exact: true })?
                 if found.rows.is_empty() {
                     .Failed(NO_ROW)
                 } else if found.rows[0][0].kind == .Blob {
@@ -215,11 +222,14 @@ priv fn sqlite_tables(mut db: Lite) -> Vec<Table>
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
         sqlite.Error
     } {
+    if db is .D1(d) && d.base is .None { return [] }
     let found = db.read(
         Query {
             sql: "select name, type = 'view' from sqlite_schema where type in ('table', 'view') and name not like 'sqlite\\_%' escape '\\' order by lower(name)"
         }
     )?
+    // D1 keeps its own notes in these, and lets nobody read them.
+    if db is .D1(_) { found.rows = [row.clone() for row in found.rows if !row[0].text.starts_with("_cf_")] }
     let names = [row[0].text.clone() for row in found.rows]
     // This fails for a view of a missing table, which must not hide the other tables.
     let keys = sqlite_keys(mut db, names)?
@@ -292,8 +302,13 @@ priv fn sqlite_run(mut db: Lite, sql: str, limit: u64, cut: u64 = MAX_VALUE_BYTE
     } {
     let before = db.total_changes()?
     // A little over the limit is enough for `text_cell` to notice.
-    let found = db.read(Query { sql: sql.clone(), most: .Some(limit), cut: .Some(cut + 4) })?
-    if found.columns.is_empty() { return .Done(db.total_changes()? - before) }
+    let found = db.read(Query { sql: sql.clone(), most: .Some(limit), cut: .Some(cut + 4), exact: true })?
+    sqlite_rows(found, db.total_changes()? - before, cut)
+}
+
+/// What a statement gave, or how many rows it changed.
+priv fn sqlite_rows(found: Found, changed: i64, cut: u64) -> Reply {
+    if found.columns.is_empty() { return .Done(changed) }
     // Each value has its own kind, so a column has one only if all of its values agree.
     let (numbers, others): (Vec<bool>, Vec<bool>) = ([false for _ in found.columns], [false for _ in found.columns])
     for row in found.rows { for col in 0..row.len() { match row[col].kind { .Int | .Real => numbers[col] = true, .Null => {}, _ => others[col] = true } } }
@@ -318,7 +333,7 @@ priv fn sqlite_write(mut db: Lite, outlet: Outlet, mut out: bloodtable.files.Out
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
         sqlite.Error
     } {
-    let _ = db.each(Query { sql: outlet.sql.clone(), cut: .None }, { columns, move row =>
+    let _ = db.each(Query { sql: outlet.sql.clone(), cut: .None, exact: true }, { columns, move row =>
         if row is .Some(fields) { out.row([sqlite_value(field) for field in fields]) } else { out.start(outlet.format, columns, outlet.options) }
         !out.is_broken()
     })?

@@ -5,11 +5,15 @@ pub linear enum Lite {
     Here(sqlite.Db)
     Remote(Remote)
     Hrana(Hrana)
+    D1(D1)
 }
 
 /// `values` are for `$1` and so on, in this order, and `None` is NULL. At most `most` rows come, with `cut` bytes of each text and blob.
 /// Without a `cut`, all of every value comes. `sure` is for SQL of this app that can always be read.
-pub struct Query { sql: str, values: Vec<Option<str>> = [], most: Option<u64> = .None, cut: Option<u64> = .Some(MAX_WHOLE_BYTES), sure: bool = false }
+/// `exact` is for values that someone sees, because D1 rounds large numbers unless it is asked in another way.
+pub struct Query {
+    sql: str, values: Vec<Option<str>> = [], most: Option<u64> = .None, cut: Option<u64> = .Some(MAX_WHOLE_BYTES), sure: bool = false, exact: bool = false
+}
 
 /// `size` is that of all of a text or blob.
 pub struct Field { kind: sqlite.Kind, text: str = "", bytes: Vec<u8> = [], size: u64 = 0 }
@@ -24,7 +28,7 @@ priv fn Found.add(mut f: Found, columns: [str], move row: Option<Vec<Field>>) ->
 
 pub fn Lite.close(move db: Lite)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    match move db { .Here(own) => own.close(), .Remote(r) => r.close(), .Hrana(h) => h.close() }
+    match move db { .Here(own) => own.close(), .Remote(r) => r.close(), .Hrana(h) => h.close(), .D1(_) => {} }
 }
 
 /// Calls `on` with the names of the columns, and then with them and each row. It can say that it needs no more. Returns
@@ -54,6 +58,7 @@ pub fn Lite.each(mut db: Lite, q: Query, on: |[str], move Option<Vec<Field>>| ->
             if !ended.failures.is_empty() { fail ended.failures[0].1.clone() }
             ended.more
         }
+        .D1(_) => db.at_cloud({ mut d => try d.run(q, { columns, move row => on(columns, move row) }) })?
     }
 }
 
@@ -67,6 +72,21 @@ priv fn Lite.at_server<T>(mut db: Lite, what: |mut Hrana| -> Result<T, sqlite.Er
             out }
         .Here(own) => { db = .Here(own); .Err(sqlite.Error { code: 0, message: "" }) }
         .Remote(r) => { db = .Remote(r); .Err(sqlite.Error { code: 0, message: "" }) }
+        .D1(d) => { db = .D1(d); .Err(sqlite.Error { code: 0, message: "" }) }
+    }
+}
+
+/// The same for D1.
+pub fn Lite.at_cloud<T>(mut db: Lite, what: |mut D1| -> Result<T, sqlite.Error>) -> Result<T, sqlite.Error> {
+    let now = move db
+    match move now {
+        .D1(d) => {
+            let out = what(mut d)
+            db = .D1(d)
+            out }
+        .Here(own) => { db = .Here(own); .Err(sqlite.Error { code: 0, message: "" }) }
+        .Remote(r) => { db = .Remote(r); .Err(sqlite.Error { code: 0, message: "" }) }
+        .Hrana(h) => { db = .Hrana(h); .Err(sqlite.Error { code: 0, message: "" }) }
     }
 }
 
@@ -103,6 +123,7 @@ priv fn Lite.answer(mut db: Lite, on: |[str], move Option<Vec<Field>>| -> bool) 
     match move now {
         .Here(own) => { db = .Here(own); false }
         .Hrana(h) => { db = .Hrana(h); false }
+        .D1(d) => { db = .D1(d); false }
         .Remote(r) => {
             let more = try r.answer({ columns, move row => on(columns, move row) })
             db = .Remote(r)
@@ -133,6 +154,11 @@ pub fn Lite.read_all(mut db: Lite, all: [Query]) -> Vec<Option<Found>>
         for (at, _) in ended.failures { out[at] = .None }
         return out
     }
+    if db is .D1(_) {
+        let out: Vec<Option<Found>> = []
+        db.at_cloud({ mut d => try d.run_all(all, mut out) })?
+        return out
+    }
     let is_remote = db is .Remote(_)
     if db is .Remote(r) { for q in all { r.ask(q)? } }
     let out: Vec<Option<Found>> = []
@@ -156,11 +182,15 @@ pub fn Lite.run(mut db: Lite, sql: str)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
         sqlite.Error
     } {
+        // These are around what only reads, and D1 has none. There, each statement sees what is saved by then.
+        if db is .D1(_) && sql is "begin" | "rollback" { return }
         let _ = db.each(Query { sql: sql.clone() }, { _, move _ => true })?
     }
 
 /// Rows changed by the last insert, update or delete, not counting triggers.
-pub fn Lite.changes(db: Lite) -> i64 needs { sqlite.Sys } { match db { .Here(own) => own.changes(), .Remote(r) => r.changes, .Hrana(h) => h.changes } }
+pub fn Lite.changes(db: Lite) -> i64 needs { sqlite.Sys } {
+    match db { .Here(own) => own.changes(), .Remote(r) => r.changes, .Hrana(h) => h.changes, .D1(d) => d.changes }
+}
 
 /// Rows changed on this connection so far.
 pub fn Lite.total_changes(mut db: Lite) -> i64
@@ -169,6 +199,7 @@ pub fn Lite.total_changes(mut db: Lite) -> i64
     } {
     if db is .Remote(r) { return r.total }
     if db is .Hrana(h) { return h.total }
+    if db is .D1(d) { return d.total }
     let found = db.read(Query { sql: "select total_changes()" })?
     std.num.parse_i64(found.rows[0][0].text) ?? 0
 }
@@ -178,6 +209,7 @@ pub fn Lite.is_alone(mut db: Lite) -> bool
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if db is .Remote(r) { return !r.is_open }
     if db is .Hrana(h) { return !h.is_open }
+    if db is .D1(_) { return true }
     if (try db.run("begin")) is .Err(_) { return false }
     (try db.run("rollback")) is .Ok(_)
 }
@@ -188,6 +220,7 @@ pub fn Lite.ping(mut db: Lite)
         sqlite.Error
     } {
     if db is .Hrana(_) { db.at_server({ mut h => try h.check() })? }
+    if db is .D1(d) && d.base is .None { return }
     if !(db is .Here(_)) { db.run("select 1")? }
 }
 

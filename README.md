@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Cloudflare D1, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, MongoDB, DynamoDB, etcd, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, D1, MongoDB, DynamoDB, etcd, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -16,7 +16,18 @@ servers that matter.
 
 ## Install
 
-Needs macOS 15 or later on Apple silicon. This installs the newest release, and can also update it:
+The [releases](https://github.com/k11q/bloodtable/releases) have these files, each with its checksum:
+
+| File | For |
+| --- | --- |
+| `bloodtable-macos-arm64.dmg` | A Mac with Apple silicon. Open it, and drag the app to **Applications** |
+| `bloodtable-macos-arm64.zip` | The same app, for the line below, Homebrew and updates |
+| `bloodtable-linux-x86_64.deb` | Ubuntu 24.04 or later, Debian 13 or later |
+| `bloodtable-linux-x86_64.rpm` | Fedora, and others with `.rpm` and glibc 2.38 or later, such as openSUSE Tumbleweed |
+| `bloodtable-linux-x86_64.AppImage` | Any other Linux with glibc 2.38 or later, such as Arch. One file that starts without being installed |
+| `bloodtable-linux-x86_64.tar.gz` | The same as a folder |
+
+On a Mac, it needs macOS 15 or later on Apple silicon. This installs the newest release, and can also update it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/k11q/bloodtable/main/packaging/install.sh | sh
@@ -26,7 +37,7 @@ It checks the download, puts the app into `/Applications`, or `~/Applications` i
 
 With Homebrew, it is `brew install k11q/tap/bloodtable`, and `brew upgrade bloodtable` for a newer one.
 
-You can also download the zip from the [releases](https://github.com/k11q/bloodtable/releases). The app has no certificate from Apple, so macOS blocks
+You can also download the `.dmg`. The app has no certificate from Apple, so macOS blocks
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
@@ -59,7 +70,7 @@ address like `postgres://` that another app hands over, only fills in the form, 
 
 ## Linux
 
-This is an early version for Ubuntu 24.04 or later and Debian 13 or later, on x86-64. Only Ubuntu 24.04 was tried. The releases have the package:
+This is an early version for x86-64 and glibc 2.38 or later. Ubuntu 24.04 and Fedora 45 were tried. On Ubuntu and Debian:
 
 ```sh
 curl -fLO https://github.com/k11q/bloodtable/releases/latest/download/bloodtable-linux-x86_64.deb
@@ -68,10 +79,22 @@ sudo apt install ./bloodtable-linux-x86_64.deb             # the same again for 
 sudo apt remove bloodtable                                 # keeps your settings and passwords
 ```
 
-Once a day, the app looks for a newer version, if **Updates** in Settings, General, allows it, and shows its page. It does not install it. The checksum finds a
-damaged download. The package itself is not signed, so it does not protect you from somebody who takes over the GitHub account.
+On Fedora, download the `.rpm` in the same way. Then it is `sudo dnf install ./bloodtable-linux-x86_64.rpm`, and `sudo dnf remove bloodtable`.
 
-`.github/workflows/linux.yml` has all that is needed to build it, and `packaging/linux/deb.sh` makes the package.
+The AppImage and the `.tar.gz` need no installation. They use libraries that a desktop has, and bring only the one for drawing:
+
+```sh
+chmod +x bloodtable-linux-x86_64.AppImage && ./bloodtable-linux-x86_64.AppImage
+tar -xf bloodtable-linux-x86_64.tar.gz && bloodtable/bloodtable
+```
+
+The AppImage needs `fusermount3`, from the package `fuse3`, but not FUSE 2. Without it, start it with `--appimage-extract-and-run`.
+The folder has an entry for the menu, `bloodtable.desktop`, which expects `bloodtable` in your `PATH`.
+
+Once a day, the app looks for a newer version, if **Updates** in Settings, General, allows it, and shows its page. It does not install it. The checksum finds a
+damaged download. The files themselves are not signed, so that does not protect you from somebody who takes over the GitHub account.
+
+`.github/workflows/linux.yml` has all that is needed to build it, and `packaging/linux/packages.sh` makes the files.
 
 - The keys are written as words there, and Control and Alt take the place of ⌘ and ⌥: ⇧⌘O is Ctrl+Shift+O. No shortcut needs the Super key. There is no menu bar: the search finds all commands, and **Keyboard Shortcuts** lists them
 - These have another key, because the desktop has theirs, or other apps use one that people know:
@@ -95,7 +118,7 @@ damaged download. The package itself is not signed, so it does not protect you f
 - Without a keyring, the app says so and asks for passwords each time. They are never written into a file, but can come from a variable, a file or a command. Sentinels with their own password then do not work
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
 - On GNOME, the window opens through X11, because it would have no title bar with Wayland yet. On a screen that is scaled by a fraction, such as 150%, it can look a little blurred. With `BLOODTABLE_WAYLAND=1` it uses Wayland anyway
-- Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
+- Choosing files needs `zenity`, which Fedora does not have from the start and the `.rpm` brings along, opening pages `xdg-open`, and notifications `notify-send`
 - Symbols are drawings of our own font, which the app writes to `~/.cache/bloodtable`, or where `XDG_CACHE_HOME` says. An SVG in a cell is drawn if it
   has only shapes: one with text, pictures, styles or filters stays text
 - Runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
@@ -157,7 +180,7 @@ its saved password is deleted, so that it cannot reach another server.
 
 **Import…**, in the menu of **+** above the list, takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
 Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
-folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
+folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring, .NET and Wrangler. You choose what to
 keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
 each one. Saved queries come along from Beekeeper Studio and DBeaver. SSH keys that TablePlus copied have to be chosen again.
 What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
@@ -903,8 +926,8 @@ anything runs, the database is read again, and if it is not as it was compared, 
 except in MySQL and MariaDB, which stop at the first statement that fails. **Compare also** adds triggers,
 functions and types, and the order of columns, which PostgreSQL cannot change. Sequences, users and options of tables are not compared or not changed.
 The list can be filtered by name and by what happens, and **Definitions** shows the SQL of both side by side. The SQL for what is chosen can be copied,
-saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite and
-libSQL.
+saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite,
+libSQL and Cloudflare D1.
 
 **Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
 of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
@@ -1139,6 +1162,18 @@ an SSH server that leads to a socket, because there is only one server at the en
   statement by hanging up. If the server then does not answer, the app says that it cannot tell, and connects again. After a few seconds without use
   the server forgets settings that you made with `pragma`, except those under **Run after connecting**. `attach`, `vacuum` and
   temporary tables do not exist there. A table cannot be built again while a view uses it, or while any view is broken: drop the view first.
+- Cloudflare D1: **tested with a server on this Mac that answers as the documents of Cloudflare say, and not yet with a real account.** Enter the ID of the account and a
+  token, and choose a database, or paste `d1://:TOKEN@ACCOUNT_ID/DATABASE`. The ID is in the dashboard under **Workers & Pages**, and a token with the right
+  **Account, D1, Edit** is made at `dash.cloudflare.com/profile/api-tokens`. It is only sent to `api.cloudflare.com`, always encrypted.
+  - Tables, views, pages, filters, sorting, structure, indexes and triggers are as for SQLite. **Only the app makes a connection read-only**; a token with D1 Read is safer.
+  - Whole numbers of any size are shown and saved exactly. Only what a statement such as `insert … returning` gives back is rounded by D1 above 9007199254740991, and then it says **about**.
+    Numbers with a fraction keep all of their digits too. One above 1e100 or below 1e-80 can be refused as changed when you edit it, if D1 runs a SQLite before 3.53, which does not read each of them exactly.
+  - A save goes as one batch: all changes or none, and only if each row is as it was loaded. Cloudflare promises that a batch is one transaction only for its Workers, so the app
+    checks it first. If it cannot see that, it only saves one row at a time and changes no structure. If Cloudflare fails after a change may have run, the app says that it does not know, and sends nothing again.
+  - There are no transactions that stay open, so **Commit** and `begin` do not exist; several statements can still run in one transaction. `attach`, `vacuum`, temporary tables and
+    most of `pragma` do not exist either. Foreign keys are always on, so a table that others lead to cannot be built again.
+  - Files cannot be imported or copied into it: use `wrangler d1 execute` for that. A backup reads one table after the other, so changes meanwhile can be in a part of it.
+  - D1 allows 30 seconds and 50 MB for one answer, 100 columns, 100 values in a statement, 50 bytes in a pattern of `like`, and Cloudflare 1200 requests in five minutes. A page takes two.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
 - When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS asks
@@ -1264,6 +1299,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/oraclelook.blood`, `app/rows/oracleedits.blood` | Filters and changes for Oracle, with values written as the type of the column wants them |
 | `app/session/neo4j.blood`, `app/session/neo4j_wire.blood` | Asks Neo4j, and makes rows of its nodes and relationships |
 | `app/rows/cypherlook.blood`, `packages/sqltext/src/cypher.blood` | Which nodes a label shows, and what Cypher does |
+| `app/session/d1.blood` | Asks Cloudflare D1, and sends what belongs together as one batch |
 | `app/session/etcd.blood`, `app/session/etcd_wire.blood`, `app/session/etcd_run.blood` | Asks etcd for keys and members, logs in, and runs commands |
 | `app/session/etcdkeys.blood`, `packages/sqltext/src/etcd.blood` | Keys as rows with filters and changes, and what each command does |
 | `app/session/influx.blood`, `app/session/influx_wire.blood`, `app/session/influx_rows.blood` | Asks InfluxDB, sends each request once, and reads JSON and the CSV of Flux |
@@ -1327,6 +1363,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
+| `packages/d1/` | The requests and answers of Cloudflare D1, and what it refuses, in words |
 | `packages/dbml/` | Reads and writes DBML, the plan of a database as text |
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
