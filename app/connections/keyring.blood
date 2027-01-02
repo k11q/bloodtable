@@ -1,0 +1,174 @@
+/// The keyring of the desktop, which Linux has instead of the Keychain. A wish that needs it waits here until a thread has unlocked it, because the
+/// desktop may ask the user about that, and the window has to go on meanwhile.
+namespace bloodtable
+
+/// What the thread makes ready: the passwords with these ids, and if one is to be saved also the place for it.
+@derive(Eq, Show) pub struct KeyringJob { pub ids: Vec<str>, pub saves: bool = false }
+
+/// Without a window, it is only asked whether there is a keyring.
+pub struct KeyringOrder { pub window: Option<u64>, pub job: KeyringJob }
+
+/// Why it cannot be used, for the user. Empty if it can.
+@derive(Eq, Show) pub struct KeyringState { pub why: str = "", pub missing: bool = false }
+
+pub struct KeyringAnswer { pub window: Option<u64>, pub state: KeyringState }
+
+/// It may have to start first.
+priv const PREPARE_MS: u64 = 20_000
+/// The window stands still for that long at most, if a keyring that was just there says nothing any more.
+priv const KEYRING_MS: u64 = 5000
+
+/// What each password of the connection with this `id` is saved under.
+priv fn all_ids(id: str) -> Vec<str> {
+    if id == "" { return [] }
+    [id.clone(), bloodtable.store.ssh_id(id), bloodtable.store.sentinel_id(id), bloodtable.store.token_id(id)]
+}
+
+/// The passwords that `saved_secrets` reads. Without `login`, its own is known already.
+priv fn secret_ids(c: connections.Connection, login: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if login && !c.engine.is_file() && c.password == .Keychain { out.push(password_id(c)) }
+    if c.route.has_password() { out.push(way_password_id(c)) }
+    if c.servers == .Sentinel { out.push(bloodtable.store.sentinel_id(c.id)) }
+    if c.password is .Entra(_) { out.push(bloodtable.store.token_id(password_id(c))) }
+    out
+}
+
+/// What the keyring has to be ready for before `wish` is done.
+pub fn App.keyring_job(app: App, wish: Wish) -> Option<KeyringJob> {
+    if !app.mac.on_linux { return .None }
+    let job: KeyringJob = match wish {
+        .Open { connection, typed, .. } => KeyringJob { ids: secret_ids(connection, typed is .None) }
+        .Remember { connection, .. } => KeyringJob { ids: all_ids(connection.id), saves: true }
+        .KeepToken { id, .. } => KeyringJob { ids: all_ids(id), saves: true }
+        .Remove(id) => KeyringJob { ids: all_ids(id) }
+        .Test => app.job_of_test()
+        .Save { .. } => app.job_of_save()
+        .KeepFound(all) => job_of_import(all)
+        .ExportConnections(e) if e.password != "" => {
+            let ids: Vec<str> = []
+            for (own, way, guard) in e.keys { for id in [own.clone(), way.clone(), guard.clone()] { if id != "" { ids.push(id.clone()) } } }
+            KeyringJob { ids }
+        }
+        _ => KeyringJob { ids: [] }
+    }
+    if job.ids.is_empty() && !job.saves { .None } else { .Some(job) }
+}
+
+priv fn App.job_of_test(app: App) -> KeyringJob {
+    let .Some(f) = app.editing.form else { return KeyringJob { ids: [] } }
+    let d = f.draft
+    // Nothing is saved for what is new, unless it is from another connection.
+    if d.saved is .None && d.login_from == "" && d.route_from == "" { return KeyringJob { ids: [] } }
+    match connections.settled(d.connection(""), app.connections) {
+        .Ok(c) => KeyringJob { ids: secret_ids(c, d.login_from != "" || d.password == "") }
+        .Err(_) => KeyringJob { ids: [] }
+    }
+}
+
+priv fn App.job_of_save(app: App) -> KeyringJob {
+    let .Some(f) = app.editing.form else { return KeyringJob { ids: [] } }
+    let d = f.draft
+    let changes = [d.password_change(), d.ssh_password_change(), d.sentinel_password_change()]
+    KeyringJob {
+        ids: if d.saved is .Some(old) { all_ids(old.id) } else { [] }
+        // The login of a test may be kept too.
+        saves: [change is .Set(_) for change in changes].contains(true) || d.source == .Entra && app.opening.cloud.signed is .Some(_)
+    }
+}
+
+priv fn job_of_import(all: Vec<Taken>) -> KeyringJob {
+    let out = KeyringJob { ids: [] }
+    for t in all {
+        for id in all_ids(t.replaces) { out.ids.push(id.clone()) }
+        if t.found.password != "" || t.found.ssh_password != "" || t.found.sentinel_password != "" { out.saves = true }
+    }
+    out
+}
+
+/// Takes what the thread says about the wish that waits longest.
+pub fn App.keyring_said(mut app: App, state: KeyringState) {
+    if app.opening.held.is_empty() { return }
+    let wish = app.opening.held.remove(0) ?? return
+    if state.why == "" { app.wishes.push(.Unlocked([wish])); return }
+    if wish is .Open { connection, typed, remember } {
+        // What else is saved for it can be typed again, if that is what it fails for.
+        if typed is .None && connection.password == .Keychain && !connection.engine.is_file() {
+            app.opening.question = .Some(Question { connection: connection.clone(), why: asks_because(state) })
+            app.focus = .Some(.Password)
+        } else {
+            let remember: Option<connections.Part> = if remember { .Some(.Login) } else { .None }
+            app.connect(connection, connections.Secrets { password: if typed is .Some(p) { p.clone() } else { "" }, remember })
+        }
+    }
+    // Then nothing is in it, and nothing is put there.
+    else if state.missing { app.wishes.push(.Unlocked([wish])) }
+    else { app.show_failure(state.why) }
+}
+
+pub fn asks_because(s: KeyringState) -> str {
+    if s.missing { "You are asked each time, because there is no safe place for passwords. ${s.why}" } else { s.why.clone() }
+}
+
+/// What to say if the keyring cannot be used.
+pub fn keyring_state(p: dbus.Problem) -> KeyringState {
+    match p {
+        .Missing(why) => KeyringState { why: why.clone(), missing: true }
+        .Dismissed | .Locked => KeyringState { why: "The keyring was not unlocked." }
+        .Late => KeyringState { why: "The keyring does not answer." }
+        .Broken | .Denied(_) | .NotFound => KeyringState { why: "The keyring does not work as it should." }
+    }
+}
+
+priv fn name_of(id: str) -> dbus.Name { dbus.Name { service: bloodtable.store.SERVICE, account: id.clone() } }
+
+/// Makes the keyring ready for each job, until `orders` is closed.
+pub fn keep_keyring(orders: std.sync.Channel<KeyringOrder>, answers: std.sync.Channel<KeyringAnswer>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    loop {
+        let KeyringOrder { window, job } = try { orders.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let state = try {
+            let k = dbus.Keyring.open(dbus.address(), PREPARE_MS, { => !orders.is_closed() })?
+            defer k.close()
+            k.prepare([name_of(id) for id in job.ids], job.saves, { => !orders.is_closed() })?
+            KeyringState {}
+        } catch { e => keyring_state(e) }
+        let _ = answers.send(KeyringAnswer { window, state })
+    }
+}
+
+/// Where the Mac has the Keychain. It never asks the user, and never waits for long.
+pub layer LinuxKeyring: ui.desktop.CredentialHost needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        try {
+            let k = dbus.Keyring.open(dbus.address(), KEYRING_MS, { => true })?
+            defer k.close()
+            k.get(dbus.Name { service: service_name.clone(), account: account.clone() }, { => true })?
+        } catch {
+            // Where no keyring is, nothing is in it.
+            dbus.Problem.Missing(_) => fail ui.desktop.CredentialError.NotFound
+            e => fail credential_error(e)
+        }
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        try {
+            let k = dbus.Keyring.open(dbus.address(), KEYRING_MS, { => true })?
+            defer k.close()
+            k.set(dbus.Name { service: service_name.clone(), account: account.clone() }, "bloodtable", secret, { => true })?
+        } catch { e => fail credential_error(e) }
+    }
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } {
+        try {
+            let k = dbus.Keyring.open(dbus.address(), KEYRING_MS, { => true })?
+            defer k.close()
+            k.delete(dbus.Name { service: service_name.clone(), account: account.clone() }, { => true })?
+        } catch {
+            dbus.Problem.Missing(_) => fail ui.desktop.CredentialError.NotFound
+            e => fail credential_error(e)
+        }
+    }
+}
+
+priv fn credential_error(p: dbus.Problem) -> ui.desktop.CredentialError {
+    match p { .NotFound => .NotFound, .Missing(_) => .Unsupported, .Locked | .Dismissed => .AccessDenied, .Late | .Broken | .Denied(_) => .Failed }
+}

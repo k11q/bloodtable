@@ -6,6 +6,7 @@ The newest changes are first. A release has the lines below its version.
 
 - Neo4j: labels and types of relationships as rows with filters, sorting and pages, queries in Cypher that show nodes, relationships and paths, plans, and the indexes and constraints of a label. Encrypted connections need TLS 1.3; SSH is another safe way. Nodes are only read here, and a statement of your own can change them
 - The app can be built for Linux and runs there. There is no download for it yet, and **Linux** in the README says what does not work
+- On Linux, passwords are saved in the keyring of the desktop, tried with GNOME Keyring. Without one, the app says why it asks each time
 
 ## 0.2.1
 

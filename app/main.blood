@@ -28,6 +28,9 @@ priv struct Links {
     ports: view std.sync.Channel<Option<u16>>
     news: view std.sync.Channel<bloodtable.mcp_server.News>
     said: view Vec<std.sync.Channel<bloodtable.mcp_server.Said>>
+    /// What the keyring of Linux must be ready for, and whether it is.
+    keyring: view std.sync.Channel<KeyringOrder>
+    unlocked: view std.sync.Channel<KeyringAnswer>
     /// Where the saved connections are.
     file: str
 }
@@ -75,6 +78,10 @@ priv fn run_app() -> u8
     let news = std.sync.Channel.unbounded<bloodtable.mcp_server.News>()
     defer news.release()
     let said = [std.sync.Channel.unbounded<bloodtable.mcp_server.Said>() for _ in 0..bloodtable.mcp_server.SLOTS]
+    let keyring = std.sync.Channel.unbounded<KeyringOrder>()
+    defer keyring.release()
+    let unlocked = std.sync.Channel.unbounded<KeyringAnswer>()
+    defer unlocked.release()
     let file = bloodtable.store.file_in(std.sys.Env.var("HOME") ?? "")
     let app = first_app(file)
     let home = app.mac.user_folder.clone()
@@ -87,17 +94,22 @@ priv fn run_app() -> u8
         let halter = fork { bloodtable.session.work_halts(halts) }
         let folder_worker = fork { bloodtable.folders.work(folders, folded) }
         let doorman = fork { bloodtable.mcp_server.keep(ports, news, said) }
+        let locksmith = fork { if !IS_MAC { keep_keyring(keyring, unlocked) } }
+        if !IS_MAC { let _ = keyring.send(KeyringOrder { window: .None, job: KeyringJob { ids: [] } }) }
         app.read_folders()
         app.read_sources()
         app.wishes.push(.ReadThemes)
         app.wishes.push(.Clock(.Look))
         let programs = bloodtable.programs.Programs.new("${std.path.parent(file) ?? "."}/terminals")
-        ended = run_window(move app, mut board, mut programs, Links { orders, answers, meters, halts, folders, folded, ports, news, said, file })
+        let links = Links { orders, answers, meters, halts, folders, folded, ports, news, said, keyring, unlocked, file }
+        ended = run_window(move app, mut board, mut programs, links)
         (move programs).leave()
         for o in orders { o.close() }
         halts.close()
         folders.close()
         ports.close()
+        keyring.close()
+        locksmith.join_ok()
         doorman.join_ok()
         for worker in move workers { (move worker).join_ok() }
         halter.join_ok()
@@ -447,6 +459,8 @@ priv fn handle(
         while links.answers.try_recv() is .Ok(answer) { ws.receive(move answer) }
         while links.folded.try_recv() is .Ok(answer) { for i in 0..ws.all.len() { ws.all[i].receive_folders(answer.clone()) } }
     }
+    // Also if nobody waits for it, as at the start.
+    while links.unlocked.try_recv() is .Ok(answer) { ws.keyring_said(answer) }
     for i in 0..ws.all.len() {
         let k = ws.all[i].current
         if ws.all[i].is_open() && ws.all[i].menus.bar == .Some(.Connection) {
@@ -578,7 +592,7 @@ priv fn carry_out(mut ws: Windows, i: u64, links: Links)
     if wishes.is_empty() { return }
     for wish in wishes {
         let whole = if wish is .SaveDesk(desk) { Wish.SaveDesk(ws.whole_desk(i, desk)) } else { wish.clone() }
-        grant(mut ws.all[i], whole, links)
+        grant_or_wait(mut ws.all[i], whole, links)
     }
     // They can change the lists that it looks through.
     ws.all[i].refind()
