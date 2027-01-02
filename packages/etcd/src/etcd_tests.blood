@@ -1,0 +1,122 @@
+/// The answers here are those of etcd 3.4.45 and 3.7.5, with other names.
+namespace etcd.etcd_tests
+
+priv const HEADER: str = "\"header\":{\"cluster_id\":\"14841639068965178418\",\"member_id\":\"10276657743932975437\",\"revision\":\"5\",\"raft_term\":\"2\"}"
+
+priv fn b(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn parsed(body: str) -> std.json.Value { std.json.Value.parse("{${HEADER}${if body == "" { "" } else { "," }}${body}}") ?? .Null }
+
+priv fn read(line: str) -> etcd.Command fails { etcd.Problem } { etcd.command([b(w) for w in line.split(" ")])? }
+
+priv fn refused(line: str) -> str { match try read(line) { .Ok(_) => "", .Err(e) => e.message } }
+
+test "a prefix ends before the next one" {
+    assert etcd.after(b("/a/")) == b("/a0") && etcd.after([1, 255]) == [2] && etcd.after([255, 255]) == [0]
+    let all = etcd.starting([])
+    assert all.from == [0] && all.to == [0] && !all.is_empty() && !all.is_one()
+    assert etcd.one(b("a")).is_one() && !etcd.starting(b("a")).is_one()
+}
+
+test "two ranges have only some keys in common" {
+    let a = etcd.starting(b("/a/"))
+    assert a.within(etcd.since([])) == a && etcd.since([]).within(a) == a
+    assert a.within(etcd.starting(b("/a/b"))) == etcd.starting(b("/a/b")) && a.within(etcd.starting(b("/b"))).is_empty()
+    assert a.within(etcd.one(b("/a/x"))).is_one() && a.within(etcd.since(b("/a/c"))) == etcd.Range { from: b("/a/c"), to: b("/a0") }
+}
+
+test "a folder ends with the first slash behind another" {
+    assert etcd.folder(b("/registry/pods/x"), []) == .Some(b("/")) && etcd.folder(b("/registry/pods/x"), b("/")) == .Some(b("/registry/"))
+    assert etcd.folder(b("plain"), []) is .None
+}
+
+test "commands have the words of etcdctl" {
+    assert read("get k")? == .Get { keys: etcd.one(b("k")) }
+    assert read("get k --prefix --limit=5 --rev 7 --keys-only")? == .Get { keys: etcd.starting(b("k")), limit: 5, revision: 7, names: true }
+    assert read("get --count-only --from-key k")? == .Get { keys: etcd.since(b("k")), counts: true }
+    assert read("get a c")? == .Get { keys: etcd.Range { from: b("a"), to: b("c") } }
+    assert read("put k v --lease=6a")? == .Put { key: b("k"), value: b("v"), lease: 0x6a } && read("put --ignore-lease -- -k -1")? == .Put {
+        key: b("-k"), value: b("-1"), keeps: true
+    }
+    assert read("del k")? == .Delete(etcd.one(b("k"))) && read("lease grant 60")? == .Grant(60) && read("lease revoke 6a")? == .Revoke(0x6a)
+    assert read("lease timetolive 6a --keys")? == .Left { lease: 0x6a, keys: true } && read("lease list")? == .Leases
+    assert read("member list")? == .Members && read("endpoint status")? == .Status
+    assert etcd.command([b("get"), [], b("--prefix")])? == .Get { keys: etcd.starting([]) }
+}
+
+test "what is not known is refused" {
+    for line in [
+        "member remove 1", "member add x", "snapshot restore x", "auth disable", "defrag", "compaction 5", "txn", "watch k", "user list", "member", "lease"
+            "GET k"
+    ] { assert refused(line).contains("is not supported here") }
+    assert refused("del k --prev-kv").contains("--prev-kv") && refused("get k --prefix=1").contains("no value") && refused("get k --limit").contains("needs a value")
+    assert refused("get k --limit x").contains("number") && refused("put -1 -2").contains("Write --") && refused("put k").contains("put KEY VALUE")
+    assert refused("get a b --prefix").contains("only one") && refused("get b a").contains("after") && refused("lease revoke xyz").contains("not the ID")
+    assert refused("member list x") != "" && refused("lease grant 0") != "" && refused("put k v --lease=1 --ignore-lease") != ""
+    assert (try etcd.command([b("del"), []])) is .Err(_) && refused("get k --prefix --prefix").contains("twice")
+}
+
+test "each command says what it does" {
+    for (line, effect) in [
+        ("get k", etcd.Effect.Reads), ("lease list", .Reads), ("lease timetolive 1", .Reads), ("member list", .Reads), ("endpoint status", .Reads)
+            ("put k v", .Changes), ("lease grant 5", .Changes), ("del k", .Changes), ("del k --prefix", .Destroys), ("del a b", .Destroys)
+            ("lease revoke 1", .Destroys)
+    ] { assert read(line)?.effect() == effect }
+}
+
+test "what is sent has base64, and numbers as text" {
+    assert read("get /x/ --prefix --limit 2 --rev 3")?.ask() == etcd.Ask {
+        path: "/v3/kv/range", body: "{\"key\":\"L3gv\",\"range_end\":\"L3gw\",\"limit\":\"2\",\"revision\":\"3\"}"
+    }
+    assert etcd.Command.Get { keys: etcd.starting([]), counts: true }.ask().body == "{\"key\":\"AA==\",\"range_end\":\"AA==\",\"count_only\":true}"
+    assert etcd.Command.Put { key: [255], value: [], lease: 777 }.ask().body == "{\"key\":\"/w==\",\"value\":\"\",\"lease\":\"777\"}"
+    assert read("lease timetolive ff --keys")?.ask().body == "{\"ID\":\"255\",\"keys\":true}" && read("lease list")?.ask().body == "{}"
+    assert etcd.login("a\"", "b").body == "{\"name\":\"a\\\"\",\"password\":\"b\"}"
+}
+
+test "a transaction has what must be the same, and then the changes" {
+    let ask = etcd.transaction(
+        [(b("leased"), 6), (b("fresh"), 0)], [etcd.Command.Put { key: b("leased"), value: b("2"), keeps: true }, .Delete(etcd.one(b("fresh")))]
+    )
+    let checks = "{\"target\":\"MOD\",\"result\":\"EQUAL\",\"key\":\"bGVhc2Vk\",\"mod_revision\":\"6\"},{\"target\":\"MOD\",\"result\":\"EQUAL\",\"key\":\"ZnJlc2g=\",\"mod_revision\":\"0\"}"
+    let all = "{\"request_put\":{\"key\":\"bGVhc2Vk\",\"value\":\"Mg==\",\"ignore_lease\":true}},{\"request_delete_range\":{\"key\":\"ZnJlc2g=\"}}"
+    assert ask.path == "/v3/kv/txn" && ask.body == "{\"compare\":[${checks}],\"success\":[${all}]}"
+}
+
+test "an answer has keys with their revisions" {
+    let some = etcd.found(parsed("\"kvs\":[{\"key\":\"L3gvYQ==\",\"create_revision\":\"2\",\"mod_revision\":\"3\",\"version\":\"2\",\"value\":\"dmE=\",\"lease\":\"7587899987846547471\"},{\"key\":\"L3gvZQ==\",\"create_revision\":\"5\",\"mod_revision\":\"5\",\"version\":\"1\"}],\"more\":true,\"count\":\"4\""))
+    assert some.pairs[0] == etcd.Pair { key: b("/x/a"), value: b("va"), version: 2, created: 2, changed: 3, lease: 7587899987846547471 }
+    assert some.pairs[1].value.is_empty() && some.more && some.count == 4 && some.revision == 5
+    assert etcd.found(parsed("")) == etcd.Found { revision: 5 }
+    assert etcd.has_changed(parsed("\"succeeded\":true,\"responses\":[]")) && !etcd.has_changed(parsed("")) && etcd.deleted(parsed("\"deleted\":\"3\"")) == 3
+}
+
+test "a lease that is over has no rest" {
+    let here = etcd.lease(parsed("\"ID\":\"255\",\"TTL\":\"599\",\"grantedTTL\":\"600\",\"keys\":[\"bGVhc2Vk\"]"))
+    assert here == etcd.Lease { id: 255, left: .Some(599), granted: 600, keys: [b("leased")] } && etcd.lease_text(255) == "ff"
+    assert etcd.lease(parsed("\"ID\":\"1\",\"TTL\":\"-1\"")).left is .None && etcd.leases(parsed("\"leases\":[{\"ID\":\"1\"},{\"ID\":\"2\"}]")) == [1, 2]
+}
+
+test "members and the state of one" {
+    let all = etcd.members(parsed("\"members\":[{\"ID\":\"10276657743932975437\",\"name\":\"default\",\"peerURLs\":[\"http://localhost:2380\"],\"clientURLs\":[\"http://127.0.0.1:2379\"]},{\"ID\":\"2\",\"isLearner\":true}]"))
+    assert all[0].name == "default" && all[0].clients == ["http://127.0.0.1:2379"] && all[1].learner && all[1].name == ""
+    let s = etcd.status(parsed("\"version\":\"3.4.45\",\"dbSize\":\"20480\",\"leader\":\"10276657743932975437\",\"raftIndex\":\"4\",\"raftTerm\":\"2\",\"raftAppliedIndex\":\"4\",\"dbSizeInUse\":\"16384\""))
+    assert s.leader == s.member && s.version == "3.4.45" && s.size == 20480 && s.used == 16384 && s.quota == 0 && s.revision == 5
+}
+
+test "a role says what it may read" {
+    let all = etcd.readable(parsed("\"perm\":[{\"key\":\"L3gv\",\"range_end\":\"L3gw\"},{\"permType\":\"WRITE\",\"key\":\"YQ==\"},{\"permType\":\"READWRITE\",\"key\":\"YQ==\"}]"))
+    assert all == [etcd.starting(b("/x/")), etcd.one(b("a"))] && etcd.roles(parsed("\"roles\":[\"r\"]")) == ["r"]
+}
+
+test "an error says whether something can have changed" {
+    let old = etcd.fault(400, "{\"error\":\"etcdserver: mvcc: required revision has been compacted\",\"code\":11,\"message\":\"etcdserver: mvcc: required revision has been compacted\"}")
+    assert old.is_compacted() && old.is_sure() && old.text().contains("compacted")
+    let late = etcd.fault(401, "{\"code\":16,\"message\":\"etcdserver: invalid auth token\"}")
+    assert late.has_expired() && late.is_sure() && late.text().contains("Authentication failed")
+    assert etcd.fault(403, "{\"code\":7,\"message\":\"etcdserver: permission denied\"}").is_denied()
+    assert etcd.fault(400, "{\"code\":9,\"message\":\"etcdserver: authentication is not enabled\"}").is_open()
+    assert etcd.fault(400, "{\"code\":3,\"message\":\"etcdserver: user name is empty\"}").text().contains("needs a user")
+    let slow = etcd.fault(503, "{\"code\":14,\"message\":\"etcdserver: request timed out\"}")
+    assert !slow.is_sure() && slow.text() == "request timed out" && etcd.fault(404, "Not Found\n").text().contains("404")
+}

@@ -1,0 +1,194 @@
+/// What is sent to etcd, with a server on this Mac that only plays it. Its answers are those of etcd 3.4.45 and 3.7.5.
+namespace bloodtable.etcd_tests
+
+priv const VERSION: str = "{\"etcdserver\":\"3.7.5\",\"etcdcluster\":\"3.7.0\"}"
+priv const TOKEN: str = "{\"header\":{\"revision\":\"9\"},\"token\":\"nErZaOMnuuOHVfoU.28\"}"
+priv const LATE: str = "{\"error\":\"etcdserver: invalid auth token\",\"code\":16,\"message\":\"etcdserver: invalid auth token\"}"
+priv const EMPTY: str = "{\"header\":{\"revision\":\"9\"}}"
+/// Two keys of more, one of them with a lease and one that is no text.
+priv const PAGE: str = "{\"header\":{\"revision\":\"9\"},\"kvs\":[{\"key\":\"L3gvYQ==\",\"create_revision\":\"2\",\"mod_revision\":\"3\",\"version\":\"2\",
+    \"value\":\"dmE=\",\"lease\":\"255\"},{\"key\":\"L3gvYg==\",\"create_revision\":\"4\",
+    \"mod_revision\":\"4\",\"version\":\"1\",\"value\":\"/wA=\"}],\"more\":true,\"count\":\"4\"}"
+priv const LEASE: str = "{\"header\":{\"revision\":\"9\"},\"ID\":\"255\",\"TTL\":\"41\",\"grantedTTL\":\"60\"}"
+
+/// The replies to `requests` after the tables, and what the server heard after those.
+priv fn played(
+    requests: [bloodtable.session.Request], answers: [(u16, str)], writable: bool = true
+) -> (Vec<bloodtable.session.Reply>, Vec<str>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let (replies, heard) = opened("ann:S3CRET@", [(200, VERSION), (200, TOKEN), (200, EMPTY), (200, EMPTY)], requests, answers, writable)?
+    assert replies[0] is .Tables(t) && t.len() == 1 && t[0].name == "*" && heard[0].starts_with("GET /version ") && !heard[0].contains("Authorization")
+    assert heard[1].starts_with("POST /v3/auth/authenticate ") && heard[1].ends_with("{\"name\":\"ann\",\"password\":\"S3CRET\"}")
+    for one in heard[2..heard.len()] { assert one.contains("Authorization: nErZaOMnuuOHVfoU.28\r\n") || one.starts_with("POST /v3/auth/authenticate ") }
+    (replies[1..replies.len()].to_vec(), heard[4..heard.len()].to_vec())
+}
+
+priv fn opened(
+    login: str, first: [(u16, str)], requests: [bloodtable.session.Request], answers: [(u16, str)], writable: bool = true
+) -> (Vec<bloodtable.session.Reply>, Vec<str>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, std.sys.IoError
+    } {
+    let replies: Vec<bloodtable.session.Reply> = []
+    let all: Vec<(u16, str)> = [(status, body.clone()) for (status, body) in first]
+    for (status, body) in answers { all.push((status, body.clone())) }
+    let heard = bloodtable.fakeweb_tests.with_site(all) { site =>
+        let url = "etcd://${login}localhost:${site.port}?sslmode=require&sslrootcert=app/testdata/ca.pem"
+        let target = bloodtable.session.Target.Etcd(bloodtable.session.Address { url })
+        let found: Option<Vec<bloodtable.session.Answer>> = try bloodtable.session_tests.every_answer(.Open { target, writable }, requests.to_vec())
+        replies = [a.reply.clone() for a in found ?? []]
+    }?
+    for r in replies { assert !"${r}".contains("S3CRET") && !"${r}".contains("nErZaOMnuuOHVfoU") }
+    ([r.clone() for r in replies if !(r is .Apart | .Catalog(_) | .Step { .. } | .Reached(_))], heard)
+}
+
+priv fn keys(offset: u64) -> bloodtable.session.Request {
+    .Browse { table: bloodtable.etcdkeys.table("/x/*"), look: bloodtable.look.Look {}, offset, rows: 2 }
+}
+
+priv fn save(key: str, revision: str) -> bloodtable.session.Request {
+    .Save([bloodtable.session.Change { sql: "put ${key} 2 --ignore-lease", checks: [.Unchanged { key: key.clone(), revision: revision.clone() }] }])
+}
+
+test "a page has keys with their revisions, and the next one is of the same revision" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([keys(0), keys(2)], [(200, PAGE), (200, LEASE), (200, EMPTY)])?
+        assert replies[0] is .Rows(r) && r.more && r.rows == [
+            [.Text("/x/a"), .Text("va"), .Text("2"), .Text("2"), .Text("3"), .Text("ff"), .Text("41")]
+            [.Text("/x/b"), .Blob { start: [255, 0], size: 2 }, .Text("1"), .Text("4"), .Text("4"), .Null, .Null]
+        ]
+        assert replies[1] is .Rows(r) && !r.more && r.rows.is_empty()
+        assert heard[0].ends_with("{\"key\":\"L3gv\",\"range_end\":\"L3gw\",\"limit\":\"2\"}")
+        assert heard[2].ends_with("{\"key\":\"L3gvYgA=\",\"range_end\":\"L3gw\",\"limit\":\"2\",\"revision\":\"9\"}")
+    }
+}
+
+test "the same page again is read as it is now, and a revision that is gone says so" {
+    provide { bloodtable.session.Machine } {
+        let old = "{\"code\":11,\"message\":\"etcdserver: mvcc: required revision has been compacted\"}"
+        let (replies, heard) = played([keys(0), keys(0), keys(2)], [(200, PAGE), (200, LEASE), (200, PAGE), (200, LEASE), (400, old)])?
+        assert !heard[2].contains("revision") && replies[2] is .Failed(m) && m.contains("compacted") && m.contains("Load the keys again")
+    }
+}
+
+test "a token that ran out is renewed for what reads, once" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([.Run(["get a --count-only"])], [(401, LATE), (200, TOKEN), (200, "{\"count\":\"1\"}")])?
+        assert replies[0] is .Rows(r) && r.rows == [[.Text("1")]] && heard.len() == 3 && heard[1].contains("/v3/auth/authenticate")
+        let (replies, heard) = played([.Run(["get a"])], [(401, LATE), (200, TOKEN), (401, LATE), (200, PAGE)])?
+        assert replies[0] is .Failed(m) && m.contains("Authentication failed") && heard.len() == 3
+    }
+}
+
+test "a change logs in first, compares the revision, and is never sent twice" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([save("a", "6")], [(200, TOKEN), (200, "{\"succeeded\":true}")])?
+        assert replies[0] == .Saved && heard.len() == 2 && heard[1].starts_with("POST /v3/kv/txn ")
+        assert heard[1].contains("\"mod_revision\":\"6\"") && heard[1].contains("\"ignore_lease\":true")
+        let (replies, _) = played([save("a", "6")], [(200, TOKEN), (200, EMPTY)])?
+        assert replies[0] is .Failed(m) && m.contains("nothing was saved")
+        // The server says that it did not run.
+        let (replies, heard) = played([save("a", "6")], [(200, TOKEN), (401, LATE), (200, EMPTY)])?
+        assert replies[0] is .Failed(m) && m.contains("Nothing was saved") && heard.len() == 2
+        // With any of these it can have run.
+        for bad in [(503u16, "{\"code\":14,\"message\":\"etcdserver: request timed out\"}"), (504, ""), (200, "no json")] {
+            let (replies, heard) = played([save("a", "6")], [(200, TOKEN), (bad.0, "${bad.1}"), (200, EMPTY)])?
+            assert (replies[0] is .Failed(m) | .Lost(m)) && m.contains("not known whether this was saved") && !m.contains("Nothing was saved")
+            assert heard.len() == 2
+        }
+        let (replies, heard) = played([.Run(["del /x/ --prefix"])], [(200, TOKEN), (503, "{}"), (200, EMPTY)])?
+        assert replies[0] is .Failed(m) && m.contains("not sent again") && heard.len() == 2
+    }
+}
+
+test "a change without the revision that it was loaded with is not sent" {
+    provide { bloodtable.session.Machine } {
+        let (replies, heard) = played([.Save([bloodtable.session.Change { sql: "put a 2" }])], [(200, TOKEN)])?
+        assert replies[0] is .Failed(_) && heard.is_empty()
+    }
+}
+
+test "read-only changes nothing, and what is not known is never sent" {
+    provide { bloodtable.session.Machine } {
+        for request in [save("a", "6"), .Run(["put a b"]), .Run(["lease revoke 1"]), .Run(["lease grant 5"])] {
+            let (replies, heard) = played([request.clone()], [(200, TOKEN)], false)?
+            assert replies[0] is .Failed(m) && m.contains("read-only") && heard.is_empty()
+        }
+        let (replies, heard) = played([.Run(["member remove 1"])], [(200, TOKEN)])?
+        assert replies[0] is .Failed(m) && m.contains("is not supported here") && heard.is_empty()
+    }
+}
+
+test "prefixes are found without reading the keys in them" {
+    provide { bloodtable.session.Machine } {
+        // /r/a/1 and more, then /r/b/1. The only prefix above them is skipped.
+        let top = "{\"kvs\":[{\"key\":\"L3IvYS8x\"}],\"more\":true}"
+        let deep = "{\"kvs\":[{\"key\":\"L3IvYS8x\"},{\"key\":\"L3IvYS8y\"}],\"more\":true}"
+        let last = "{\"kvs\":[{\"key\":\"L3IvYi8x\"}]}"
+        let (replies, heard) = opened(
+            "", [(200, VERSION), (200, EMPTY), (200, top.clone()), (200, EMPTY), (200, top), (200, EMPTY), (200, deep), (200, last)], [], []
+        )?
+        assert replies[0] is .Tables(t) && [one.name.clone() for one in t] == ["*", "/r/a/*", "/r/b/*"]
+        for one in heard[2..heard.len()] { assert one.contains("\"limit\":\"1000\"") && one.contains("\"keys_only\":true") && !one.contains("Authorization") }
+        // It goes on behind everything in /r/a/.
+        assert heard[7].contains("{\"key\":\"L3IvYTA=\",\"range_end\":\"L3Iw\"")
+    }
+}
+
+test "a user who may not read everything sees the prefixes of the roles" {
+    provide { bloodtable.session.Machine } {
+        let no = "{\"code\":7,\"message\":\"etcdserver: permission denied\"}"
+        let (replies, _) = opened(
+            "ann:S3CRET@",
+            [
+                (200, VERSION), (200, TOKEN), (200, EMPTY), (403, no), (200, "{\"roles\":[\"r\"]}")
+                (200, "{\"perm\":[{\"key\":\"L3gv\",\"range_end\":\"L3gw\"},{\"key\":\"YQ==\"}]}")
+            ], [], []
+        )?
+        assert replies[0] is .Said(lines) && lines[0].contains("only read a part") && replies[1] is .Tables(t)
+        assert replies[1] is .Tables(t) && [one.name.clone() for one in t] == ["/x/*", "a"]
+    }
+}
+
+test "a server without logins, a wrong password, an old version and something else each say what is wrong" {
+    provide { bloodtable.session.Machine } {
+        let open = "{\"code\":9,\"message\":\"etcdserver: authentication is not enabled\"}"
+        let (replies, heard) = opened("ann:S3CRET@", [(200, VERSION), (400, open), (200, EMPTY), (200, EMPTY)], [], [])?
+        assert replies[0] is .Said(lines) && lines[0].contains("no login turned on") && replies[1] is .Tables(_) && !heard[2].contains("Authorization")
+        let wrong = "{\"code\":3,\"message\":\"etcdserver: authentication failed, invalid user ID or password\"}"
+        for (first, says) in [
+            ([(200u16, VERSION), (400, wrong)].to_vec(), "Authentication failed"), ([(200u16, "{\"etcdserver\":\"3.3.27\"}")].to_vec(), "needs 3.4 or later")
+                ([(200u16, "<html>")].to_vec(), "not etcd"), ([(404u16, "{}")].to_vec(), "not etcd")
+        ] {
+            let (replies, _) = opened("ann:S3CRET@", first, [], [])?
+            assert replies[replies.len() - 1] is .Failed(m) && m.contains(says)
+        }
+    }
+}
+
+test "keys and a password go to another computer only encrypted" {
+    provide { bloodtable.session.Machine } {
+        let target = bloodtable.session.Target.Etcd(bloodtable.session.Address { url: "etcd://a:b@db.example:2379?sslmode=disable" })
+        assert bloodtable.session_tests.ask(.Test(target), [])?[0] is .Failed(m) && m.contains("nothing was sent")
+    }
+}
+
+test "the members say who leads, and only the one that answered says more" {
+    let all = [
+        etcd.Member { id: 10, name: "a", clients: ["http://a:2379"] }, etcd.Member { id: 11, name: "b" }, etcd.Member { id: 12 }
+        etcd.Member { id: 13, name: "d", learner: true }
+    ]
+    let state = etcd.Status { member: 11, leader: 10, version: "3.7.5", errors: ["NOSPACE"] }
+    let found = bloodtable.session.etcd_sessions(all, .Some(state))
+    assert [s.database.clone() for s in found] == ["Leader", "Follower", "Not started", "Learner"] && [s.id.clone() for s in found] == ["a", "b", "c", "d"]
+    assert found[1].sql.contains("3.7.5") && found[1].sql.contains("NOSPACE") && found[0].sql.contains("was not asked") && !found[0].can_end
+    assert bloodtable.session.etcd_sessions(all, .None)[0].database == ""
+}
