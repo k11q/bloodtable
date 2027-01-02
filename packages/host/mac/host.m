@@ -57,7 +57,7 @@ static BOOL give_to_service(id self, SEL name, NSPasteboard *board, NSArray<NSPa
     return [board setString:g_offered forType:NSPasteboardTypeString];
 }
 
-void blood_macshell_offer(const uint8_t *text, uint64_t len) {
+void blood_host_offer(const uint8_t *text, uint64_t len) {
     @autoreleasepool { g_offered = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding]; }
 }
 
@@ -196,7 +196,7 @@ static void watch_pointer(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; hide_tip(); }];
 }
 
-int32_t blood_macshell_fd(void) {
+int32_t blood_host_fd(void) {
     if (g_pipe[0] < 0 && pipe(g_pipe) == 0) {
         for (int i = 0; i < 2; i++) {
             fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
@@ -213,18 +213,18 @@ int32_t blood_macshell_fd(void) {
 }
 
 // From any thread. Before there is a pipe, or once it is full, nobody needs it.
-void blood_macshell_wake(void) {
+void blood_host_wake(void) {
     uint32_t none = 0;
     (void)!write(g_pipe[1], &none, sizeof none);
 }
 
-int32_t blood_macshell_dark(void) {
+int32_t blood_host_dark(void) {
     return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
 }
 
 // The families with a line break between them. Those that no longer fit are left out.
 // Without reading the list of all fonts, which takes a hundred times as long.
-uint64_t blood_macshell_has_font(const uint8_t *name, uint64_t len) {
+uint64_t blood_host_has_font(const uint8_t *name, uint64_t len) {
     @autoreleasepool {
         NSString *family = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
         if (family.length == 0) return 0;
@@ -234,7 +234,7 @@ uint64_t blood_macshell_has_font(const uint8_t *name, uint64_t len) {
     }
 }
 
-uint64_t blood_macshell_fonts(uint8_t *out, uint64_t cap) {
+uint64_t blood_host_fonts(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
         NSMutableSet<NSString *> *found = [NSMutableSet new];
         // NSFontManager gives the same ones, and takes five times as long.
@@ -279,12 +279,12 @@ static uint64_t take_first(NSMutableArray<NSString *> *all, uint8_t *out, uint64
     }
 }
 
-uint64_t blood_macshell_dropped(uint8_t *out, uint64_t cap) { return take_first(g_dropped, out, cap); }
+uint64_t blood_host_dropped(uint8_t *out, uint64_t cap) { return take_first(g_dropped, out, cap); }
 
-uint64_t blood_macshell_opened(uint8_t *out, uint64_t cap) { return take_first(g_opened, out, cap); }
+uint64_t blood_host_opened(uint8_t *out, uint64_t cap) { return take_first(g_opened, out, cap); }
 
 // Zero if nothing was chosen.
-uint32_t blood_macshell_take(void) {
+uint32_t blood_host_take(void) {
     uint32_t id = 0;
     return read(g_pipe[0], &id, sizeof id) == (ssize_t)sizeof id ? id : 0;
 }
@@ -371,7 +371,7 @@ static void complete_menus(void) {
 }
 
 // `wire` comes from `Menu.encode_bytes`, which is always well formed and little endian.
-void blood_macshell_set(const uint8_t *wire, uint64_t len) {
+void blood_host_set(const uint8_t *wire, uint64_t len) {
     @autoreleasepool {
         if (!NSApp.mainMenu) return;
         if (!g_added) { g_added = [NSMutableArray new]; replace_menus(); complete_menus(); add_dock_menu(); }
@@ -447,7 +447,7 @@ static void draw_icon(NSColor *back) {
     NSRectFill(NSMakeRect(424, 100, 26, 824));
 }
 
-void blood_macshell_icon(uint32_t which) {
+void blood_host_icon(uint32_t which) {
     @autoreleasepool {
         NSColor *back = which == 1 ? NSColor.whiteColor : [NSColor colorWithSRGBRed:0.09 green:0.09 blue:0.10 alpha:1];
         NSApp.applicationIconImage = which == 0 ? nil : [NSImage imageWithSize:NSMakeSize(1024, 1024) flipped:NO drawingHandler:^BOOL(NSRect all) {
@@ -478,7 +478,7 @@ static NSEvent *mouse_event(NSEventType type, NSWindow *window, NSPoint at) {
 }
 @end
 
-int32_t blood_macshell_drag(const uint8_t *text, uint64_t len) {
+int32_t blood_host_drag(const uint8_t *text, uint64_t len) {
     @autoreleasepool {
         static BloodDragSource *source;
         NSWindow *window = NSApp.currentEvent.window ?: NSApp.keyWindow;
@@ -496,23 +496,23 @@ int32_t blood_macshell_drag(const uint8_t *text, uint64_t len) {
     }
 }
 
-int32_t blood_macshell_foreground(int32_t fd) { return tcgetpgrp(fd); }
+int32_t blood_host_foreground(int32_t fd) { return tcgetpgrp(fd); }
 
-void blood_macshell_raise(const uint8_t *title, uint64_t len) {
+void blood_host_raise(const uint8_t *title, uint64_t len) {
     NSString *wanted = [[NSString alloc] initWithBytes:title length:len encoding:NSUTF8StringEncoding];
     for (NSWindow *w in NSApp.windows) if (w.visible && [w.title isEqualToString:wanted]) { [w makeKeyAndOrderFront:nil]; return; }
 }
 
-void blood_macshell_beep(void) {
+void blood_host_beep(void) {
     if (NSApp == nil) return;
     if (NSApp.isActive) NSBeep(); else [NSApp requestUserAttention:NSInformationalRequest];
 }
 
-int32_t blood_macshell_notice_settings(void) {
+int32_t blood_host_notice_settings(void) {
     return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Notifications-Settings.extension"]];
 }
 
-int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
+int32_t blood_host_trash(const uint8_t *path, uint64_t len) {
     @autoreleasepool {
         NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
         return p != nil && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:p] resultingItemURL:nil error:nil];
@@ -522,7 +522,7 @@ int32_t blood_macshell_trash(const uint8_t *path, uint64_t len) {
 // Draws an SVG with `side` as its longer side: four bytes each for the width and the height, then the pixels, whose colours
 // are multiplied with their alpha. Zero if it is damaged, and -1 if it takes too long. macOS loads nothing that it links to.
 // shortcut: one that takes too long goes on in the background until the app ends. Draw in another process if that is a problem.
-int32_t blood_macshell_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint64_t out_len, uint64_t side) {
+int32_t blood_host_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint64_t out_len, uint64_t side) {
     NSData *data = [NSData dataWithBytes:svg length:len];
     __block NSData *pixels = nil;
     __block uint32_t w = 0, h = 0;
@@ -557,7 +557,7 @@ int32_t blood_macshell_svg(const uint8_t *svg, uint64_t len, uint8_t *out, uint6
 }
 
 // Draws an SVG into a PDF with one page of its size, where texts and lines stay such. Only for those that this app made.
-int32_t blood_macshell_pdf(const uint8_t *svg, uint64_t len, const uint8_t *path, uint64_t path_len) {
+int32_t blood_host_pdf(const uint8_t *svg, uint64_t len, const uint8_t *path, uint64_t path_len) {
     @autoreleasepool {
         NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:svg length:len]];
         NSString *p = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
@@ -581,7 +581,7 @@ int32_t blood_macshell_pdf(const uint8_t *svg, uint64_t len, const uint8_t *path
 }
 
 // Quitting and closing arrive as the same event, but only one of them comes from the frame of the window or from Shift-Command-W.
-int32_t blood_macshell_closing(void) {
+int32_t blood_host_closing(void) {
     NSEvent *e = NSApp.currentEvent;
     if (e == nil) return 0;
     if (e.type == NSEventTypeKeyDown) return [e.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"];
@@ -590,18 +590,10 @@ int32_t blood_macshell_closing(void) {
     return window != nil && (window.styleMask & NSWindowStyleMaskClosable) && e.locationInWindow.y > window.contentLayoutRect.size.height - 40;
 }
 
-int32_t blood_macshell_swap(const uint8_t *one, uint64_t one_len, const uint8_t *other, uint64_t other_len) {
-    @autoreleasepool {
-        NSString *a = [[NSString alloc] initWithBytes:one length:one_len encoding:NSUTF8StringEncoding];
-        NSString *b = [[NSString alloc] initWithBytes:other length:other_len encoding:NSUTF8StringEncoding];
-        return a != nil && b != nil && renamex_np(a.fileSystemRepresentation, b.fileSystemRepresentation, RENAME_SWAP) == 0;
-    }
-}
-
 // `SecItemDelete` refuses if another version of the app saved the password, but these older functions do not. Whether it is gone.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-int32_t blood_macshell_forget(const uint8_t *service, uint64_t service_len, const uint8_t *account, uint64_t account_len) {
+int32_t blood_host_forget(const uint8_t *service, uint64_t service_len, const uint8_t *account, uint64_t account_len) {
     SecKeychainItemRef found = NULL;
     if (SecKeychainFindGenericPassword(NULL, (UInt32)service_len, (const char *)service, (UInt32)account_len, (const char *)account, NULL, NULL, &found) != errSecSuccess) return 0;
     OSStatus status = SecKeychainItemDelete(found);
@@ -610,7 +602,7 @@ int32_t blood_macshell_forget(const uint8_t *service, uint64_t service_len, cons
 }
 #pragma clang diagnostic pop
 
-uint64_t blood_macshell_idle(void) {
+uint64_t blood_host_idle(void) {
     double s = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
     return s > 0 ? (uint64_t)s : 0;
 }
@@ -618,7 +610,7 @@ uint64_t blood_macshell_idle(void) {
 static LAContext *g_ask;
 static BOOL g_unlocked;
 
-void blood_macshell_ask(const uint8_t *reason, uint64_t len) {
+void blood_host_ask(const uint8_t *reason, uint64_t len) {
     if (g_ask) return;
     @autoreleasepool {
         // Loaded only now, because it is seldom needed and would slow down every start.
@@ -638,7 +630,7 @@ void blood_macshell_ask(const uint8_t *reason, uint64_t len) {
     }
 }
 
-int32_t blood_macshell_unlocked(void) {
+int32_t blood_host_unlocked(void) {
     BOOL was = g_unlocked;
     g_unlocked = NO;
     return was;
@@ -649,7 +641,7 @@ static id g_awake;
 // Before anything else of a run that nobody watches. Its files are only for the user, and the Mac stays awake until it ends.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-void blood_macshell_alone(void) {
+void blood_host_alone(void) {
     umask(077);
     // A password that needs the user is an error then, instead of a question that waits for ever.
     SecKeychainSetUserInteractionAllowed(false);
@@ -657,17 +649,17 @@ void blood_macshell_alone(void) {
 }
 #pragma clang diagnostic pop
 
-void blood_macshell_end_after(uint32_t seconds) { alarm(seconds); }
+void blood_host_end_after(uint32_t seconds) { alarm(seconds); }
 
 // Only an app in a bundle has these. The others would crash.
 static UNUserNotificationCenter *notes(void) { return NSBundle.mainBundle.bundleIdentifier ? UNUserNotificationCenter.currentNotificationCenter : nil; }
 
-void blood_macshell_may_tell(void) {
+void blood_host_may_tell(void) {
     [notes() requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound completionHandler:^(BOOL ok, NSError *error) { (void)ok, (void)error; }];
 }
 
 // Waits until macOS has it, because the program ends right after.
-int32_t blood_macshell_tell(const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len) {
+int32_t blood_host_tell(const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len) {
     @autoreleasepool {
         UNUserNotificationCenter *center = notes();
         if (!center) return 0;

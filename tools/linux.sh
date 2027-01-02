@@ -1,5 +1,5 @@
 #!/bin/bash
-# What works on Linux so far: `tools/linux.sh window`, `packages` or `app`. What it finds goes to build/linux.
+# What is checked on Linux: `tools/linux.sh window`, `packages`, `app` or `tests`. What it finds goes to build/linux.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$PWD/build/linux; mkdir -p "$out"
@@ -38,5 +38,32 @@ packages)
     blood test --skip-tag local 2>&1 | tee "$out/packages.log" | tail -60;;
 app)
     blood pkg fetch; blood check > /dev/null
-    blood build bloodtable.main -o "$work/bloodtable" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -80; exit 1; };;
+    blood build bloodtable.main -o "$work/bloodtable" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -80; exit 1; }
+    Xvfb :9 -screen 0 1280x800x24 > /dev/null 2>&1 & sleep 2
+    export DISPLAY=:9 HOME=$work/home XDG_CONFIG_HOME=$work/home/conf
+    unset XDG_CACHE_HOME
+    mkdir -p "$XDG_CONFIG_HOME/bloodtable"
+    sqlite3 "$work/shop.db" "create table orders (id integer primary key, city text); insert into orders (city) values ('Oslo'), ('Lima')"
+    cat > "$XDG_CONFIG_HOME/bloodtable/connections.json" <<J
+{"version": 1, "connections": [
+    {"id": "a", "name": "Shop", "engine": "Postgres", "user": "me", "database": "shop", "place": {"Host": {"host": "127.0.0.1", "port": 1}}},
+    {"id": "b", "name": "Orders", "engine": "Sqlite", "place": {"File": {"0": "$work/shop.db"}}}
+]}
+J
+    start() { "$work/bloodtable" "$@" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; }
+    shot() { import -window root "$out/$1.png"; kill -0 $p || { cat "$out/app-run.log"; exit 1; }; }
+    press() { xdotool "$@"; sleep 3; }
+    start; shot app
+    press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"
+    press type --delay 100 127.0; shot app-search
+    press key Return; shot app-password
+    press type --delay 100 hunter2hunter2; press key Return; shot app-failure
+    kill $p; start "$work/shop.db"; shot app-database; kill $p
+    (cd "$work/home"; find . -type f -not -path '*mesa*') | tee "$out/app-files.txt"
+    if grep -rl hunter2hunter2 "$work/home"; then echo "The password is in a file"; exit 1; fi;;
+tests)
+    blood pkg fetch
+    blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
+    tail -5 "$out/tests.log"
+    grep -i skip "$out/tests.log" | head -40;;
 esac

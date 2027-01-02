@@ -1,5 +1,5 @@
 // What an app of one version does with passwords, for packaging/keychain_test.sh. Nothing here ever asks the user.
-#include "../packages/macshell/mac/macshell.m"
+#include "../packages/host/mac/host.m"
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 static const uint8_t *bytes(const char *text) { return (const uint8_t *)text; }
@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
             printf("%.*s\n", (int)CFDataGetLength(data), CFDataGetBytePtr(data));
             return 0;
         }
-        if (!strcmp(does, "forget")) return !blood_macshell_forget(bytes("bloodtable"), 10, bytes(of), strlen(of));
+        if (!strcmp(does, "forget")) return !blood_host_forget(bytes("bloodtable"), 10, bytes(of), strlen(of));
         return 2;
     }
 }
