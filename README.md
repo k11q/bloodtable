@@ -67,6 +67,8 @@ There is no download for Linux yet, but the app can be built there. `.github/wor
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
 - On GNOME, the window opens through X11, because it would have no title bar with Wayland yet. On a screen that is scaled by a fraction, such as 150%, it can look a little blurred. With `BLOODTABLE_WAYLAND=1` it uses Wayland anyway
 - Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
+- Symbols are drawings of our own font, which the app writes to `~/.cache/bloodtable`, or where `XDG_CACHE_HOME` says. An SVG in a cell is drawn if it
+  has only shapes: one with text, pictures, styles or filters stays text
 - Updates, runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
 
 ## Build
@@ -643,7 +645,7 @@ all of it first, and changes nothing if one of the rows was changed since. The a
 
 **⌥↩** shows the selected value above the rows. Invisible characters in it, such as a no-break space, have a red line below them. Binary values are shown as hex with their text beside it, up to 16 MB; if one is
 longer, the bar says so. PNG, JPEG, GIF, WebP and BMP are shown as pictures, up to 32 megapixels; an animation shows only its first
-picture. An SVG is drawn by macOS, which loads nothing that it links to; one that takes longer than two seconds stays text. TIFF, HEIC
+picture. An SVG is drawn by macOS (**Linux** says what is different there), which loads nothing that it links to; one that takes longer than two seconds stays text. TIFF, HEIC
 and AVIF are recognised, but only shown as hex. A picture can be copied. **Edit** changes bytes as hex. Save a value to a file, or load a file of up to 256 KB into the cell; it
 is saved like every other change. ClickHouse, MongoDB, Elasticsearch and Redis cannot take files.
 
@@ -1268,6 +1270,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/jsontree/` | JSON as a tree whose parts open and close |
 | `packages/packed/` | Reads serialized PHP, MessagePack, Protobuf and Avro as JSON |
 | `packages/picture/` | Tells what kind of picture some bytes are, and reads the common ones |
+| `packages/symbols/` | Draws the symbols: those of macOS there, and elsewhere those of a font that it makes from simple drawings |
 | `packages/plans/` | Reads query plans |
 | `packages/queries/` | Saved queries and the history |
 

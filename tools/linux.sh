@@ -66,7 +66,28 @@ J
     sed -i 's/"port": 1}/"port": 5432}/' "$XDG_CONFIG_HOME/bloodtable/connections.json"
     XDG_RUNTIME_DIR=$BUS WORK=$work dbus-run-session -- bash tools/linux.sh keyring
     (cd "$work/home"; find . -type f -not -path '*mesa*') | tee "$out/app-files.txt"
-    if grep -rl hunter2hunter2 "$work/home" "$out"; then echo "The password is in a file"; exit 1; fi;;
+    if grep -rl hunter2hunter2 "$work/home" "$out"; then echo "The password is in a file"; exit 1; fi
+    # Every logo, and many symbols, also in light and where a point has two pixels.
+    engines=(Postgres Mysql Mariadb Cockroach Redis Clickhouse Mssql Mongo Elastic Trino Cassandra Neo4j)
+    icons=("" "" cart "" leaf "" globe "" "" key.fill "" "")
+    { echo '{"version": 1, "connections": ['
+      for i in "${!engines[@]}"; do
+          echo "{\"id\": \"$i\", \"name\": \"Shop $i\", \"engine\": \"${engines[i]}\", \"icon\": \"${icons[i]}\", \"tags\": [\"live\"], \"place\": {\"Host\": {\"host\": \"db$i\", \"port\": 1}}},"
+      done
+      echo "{\"id\": \"b\", \"name\": \"Orders\", \"engine\": \"Sqlite\", \"favourite\": true, \"place\": {\"File\": {\"0\": \"$work/shop.db\"}}}]}"
+    } > "$XDG_CONFIG_HOME/bloodtable/connections.json"
+    looks() {
+        echo "{\"version\": 1, \"settings\": {\"colors\": \"$2\"}}" > "$XDG_CONFIG_HOME/bloodtable/settings.json"
+        start; shot "$1-list"
+        press mousemove $((500 * $3)) $((200 * $3)) click 3; shot "$1-menu"
+        kill $p; start "$work/shop.db"
+        press mousemove $((100 * $3)) $((175 * $3)) click 1; shot "$1-database"; kill $p
+    }
+    looks dark Dark 1; looks light Light 1
+    Xvfb :8 -noreset -screen 0 2560x1600x24 > /dev/null 2>&1 & sleep 2
+    export DISPLAY=:8
+    xprop -root -f RESOURCE_MANAGER 8s -set RESOURCE_MANAGER "Xft.dpi: 192"
+    looks sharp Dark 2;;
 keyring)
     # A real keyring and a real server, on a bus of their own.
     printf desk | gnome-keyring-daemon --unlock --components=secrets > /dev/null
