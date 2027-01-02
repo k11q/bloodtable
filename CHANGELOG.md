@@ -8,6 +8,7 @@ The newest changes are first. A release has the lines below its version.
 - More files to download: a `.rpm`, an AppImage and a `.tar.gz` for Linux, and a `.dmg` for the Mac. Those for Linux say when a newer version is out. The README says which one is for whom
 - The app starts on Windows, where it is built and tried by a machine. There is no download yet. Passwords are saved in the Credential Manager. **Windows** in the README says what is missing
 - etcd 3.4 and later: keys by prefix and page by page at one revision, values as text, JSON or hex with their revisions and the rest of their lease, changes that are only saved if nobody else changed the key since, commands such as `get`, `put`, `del` and `lease list`, and the members of the cluster in the server activity. There are no certificates of your own yet, so most clusters of Kubernetes cannot be reached
+- Numbers in SQLite files have all of their digits, such as 0.30000000000000004. With a SQLite before 3.53, as on Ubuntu 24.04, they were shown with 15, and a copy of the row got those
 
 ## 0.3.0
 
