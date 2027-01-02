@@ -3,8 +3,11 @@
 # bin/app asks this about what it made, and sign.sh about what GitHub made. Nothing in the image runs.
 set -eu
 at=$(mktemp -d)
-trap 'hdiutil detach -quiet "$at" 2>/dev/null || true; rmdir "$at"' EXIT
-hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$at" "$1"
+disk=
+# The device, because by its folder it sometimes stays attached without one.
+trap '[ -z "$disk" ] || hdiutil detach -quiet "$disk" 2>/dev/null || hdiutil detach -quiet -force "$disk"; rmdir "$at"' EXIT
+disk=$(hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$at" "$1" 2>/dev/null | awk '/^\/dev\// && !n++ { print $1 }')
+[ -n "$disk" ]
 app=$at/bloodtable.app
 [ "$(ls -A "$at" | sort | tr '\n' ' ')" = "Applications bloodtable.app " ] || { echo "The image has something else in it:"; ls -lA "$at"; exit 1; } >&2
 [ "$(readlink "$at/Applications")" = /Applications ]
