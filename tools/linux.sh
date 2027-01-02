@@ -1,9 +1,12 @@
 #!/bin/bash
-# What is checked on Linux: `tools/linux.sh window`, `packages`, `app` or `tests`. What it finds goes to build/linux.
+# What is checked on Linux: `tools/linux.sh window`, `packages`, `app` or `tests`. What it finds goes to build/linux. `app` calls `keyring`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$PWD/build/linux; mkdir -p "$out"
-work=$(mktemp -d)
+work=${WORK:-$(mktemp -d)}
+start() { "$work/bloodtable" "$@" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; }
+shot() { import -window root "$out/$1.png"; kill -0 $p || { cat "$out/app-run.log"; exit 1; }; }
+press() { xdotool "$@"; sleep 3; }
 case "$1" in
 window)
     mkdir "$work/src"
@@ -50,15 +53,20 @@ app)
     {"id": "b", "name": "Orders", "engine": "Sqlite", "place": {"File": {"0": "$work/shop.db"}}}
 ]}
 J
-    start() { "$work/bloodtable" "$@" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; }
-    shot() { import -window root "$out/$1.png"; kill -0 $p || { cat "$out/app-run.log"; exit 1; }; }
-    press() { xdotool "$@"; sleep 3; }
+    # The desktop of the machine itself has a keyring too.
+    BUS=$XDG_RUNTIME_DIR; unset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
     start; shot app
     press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"
     press type --delay 100 127.0; shot app-search
     press key Return; shot app-password
     press type --delay 100 hunter2hunter2; press key Return; shot app-failure
     kill $p; start "$work/shop.db"; shot app-database; kill $p
+    sudo systemctl start postgresql
+    sudo -u postgres psql -qc "create role me login password 'hunter2hunter2'" -c "create database shop owner me"
+    sed -i 's/"port": 1}/"port": 5432}/' "$XDG_CONFIG_HOME/bloodtable/connections.json"
+    XDG_RUNTIME_DIR=$BUS WORK=$work dbus-run-session -- bash tools/linux.sh keyring
+    (cd "$work/home"; find . -type f -not -path '*mesa*') | tee "$out/app-files.txt"
+    if grep -rl hunter2hunter2 "$work/home" "$out"; then echo "The password is in a file"; exit 1; fi
     # Every logo, and many symbols, also in light and where a point has two pixels.
     engines=(Postgres Mysql Mariadb Cockroach Redis Clickhouse Mssql Mongo Elastic Trino Cassandra Neo4j)
     icons=("" "" cart "" leaf "" globe "" "" key.fill "" "")
@@ -79,12 +87,31 @@ J
     Xvfb :8 -noreset -screen 0 2560x1600x24 > /dev/null 2>&1 & sleep 2
     export DISPLAY=:8
     xprop -root -f RESOURCE_MANAGER 8s -set RESOURCE_MANAGER "Xft.dpi: 192"
-    looks sharp Dark 2
-    (cd "$work/home"; find . -type f -not -path '*mesa*') | tee "$out/app-files.txt"
-    if grep -rl hunter2hunter2 "$work/home"; then echo "The password is in a file"; exit 1; fi;;
+    looks sharp Dark 2;;
+keyring)
+    # A real keyring and a real server, on a bus of their own.
+    printf desk | gnome-keyring-daemon --unlock --components=secrets > /dev/null
+    saved() { secret-tool lookup service bloodtable account a || true; }
+    lock() { gdbus call --session -d org.freedesktop.secrets -o /org/freedesktop/secrets -m org.freedesktop.Secret.Service.Lock "['/org/freedesktop/secrets/collection/login']"; }
+    opened() { [ "$(sudo -u postgres psql -Atc "select count(*) from pg_stat_activity where usename = 'me'")" -gt 0 ]; }
+    # Nothing is saved yet, and the first password to save needs that of the keyring.
+    lock; start; press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"
+    press type --delay 100 127.0; press key Return; shot keyring-first
+    press type --delay 100 hunter2hunter2; press key Tab; press key space; shot keyring-typed
+    press key Return; shot keyring-asks
+    press type --delay 100 desk; press key Return; shot keyring-opened
+    opened; [ "$(saved)" = hunter2hunter2 ]
+    # The app opens by itself what was open, without a question, unless the keyring has one.
+    kill $p; start; shot keyring-again; opened
+    kill $p; lock; start; shot keyring-locked
+    press key Escape; shot keyring-refused; kill $p;;
 tests)
     blood pkg fetch
     blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
     tail -5 "$out/tests.log"
-    grep -i skip "$out/tests.log" | head -40;;
+    grep -i skip "$out/tests.log" | head -40
+    XDG_DATA_HOME=$work BLOODTABLE_TEST_KEYRING=1 dbus-run-session -- sh -c '
+        printf desk | gnome-keyring-daemon --unlock --components=secrets > /dev/null
+        blood test bloodtable.keyring_tests' 2>&1 | tee "$out/keyring.log" | tail -5
+    grep -q "passed=1 " "$out/keyring.log";;
 esac
