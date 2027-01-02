@@ -38,5 +38,13 @@ packages)
     blood test --skip-tag local 2>&1 | tee "$out/packages.log" | tail -60;;
 app)
     blood pkg fetch; blood check > /dev/null
-    blood build bloodtable.main -o "$work/bloodtable" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -80; exit 1; };;
+    blood build bloodtable.main -o "$work/bloodtable" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -80; exit 1; }
+    Xvfb :9 -screen 0 1280x800x24 > /dev/null 2>&1 & sleep 2
+    mkdir "$work/home"
+    HOME=$work/home XDG_CONFIG_HOME= DISPLAY=:9 "$work/bloodtable" > "$out/app-run.log" 2>&1 & p=$!
+    sleep 15
+    DISPLAY=:9 import -window root "$out/app.png"
+    find "$work/home" -type f > "$out/app-files.txt"
+    kill -0 $p || { wait $p || echo "The app ended with $?"; cat "$out/app-run.log"; exit 1; }
+    kill $p;;
 esac
