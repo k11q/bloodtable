@@ -1,0 +1,73 @@
+namespace sqltext.cypher_tests
+
+priv fn split(text: str) -> Vec<str> { [text[s.start..s.end].clone() for s in sqltext.statements(text, .Cypher)] }
+
+priv fn kinds(text: str) -> str {
+    let all = [match t.kind { .Comment => "c", .Keyword => "k", .Name => "n", .Text => "t", .Number => "0", .Param => "p", .Symbol => "s", .Space => "" } for t in sqltext.tokens(text, .Cypher)]
+    std.text.join(all, "")
+}
+
+test "the parts of Cypher have their colours" {
+    for (text, want) in [
+        ("match (n:Set)-->(m)", "ksnsnsssssns"), ("return 'it\\'s' // no", "ktc"), ("return \"a;b\" /* x */", "ktc"), ("return 'a''b'", "ktt")
+        ("return `a``b`, $$p, $$`q r`", "knspsp"), ("match (a)-[*1..3]->(b)", "ksnsss0ss0sssns"), ("return 1.5e3, 0x1F, 1_000", "k0s0s0")
+        ("with {set: 1} as x return x.delete", "ksns0sknknsn"), ("return 'open", "kt")
+    ] { assert (text.clone(), kinds(text)) == (text, want) }
+}
+
+test "statements of Cypher end at a semicolon" {
+    assert split("match (n) return n; // a; b\n create (a {b: ';'}); /* ; */ return `;`;") == ["match (n) return n", "create (a {b: ';'})", "return `;`"]
+    // A carriage return ends a comment too, so this deletes.
+    assert split("// a\rmatch (n) delete n") == ["match (n) delete n"]
+    // These begin no block as in SQL.
+    assert split("create (begin {x: case when true then 1 end}); return 1").len() == 2
+    assert split("match (a)--(b) return a; return 1").len() == 2
+}
+
+test "what statements of Cypher do" {
+    let all = [
+        (sqltext.Effect.Reads, "match (n:Person) where n.age > 30 return n"), (.Reads, "optional match (n) return n"), (.Reads, "MATCH (n) RETURN n.set, n.delete")
+        (.Reads, "match (n:Set|Create)-[:DELETE]->(:Drop&!Merge) return n"), (.Reads, "return {set: 1, create: 2}"), (.Reads, "return 'delete' // drop")
+        (.Reads, "match (n:`x`) return n.`delete`, $$set"), (.Reads, "unwind [1] as x return x"), (.Reads, "call { match (n) return n } return n")
+        (.Reads, "call (n) { return 1 as x } return x"), (.Reads, "call db.labels() yield label return label"), (.Reads, "call db . labels ( )"), (.Reads, "show indexes")
+        (.Reads, "explain match (n) delete n"), (.Reads, "cypher 25 explain create (n)"), (.Reads, "cypher runtime=slotted match (n) return n"), (.Reads, "use neo4j return 1")
+        (.Reads, "profile match (n) return n"), (.Reads, "// only"), (.Reads, ""), (.Reads, "show transactions")
+        (.Changes, "create (n:Person)"), (.Changes, "insert (n:Person)"), (.Changes, "merge (n:Person {name: 'a'}) on create set n.x = 1")
+        (.Changes, "match (n) where n.a = 1 set n.b = 2"), (.Changes, "match (n:P {a: 1}) remove n.b"), (.Changes, "match (n {a: 1}) detach delete n")
+        (.Changes, "profile create (n)"), (.Changes, "load csv from 'https://x/y' as l return l"), (.Changes, "foreach (x in [1] | create (:A))")
+        (.Changes, "call { create (n) } in transactions"), (.Changes, "call db.createLabel('x')"), (.Changes, "call `db`.`labels`()"), (.Changes, "call apoc.cypher.doIt('x', {})")
+        (.Changes, "call dbms.setConfigValue('a', 'b')"), (.Changes, "create index for (n:A) on (n.b)"), (.Changes, "alter user a set password 'b'"), (.Changes, "grant role a to b")
+        (.Changes, "terminate transactions 'x'"), (.Changes, "stop database a"), (.Changes, "nonsense"), (.Changes, "cypher 5 create (n)")
+        // What is written in another way still counts.
+        (.Changes, "match (n) return 1 \\u0064elete n"), (.Changes, "match (n) /**/ with n create (m)"), (.Changes, ":param x => 1")
+        (.Destroys, "match (n) detach delete n"), (.Destroys, "MATCH (n:Person) DELETE n"), (.Destroys, "match (n) set n.a = 1"), (.Destroys, "match (n) remove n:Person")
+        (.Destroys, "drop constraint a"), (.Destroys, "drop database a"), (.Destroys, "profile match (n) delete n"), (.Destroys, "create or replace database a")
+        (.Destroys, "match (n) call (n) { detach delete n } in transactions of 100 rows")
+    ]
+    assert [text.clone() for (want, text) in all if sqltext.effect(text, .Cypher) != want] == []
+}
+
+test "a statement that saves parts of its work is known" {
+    for text in [
+        "match (n) call (n) { delete n } in transactions", "CALL { create (n) } IN 3 CONCURRENT TRANSACTIONS OF 10 ROWS", "call { create (n) } in $$n concurrent /* x */ transactions"
+    ] { assert sqltext.saves_in_parts(text, .Cypher) }
+    for text in ["show transactions", "match (n) where n.transactions in [1] return n", "create (:A {b: 'in transactions'})", "return 1"] { assert !sqltext.saves_in_parts(text, .Cypher) }
+    assert !sqltext.saves_in_parts("call { } in transactions", .Postgres)
+}
+
+test "names and texts of Cypher cannot end what they are in" {
+    for (name, want) in [("name", "name"), ("a b", "`a b`"), ("a`b", "`a``b`"), ("1a", "`1a`"), ("match", "`match`"), ("é", "`é`")] { assert sqltext.name_as(name, .Cypher) == want }
+    assert sqltext.quote("a\\u0060 b", .Cypher) == "`a\\u005cu0060 b`"
+    assert sqltext.literal("it's \\ x", .Cypher) == "'it\\'s \\\\ x'"
+}
+
+test "Cypher suggests labels, types and words" {
+    let catalog = sqltext.Catalog { tables: [
+        sqltext.Shape { schema: "Labels", name: "Person", is_view: false, columns: [] }, sqltext.Shape { schema: "Labels", name: "Per son", is_view: false, columns: [] }
+    ] }
+    let text = "match (n:Per"
+    let found = sqltext.complete(text, text.len(), .Cypher, catalog)
+    assert found.start == text.len() - 3 && [i.insert.clone() for i in found.items] == ["Person", "`Per son`"]
+    assert [i.label.clone() for i in sqltext.complete("mat", 3, .Cypher, catalog).items] == ["match"]
+    assert sqltext.complete("return 'mat", 11, .Cypher, catalog).items.is_empty()
+}
