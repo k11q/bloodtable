@@ -22,6 +22,9 @@ pub enum Compare {
 @derive(Eq, Show, std.Json)
 pub struct Condition { pub column: str, pub path: str = "", pub compare: Compare = .Equals, pub value: str = "", pub second: str = "", pub on: bool = true }
 
+/// How far back the points of InfluxDB are read.
+@derive(Copy, Eq, Show, std.Json) pub enum Span { Hour, Day, Week, Month, All }
+
 @derive(Eq, Show, std.Json)
 pub struct Look {
     pub sort: Vec<Sort> = []
@@ -33,6 +36,8 @@ pub struct Look {
     pub sql: Option<str> = .None
     /// All of that is kept for later, and not used.
     pub off: bool = false
+    /// Only for InfluxDB. A condition that says where the time begins takes its place.
+    pub span: Span = .Day
 }
 
 /// Whether all of the conditions, or any of them, is a choice.
@@ -42,6 +47,7 @@ pub fn compares(dialect: sqltext.Dialect) -> Vec<Compare> {
     if dialect == .Redis { return [.Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .InList, .NotInList] }
     if dialect == .Cql { return cql_compares() }
     if dialect == .Dynamo { return bloodtable.dynamolook.compares() }
+    if dialect is .InfluxQl | .Flux { return bloodtable.influxlook.compares() }
     let all: Vec<Compare> = [
         .Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .InListOrNull,
         .IsNull, .NotNull, .IsEmpty, .NotEmpty
@@ -101,7 +107,9 @@ pub fn Look.partners(l: Look) -> Vec<Condition> {
 }
 
 /// Whether both find the same rows, in any order.
-pub fn Look.finds_like(l: Look, other: Look) -> bool { l.off == other.off && l.sql == other.sql && l.any == other.any && l.conditions == other.conditions }
+pub fn Look.finds_like(l: Look, other: Look) -> bool {
+    l.off == other.off && l.sql == other.sql && l.any == other.any && l.span == other.span && l.conditions == other.conditions
+}
 
 /// How `column` is sorted: from high to low, or the other way, or not at all.
 pub fn Look.sorted(l: Look, column: str) -> Option<bool> {
@@ -150,6 +158,8 @@ pub fn as_filter(look: Look, dialect: sqltext.Dialect, table: bloodtable.session
         bloodtable.mongolook.filter(look)
     } else if dialect == .Dynamo {
         bloodtable.dynamolook.written(look, table)
+    } else if dialect.has_points() {
+        bloodtable.influxlook.conditions(look, table, dialect)
     } else {
         std.text.join([condition_sql(c, dialect, table) for c in look.conditions if c.on], if look.any { " or " } else { " and " })
     }
@@ -197,6 +207,7 @@ pub fn count_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.D
     if dialect == .Cql { return cql_all(table, look, "count(*)") }
     // It cannot count, so the worker does.
     if dialect == .Dynamo { return bloodtable.dynamolook.all(table, look, if table.key.is_empty() { "*" } else { sqltext.quote(table.key[0], dialect) }) }
+    if dialect.has_points() { return bloodtable.influxlook.count(table, look, dialect) }
     "select ${count_word(dialect)} from ${table_name(table, dialect)}${where_sql(look, dialect, table)}"
 }
 
@@ -237,7 +248,7 @@ pub fn estimate_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -
         .DuckDb => .Some(
             "select estimated_size from system.main.duckdb_tables() where database_name = current_database() and schema_name = ${schema} and table_name = ${name}"
         )
-        .Sqlite | .Redis | .Elastic | .Trino | .Cql | .Dynamo => .None
+        .Sqlite | .Redis | .Elastic | .Trino | .Cql | .Dynamo | .InfluxQl | .Flux | .DataFusion => .None
     }
 }
 
@@ -248,6 +259,7 @@ pub fn all_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dia
     let names = if columns.is_empty() { "*" } else { std.text.join([sqltext.quote(c, dialect) for c in columns], ", ") }
     if dialect == .Cql { return cql_all(table, look, names) }
     if dialect == .Dynamo { return bloodtable.dynamolook.all(table, look, names) }
+    if dialect.has_points() { return bloodtable.influxlook.all(table, look, dialect, columns) }
     let sql = "select ${names} from ${table_name(table, dialect)}${where_sql(look, dialect, table)}"
     // The key comes last, because rows that are equal could otherwise be on two pages or on none.
     let order: Vec<str> = []
@@ -269,6 +281,7 @@ pub fn table_name(table: bloodtable.session.Table, dialect: sqltext.Dialect) -> 
 }
 
 priv fn where_sql(look: Look, dialect: sqltext.Dialect, table: bloodtable.session.Table) -> str {
+    if dialect.has_points() { return bloodtable.influxlook.where_part(look, table, dialect) }
     if look.off { return "" }
     if dialect == .Cql { return cql_where(look, table) }
     if look.sql is .Some(sql) { return " where (${sql})" }

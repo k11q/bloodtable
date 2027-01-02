@@ -1,0 +1,103 @@
+namespace sqltext.influx_tests
+
+priv fn show(sql: str, d: sqltext.Dialect) -> Vec<str> {
+    [
+        "${match t.kind { .Comment => "Comment", .Keyword => "Keyword", .Name => "Name", .Text => "Text", .Number => "Number", .Symbol => "Symbol", _ => "" }}:${sql[t.start..t.end]}"
+        for t in sqltext.tokens(sql, d) if t.kind != .Space
+    ]
+}
+
+priv fn all(want: sqltext.Effect, d: sqltext.Dialect, statements: [str]) needs { std.r#test.Asserts } {
+    for sql in statements {
+        let got = sqltext.effect(sql, d)
+        if got != want { std.r#test.fail_msg("${got} for ${sql}") }
+    }
+}
+
+test "InfluxQL has patterns between slashes, durations, and marks quotes with a backslash" {
+    assert show("x =~ /a\\/;b/ and y / 2 > 1h30m -- c", .InfluxQl) == [
+        "Name:x", "Symbol:=", "Symbol:~", "Text:/a\\/;b/", "Keyword:and", "Name:y", "Symbol:/", "Number:2", "Symbol:>", "Number:1h30m", "Comment:-- c"
+    ]
+    assert show("'it\\'s;' \"a\\\"b\" 1.5e3", .InfluxQl) == ["Text:'it\\'s;'", "Name:\"a\\\"b\"", "Number:1.5e3"]
+    assert sqltext.statements("select * from /a;b/; show databases", .InfluxQl).len() == 2
+    assert sqltext.quote("a\"b\\", .InfluxQl) == "\"a\\\"b\\\\\"" && sqltext.literal("it's", .InfluxQl) == "'it\\'s'"
+    assert sqltext.name_as("series", .InfluxQl) == "\"series\"" && sqltext.name_as("cpuLoad", .InfluxQl) == "cpuLoad"
+    assert sqltext.name_as("cpuLoad", .DataFusion) == "\"cpuLoad\""
+}
+
+test "Flux is one script with its own comments, texts, times and patterns" {
+    let script = "from(bucket: \"a;b\") // all\n |> range(start: 2026-01-01T00:00:00Z) |> filter(fn: (r) => r.h =~ /x\\/y/)"
+    let found = show(script, .Flux)
+    assert found.contains("Text:\"a;b\"") && found.contains("Comment:// all") && found.contains("Number:2026-01-01T00:00:00Z") && found.contains("Text:/x\\/y/")
+    assert sqltext.statements("${script}; x = 1\n", .Flux).len() == 1 && sqltext.statements("// a\n", .Flux).is_empty()
+    assert sqltext.statements("select 1 from a; show databases", .Flux).len() == 2
+    assert sqltext.is_influxql("-- a\n SELECT x from y") && !sqltext.is_influxql("from(bucket: \"select\")") && !sqltext.is_influxql("")
+    assert sqltext.format(script, .Flux) == script
+}
+
+test "what InfluxQL does" {
+    all(.Reads, .InfluxQl, ["select \"into\" from a", "show databases", "explain select * from a", "explain analyze select * from a", "-- a", "select 'x into y' from a"])
+    all(
+        .Changes, .InfluxQl,
+        ["select * into b from a", "SELECT a INTO \"x\".\"y\".b FROM c", "delete from a where time < 1", "create database x", "grant all to a", "kill query 1", "odd"
+            "explain analyze select * into b from a", "select last / 2, x into b from c where d / 2 > 1", "set password for a = 'b'"]
+    )
+    all(.Destroys, .InfluxQl, ["drop measurement a", "DROP DATABASE a", "drop series from a where x = 'y'", "delete from a", "alter retention policy a on b duration 1h"])
+    all(.Destroys, .Flux, ["drop measurement a"])
+}
+
+test "Flux only reads if all that it calls is known" {
+    let from = "from(bucket: \"a\") |> range(start: -1h)"
+    all(
+        .Reads, .Flux, [
+            "${from}", "import \"strings\"\n${from} |> map(fn: (r) => ({r with a: strings.toUpper(v: r.a)}))", "f = (t=<-) => t |> mean()\n${from} |> f()"
+            "import s \"influxdata/influxdb/schema\"\ns.measurements(bucket: \"a\")", "${from} |> filter(fn: (r) => r.a == \"to(\")", "buckets() // to()"
+            "${from} |> aggregateWindow(every: 1m, fn: mean, createEmpty: false) |> yield(name: \"x\")"
+        ]
+    )
+    all(
+        .Changes, .Flux, [
+            "${from} |> to(bucket: \"b\")", "f = to\n${from} |> f(bucket: \"b\")", "import \"experimental\"\n${from}", "import \"http\"\nhttp.post(url: \"x\")"
+            "import \"influxdata/influxdb\"\n${from} |> influxdb.to(bucket: \"b\")", "${from} |> unknown()", "option task = {name: \"a\", every: 1h}\n${from}"
+            "${from} |> map(fn: (r) => ({a: \"$${to(bucket: \"b\")}\"}))", "import \"sql\"\nsql.from(query: \"drop table a\")", "a.b(c: 1)", "${from} |> wideTo(bucket: \"b\")"
+        ]
+    )
+}
+
+test "a statement without a beginning in time reads everything" {
+    for d in [sqltext.Dialect.InfluxQl, .Flux, .DataFusion] {
+        for sql in [
+            "select * from a", "select count(x) from a where b = 'time > 1'", "select * from a where time < now()", "select * from a where time > 0"
+            "select * from a where time > now() - 1 or b = 'c'", "select * from a limit 10", "select * from (select * from a)", "explain analyze select * from a"
+            "select * from a where time >= '1970-01-01T00:00:00Z'", "select * from a where x.time > 5", "select * from a where (time > 5 or b = 1)", "select \"time\" from a"
+        ] { if !sqltext.reads_all_time(sql, d) { std.r#test.fail_msg(sql) } }
+        for sql in [
+            "select * from a where time > now() - 1", "select * from a where b = 'c' and time >= '2026-01-01'", "select * from a where \"time\" = '2026-01-01'"
+            "select * from (select * from a) where time > 5", "select * from (select * from a where time > 5)", "show databases", "explain select * from a"
+            "SELECT * FROM a WHERE TIME > 5 ORDER BY time", "select * from a where (time > 5 and b = 1\n) order by time desc limit 5"
+            "select * from a where (b = 1 or c = 2) and time > 5"
+        ] { if sqltext.reads_all_time(sql, d) { std.r#test.fail_msg(sql) } }
+    }
+    for sql in [
+        "select * from a where time > 5 union all select * from b", "select * from a join b on a.x = b.x", "with x as (select * from a) select * from x where y > 1"
+    ] { assert sqltext.reads_all_time(sql, .DataFusion) }
+    for sql in ["select 1", "select * from information_schema.tables", "select * from a where time between '2026-01-01' and '2026-01-02'"] {
+        assert !sqltext.reads_all_time(sql, .DataFusion)
+    }
+    for text in ["range(start: 0)", "range(start: 1970-01-01T00:00:00Z)", "range(start: time(v: 0))"] { assert sqltext.reads_all_time("from(bucket: \"a\") |> ${text}", .Flux) }
+    for text in ["range(start: -1h)", "range(start: 2026-01-01T00:00:00Z)"] { assert !sqltext.reads_all_time("from(bucket: \"a\") |> ${text}", .Flux) }
+    assert sqltext.has_start("time > now() - 1h", .InfluxQl) && !sqltext.has_start("time > 5 or a = 1", .InfluxQl) && !sqltext.has_start("a = 1", .InfluxQl)
+}
+
+test "patterns find a text as it is" {
+    assert sqltext.influx_pattern("^", "a.b/c d_é", "") == "/(?i)^a\\.b\\/c d_é/"
+}
+
+test "words of each language are suggested" {
+    let catalog = sqltext.Catalog { tables: [sqltext.Shape { name: "cpu", columns: [] }] }
+    assert [i.insert.clone() for i in sqltext.complete("from(bucket: \"a\") |> aggr", 25, .Flux, catalog).items] == ["aggregateWindow("]
+    let text = "r._measurement == \"cp"
+    assert [i.insert.clone() for i in sqltext.complete(text, text.len(), .Flux, catalog).items] == ["cpu"]
+    let found = [i.label.clone() for i in sqltext.complete("select * from cpu where x = 1 sli", 33, .InfluxQl, catalog).items]
+    if found != ["slimit"] { std.r#test.fail_msg("${found}") }
+}

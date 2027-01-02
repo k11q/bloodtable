@@ -2,8 +2,9 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.1.3
 
+- InfluxDB 1, 2 and 3: measurements and tables with a range of time that you choose, filters, and queries in InfluxQL, Flux and SQL. The app asks before it reads the points of all times. Points are only read
 - The structure of a table has its parts as tabs, with the definition as the last one, and the same bar at the bottom as rows. That bar adds, removes and filters
 - The list of connections has groups, tags and favourites with their numbers at the left, and New connection, Edit and Open below it. A new connection starts with all databases at a glance, and Return in the form saves and opens
 - The buttons of a query are in the same kind of bar as those of a table, and the last line says where the caret is

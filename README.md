@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, MongoDB, DynamoDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, MongoDB, DynamoDB, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, DynamoDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, DynamoDB, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -740,7 +740,7 @@ The diagram changes tables too. The panel at the right shows the columns and for
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
 tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
 
-Redis, MongoDB, DynamoDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
+Redis, MongoDB, DynamoDB, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -987,6 +987,20 @@ an SSH server that leads to a socket, because there is only one server at the en
   - Something that changes items is never sent twice, also if DynamoDB is busy or the connection breaks, and the app then says if it is not known whether it ran. What only reads is asked for up to six times.
   - Tables and indexes are made and changed in the console of AWS or with its CLI. There is no import, backup, export as SQL, transaction that stays open, plan, list of activity or search in all
     tables. What reads a whole table does not run by itself on a board or again every few seconds, and nothing runs by the clock. Keys with a session token only work through a profile.
+- InfluxDB: **tested with InfluxDB 1.13.2, InfluxDB 2.10.3 and InfluxDB 3 Core 3.12.4, each in Docker, and not with InfluxDB Cloud or Enterprise.** Choose the version in the form, because each
+  has a language and a login of its own. The app asks the server for its version, and says so if it is another.
+  - Version 1 has a user, a password and InfluxQL. Version 2 has an organization, a token and Flux, and a text that begins like InfluxQL runs as InfluxQL. Version 3 has a token and SQL. The
+    password or the token only goes over the network with TLS, except to this Mac or through SSH.
+  - Measurements are listed with their tags and fields, those of another retention policy under its name. A table opens with its last 24 hours, the newest first, and the button beside the
+    filter chooses another range. A condition that says where the time begins counts instead. Before the app reads the points of all times, it asks: for rows, counts, exports, your own
+    queries and AI apps. Whether a query does that, the app reads from its text, and a `limit` is no beginning. Boards, repeated queries and the clock never do that.
+  - Times keep their nanoseconds, and whole numbers all of their digits.
+  - **Points are only read.** A point has no name but its time and its tags, so changing those would make another point. There is no editing, import, backup, export as SQL, diagram, list of
+    activity, search in all tables, or form for tables. Statements such as `drop measurement` and `select … into` run, and Safe Mode asks first. A script in Flux counts as a change unless every function in
+    it is known to only read. What changes something is sent once, and if the connection breaks, the app says that it is not known whether it ran.
+  - InfluxQL only sorts by time, has no NULL, and cannot list the values of a column. Versions 1 and 2 count points by reading them if there are several fields, and an export there
+    reads the points twice, because only the points say which columns there are. Several tables of Flux become one, with all of their columns.
+  - In version 3, two columns of a query cannot have the same name: give one another name with `as`. Version 3 cannot be changed with SQL at all.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
@@ -1136,6 +1150,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/sidebar/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/structure/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
+| `app/session/influx.blood`, `app/session/influx_wire.blood`, `app/session/influx_rows.blood` | Asks InfluxDB, sends each request once, and reads JSON and the CSV of Flux |
+| `app/rows/influxlook.blood`, `packages/sqltext/src/influx.blood` | Which points a table shows, and what InfluxQL, Flux and SQL do |
 | `app/session/server.blood` | When to use TLS, and which certificates to trust |
 | `app/workspace/workspace.blood` | One open connection: its tables, SQL, rows and unsaved changes |
 | `app/sidebar/sidebar.blood` | The list of tables: sections, filter, selected tables, hidden schemas |

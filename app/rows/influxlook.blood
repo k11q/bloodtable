@@ -1,0 +1,167 @@
+/// Which points of InfluxDB to read: InfluxQL for versions 1 and 2, and SQL for version 3. Each table has a range of time, because all
+/// points of all times can be more than anyone wants to read.
+namespace bloodtable.influxlook
+
+/// The column that every point has.
+pub const TIME: str = "time"
+priv const ONLY_TIME: str = "InfluxQL can only sort by time. Write a query to find the highest or lowest values, such as: select top(…, 10) from …"
+
+/// Every range to choose from.
+pub fn spans() -> Vec<bloodtable.look.Span> { [.Hour, .Day, .Week, .Month, .All] }
+
+priv fn hours(s: bloodtable.look.Span) -> u64 { match s { .Hour => 1, .Day => 24, .Week => 168, .Month => 720, .All => 0 } }
+
+pub fn label(s: bloodtable.look.Span) -> str {
+    match s { .Hour => "Last hour", .Day => "Last 24 hours", .Week => "Last 7 days", .Month => "Last 30 days", .All => "All times" }
+}
+
+/// Whether the filter itself says where the time begins. Then it takes the place of the range.
+pub fn has_start(look: bloodtable.look.Look, dialect: sqltext.Dialect) -> bool {
+    look.is_filtered() && sqltext.has_start(conditions(look, bloodtable.session.Table { name: "" }, dialect), dialect)
+}
+
+pub fn reads_all(look: bloodtable.look.Look, dialect: sqltext.Dialect) -> bool { look.span == .All && !has_start(look, dialect) }
+
+/// What InfluxQL can compare.
+pub fn compares() -> Vec<bloodtable.look.Compare> {
+    [
+        .Equals, .NotEquals, .Contains, .NotContains, .StartsWith, .EndsWith, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .IsEmpty
+        .NotEmpty, .Matches
+    ]
+}
+
+/// Why the points cannot be read like this, if they cannot.
+pub fn refusal(look: bloodtable.look.Look, table: bloodtable.session.Table, dialect: sqltext.Dialect) -> Option<str> {
+    let on = [c.clone() for c in look.conditions if c.on && !look.off && look.sql is .None]
+    for c in on { if c.path != "" { return .Some("InfluxDB cannot look inside a value.") } }
+    if dialect == .DataFusion { return .None }
+    if look.sort.len() > 1 || look.sort.len() == 1 && look.sort[0].column != TIME { return .Some(ONLY_TIME) }
+    for c in on {
+        let kind = bloodtable.look.kind_in(table, c.column)
+        if !compares().contains(c.compare) { return .Some("InfluxQL has no condition \"${c.compare.label()}\", because a point without a value has no NULL.") }
+        if c.column == TIME {
+            if !(c.compare is .Equals | .Greater | .Less | .AtLeast | .AtMost | .Between) {
+                return .Some("InfluxQL has no condition \"${c.compare.label()}\" for the time. Ask for a beginning or an end.")
+            }
+            if look.any && on.len() > 1 { return .Some("InfluxQL cannot combine a time with others where any condition is enough.") }
+        }
+        if (c.compare is .IsEmpty | .NotEmpty) && !(kind is "" | "tag") { return .Some("InfluxQL only knows for tags whether they are empty.") }
+        let of_text = c.compare is .Contains | .NotContains | .StartsWith | .EndsWith | .Matches
+        if of_text && (is_number(kind) || kind == "boolean") { return .Some("${c.column} has no text, so InfluxQL cannot look for a part of it.") }
+    }
+    .None
+}
+
+/// The statement that reads all that `look` finds, the newest first.
+pub fn all(table: bloodtable.session.Table, look: bloodtable.look.Look, dialect: sqltext.Dialect, columns: [str] = []) -> str {
+    let names = [n.clone() for n in columns if dialect == .DataFusion || n != TIME]
+    // Without a field, InfluxQL finds nothing.
+    let fields = [!(bloodtable.look.kind_in(table, n) is "tag" | "time") for n in names]
+    if dialect != .DataFusion && !fields.contains(true) { names = [] }
+    let what = if names.is_empty() { "*" } else { std.text.join([sqltext.quote(n, dialect) for n in names], ", ") }
+    let order = ["${sqltext.quote(s.column, dialect)}${if s.descending { " desc" } else { "" }}" for s in look.sort]
+    if ![s.column == TIME for s in look.sort].contains(true) { order.push("${sqltext.quote(TIME, dialect)} desc") }
+    // The time and the tags together name a point, so that no point is on two pages.
+    if dialect == .DataFusion {
+        for c in table.types.all {
+            if c.kind == "tag" && ![s.column == c.name for s in look.sort].contains(true) { order.push(sqltext.quote(c.name, dialect)) }
+        }
+    }
+    "select ${what} from ${bloodtable.look.table_name(table, dialect)}${where_part(look, table, dialect)} order by ${std.text.join(order, ", ")}"
+}
+
+/// The statement that counts. InfluxQL counts the values of each field and not the points, so where there are several, the worker counts.
+pub fn count(table: bloodtable.session.Table, look: bloodtable.look.Look, dialect: sqltext.Dialect) -> str {
+    let rest = " from ${bloodtable.look.table_name(table, dialect)}${where_part(look, table, dialect)}"
+    if dialect == .DataFusion { return "select count(*)${rest}" }
+    let fields = [c.name.clone() for c in table.types.all if !(c.kind is "tag" | "time")]
+    if fields.len() == 1 { "select count(${sqltext.quote(fields[0], dialect)})${rest}" } else { "select *${rest}" }
+}
+
+/// Counts no further than `most`, in the SQL of version 3.
+pub fn few(table: bloodtable.session.Table, look: bloodtable.look.Look, most: u64) -> str {
+    let rest = " from ${bloodtable.look.table_name(table, .DataFusion)}${where_part(look, table, .DataFusion)}"
+    "select count(*) from (select 1 as n${rest} limit ${most}) as counted"
+}
+
+pub fn where_part(look: bloodtable.look.Look, table: bloodtable.session.Table, dialect: sqltext.Dialect) -> str {
+    let parts: Vec<str> = []
+    if look.span != .All && !has_start(look, dialect) {
+        let back = if dialect == .DataFusion { "interval '${hours(look.span)} hours'" } else { "${hours(look.span)}h" }
+        parts.push("${if dialect == .DataFusion { "\"time\"" } else { "time" }} > now() - ${back}")
+    }
+    if look.is_filtered() {
+        let own = conditions(look, table, dialect)
+        parts.push(if look.sql is .Some(_) || look.any && !parts.is_empty() { "(${own})" } else { own })
+    }
+    if parts.is_empty() { "" } else { " where ${std.text.join(parts, " and ")}" }
+}
+
+/// The conditions as someone would write them.
+pub fn conditions(look: bloodtable.look.Look, table: bloodtable.session.Table, dialect: sqltext.Dialect) -> str {
+    if look.sql is .Some(sql) { return sql.clone() }
+    let on = [condition(c, bloodtable.look.kind_in(table, c.column), dialect) for c in look.conditions if c.on]
+    std.text.join(on, if look.any { " or " } else { " and " })
+}
+
+priv fn is_number(kind: str) -> bool {
+    kind is "integer" | "unsigned" | "float" || kind.starts_with("Int") || kind.starts_with("UInt") || kind.starts_with("Float")
+}
+
+/// A typed value as its column needs it. Another way of writing it would find nothing, and not be an error.
+priv fn value(text: str, c: bloodtable.look.Condition, kind: str, dialect: sqltext.Dialect) -> str {
+    let plain = std.text.trim(text)
+    if is_number(kind) && sqltext.is_number(plain) { return plain.clone() }
+    if std.text.lower(kind) == "boolean" && (std.text.lower(plain) is "true" | "false") { return std.text.lower(plain) }
+    // Both need the seconds, and InfluxQL no T without a zone.
+    if c.column == TIME && sqltext.is_date(plain) && plain.len() > 10 {
+        return "'${plain.replace("T", " ")}${if plain.len() == 16 { ":00" } else { "" }}'"
+    }
+    sqltext.literal(text, dialect)
+}
+
+priv fn condition(c: bloodtable.look.Condition, kind: str, dialect: sqltext.Dialect) -> str {
+    let (name, one) = (sqltext.quote(c.column, dialect), value(c.value, c, kind, dialect))
+    let listed = [value(v, c, kind, dialect) for v in bloodtable.look.split_list(c.value)]
+    match c.compare {
+        .Equals => return "${name} = ${one}"
+        .Greater => return "${name} > ${one}"
+        .Less => return "${name} < ${one}"
+        .AtLeast => return "${name} >= ${one}"
+        .AtMost => return "${name} <= ${one}"
+        .Between => return "${name} >= ${one} and ${name} <= ${value(c.second, c, kind, dialect)}"
+        _ => {}
+    }
+    if dialect != .DataFusion {
+        return match c.compare {
+            .NotEquals => "${name} != ${one}"
+            .Contains => "${name} =~ ${sqltext.influx_pattern("", c.value, "")}"
+            .NotContains => "${name} !~ ${sqltext.influx_pattern("", c.value, "")}"
+            .StartsWith => "${name} =~ ${sqltext.influx_pattern("^", c.value, "")}"
+            .EndsWith => "${name} =~ ${sqltext.influx_pattern("", c.value, "$$")}"
+            .Matches => "${name} =~ /${c.value.replace("\\/", "/").replace("/", "\\/")}/"
+            .InList => "(${std.text.join(["${name} = ${v}" for v in listed], " or ")})"
+            .NotInList => "(${std.text.join(["${name} != ${v}" for v in listed], " and ")})"
+            .NotEmpty => "${name} != ''"
+            // `refusal` keeps the others away.
+            _ => "${name} = ''"
+        }
+    }
+    let text = "cast(${name} as varchar)"
+    let (among, part) = (std.text.join(listed, ", "), c.value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+    match c.compare {
+        .NotEquals => "${name} <> ${one}"
+        .Contains => "${text} ilike ${sqltext.literal("%${part}%", dialect)}"
+        .NotContains => "${text} not ilike ${sqltext.literal("%${part}%", dialect)}"
+        .StartsWith => "${text} ilike ${sqltext.literal("${part}%", dialect)}"
+        .EndsWith => "${text} ilike ${sqltext.literal("%${part}", dialect)}"
+        .Matches => "regexp_like(${text}, ${sqltext.literal(c.value, dialect)})"
+        .InList => "${name} in (${among})"
+        .NotInList => "${name} not in (${among})"
+        .InListOrNull => "(${name} in (${among}) or ${name} is null)"
+        .NotNull => "${name} is not null"
+        .IsEmpty => "(${name} is null or ${text} = '')"
+        .NotEmpty => "${text} <> ''"
+        _ => "${name} is null"
+    }
+}
