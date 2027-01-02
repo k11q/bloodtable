@@ -100,6 +100,19 @@ damaged download. The package itself is not signed, so it does not protect you f
   has only shapes: one with text, pictures, styles or filters stays text
 - Runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
 
+## Windows
+
+The app starts on Windows, and that is an early step: there is no download, and nobody has used it there for real work. `.github/workflows/windows.yml` builds it
+on a machine of GitHub with Windows Server 2025, and `tools/windows.sh` takes pictures of it there. The keys are those of **Linux** above.
+
+- Passwords are not kept: the app asks each time. They can come from a variable, a file or a command instead. They are never written into a file
+- The files of the app are in `%APPDATA%\bloodtable`, and what it can make again is in `%LOCALAPPDATA%\bloodtable`. They have the rights of those folders, so that only
+  you, administrators and Windows itself can read them. The app does not check the rights of a `pgpass.conf`
+- A command of a connection starts only programs that end with `.exe`, and its paths need `/`, because a backslash is a sign of its own there, as in a shell
+- SQLite is the one that comes with Windows. DuckDB files cannot be opened yet
+- Not there yet: terminals, the `bloodtable` command, AI apps, Unix sockets, Kerberos, runs by the clock, notifications, updates, fonts beyond the four that
+  come with Windows, and following light and dark. What only works on a Mac, as **Linux** says, does not work here either
+
 ## Build
 
 Needs Blood 0.0.25 and `brew install llvm`. `bin/app` makes `build/bloodtable.app`. For the program alone:
@@ -1316,7 +1329,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
 | `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back |
 | `packages/dbus/` | Speaks with the session bus of Linux, and with the keyring of the desktop on it |
-| `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
+| `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C. What Linux and Windows have of it is in C |
 | `packages/bolt/` | Speaks Bolt, the protocol of Neo4j, and writes its values as text |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
