@@ -21,8 +21,8 @@ tools_of_microsoft() {
     export INCLUDE="$(cygpath -w "$root/tools/windows");$(sed -n 's/^INCLUDE=//p' "$work/vars")"
     export LIB="$(cygpath -w "$work/lib");$(sed -n 's/^LIB=//p' "$work/vars")"
 }
-# Windows lets only the first window come to the front by itself, so its title is clicked.
-start() { "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
+# Windows lets only the first window come to the front by itself, so the others are put away and its title is clicked.
+start() { powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"; "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
 quit() { act keys '^q'; for _ in {1..20}; do kill -0 $p 2>/dev/null || return 0; sleep 1; done; act shot app-stays; return 1; }
 # A real server and the real Credential Manager: a password is typed once, is there after a new start, is in no file, and goes with its connection.
 keeps_passwords() {
