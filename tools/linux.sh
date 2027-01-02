@@ -16,7 +16,7 @@ namespace hello
 
 fn draw(_s: State, mut v: ui.View<Msg>) { v.label("bloodtable says hello to Linux") }
 
-fn on(_s: State, _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move cmds }
+fn on(mut _s: State, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move cmds }
 
 pub fn main() -> u8 { provide { ui.WindowHost } { ui.run("Hello", 480.0, 240.0, State {}, draw, on) } }
 B
