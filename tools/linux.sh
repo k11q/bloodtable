@@ -120,9 +120,15 @@ keyring)
 package)
     blood pkg fetch
     blood build bloodtable.main -o "$work/bloodtable" --release > "$out/release.log" 2>&1 || { grep -v advice "$out/release.log" | tail -80; exit 1; }
-    packaging/linux/deb.sh "$work/bloodtable" ~/.local/wgpu-native/lib/libwgpu_native.so
-    cp build/bloodtable-linux-x86_64.deb "$out"; dpkg-deb -I "$out/bloodtable-linux-x86_64.deb"; dpkg-deb -c "$out/bloodtable-linux-x86_64.deb"
-    docker run --rm -v "$PWD/build:/build" -v "$PWD/packaging/linux/try.sh:/try.sh:ro" ubuntu:24.04 bash /try.sh;;
+    packaging/linux/packages.sh "$work/bloodtable" ~/.local/wgpu-native/lib/libwgpu_native.so
+    file=build/bloodtable-linux-x86_64
+    dpkg-deb -I $file.deb; dpkg-deb -c $file.deb; rpm -qp --requires --recommends $file.rpm; rpm -qlvp $file.rpm; tar -tvf $file.tar.gz; ls -l $file.*
+    # Here it is mounted, which a container may not do.
+    $file.AppImage --version
+    for system in ubuntu:24.04 fedora:latest; do
+        docker run --rm -v "$PWD/build:/build" -v "$PWD/packaging/linux/try.sh:/try.sh:ro" $system bash /try.sh
+    done
+    cp $file.* "$out";;
 tests)
     blood pkg fetch
     blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
