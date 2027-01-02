@@ -22,18 +22,14 @@ priv fn grant(mut app: App, wish: Wish, links: Links)
                 app.accepted()
                 for next in std.mem.take(mut app.wishes) { grant(mut app, next, links) }
             }
-            .KeepToken { id, token } => bloodtable.store.set_password(bloodtable.store.token_id(id), token)?
+            .KeepToken { id, token } => if !app.mac.on_linux { bloodtable.store.set_password(bloodtable.store.token_id(id), token)? }
             .MakeToken => try {
                 app.made_token(new_id()?, std.enc.hex_str(std.sys.Random.bytes(32)?))
             } catch {
-                std.os.Errno { .. } => fail bloodtable.store.Error { message: "This Mac has no random numbers now." }
+                std.os.Errno { .. } => fail bloodtable.store.Error { message: "This ${COMPUTER} has no random numbers now." }
                 bloodtable.store.Error { message } => fail bloodtable.store.Error { message }
             }
-            .OpenPage(address) => try {
-                ui.desktop.open_url(address)?
-            } catch {
-                e => fail bloodtable.store.Error { message: "Could not open the address: ${e}" }
-            }
+            .OpenPage(address) => open_address_outside(address)?
             .Test => test_form(mut app)?
             .Save { connect } => save_form(mut app, file, connect)?
             .Put(changed) => app.connections = bloodtable.store.put(file, changed)?.connections
@@ -83,19 +79,16 @@ priv fn grant(mut app: App, wish: Wish, links: Links)
             .ExportConnections(e) => export_connections(mut app, e)?
             .SaveSettings(s) => bloodtable.papers.save_settings(folder, s)?
             // macOS lets only a bundled app notify. The window says the same, so a failure is no news.
+            .Notify { title, text, .. } if !IS_MAC => bloodtable.linux_desktop.tell(title, text)
             .Notify { id, title, text } => {
                 let _ = (try ui.desktop.notify(ui.desktop.Notification { title: title.clone(), body: text.clone(), identifier: .Some(id.clone()) })) is .Ok(_)
             }
-            .ShowPage(page) => try {
-                ui.desktop.open_url(page.url())?
-            } catch {
-                e => fail bloodtable.store.Error { message: "Could not open ${page.url()}: ${e}" }
-            }
+            .ShowPage(page) => open_address_outside(page.url())?
             .ChoosePath(field) => {
                 let (title, folder) = path_place(field, std.sys.Env.var("HOME") ?? "")
                 if choose_file(title, folder)? is .Some(path) { app.on(.Form(.Set { field, text: path })) }
             }
-            .ChooseExtension => if choose_file("Choose an extension of SQLite, a file that ends with .dylib")? is .Some(path) {
+            .ChooseExtension => if choose_file("Choose an extension of SQLite, a file that ends with ${CODE_ENDING}")? is .Some(path) {
                 if bloodtable.extensions.sum_of(path) is .Some(sum) {
                     bloodtable.store.accept(std.sys.Env.var("HOME") ?? "", .Extension { path: path.clone(), sum })?
                 }
@@ -204,9 +197,10 @@ priv fn save_form(mut app: App, file: str, connect: bool)
     if !app.may_save(if form.draft.saved is .Some(old) { now.get(old.id) } else { .None }, connect) { return }
     let c = with_full_path(form.draft.connection(new_id()?))
     app.connections = bloodtable.store.save(
-        file, c, form.draft.password_change(), form.draft.ssh_password_change(), form.draft.sentinel_password_change()
+        file, c, app.kept_change(form.draft.password_change()), app.kept_change(form.draft.ssh_password_change()),
+        app.kept_change(form.draft.sentinel_password_change())
     )?.connections
-    if connections.settled(c, app.connections) is .Ok(whole) && app.token_for(whole) is .Some(token) {
+    if !app.mac.on_linux && connections.settled(c, app.connections) is .Ok(whole) && app.token_for(whole) is .Some(token) {
         bloodtable.store.set_password(bloodtable.store.token_id(password_id(whole)), token)?
     }
     app.saved_form(c, connect)
@@ -214,7 +208,7 @@ priv fn save_form(mut app: App, file: str, connect: bool)
 
 /// Writes connections to a file, with their passwords if there is one for the file.
 priv fn export_connections(mut app: App, e: Package)
-    needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Random } fails { bloodtable.store.Error } {
+    needs { ui.desktop.Host, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Random, std.sys.Process } fails { bloodtable.store.Error } {
     let .Some(path) = choose_place("Export connections", "Connections.json")? else { return }
     let parcel = e.parcel.clone()
     if e.password != "" {
@@ -273,15 +267,17 @@ priv fn keep_found(mut app: App, file: str, folder: str, all: Vec<Taken>)
         let f = bloodtable.foreign.unlocked(n.found, std.sys.Env.var("HOME") ?? "")
         if app.find(n.replaces) is .Some(old) {
             let new = f.replacing(old)
-            app.connections = bloodtable.store.save(file, new.connection, new.password, new.ssh, new.sentinel)?.connections
+            app.connections = bloodtable.store.save(
+                file, new.connection, app.kept_change(new.password), app.kept_change(new.ssh), app.kept_change(new.sentinel)
+            )?.connections
             keep_queries(mut app, folder, f.queries, old.id)?
             ids.push(old.id.clone())
             replaced += 1
         } else {
             let id = new_id()?
             app.connections = bloodtable.store.save(
-                file, connections.Connection { id: id.clone(), ..f.connection.clone() }, change_of(f.password), change_of(f.ssh_password),
-                change_of(f.sentinel_password)
+                file, connections.Connection { id: id.clone(), ..f.connection.clone() }, app.kept_change(change_of(f.password)),
+                app.kept_change(change_of(f.ssh_password)), app.kept_change(change_of(f.sentinel_password))
             )?.connections
             keep_queries(mut app, folder, f.queries, id)?
             ids.push(id)
@@ -304,7 +300,7 @@ priv fn App.export_text(mut app: App, path: str, name: str, text: str, side: u64
 }
 
 /// Asks for the file that the shown connection wants, and goes on with it.
-priv fn choose_work_file(mut app: App, wanted: FileWish) needs { macshell.Sys, ui.desktop.Host, std.sys.Fs } fails { bloodtable.store.Error } {
+priv fn choose_work_file(mut app: App, wanted: FileWish) needs { macshell.Sys, ui.desktop.Host, std.sys.Fs, std.sys.Process } fails { bloodtable.store.Error } {
     let chosen: Option<str> = match wanted {
         .Export(name) => choose_place("Export", name)?
         .Store(name) => choose_place("Save as", name)?
@@ -344,7 +340,7 @@ priv fn choose_work_file(mut app: App, wanted: FileWish) needs { macshell.Sys, u
             .None
         }
         .Web(address) => {
-            try { ui.desktop.open_url(address)? } catch { e => fail bloodtable.store.Error { message: "Could not open the address: ${e}" } }
+            open_address_outside(address)?
             .None
         }
         .Folder(names) => {
@@ -548,7 +544,10 @@ pub fn with_full_path(c: connections.Connection) -> connections.Connection needs
 }
 
 /// Any number of files and folders.
-priv fn choose_files(title: str) -> Vec<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
+priv fn choose_files(title: str) -> Vec<str> needs { ui.desktop.Host, std.sys.Process } fails { bloodtable.store.Error } {
+    if !IS_MAC {
+        return match bloodtable.linux_desktop.pick(title, .Files)? { .Some(text) => text.split("\n"), .None => [] }
+    }
     try {
         ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), can_choose_directories: true, allows_multiple: true })? ?? []
     } catch {
@@ -557,7 +556,8 @@ priv fn choose_files(title: str) -> Vec<str> needs { ui.desktop.Host } fails { b
 }
 
 /// `folder` is where it starts, if that is not where it was the last time.
-priv fn choose_file(title: str, folder: Option<str> = .None) -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
+priv fn choose_file(title: str, folder: Option<str> = .None) -> Option<str> needs { ui.desktop.Host, std.sys.Process } fails { bloodtable.store.Error } {
+    if !IS_MAC { return bloodtable.linux_desktop.pick(title, .File, if folder is .Some(path) { "${path}/" } else { "" })? }
     try {
         if ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), directory: folder.clone() })? is .Some(paths) && !paths.is_empty() {
             .Some(paths[0].clone())
@@ -567,7 +567,8 @@ priv fn choose_file(title: str, folder: Option<str> = .None) -> Option<str> need
     } catch { e => fail bloodtable.store.Error { message: "Could not show the file dialog: ${e}" } }
 }
 
-priv fn choose_folder(title: str) -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
+priv fn choose_folder(title: str) -> Option<str> needs { ui.desktop.Host, std.sys.Process } fails { bloodtable.store.Error } {
+    if !IS_MAC { return bloodtable.linux_desktop.pick(title, .Folder)? }
     try {
         if ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })? is .Some(
             paths
@@ -592,12 +593,25 @@ priv fn present(folder: str, names: [str]) -> Vec<str> needs { std.sys.Fs } fail
 /// How to save a password that was found, if there is one.
 priv fn change_of(password: str) -> connections.PasswordChange { if password == "" { .Keep } else { .Set(password.clone()) } }
 
-priv fn show_file(path: str) needs { ui.desktop.Host } fails { bloodtable.store.Error } {
+priv fn show_file(path: str) needs { ui.desktop.Host, std.sys.Process } fails { bloodtable.store.Error } {
+    if !IS_MAC { return bloodtable.linux_desktop.open(std.path.parent(path) ?? "/")? }
     try { ui.desktop.reveal_file(path)? } catch { e => fail bloodtable.store.Error { message: "Could not show ${path}: ${e}" } }
 }
 
+/// Opens it in the browser, or in the app that it is for.
+priv fn open_address_outside(address: str) needs { ui.desktop.Host, std.sys.Process } fails { bloodtable.store.Error } {
+    try {
+        ui.desktop.validate_open_url(address)?
+        if IS_MAC { ui.desktop.open_url(address)? } else { bloodtable.linux_desktop.open(address)? }
+    } catch {
+        bloodtable.store.Error { message } => fail bloodtable.store.Error { message }
+        e => fail bloodtable.store.Error { message: "Could not open the address: ${e}" }
+    }
+}
+
 /// Where to put a new file.
-priv fn choose_place(title: str, name: str) -> Option<str> needs { ui.desktop.Host } fails { bloodtable.store.Error } {
+priv fn choose_place(title: str, name: str) -> Option<str> needs { ui.desktop.Host, std.sys.Process } fails { bloodtable.store.Error } {
+    if !IS_MAC { return bloodtable.linux_desktop.pick(title, .Place, name)? }
     try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(name.clone()) })? }
     catch { e => fail bloodtable.store.Error { message: "Could not show the file dialog: ${e}" } }
 }

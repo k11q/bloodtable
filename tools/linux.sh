@@ -1,5 +1,5 @@
 #!/bin/bash
-# What works on Linux so far: `tools/linux.sh window`, `packages` or `app`. What it finds goes to build/linux.
+# What works on Linux so far: `tools/linux.sh window`, `packages`, `app` or `tests`. What it finds goes to build/linux.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$PWD/build/linux; mkdir -p "$out"
@@ -47,4 +47,8 @@ app)
     find "$work/home" -type f > "$out/app-files.txt"
     kill -0 $p || { wait $p || echo "The app ended with $?"; cat "$out/app-run.log"; exit 1; }
     kill $p;;
+tests)
+    blood pkg fetch
+    blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
+    tail -5 "$out/tests.log";;
 esac
