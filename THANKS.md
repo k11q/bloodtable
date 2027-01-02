@@ -11,6 +11,8 @@ bloodtable is under the MIT licence. It is built with:
 - [wgpu-native](https://github.com/gfx-rs/wgpu-native) 29.0.1.1, which comes with the files for Linux, MIT licence, which is below too
 - the [runtime](https://github.com/AppImage/type2-runtime) 20251108 that starts the AppImage, MIT licence. In it are musl, mimalloc (both MIT), squashfuse, Zstandard
   (both BSD), zlib (zlib licence) and libfuse (LGPL 2.1). All of these licences are in the AppImage, and in `packaging/linux/runtime_licenses.txt`
+- [Inno Setup](https://jrsoftware.org/isinfo.php) 6, which makes the installer for Windows and is in it, [its own licence](https://jrsoftware.org/files/is/license.txt)
+- `vcruntime140.dll` of Microsoft Visual C++, which comes with the files for Windows. Microsoft's terms for Visual Studio allow to pass it on
 
 The logos of the databases in `app/ui/logos.blood` are only there to say which database is meant. They are trademarks of their owners, who have nothing
 to do with bloodtable. Their colours were changed where they could not be read.
@@ -18,7 +20,7 @@ to do with bloodtable. Their colours were changed where they could not be read.
 - PostgreSQL, MySQL (only the dolphin), MariaDB, SQLite, DuckDB, Turso (for libSQL), Cloudflare (for D1), CockroachDB (the mark of Cockroach Labs), TiDB, Redis,
   ClickHouse, MongoDB, Elasticsearch and InfluxDB are from [Simple Icons](https://simpleicons.org) 16.42.0, CC0
 - Microsoft SQL Server is from [Simple Icons](https://github.com/simple-icons/simple-icons/tree/12.0.0) 12, CC0, because newer ones do not have it
-- The rabbit for Trino, the temple for Oracle, the eye for Cassandra, the sea monster for ScyllaDB, the plates for DynamoDB, the gear for etcd and the three nodes for Neo4j were drawn for this app
+- The rabbit for Trino, the temple for Oracle, the eye for Cassandra, the sea monster for ScyllaDB, the plates for DynamoDB, the three leaves for Convex, the gear for etcd and the three nodes for Neo4j were drawn for this app
 - PGlite is from [its repository](https://github.com/electric-sql/pglite), Apache License 2.0
 
 Oracle does not publish the protocol of its database. `packages/oracle` was written after reading

@@ -1,0 +1,144 @@
+/// Which documents of Convex to show, in the JavaScript of its queries. A value there only equals one of its own type, so one that someone typed is looked for
+/// as each type that it can be.
+namespace bloodtable.convexlook
+
+pub const ID: str = "_id"
+pub const MADE: str = "_creationTime"
+/// Between whole numbers of 64 bits and other numbers, and between texts and lists, Convex has an order too. These are where each type begins and ends.
+priv const INT: (str, str) = ("-9223372036854775808n", "9223372036854775807n")
+priv const FLOAT: (str, str) = ("-Infinity", "Infinity")
+/// The first value after all texts.
+priv const AFTER_TEXT: str = "new ArrayBuffer(0)"
+
+pub fn compares() -> Vec<bloodtable.look.Compare> {
+    [.Equals, .NotEquals, .Greater, .Less, .AtLeast, .AtMost, .Between, .InList, .NotInList, .InListOrNull, .IsNull, .NotNull, .IsEmpty, .NotEmpty]
+}
+
+/// Why the documents cannot be read like this, if they cannot.
+pub fn refusal(look: bloodtable.look.Look) -> Option<str> {
+    if [s.column != MADE for s in look.sort].contains(true) {
+        return .Some("Convex sorts a table only by ${MADE}. A query can use an index for another order.")
+    }
+    if look.off || look.sql is .Some(_) { return .None }
+    for c in look.conditions {
+        if !c.on { continue }
+        if !compares().contains(c.compare) {
+            return .Some("Convex has no condition \"${c.compare.label()}\". It compares whole values, and does not look inside a text.")
+        }
+        for part in place(c).split(".") {
+            if !is_plain(part) { return .Some("Convex can only filter by fields whose names have letters, digits and underscores, and not by “${part}”.") }
+        }
+    }
+    .None
+}
+
+priv fn is_plain(name: str) -> bool {
+    name != "" && !std.text.is_ascii_digit(name.byte(0)) && ![b == '_' || std.text.is_ascii_alnum(b) for b in std.bytes.of_str(name)].contains(false)
+}
+
+priv fn place(c: bloodtable.look.Condition) -> str { if c.path == "" { c.column.clone() } else { "${c.column}.${c.path}" } }
+
+/// The `_id` that all of the documents must have, if there is one. An index leads to it.
+priv fn only_id(look: bloodtable.look.Look) -> Option<str> {
+    if look.off || look.sql is .Some(_) { return .None }
+    if look.any && look.conditions.len() > 1 { return .None }
+    for c in look.conditions { if c.on && c.column == ID && c.path == "" && c.compare == .Equals { return .Some(c.value.clone()) } }
+    .None
+}
+
+/// Whether Convex may have to read every document to find these.
+pub fn reads_all(look: bloodtable.look.Look) -> bool { look.is_filtered() && only_id(look) is .None }
+
+/// The query without the call that says how much of it to read.
+pub fn source(table: bloodtable.session.Table, look: bloodtable.look.Look) -> str {
+    let out = "ctx.db.query(${std.json.encode(table.name.clone())})"
+    if only_id(look) is .Some(id) { out.push(".withIndex(\"by_id\", q => q.eq(\"_id\", ${std.json.encode(id)}))") }
+    if look.is_filtered() { out.push(".filter(q => ${written(look)})") }
+    if look.sort.len() == 1 { out.push(".order(\"${if look.sort[0].descending { "desc" } else { "asc" }}\")") }
+    out
+}
+
+pub fn all(table: bloodtable.session.Table, look: bloodtable.look.Look) -> str { "await ${source(table, look)}.collect()" }
+
+pub fn page(table: bloodtable.session.Table, look: bloodtable.look.Look, limit: u64) -> str { "await ${source(table, look)}.take(${limit})" }
+
+/// The one value of a document. Its id says in which table it is.
+pub fn one(column: str, conditions: [bloodtable.look.Condition]) -> str {
+    for c in conditions { if c.column == ID { return "(await ctx.db.get(${std.json.encode(c.value.clone())}))?.[${std.json.encode(column.clone())}]" } }
+    "null"
+}
+
+/// The conditions as someone would write them.
+pub fn written(look: bloodtable.look.Look) -> str {
+    if look.sql is .Some(sql) { return sql.clone() }
+    joined(if look.any { "or" } else { "and" }, [condition(c) for c in look.conditions if c.on])
+}
+
+priv fn joined(how: str, parts: Vec<str>) -> str { if parts.len() == 1 { parts[0].clone() } else { "q.${how}(${std.text.join(parts, ", ")})" } }
+
+priv fn condition(c: bloodtable.look.Condition) -> str {
+    let name = "q.field(${std.json.encode(place(c))})"
+    let nothing = ["q.eq(${name}, null)", "q.eq(${name}, undefined)"]
+    match c.compare {
+        .Equals => among(name, literals(c.column, c.value))
+        .NotEquals => "q.not(${among(name, literals(c.column, c.value))})"
+        .Greater => ordered(name, c, "gt")
+        .Less => ordered(name, c, "lt")
+        .AtLeast => ordered(name, c, "gte")
+        .AtMost => ordered(name, c, "lte")
+        .Between => joined("and", [ordered(name, c, "gte"), ordered(name, bloodtable.look.Condition { value: c.second.clone(), ..c.clone() }, "lte")])
+        .InList => among(name, listed(c))
+        .NotInList => "q.not(${among(name, listed(c))})"
+        .InListOrNull => joined("or", [nothing[0].clone(), nothing[1].clone(), among(name, listed(c))])
+        .NotNull => "q.not(${joined("or", nothing.to_vec())})"
+        .IsEmpty => joined("or", [nothing[0].clone(), nothing[1].clone(), "q.eq(${name}, \"\")"])
+        .NotEmpty => "q.not(${joined("or", [nothing[0].clone(), nothing[1].clone(), "q.eq(${name}, \"\")"])})"
+        _ => joined("or", nothing.to_vec())
+    }
+}
+
+priv fn listed(c: bloodtable.look.Condition) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in bloodtable.look.split_list(c.value) { for one in literals(c.column, v) { out.push(one.clone()) } }
+    out
+}
+
+priv fn among(name: str, all: Vec<str>) -> str { joined("or", ["q.eq(${name}, ${v})" for v in all]) }
+
+/// Only values of the same type are compared, because Convex would otherwise find every text after any number.
+priv fn ordered(name: str, c: bloodtable.look.Condition, sign: str) -> str {
+    let (low, out): (bool, Vec<str>) = (sign is "lt" | "lte", [])
+    for v in numbers(c.value) {
+        let (first, last) = if v.ends_with("n") { INT } else { FLOAT }
+        out.push("q.and(q.${sign}(${name}, ${v}), ${if low { "q.gte(${name}, ${first})" } else { "q.lte(${name}, ${last})" }})")
+    }
+    if !out.is_empty() { return joined("or", out) }
+    let text = std.json.encode(c.value.clone())
+    "q.and(q.${sign}(${name}, ${text}), ${if low { "q.gte(${name}, \"\")" } else { "q.lt(${name}, ${AFTER_TEXT})" }})"
+}
+
+/// The typed value as each type that it can be, the text last.
+priv fn literals(column: str, value: str) -> Vec<str> {
+    let text = std.json.encode(value.clone())
+    if column == ID { return [text] }
+    let out = if value is "true" | "false" | "NaN" { [value.clone()] } else { numbers(value) }
+    out.push(text)
+    out
+}
+
+/// A typed number as JavaScript, as one of 64 bits and as any other, if it can be them. Only `5n` is surely the first.
+priv fn numbers(value: str) -> Vec<str> {
+    if value is "Infinity" | "-Infinity" { return [value.clone()] }
+    let is_int = value.ends_with("n")
+    let digits = if is_int { value[0..value.len() - 1].clone() } else { value.clone() }
+    let whole: Option<i64> = try std.num.parse_i64(digits)
+    if whole is .Some(n) && "${n}" == digits {
+        if is_int { return [value.clone()] }
+        // JavaScript would round a longer one, and then find another number.
+        let close = n.to_f64()
+        let is_exact = n > -9_000_000_000_000_000_000 && n < 9_000_000_000_000_000_000 && close.to_i64() == n
+        return if is_exact { [digits, "${n}n"] } else { ["${n}n"] }
+    }
+    let is_json = (try std.json.Value.parse(value)) is .Ok(.Number { .. })
+    if is_json { [value.clone()] } else { [] }
+}

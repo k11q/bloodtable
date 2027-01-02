@@ -1,0 +1,169 @@
+/// Tests against a real Convex. `app/testdata/convex.sh` starts it and fills its tables; without it these are skipped.
+namespace bloodtable.convex_server_tests
+
+priv fn url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_CONVEX") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+/// The replies to `requests` after the tables and what the editor knows of them.
+priv fn ask(move requests: Vec<bloodtable.session.Request>) -> Vec<bloodtable.session.Reply>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let target = bloodtable.session.Target.Convex(bloodtable.session.Address { url: url() })
+    let all = [r.clone() for r in bloodtable.session_tests.ask(.Open { target, writable: true }, move requests)? if r != .Apart && !(r is .Catalog(_))]
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    assert all[0] is .Tables(t) && [one.name.clone() for one in t] == ["large", "many", "things", "users"]
+    all[1..all.len()].to_vec()
+}
+
+priv fn table(name: str) -> bloodtable.session.Table { bloodtable.session.Table { name: name.clone(), key: ["_id"] } }
+
+priv fn browse(name: str, move look: bloodtable.look.Look, offset: u64 = 0,
+    rows: u64 = 50) -> bloodtable.session.Request { .Browse { table: table(name), look, offset, rows } }
+
+priv fn only(column: str, compare: bloodtable.look.Compare, value: str, path: str = "") -> bloodtable.look.Look {
+    bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), path: path.clone(), compare, value: value.clone() }] }
+}
+
+/// The values of `column` as they are shown.
+priv fn shown(r: bloodtable.session.Reply, column: str) -> Vec<str> needs { std.r#test.Asserts } {
+    let .Rows(rows) = r else { std.r#test.fail_msg("${r}"); return [] }
+    let out: Vec<str> = []
+    for i in 0..rows.columns.len() {
+        if rows.columns[i] != column { continue }
+        for row in rows.rows { out.push(match row[i] { .Text(t) => t.clone(), .Null => "null", .Missing => "missing", other => "${other}" }) }
+    }
+    out
+}
+
+@tag("local") test "Convex shows every kind of value exactly" {
+    provide { bloodtable.session.Machine } {
+        let r = ask([browse("things", bloodtable.look.Look {})])?[0].clone()
+        for (name, wanted) in [
+            ("i", "-9223372036854775808"), ("f", "1.5"), ("whole", "5"), ("tiny", "5e-324"), ("wide", "1e+300"), ("nan", "NaN"), ("inf", "Infinity"),
+            ("ninf", "-Infinity"), ("nz", "-0")
+            ("t", "true"), ("n", "null"), ("s", "a\0é\"$$"), ("a", "[1,{\"$$int64\":\"2\"},\"x\",{\"$$bytes\":\"AAE=\"}]"),
+            ("o", "{\"x\":1,\"y\":{\"z\":{\"$$int64\":\"2\"}}}")
+        ] { assert shown(r, name) == ["${wanted}"] }
+        assert r is .Rows(rows) && rows.columns[0] == "_id" && rows.columns[1] == "_creationTime"
+            && rows.rows[0].contains(.Blob { start: [0, 1, 254, 255], size: 4 })
+    }
+}
+
+@tag("local") test "Convex filters by the type of a value, and by fields inside" {
+    provide { bloodtable.session.Machine } {
+        let cases: Vec<(bloodtable.look.Look, Vec<str>)> = [
+            (only("age", .Equals, "30"), ["Ann", "Bob", "Cleo"]), (only("age", .Equals, "30n"), ["Bob"]), (only("age", .AtLeast, "30"), ["Ann", "Bob"]),
+            (only("age", .Greater, "30"), [])
+            (only("age", .Less, "31"), ["Ann", "Bob"]), (only("age", .Less, "4x"), ["Cleo"]), (only("age", .IsNull, ""), [""]),
+            (only("big", .IsNull, ""), ["Bob", "Cleo", ""])
+            (only("big", .Equals, "9223372036854775807"), ["Ann"]), (only("name", .NotEmpty, ""), ["Ann", "Bob", "Cleo"]),
+            (only("name", .InList, "Ann, Cleo"), ["Ann", "Cleo"])
+            (only("name", .NotInList, "Ann, Cleo"), ["Bob", ""]), (only("name", .Greater, "Ann"), ["Bob", "Cleo"]),
+            (only("address", .Equals, "Oslo", "city"), ["Cleo"])
+            (only("_creationTime", .Equals, "1000.5"), ["Ann"]), (bloodtable.look.Look { sql: .Some("q.lt(q.field(\"_creationTime\"), 2500)") }, ["Ann", "Bob"])
+            (bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "_creationTime", descending: true }] }, ["", "Cleo", "Bob", "Ann"])
+        ]
+        let replies = ask([browse("users", look.clone()) for (look, _) in cases])?
+        for i in 0..cases.len() { if shown(replies[i], "name") != cases[i].1 { std.r#test.fail_msg("${cases[i].0}: ${replies[i]}") } }
+        let id = shown(ask([browse("users", only("name", .Equals, "Bob"))])?[0], "_id")[0].clone()
+        let found = ask([browse("users", only("_id", .Equals, id)),
+            .Whole(bloodtable.look.value_sql(table("users"), "name", only("_id", .Equals, id).conditions.clone(), .Convex))])?
+        assert shown(found[0], "name") == ["Bob"] && found[1] == .Whole(.Some("Bob"))
+    }
+}
+
+@tag("local") test "Convex gives pages that fit together, also after a jump and with a filter" {
+    provide { bloodtable.session.Machine } {
+        let even = only("n", .AtLeast, "8990")
+        let all = ask([
+            browse("many", bloodtable.look.Look {}, 0, 100), browse("many", bloodtable.look.Look {}, 100, 100),
+            browse("many", bloodtable.look.Look {}, 8950, 100), browse("many", even.clone(), 0, 5)
+            browse("many", even.clone(), 5, 50), .Count { table: table("many"), look: bloodtable.look.Look {}, exact: true },
+            .Count { table: table("many"), look: even, exact: true }
+            browse("many", bloodtable.look.Look {}, 9000, 1)
+        ])?
+        assert shown(all[0], "n") == ["${i}" for i in 0..100] && shown(all[1], "n") == ["${i}" for i in 100..200]
+            && shown(all[2], "n") == ["${i}" for i in 8950..9001]
+        assert shown(all[3], "n") == ["${i}" for i in 8990..8995] && shown(all[4], "n") == ["${i}" for i in 8995..9001]
+        assert all[0] is .Rows(r) && r.more && all[2] is .Rows(last) && !last.more && all[7] is .Rows(one) && !one.more && one.rows.len() == 1
+        assert all[5] is .Counted { total: .Some(.Exact(9001)), .. } && all[6] is .Counted { total: .Some(.Exact(11)), .. }
+    }
+}
+
+@tag("local") test "Convex reads more than one of its queries may" {
+    provide { bloodtable.session.Machine } {
+        let all = ask([browse("large", bloodtable.look.Look {}), .RunFully(["await ctx.db.query(\"large\").collect()"]),
+            .Run(["(await ctx.db.query(\"large\").collect()).length"])])?
+        assert shown(all[0], "n") == ["${i}" for i in 0..20] && shown(all[1], "n").len() == 20
+        assert all[2] is .Failed(why) && why.contains("Too many bytes read")
+    }
+}
+
+@tag("local") test "a query of the editor is an expression or a body, and cannot change anything" {
+    provide { bloodtable.session.Machine } {
+        let all = ask([
+            .Run(["await ctx.db.query(\"users\").withIndex(\"by_creation_time\", q => q.gt(\"_creationTime\", 2500)).take(1)"]),
+            .Run(["const all = await ctx.db.query(\"users\").collect();\nreturn all.length"])
+            .Run(["[1n, 2]"]), .Run(["await ctx.db.insert(\"users\", {})"]), .Run(["export default 1"])
+            .Run(["return ("]), .Count { table: table("users"), look: bloodtable.look.Look {}, exact: true }
+        ])?
+        assert shown(all[0], "name") == ["Cleo"] && shown(all[1], "value") == ["4"] && shown(all[2], "value") == ["1", "2"]
+        for i in 3..6u64 { assert all[i] is .Failed(_) }
+        assert all[6] is .Counted { total: .Some(.Exact(4)), .. }
+    }
+}
+
+@tag("local") test "a mutation is refused by Convex itself" {
+    provide { bloodtable.session.Machine } {
+        // What `mutation({ … })` of Convex makes, which is not there to import.
+        let about = "exportArgs: () => '{\"type\":\"any\"}', exportReturns: () => \"null\""
+        let made = "isMutation: true, isPublic: true, isRegistered: true, invokeMutation: async () => \"1\""
+        let module = "export default Object.assign(async () => 1, { ${made}, ${about} })"
+        let found = connections.read_url(url())?
+        let .Host { host, port } = found.connection.place.clone() else { return }
+        let request = httpwire.Request {
+            path: convex.PATH, body: convex.request(found.password, module),
+            headers: [("Authorization", "Convex ${found.password}"), ("Content-Type", "application/json")]
+        }
+        let answer = httpwire.send(httpwire.Server { host, port }, .None, .None, request)?
+        defer answer.close()
+        let raw = std.bytes.Bytes.new()
+        while answer.read(mut raw)? {}
+        assert answer.status == 400 && std.text.from_utf8_lossy(raw.view_of()).contains("UnsupportedTestQuery")
+    }
+}
+
+@tag("local") test "Convex writes its documents to files" {
+    provide { bloodtable.session.Machine } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let (json, csv) = ("${dir.path()}/a.jsonl", "${dir.path()}/a.csv")
+        let export = bloodtable.session.Export { sql: "await ctx.db.query(\"things\").collect()", format: .JsonLines, table: "things", path: json.clone(),
+            by_app: true }
+        let many = bloodtable.session.Export { sql: "await ctx.db.query(\"many\").collect()", format: .Csv, path: csv.clone(), ..export.clone() }
+        for r in ask([.Export(export), .Export(many)])? { if r is .Failed(why) { std.r#test.fail_msg(why) } }
+        let text = std.sys.Fs.read_text(json)?
+        assert text.contains("\"i\":{\"$$int64\":\"-9223372036854775808\"}") && text.contains("\"nz\":{\"$$float64\":\"-0\"}")
+            && text.contains("\"b\":{\"$$bytes\":\"AAH+/w==\"}")
+        assert std.sys.Fs.read_text(csv)?.split("\n").len() >= 9002
+    }
+}
+
+@tag("local") test "a wrong key is refused, and the address is checked" {
+    provide { bloodtable.session.Machine } {
+        let found = connections.read_url(url())?
+        for (key, wanted) in [("wrong", "accept this key"), (found.password, "")] {
+            let target = bloodtable.session.Target.Convex(bloodtable.session.Address { url: connections.write_url(found.connection, key) })
+            let replies = bloodtable.session_tests.ask(.Test(target), [])?
+            let last = replies[replies.len() - 1].clone()
+            assert if wanted == "" { last is .Tested { server: "Convex", .. } } else { last is .Failed(why) && why.contains(wanted) }
+        }
+    }
+}
