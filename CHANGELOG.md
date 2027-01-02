@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- etcd 3.4 and later: keys by prefix and page by page at one revision, values as text, JSON or hex with their revisions and the rest of their lease, changes that are only saved if nobody else changed the key since, commands such as `get`, `put`, `del` and `lease list`, and the members of the cluster in the server activity. There are no certificates of your own yet, so most clusters of Kubernetes cannot be reached
+
 ## 0.3.0
 
 - An early version for Linux: a package for Ubuntu and Debian on x86-64, which says when a newer one is out. **Linux** in the README says how to install it and what does not work there
