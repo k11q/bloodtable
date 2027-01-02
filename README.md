@@ -62,7 +62,7 @@ address like `postgres://` that another app hands over, only fills in the form, 
 There is no download for Linux yet, but the app can be built there. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
 
 - Control is the key that these pages and the menus call ⌘, and the Super key is ⌃. There is no menu bar: the search finds all commands
-- Passwords are kept by the keyring of the desktop, such as GNOME Keyring or KWallet, where these pages say Keychain. If it is locked, the desktop asks you to unlock it. If you do not, the app asks for the password
+- Passwords are kept by the keyring of the desktop, where these pages say Keychain. GNOME Keyring was tried. KWallet and KeePassXC offer the same service, and were not. If it is locked, the desktop asks you to unlock it. If you do not, the app asks for the password
 - Without a keyring, the app says so and asks for passwords each time. They are never written into a file, but can come from a variable, a file or a command. Sentinels with their own password then do not work
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
 - Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
