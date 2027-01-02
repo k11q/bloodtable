@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- Neo4j: labels and types of relationships as rows with filters, sorting and pages, queries in Cypher that show nodes, relationships and paths, plans, and the indexes and constraints of a label. Encrypted connections need TLS 1.3; SSH is another safe way. Nodes are only read here, and a statement of your own can change them
+
 ## 0.2.1
 
 - The names of the columns are in a raised bar like the others, and stand at the right above numbers, with the arrow for sorting beside the name

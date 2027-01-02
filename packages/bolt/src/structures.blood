@@ -1,0 +1,113 @@
+/// What the structures of Bolt are: nodes, relationships, paths, times, places and vectors.
+/// See https://neo4j.com/docs/bolt/current/bolt/structure-semantics/
+namespace bolt
+
+priv fn structure(tag: u8, f: [Value]) -> Value fails { Bad } {
+    match tag {
+        'N' => .Node(node(f)?)
+        'R' => {
+            if !(f.len is 5 | 8) { fail Bad {} }
+            let named = f.len == 8
+            .Relation(Relation {
+                id: int(f, 0)?, from: int(f, 1)?, to: int(f, 2)?, kind: text(f, 3)?, properties: map(f, 4)?
+                element: if named { text(f, 5)? } else { "" }, from_element: if named { text(f, 6)? } else { "" }
+                to_element: if named { text(f, 7)? } else { "" }
+            })
+        }
+        // A part of a path, which tells where it begins and ends.
+        'r' => {
+            if !(f.len is 3 | 4) { fail Bad {} }
+            .Relation(Relation {
+                id: int(f, 0)?, kind: text(f, 1)?, properties: map(f, 2)?, element: if f.len == 4 { text(f, 3)? } else { "" }, from: 0, to: 0
+                from_element: "", to_element: ""
+            })
+        }
+        'P' => .Path(path(f)?)
+        'D' => { sized(f, 1)?; .Date(int(f, 0)?) }
+        'T' => { sized(f, 2)?; .Time { nanos: int(f, 0)?, offset: .Some(int(f, 1)?) } }
+        't' => { sized(f, 1)?; .Time { nanos: int(f, 0)?, offset: .None } }
+        'd' => { sized(f, 2)?; .Moment { seconds: int(f, 0)?, nanos: int(f, 1)?, zone: .Local } }
+        'I' | 'F' => {
+            sized(f, 3)?
+            let (seconds, offset) = (int(f, 0)?, int(f, 2)?)
+            // No real one is near these, and adding them cannot overflow.
+            if offset < -100000 || offset > 100000 || seconds < -MOST_SECONDS || seconds > MOST_SECONDS { fail Bad {} }
+            .Moment { seconds: if tag == 'F' { seconds - offset } else { seconds }, nanos: int(f, 1)?, zone: .Offset(offset) }
+        }
+        'i' => { sized(f, 3)?; .Moment { seconds: int(f, 0)?, nanos: int(f, 1)?, zone: .Named(text(f, 2)?) } }
+        'f' => { sized(f, 3)?; .Moment { seconds: int(f, 0)?, nanos: int(f, 1)?, zone: .NamedLocal(text(f, 2)?) } }
+        'E' => { sized(f, 4)?; .Duration { months: int(f, 0)?, days: int(f, 1)?, seconds: int(f, 2)?, nanos: int(f, 3)? } }
+        'X' | 'Y' => {
+            sized(f, if tag == 'X' { 3 } else { 4 })?
+            let at: Vec<f64> = []
+            for i in 1..f.len { let .Float(n) = f[i] else { fail Bad {} }; at.push(n) }
+            .Point { srid: int(f, 0)?, at }
+        }
+        'V' => vector(f)?
+        '?' => { sized(f, 4)?; .Newer(text(f, 0)?) }
+        _ => fail Bad {}
+    }
+}
+
+/// More seconds than there are in all the years that Neo4j knows, which are a billion before and after 0.
+priv const MOST_SECONDS: i64 = 40_000_000_000_000_000
+
+priv fn sized(f: [Value], size: u64) fails { Bad } { if f.len != size { fail Bad {} } }
+
+priv fn int(f: [Value], i: u64) -> i64 fails { Bad } { if i < f.len && f[i] is .Int(n) { n } else { fail Bad {} } }
+
+priv fn text(f: [Value], i: u64) -> str fails { Bad } { if i < f.len && f[i] is .Text(t) { t.clone() } else { fail Bad {} } }
+
+priv fn map(f: [Value], i: u64) -> Vec<(str, Value)> fails { Bad } { if i < f.len && f[i] is .Map(m) { m.clone() } else { fail Bad {} } }
+
+priv fn list(f: [Value], i: u64) -> Vec<Value> fails { Bad } { if i < f.len && f[i] is .List(l) { l.clone() } else { fail Bad {} } }
+
+priv fn texts(items: [Value]) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    for i in 0..items.len { out.push(text(items, i)?) }
+    out
+}
+
+priv fn node(f: [Value]) -> Node fails { Bad } {
+    if !(f.len is 3 | 4) { fail Bad {} }
+    Node { id: int(f, 0)?, labels: texts(list(f, 1)?)?, properties: map(f, 2)?, element: if f.len == 4 { text(f, 3)? } else { "" } }
+}
+
+priv fn path(f: [Value]) -> Path fails { Bad } {
+    sized(f, 3)?
+    let out = Path { nodes: [], relations: [], steps: [] }
+    for n in list(f, 0)? { if n is .Node(node) { out.nodes.push(node.clone()) } else { fail Bad {} } }
+    for r in list(f, 1)? { if r is .Relation(rel) { out.relations.push(rel.clone()) } else { fail Bad {} } }
+    let order = list(f, 2)?
+    if out.nodes.is_empty() || order.len() % 2 != 0 { fail Bad {} }
+    for i in 0..order.len() / 2 {
+        // The relationships count from 1, and are negative if they point back. The nodes count from 0.
+        let (rel, node) = (int(order, 2 * i)?, int(order, 2 * i + 1)?)
+        let most = out.relations.len().to_i64()
+        if rel == 0 || rel > most || rel < -most || node < 0 || node >= out.nodes.len().to_i64() { fail Bad {} }
+        out.steps.push(Step { relation: (if rel > 0 { rel } else { -rel }).to_u64() - 1, forward: rel > 0, node: node.to_u64() })
+    }
+    out
+}
+
+priv fn vector(f: [Value]) -> Value fails { Bad } {
+    sized(f, 2)?
+    let .Bytes(marker) = f[0] else { fail Bad {} }
+    let .Bytes(data) = f[1] else { fail Bad {} }
+    if marker.len() != 1 { fail Bad {} }
+    let (kind, size): (str, u64) = match marker[0] {
+        0xc8 => ("INTEGER8", 1), 0xc9 => ("INTEGER16", 2), 0xca => ("INTEGER32", 4), 0xcb => ("INTEGER64", 8), 0xc6 => ("FLOAT32", 4)
+        0xc1 => ("FLOAT64", 8), _ => fail Bad {}
+    }
+    if data.len() % size != 0 || data.len() / size > MOST_VALUES { fail Bad {} }
+    let (items, at): (Vec<Value>, u64) = ([], 0)
+    while at < data.len() {
+        items.push(match marker[0] {
+            // Its shortest text is that of the smaller number, not of what it becomes in 64 bits.
+            0xc6 => .Text("${std.f32.from_bits(number(data, mut at, 4)?.to_u32())}")
+            0xc1 => .Float(std.f64.from_bits(number(data, mut at, 8)?))
+            _ => .Int(signed(data, mut at, size)?)
+        })
+    }
+    .Vector { kind, items }
+}

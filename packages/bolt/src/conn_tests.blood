@@ -1,0 +1,396 @@
+/// Tests against a made-up server, which can also lie, break off and say nothing. The handshakes are examples of the documentation. The messages follow
+/// its tables, but their bytes are ours.
+namespace bolt
+
+/// What came out, and what the server heard: each message as its code and its fields.
+priv struct Played { out: str, heard: Vec<str>, proposal: str }
+
+/// What the server does next. `Say` answers with messages in hex, and `Raw` with just these bytes. `Half` leaves after them.
+@derive(Eq, Show) priv enum Act { Say(Vec<str>), Raw(str), Half(str), Quiet, Leave }
+
+/// What the client does next.
+@derive(Eq, Show) priv enum Todo { Run(str), Read(str), Rows, Take(u64), Finish, Stop, Begin, Commit, Rollback }
+
+priv const V58: str = "00000805"
+priv const V44: str = "00000404"
+priv const PASSWORD: str = "s3cret"
+
+priv fn message(op: u8, v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xb1)
+    out.push_byte(op)
+    push_value(mut out, v) ?? ()
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn good(m: [(str, Value)] = []) -> str { message(SUCCESS, .Map(m.to_vec())) }
+
+priv fn row(n: i64) -> str { message(RECORD, .List([.Int(n)])) }
+
+priv fn columns() -> str { good([("fields", .List([.Text("a")]))]) }
+
+priv fn bad(code: str, text: str) -> str { message(FAILURE, .Map([("code", .Text(code.clone())), ("message", .Text(text.clone()))])) }
+
+priv const SKIPPED: str = "b07e"
+
+/// The answers to the login of version 5.1 and later.
+priv fn hello() -> Vec<Act> { [.Raw(V58), .Say([good([("server", .Text("Neo4j/5.26.0"))])]), .Say([good()])] }
+
+priv fn with(more: [Act]) -> Vec<Act> { let out = hello(); for a in more { out.push(a.clone()) }; out }
+
+/// In two pieces, and with a sign of life before them.
+priv fn chunked(hex: str) -> Vec<u8> {
+    let body: Vec<u8> = std.enc.hex_decode_vec(hex) ?? []
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(0)
+    let half = body.len() / 2
+    for (from, to) in [(0u64, half), (half, body.len())] {
+        if from == to { continue }
+        out.push_u16_be((to - from).to_u16())
+        out.push_bytes(body[from..to])
+    }
+    out.push_u16_be(0)
+    out.view_of().to_vec()
+}
+
+/// The next message of the client, or nothing when it left.
+priv fn listen(fd: std.os.Fd, mut got: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let (body, at): (Vec<u8>, u64) = ([], 0)
+    loop {
+        while got.len() < at + 2 { if !more(fd, mut got) { return .None } }
+        let size = (got.byte(at).to_u64() << 8) | got.byte(at + 1).to_u64()
+        at += 2
+        if size == 0 { break }
+        while got.len() < at + size { if !more(fd, mut got) { return .None } }
+        for b in got.view_range(at, at + size) { body.push(b) }
+        at += size
+    }
+    got.consume(at)
+    .Some(body)
+}
+
+priv fn more(fd: std.os.Fd, mut got: std.bytes.Bytes) -> bool needs { std.sys.Net } { (try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(n) && n > 0 }
+
+priv fn heard_text(body: [u8]) -> str {
+    let (at, left) = (2u64, MOST_VALUES)
+    let out = std.enc.hex_str(body[1..2])
+    while at < body.len { let v = value_at(body, mut at, mut left) ?? return "broken"; out.push(" ${told(v, 1000).text}") }
+    out
+}
+
+priv fn serve(listener: std.os.Fd, acts: [Act]) -> (Vec<str>, str) needs { std.sys.Net } {
+    let heard: Vec<str> = []
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return (heard, "") }
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while got.len() < 20 { if !more(fd, mut got) { return (heard, "") } }
+    let proposal = std.enc.hex_str(got.view_range(0, 20))
+    got.consume(20)
+    for i in 0..acts.len + 1 {
+        if i > 0 {
+            // What was chosen from the list of the server comes without an answer.
+            if i == 1 && acts[0] is .Raw(offer) && offer.starts_with("000001ff") {
+                while got.len() < 5 { if !more(fd, mut got) { return (heard, proposal) } }
+                heard.push(std.enc.hex_str(got.view_range(0, 5)))
+                got.consume(5)
+            }
+            let .Some(body) = listen(fd, mut got) else { return (heard, proposal) }
+            heard.push(heard_text(body))
+        }
+        if i == acts.len { continue }
+        let out = match acts[i] {
+            .Say(all) => { let bytes: Vec<u8> = []; for m in all { for b in chunked(m) { bytes.push(b) } }; bytes }
+            .Raw(hex) | .Half(hex) => std.enc.hex_decode_vec(hex) ?? []
+            .Quiet => continue
+            .Leave => return (heard, proposal)
+        }
+        let half = out.len() / 2
+        let _ = (try std.sys.Net.send(fd, out[0..half])) is .Ok(_)
+        let _ = (try std.sys.Net.send(fd, out[half..out.len()])) is .Ok(_)
+        if acts[i] is .Half(_) { break }
+    }
+    (heard, proposal)
+}
+
+priv fn client(named: bool = true) -> Client {
+    Client { name: "me/1", login: if named { .Some(Login { user: "ann", password: PASSWORD }) } else { .None }, is_private: true }
+}
+
+/// Lets a client log in and do `steps`. Each error is told, and then the next step follows.
+priv fn play(acts: [Act], steps: [Todo] = [], patience_ms: u64 = 5000, who: Option<Client> = .None) -> Played
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { serve(listener, acts) }
+        let out = try { talk(port, steps, patience_ms, who ?? client())? } catch { e => "${e}" }
+        let (heard, proposal) = playing.join_ok()
+        Played { out, heard, proposal }
+    }
+}
+
+priv fn talk(port: u16, steps: [Todo], patience_ms: u64, who: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = std.sys.Clock.now() + patience_ms * 1000000
+    let c = Conn.open(httpwire.Server { host: "127.0.0.1", port }, .None, .None, who) { => std.sys.Clock.now() < until }?
+    defer c.close()
+    let out = ""
+    for s in steps { try { step(mut c, s, until, mut out)? } catch { e => out.push("${e} ${e.is_unsure()};") } }
+    out
+}
+
+priv fn step(mut c: Conn, s: Todo, until: u64, mut out: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match s {
+        .Run(cypher) => { let names = c.run(cypher, [("p", .Int(1))], Way { database: "db" }) { => std.sys.Clock.now() < until }?; out.push("${names.len()}:") }
+        .Read(cypher) => { let _ = c.run(cypher, [], Way { only_reads: true }) { => std.sys.Clock.now() < until }? }
+        .Rows => {
+            while (c.next { => std.sys.Clock.now() < until })? is .Some(r) { out.push("${told(r[0], 100).text} ") }
+            out.push("${c.summary.kind};")
+        }
+        .Take(n) => { for _ in 0..n { if (c.next { => std.sys.Clock.now() < until })? is .Some(r) { out.push("${told(r[0], 100).text} ") } } }
+        .Finish => { c.finish { => std.sys.Clock.now() < until }?; out.push("finished ${c.summary.kind};") }
+        .Stop => { let finished = c.stop()?; out.push("stopped ${finished};") }
+        .Begin => c.begin(Way { database: "db" }) { => std.sys.Clock.now() < until }?
+        .Commit => { c.commit { => std.sys.Clock.now() < until }?; out.push("committed;") }
+        .Rollback => { c.rollback { => std.sys.Clock.now() < until }?; out.push("rolled back;") }
+    }
+}
+
+priv fn ends(kind: str = "r") -> str { good([("type", .Text(kind.clone()))]) }
+
+priv fn goes_on() -> str { good([("has_more", .Bool(true))]) }
+
+/// How often a statement was sent.
+priv fn runs(p: Played) -> u64 { let n: u64 = 0; for h in p.heard { if h.starts_with("10 ") { n += 1 } }; n }
+
+test "a version is agreed on in both ways" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let welcome = Act.Say([good([("server", .Text("Neo4j/5"))])])
+        // The example of the documentation offers 5.8 to 5.6 and 4.4 to 4.0, and two capabilities, which are not taken.
+        let p = play([.Raw("000001ff 02 00020805 00040404 09".replace(" ", "")), welcome.clone(), .Say([good()])])?
+        assert p.out == "" && p.proposal == "6060b017000001ff000808050002040400000104"
+        assert p.heard[0] == "0000080500" && p.heard[2] == "6a {scheme: 'basic', principal: 'ann', credentials: 's3cret'}"
+        // What Neo4j 2026.11.0 offers.
+        assert play([.Raw("000001ff040004040400040405000208050001010600"), welcome.clone(), .Say([good()])])?.heard[0] == "0000010600"
+        // The best that both know, whatever the order, and without 5.5.
+        for (offer, want) in [("0200010106 00000804", "0000010600"), ("0200000505 00000405", "0000040500"), ("0200000907 00000006", "0000000600")] {
+            let p = play([.Raw("000001ff${offer.replace(" ", "")}00"), welcome.clone(), .Say([good()])])?
+            assert p.out == "" && p.heard[0] == want
+        }
+        assert play([.Raw("000001ff010000090700")])?.out.contains("no version")
+        for (said, want) in [
+            ("00000000", "4.1 or newer"), ("48545450", "for browsers"), ("00000003", STRANGE), ("00000505", STRANGE), ("00000907", STRANGE), ("0000", CUT)
+            ("000001ff00", STRANGE), ("000001ffffffffffffffffffff7f", STRANGE), ("000001ff0100090805", STRANGE)
+        ] { assert play([.Half(said.clone())])?.out.contains(want) }
+    }
+}
+
+test "the password is sent where the version wants it, and only on a way that is safe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play(hello())?
+        assert p.out == "" && p.heard[0] == "01 {user_agent: 'me/1', bolt_agent: {product: 'me/1'}}"
+        let login = "scheme: 'basic', principal: 'ann', credentials: 's3cret'"
+        let old = play([.Raw(V44), .Say([good([("server", .Text("Neo4j/4.4.0"))])])])?
+        assert old.out == "" && old.heard == ["01 {user_agent: 'me/1', patch_bolt: ['utc'], ${login}}"]
+        let nobody = play(hello(), [], 5000, .Some(Client { routed: .Some("db:7687"), ..client(false) }))?
+        assert nobody.heard[0].ends_with("routing: {address: 'db:7687'}}") && nobody.heard[1] == "6a {scheme: 'none'}"
+        // Nothing at all reaches the server, not even the handshake.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let server = httpwire.Server { host: "127.0.0.1", port: std.sys.Net.local_port(listener)? }
+        let told = try { let c = Conn.open(server, .None, .None, Client { is_private: false, ..client() }) { => true }?; c.close(); "open" } catch { e => "${e}" }
+        assert told.contains("nothing was sent") && !told.contains(PASSWORD)
+        // A server without TLS gets nothing either.
+        let p = play_secure()?
+        assert p.out.starts_with("Error.Tls")
+        assert !p.proposal.starts_with("6060b017")
+    }
+}
+
+/// The same with TLS, which the server does not speak.
+priv fn play_secure() -> Played
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let playing = fork { serve(listener, [.Half("${V58}${V58}")]) }
+        let out = try {
+            let c = Conn.open(
+                httpwire.Server { host: "localhost", port }, .None, .Some(tls.TrustStore.new()), Client { is_private: false, ..client() }
+            ) { => true }?
+            c.close()
+            "open"
+        } catch { e => "${e}" }
+        let (heard, proposal) = playing.join_ok()
+        Played { out, heard, proposal }
+    }
+}
+
+test "errors never hold the password" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let no = bad("Neo.ClientError.Security.Unauthorized", "s3cret is wrong")
+        let p = play([.Raw(V58), .Say([good([("server", .Text("Neo4j/5"))])]), .Say([no.clone()])])?
+        assert p.out == "${Error.Refused("… is wrong")}"
+        assert play([.Raw(V44), .Say([no])])?.out == "${Error.Refused("… is wrong")}"
+        // Also much later.
+        let p = play(with([.Say([bad("Neo.ClientError.Statement.SyntaxError", "what is s3cret?")]), .Say([good()])]), [.Run("x")])?
+        assert p.out.contains("what is …?") && !p.out.contains(PASSWORD)
+        // The real server takes a password that has to be changed, and then refuses every statement.
+        let p = play([.Raw(V58), .Say([good([("server", .Text("Neo4j/5"))])]), .Say([good([("credentials_expired", .Bool(true))])])])?
+        assert p.out == "${Error.Refused(EXPIRED)}"
+        // A server that says nothing about itself is no Neo4j.
+        assert play([.Raw(V58), .Say([good()])])?.out.contains(STRANGE)
+    }
+}
+
+test "rows come in steps, and a statement is sent once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play(
+            with([.Say([columns()]), .Say([row(7), row(8), goes_on()]), .Say([row(9), ends()]), .Say([columns()]), .Say([ends()])])
+            [.Run("match (n) return n"), .Rows, .Read("return 1"), .Rows]
+        )?
+        assert p.out == "1:7 8 9 r;r;"
+        assert p.heard[2..p.heard.len()].to_vec() == [
+            "10 match (n) return n {p: 1} {db: 'db'}", "3f {n: 1000}", "3f {n: 1000}", "10 return 1 {} {mode: 'r'}", "3f {n: 1000}"
+        ]
+        // Another statement has to wait for the end of the first.
+        let p = play(with([.Say([columns()]), .Say([row(7), goes_on()]), .Say([ends("rw")])]), [.Run("create"), .Take(1), .Run("other"), .Finish])?
+        assert p.out == "1:7 ${Error.Config(BUSY)} false;finished rw;"
+        assert runs(p) == 1 && p.heard[p.heard.len() - 1] == "2f {n: -1}"
+    }
+}
+
+test "the end of a statement tells what it did" {
+    let note: Value = .Map([("neo4j_code", .Text("Neo.ClientNotification.X")), ("description", .Text("Unknown label"))])
+    let fine: Value = .Map([("gql_status", .Text("00000")), ("status_description", .Text("note: successful completion"))])
+    let s = summary([
+        ("type", .Text("rw")), ("stats", .Map([("nodes-created", .Int(2)), ("contains-updates", .Bool(true))])), ("statuses", .List([fine, note]))
+        ("plan", .Map([("operatorType", .Text("AllNodesScan"))]))
+    ])
+    assert s.kind == "rw" && s.counts == [("nodes-created", 2)] && s.notes == ["Unknown label"] && s.plan is .Some(_)
+    assert summary([("notifications", .List([.Map([("title", .Text("Old"))])]))]).notes == ["Old"]
+}
+
+test "stopping ends the statement on the server, and the connection goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Nothing comes, and then the reset is answered after what it broke off.
+        let p = play(with([.Say([columns()]), .Quiet, .Say([SKIPPED, good()])]), [.Run("slow"), .Rows], 300)?
+        assert p.out == "1:${Error.Stopped { finished: false }} false;"
+        assert runs(p) == 1 && p.heard[p.heard.len() - 1] == "0f"
+        // The same while the statement begins.
+        let p = play(with([.Quiet, .Say([bad("Neo.TransientError.Transaction.Terminated", "ended"), good()])]), [.Run("slow")], 300)?
+        assert p.out == "${Error.Stopped { finished: false }} false;"
+        // The end was faster than the stop.
+        let p = play(with([.Say([columns()]), .Quiet, .Say([row(1), ends("w"), good()])]), [.Run("quick"), .Rows], 300)?
+        assert p.out == "1:${Error.Stopped { finished: true }} true;"
+        // Rows that are still on their way are dropped, and the next statement gets its own.
+        let p = play(
+            with([.Say([columns()]), .Say([row(1), row(2), goes_on()]), .Say([good()]), .Say([columns()]), .Say([row(5), ends()])])
+            [.Read("a"), .Take(1), .Stop, .Stop, .Read("b"), .Rows]
+        )?
+        assert p.out == "1 stopped false;stopped true;5 r;"
+        // A server that does not end it.
+        let p = play(with([.Say([columns()]), .Quiet, .Leave]), [.Run("slow"), .Rows, .Run("next")], 300)?
+        assert p.out == "1:${Error.Lost(CUT)} true;${Error.Lost(CLOSED)} true;" && runs(p) == 1
+        assert play([.Quiet], [], 300)?.out == "${Error.Stopped { finished: false }}"
+    }
+}
+
+test "an error says where it is and whether the statement may have run, and the connection goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = "Invalid input 'x' (line 1, column 8 (offset: 7))"
+        let syntax = "Neo.ClientError.Statement.SyntaxError"
+        let p = play(with([.Say([bad(syntax, text)]), .Say([good()]), .Say([columns()]), .Say([row(1), ends()])]), [.Run("bad"), .Run("good"), .Rows])?
+        assert p.out == "${Error.Said { code: syntax, message: text, at: .Some(Spot { line: 1, column: 8, offset: 7 }) }} false;1:1 r;"
+        // After some of the rows, and from a commit that is not certain.
+        for (code, unsure) in [
+            ("Neo.ClientError.Statement.ArithmeticError", false), ("Neo.DatabaseError.Transaction.TransactionCommitFailed", true)
+            ("Neo.TransientError.General.DatabaseUnavailable", true)
+        ] {
+            let p = play(with([.Say([columns()]), .Say([row(1), bad(code, "no")]), .Say([good()])]), [.Run("x"), .Rows])?
+            assert p.out == "1:1 ${Error.Said { code: code.clone(), message: "no", at: .None }} ${unsure};" && runs(p) == 1
+        }
+        for act in [Act.Leave, .Half("0005b171"), .Half("00")] {
+            let p = play(with([.Say([columns()]), act.clone()]), [.Run("x"), .Rows])?
+            assert p.out == "1:${Error.Lost(CUT)} true;" && runs(p) == 1
+        }
+    }
+}
+
+/// The fields are those of the documentation for version 5.7 and later. That `_position` has these names is from its page about status codes.
+test "the place of an error is also found in its cause" {
+    let place = Value.Map([("_position", .Map([("offset", .Int(7)), ("line", .Int(2)), ("column", .Int(3))]))])
+    let m: Vec<(str, Value)> = [
+        ("neo4j_code", .Text("Neo.ClientError.Statement.SyntaxError")), ("message", .Text("m")), ("gql_status", .Text("42001"))
+        ("cause", .Map([("message", .Text("c")), ("diagnostic_record", place)]))
+    ]
+    assert said(m)? == .Said { code: "Neo.ClientError.Statement.SyntaxError", message: "m", at: .Some(Spot { line: 2, column: 3, offset: 7 }) }
+    assert written_spot("(line x") is .None && written_spot("(line 1, column 2") is .None
+    assert (try said([])) is .Err(_)
+}
+
+/// A transaction with one statement, and what comes after it.
+priv fn begun(last: Act) -> Vec<Act> { with([.Say([good()]), .Say([columns()]), .Say([ends("w")]), last.clone()]) }
+
+priv fn kept(more: [Todo]) -> Vec<Todo> { let out: Vec<Todo> = [.Begin, .Run("create"), .Rows]; for t in more { out.push(t.clone()) }; out }
+
+test "a transaction is kept by its commit only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play(begun(.Say([good([("bookmark", .Text("b"))])])), kept([.Commit]))?
+        assert p.out == "1:w;committed;" && p.heard[2..p.heard.len()].to_vec() == ["11 {db: 'db'}", "10 create {p: 1} {}", "3f {n: 1000}", "12"]
+        let p = play(begun(.Say([good()])), kept([.Rollback, .Commit]))?
+        assert p.out == "1:w;rolled back;${Error.Config("No transaction is open.")} false;"
+        // Stopping takes it back, although its statement was at the end.
+        assert play(begun(.Say([good()])), kept([.Stop, .Commit]))?.out.contains("stopped false;")
+        // Nobody knows what became of this one.
+        let p = play(begun(.Leave), kept([.Commit]))?
+        assert p.out == "1:w;${Error.Lost(CUT)} true;"
+        // An error ends the whole transaction.
+        let no = bad("Neo.ClientError.Schema.ConstraintValidationFailed", "no")
+        let p = play(with([.Say([good()]), .Say([no]), .Say([good()])]), [.Begin, .Run("create"), .Commit])?
+        assert p.out.ends_with("${Error.Config("No transaction is open.")} false;")
+    }
+}
+
+test "an empty or hostile answer is never a success" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let strange = "${Error.Lost(STRANGE)} true;"
+        for body in [
+            // No columns, others than names, a row too soon, nothing but ignored, an error without words, and no message at all.
+            good(), good([("fields", .Text("a"))]), good([("fields", .List([.Int(1)]))]), row(1), SKIPPED, message(FAILURE, .Map([])), "b170", "b17090", "70", "00"
+            // More after the end, a request, and a text longer than the message.
+            "${columns()}00", "b110a0", "b171d2ffffffff"
+        ] { assert play(with([.Say([body.clone()])]), [.Run("x")])?.out == strange }
+        // Rows with other columns, and an end that is unclear.
+        for body in [message(RECORD, .List([])), message(RECORD, .List([.Int(1), .Int(2)])), message(RECORD, .Map([])), good([("has_more", .Int(1))]), SKIPPED] {
+            assert play(with([.Say([columns()]), .Say([body.clone()])]), [.Run("x"), .Rows])?.out == "1:${strange}"
+        }
+        // An answer that nobody asked for is not taken for the next one.
+        let early: Vec<str> = [ends(), columns(), row(1), row(2), row(3), row(4)]
+        let p = play(with([.Say([columns()]), .Say(early)]), [.Run("x"), .Rows, .Run("y")])?
+        assert p.out == "1:r;${strange}" && runs(p) == 1
+    }
+}
+
+test "a message that is too large is not read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let piece = "ffff${std.text.join(["00" for _ in 0..65535], "")}"
+        let out = std.text.join([piece.clone() for _ in 0..980], "")
+        assert play(with([.Raw(out)]), [.Run("x")], 60000)?.out == "${Error.Large} true;"
+    }
+}
+
+/// Written by hand from the tables of the documentation.
+test "the bytes of a request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let long = std.text.join(["x" for _ in 0..70000], "")
+        // It takes two pieces, and the server puts them together.
+        let p = play(with([.Say([columns()]), .Say([ends()])]), [.Read(long.clone()), .Rows])?
+        assert p.out == "r;" && p.heard[2] == "10 ${long} {} {mode: 'r'}"
+    }
+    let out = std.bytes.Bytes.new()
+    push_map(mut out, [("n", .Int(1000))])?
+    assert std.enc.hex_str(out.view_of()) == "a1816ec903e8"
+}

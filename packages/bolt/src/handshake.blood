@@ -1,0 +1,68 @@
+/// Agrees with the server on a version of the protocol. See https://neo4j.com/docs/bolt/current/bolt/handshake/
+namespace bolt
+
+/// What this side knows, the best first: each major version with its highest and its lowest minor one. No server has 5.5.
+priv const KNOWN: [(u8, u8, u8); 3] = [(6, 1, 0), (5, 8, 0), (4, 4, 1)]
+/// Asks for the newer way to agree, which is the only one with version 6. Then come 5.8 to 5.0, 4.4 to 4.2, and 4.1.
+priv const PROPOSAL: [u8; 20] = [0x60, 0x60, 0xb0, 0x17, 0, 0, 1, 0xff, 0, 8, 8, 5, 0, 2, 4, 4, 0, 0, 1, 4]
+/// The most versions that a server may offer. There are about ten.
+priv const MOST_OFFERS: u64 = 256
+
+priv fn is_known(major: u8, minor: u8) -> bool {
+    for (m, high, low) in KNOWN { if m == major { return minor <= high && minor >= low && (major, minor) != (5, 5) } }
+    false
+}
+
+priv fn shake(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(PROPOSAL)
+    transmit(mut c, out)?
+    let b = c.word { => going() }?
+    if b == [0, 0, 1, 0xff] { c.choose { => going() }?; return }
+    if b == [0, 0, 0, 0] { fail Error.Lost("The server speaks no version of the protocol that this app knows. It needs Neo4j 4.1 or newer.") }
+    if b == [0x48, 0x54, 0x54, 0x50] { fail Error.Lost("This port is for browsers. The one for programs is usually 7687.") }
+    if b[0] != 0 || b[1] != 0 || !is_known(b[3], b[2]) { fail strange(mut c) }
+    c.version = (b[3], b[2])
+}
+
+/// The next four bytes.
+priv fn Conn.word(mut c: Conn, going: || -> bool) -> [u8; 4] needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    need(mut c, 4) { => going() }?
+    c.at += 4
+    [c.raw.byte(c.at - 4), c.raw.byte(c.at - 3), c.raw.byte(c.at - 2), c.raw.byte(c.at - 1)]
+}
+
+/// A number in groups of seven bits, the lowest first.
+priv fn Conn.grouped(mut c: Conn, going: || -> bool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (out, shift): (u64, u64) = (0, 0)
+    loop {
+        need(mut c, 1) { => going() }?
+        let b = c.raw.byte(c.at).to_u64()
+        c.at += 1
+        // The tenth group has room for one bit.
+        if shift == 63 && b > 1 { fail strange(mut c) }
+        out = out | ((b & 0x7f) << shift)
+        if b < 0x80 { return out }
+        shift += 7
+    }
+}
+
+/// The server tells all that it knows, and this side chooses.
+priv fn Conn.choose(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let count = c.grouped { => going() }?
+    if count == 0 || count > MOST_OFFERS { fail strange(mut c) }
+    let best: (u8, u8) = (0, 0)
+    for _ in 0..count {
+        // Each is a version and how many minor ones before it are known too.
+        let b = c.word { => going() }?
+        if b[1] > b[2] { fail strange(mut c) }
+        for back in 0..b[1] + 1 { let minor = b[2] - back; if is_known(b[3], minor) && (b[3], minor) > best { best = (b[3], minor) } }
+    }
+    // What else the server offers has no use here.
+    let _ = c.grouped { => going() }?
+    if best == (0, 0) { fail Error.Lost("The server speaks no version of the protocol that this app knows.") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0, 0, best.1, best.0, 0])
+    transmit(mut c, out)?
+    c.version = best
+}

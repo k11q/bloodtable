@@ -1,0 +1,92 @@
+/// What the app offers with Neo4j, and what it says where it does not.
+namespace bloodtable.neo4j_offers_tests
+
+priv fn table(schema: str, name: str) -> bloodtable.session.Table {
+    bloodtable.session.Table { schema: schema.clone(), name: name.clone(), key: ["elementId(n)"] }
+}
+
+priv fn tables() -> Vec<bloodtable.session.Table> { [table(sqltext.LABELS, "Person"), table(sqltext.TYPES, "KNOWS")] }
+
+priv fn page() -> bloodtable.session.Rows {
+    bloodtable.session.Rows {
+        columns: ["elementId(n)", "labels(n)", "age", "list"], kinds: [.Text, .Text, .Number, .Text]
+        rows: [[.Text("4:ab:1"), .Text("Person"), .Text("30"), .Text("[1, 2]")]]
+    }
+}
+
+pub fn opened(safety: connections.Safety = .AskChanges) -> bloodtable.Workspace {
+    let w = bloodtable.workspace_tests.opened_at(
+        connections.Connection { id: "t", engine: .Neo4j, place: .Host { host: "localhost", port: 7687 }, user: "neo4j", safety }
+    )
+    w.receive(.Tables(tables()))
+    w.on(.PickTable(0))
+    w.receive(.Rows(page()))
+    w.calls = []
+    w
+}
+
+test "the menus have only what works with Neo4j" {
+    let w = opened()
+    assert w.new_actions().is_empty() && !w.can_copy_rows() && !w.can_restore() && !w.can_join() && !w.actions().contains(.Import) && w.can_explain()
+    assert !bloodtable.can_hunt(.Neo4j) && bloodtable.thing_kinds(.Neo4j).is_empty() && !bloodtable.can_undo(.Cypher) && !bloodtable.has_sessions(.Neo4j)
+    for a in bloodtable.table_actions([w.tables[0].clone()], w.dialect(), true) {
+        assert !(a is .Empty | .Drop | .Rename | .Import | .CopyCreate | .CopyInsert | .Diagram)
+    }
+    assert w.refusal(datagrid.Span { first: 0, end: 1 }, 2) is .Some(why) && why.contains("cannot be edited here")
+}
+
+test "labels and types have a group each, also if there is only one of them" {
+    let w = opened()
+    assert [s.title.clone() for s in w.listing().sections] == ["Labels", "Relationship types"] && bloodtable.table_label(w.tables[1]) == "KNOWS"
+    w.receive(.Tables([tables()[0].clone()]))
+    assert [s.title.clone() for s in w.listing().sections] == ["Labels"]
+    let d = bloodtable.Design.new(structure.Structure { name: "Person", columns: [structure.Column { name: "age", kind: "INTEGER" }] }, "", .Cypher)
+    assert [label.clone() for (label, _, _) in w.design_places(d)] == ["Properties", "Indexes", "Constraints", "Definition"]
+}
+
+test "labels and types are counted apart" {
+    let w = opened()
+    assert w.tables_said() == "1 label and 1 relationship type"
+    w.receive(.Tables([tables()[0].clone()]))
+    assert w.tables_said() == "1 label"
+}
+
+test "a cell becomes a condition only where its text can be one" {
+    let w = opened()
+    bloodtable.rowmenu_tests.on_cell(mut w, 0, 3)
+    assert ![item.label.starts_with("Where") for (_, item) in w.row_items()].contains(true)
+    bloodtable.rowmenu_tests.on_cell(mut w, 0, 2)
+    bloodtable.rowmenu_tests.pick(mut w, "Where age equals 30")
+    assert w.calls.len() == 1 && w.calls[0] is .Ask { request: .Browse { look, .. }, .. } && look.conditions.len() == 1
+}
+
+test "Safe Mode asks before a change, and a read-only connection refuses it" {
+    for (sql, asks) in [
+        ("match (n) return n", false), ("create (:Person)", true), ("match (n) detach delete n", true), ("call apoc.anything()", true)
+        ("explain create (:Person)", false)
+    ] {
+        let w = opened()
+        w.send_safely(.Run(["${sql}"]), "", ["${sql}"])
+        assert w.confirm is .Some(_) == asks
+    }
+    let w = opened(.Off)
+    w.send_safely(.Run(["match (n) detach delete n"]), "", ["match (n) detach delete n"])
+    assert w.confirm is .Some(c) && c.destroys
+    assert bloodtable.session.may_change(.Run(["create (:A)"]), .Cypher) && !bloodtable.session.may_change(.Run(["match (n) return n"]), .Cypher)
+}
+
+test "errors have their place in letters, and say what may have stayed" {
+    let sql = "return '😀' as a, nope"
+    let e = bolt.Error.Said {
+        code: "Neo.ClientError.Statement.SyntaxError"
+        message: "Variable `nope` not defined (line 1, column 19 (offset: 18))\n\"${sql}\"\n ^", at: .Some(bolt.Spot { line: 1, column: 19, offset: 18 })
+    }
+    assert bloodtable.session.neo_wrong(e, sql, "") == .Said("Syntax error: Variable `nope` not defined\nLine 1, column 18 of the statement")
+    let parts = "match (n) call (n) { delete n } in transactions"
+    assert bloodtable.session.neo_wrong(.Stopped { finished: false }, parts, bloodtable.session.STOPPED) is .Said(m) && m.starts_with("Stopped.\n")
+        && m.contains("in parts")
+    assert bloodtable.session.neo_wrong(.Stopped { finished: false }, "create (:A)", bloodtable.session.STOPPED) == .Said("Stopped.")
+    assert bloodtable.session.neo_wrong(.Lost("Gone."), "create (:A)", "") is .Lost(m) && m.contains("not sent again")
+        && bloodtable.session.neo_wrong(.Lost("Gone."), "return 1", "") == .Lost("Gone.")
+    assert bloodtable.trouble_of("Syntax error: x") == .Syntax
+}

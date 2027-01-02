@@ -1,0 +1,127 @@
+/// PackStream: values as bytes, and back.
+namespace bolt
+
+/// The next `count` bytes.
+priv fn take(b: [u8], mut at: u64, count: u64) -> [u8] fails { Bad } {
+    let from = at
+    if count > b.len || from > b.len - count { fail Bad {} }
+    at = from + count
+    b[from..at]
+}
+
+priv fn number(b: [u8], mut at: u64, size: u64) -> u64 fails { Bad } {
+    let out: u64 = 0
+    for c in take(b, mut at, size)? { out = (out << 8) | c.to_u64() }
+    out
+}
+
+/// A number with a sign, in this many bytes.
+priv fn signed(b: [u8], mut at: u64, size: u64) -> i64 fails { Bad } {
+    let n = number(b, mut at, size)?
+    match size { 1 => n.to_u8().to_i8().to_i64(), 2 => n.to_u16().to_i16().to_i64(), 4 => n.to_u32().to_i32().to_i64(), _ => n.to_i64() }
+}
+
+/// How many parts a text, a list or a map has. `small` is the marker that has the number in its lower half, and `large` the first of the three
+/// that have it after them.
+priv fn size_at(b: [u8], mut at: u64, small: u8, large: u8) -> Option<u64> fails { Bad } {
+    let start = at
+    let marker = take(b, mut at, 1)?[0]
+    if marker & 0xf0 == small { return .Some((marker & 0x0f).to_u64()) }
+    for (i, size) in [(0u8, 1u64), (1, 2), (2, 4)] { if marker == large + i { return .Some(number(b, mut at, size)?) } }
+    at = start
+    .None
+}
+
+/// Reads one value. `left` is how many more there can be.
+priv fn value_at(b: [u8], mut at: u64, mut left: u64, depth: u64 = 0) -> Value fails { Bad } {
+    if depth > DEPTH || left == 0 { fail Bad {} }
+    left -= 1
+    if size_at(b, mut at, 0x80, 0xd0)? is .Some(size) { return .Text(std.text.from_utf8_slice(take(b, mut at, size)?) ?? fail Bad {}) }
+    if size_at(b, mut at, 0x90, 0xd4)? is .Some(size) {
+        if size > b.len - at { fail Bad {} }
+        let items: Vec<Value> = []
+        for _ in 0..size { items.push(value_at(b, mut at, mut left, depth + 1)?) }
+        return .List(items)
+    }
+    if size_at(b, mut at, 0xa0, 0xd8)? is .Some(size) { return .Map(map_at(b, mut at, mut left, size, depth)?) }
+    let marker = take(b, mut at, 1)?[0]
+    match marker {
+        0xc0 => .Null
+        0xc1 => .Float(std.f64.from_bits(number(b, mut at, 8)?))
+        0xc2 => .Bool(false)
+        0xc3 => .Bool(true)
+        0xc8 => .Int(signed(b, mut at, 1)?)
+        0xc9 => .Int(signed(b, mut at, 2)?)
+        0xca => .Int(signed(b, mut at, 4)?)
+        0xcb => .Int(signed(b, mut at, 8)?)
+        0xcc | 0xcd | 0xce => {
+            let size = number(b, mut at, match marker { 0xcc => 1, 0xcd => 2, _ => 4 })?
+            .Bytes(take(b, mut at, size)?.to_vec())
+        }
+        0xe0 => {
+            let h = std.enc.hex_str(take(b, mut at, 16)?)
+            .Uuid("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
+        }
+        _ => {
+            if marker < 0x80 || marker >= 0xf0 { return .Int(marker.to_i8().to_i64()) }
+            if marker & 0xf0 != 0xb0 { fail Bad {} }
+            let tag = take(b, mut at, 1)?[0]
+            let fields: Vec<Value> = []
+            for _ in 0..(marker & 0x0f).to_u64() { fields.push(value_at(b, mut at, mut left, depth + 1)?) }
+            structure(tag, fields)?
+        }
+    }
+}
+
+priv fn map_at(b: [u8], mut at: u64, mut left: u64, size: u64, depth: u64) -> Vec<(str, Value)> fails { Bad } {
+    if size > (b.len - at) / 2 { fail Bad {} }
+    let out: Vec<(str, Value)> = []
+    let places: std.Map<str, u64> = std.Map.new()
+    for _ in 0..size {
+        let .Text(key) = value_at(b, mut at, mut left, depth + 1)? else { fail Bad {} }
+        let value = value_at(b, mut at, mut left, depth + 1)?
+        // The last one counts.
+        if places.lookup(key) is .Some(i) { out[i] = (key, value) } else { places.insert(key.clone(), out.len()); out.push((key, value)) }
+    }
+    out
+}
+
+priv fn push_size(mut out: std.bytes.Bytes, size: u64, small: u8, large: u8) {
+    if size < 16 { out.push_byte(small | size.to_u8()) }
+        else if size < 256 { out.push_byte(large); out.push_byte(size.to_u8()) }
+        else if size < 65536 { out.push_byte(large + 1); out.push_u16_be(size.to_u16()) }
+        else { out.push_byte(large + 2); out.push_u32_be(size.to_u32()) }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, t: str) { push_size(mut out, t.len(), 0x80, 0xd0); out.push_str(t) }
+
+priv fn push_int(mut out: std.bytes.Bytes, n: i64) {
+    if n >= -16 && n < 128 { out.push_byte(n.to_u8()) }
+        else if n >= -128 && n < 128 { out.push_byte(0xc8); out.push_byte(n.to_u8()) }
+        else if n >= -32768 && n < 32768 { out.push_byte(0xc9); out.push_u16_be(n.to_u16()) }
+        else if n >= -2147483648 && n < 2147483648 { out.push_byte(0xca); out.push_u32_be(n.to_u32()) }
+        else { out.push_byte(0xcb); out.push_u64_be(n.to_u64()) }
+}
+
+/// Only what JSON has can be sent. Everything else can be written in Cypher.
+priv fn push_value(mut out: std.bytes.Bytes, v: Value, depth: u64 = 0) fails { Bad } {
+    if depth > DEPTH { fail Bad {} }
+    match v {
+        .Null => out.push_byte(0xc0)
+        .Bool(yes) => out.push_byte(if yes { 0xc3 } else { 0xc2 })
+        .Int(n) => push_int(mut out, n)
+        .Float(f) => { out.push_byte(0xc1); out.push_u64_be(std.f64.to_bits(f)) }
+        .Text(t) => push_text(mut out, t)
+        .List(items) => {
+            push_size(mut out, items.len(), 0x90, 0xd4)
+            for item in items { push_value(mut out, item, depth + 1)? }
+        }
+        .Map(entries) => push_map(mut out, entries, depth)?
+        _ => fail Bad {}
+    }
+}
+
+priv fn push_map(mut out: std.bytes.Bytes, entries: [(str, Value)], depth: u64 = 0) fails { Bad } {
+    push_size(mut out, entries.len, 0xa0, 0xd8)
+    for (key, value) in entries { push_text(mut out, key); push_value(mut out, value, depth + 1)? }
+}

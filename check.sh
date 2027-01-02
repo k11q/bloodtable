@@ -29,7 +29,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${oracle:-} ${dynamo:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${oracle:-} ${neo4j:-} ${dynamo:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -119,6 +119,11 @@ if docker info >/dev/null 2>&1; then
     dynamo=$(docker run -d --rm -m 700m -p 127.0.0.1::8000 amazon/dynamodb-local:3.3.2)
     wait_for "$dynamo" curl -s "http://$(docker port "$dynamo" 8000/tcp)"
     export BLOODTABLE_TEST_DYNAMO="dynamodb://$(docker port "$dynamo" 8000/tcp)"
+
+    # One port for both, with TLS and without.
+    neo4j=$(docker run -d --rm -m 1400m -p 127.0.0.1::7687 -e NEO4J_AUTH=neo4j/test-1234 -v "$PWD/app/testdata:/testdata:ro" --entrypoint bash neo4j:2026.11.0-community /testdata/neo4j.sh)
+    wait_for "$neo4j" logged "$neo4j" 'Started\.'
+    export BLOODTABLE_TEST_NEO4J="neo4j://neo4j:test-1234@localhost:$(docker port "$neo4j" 7687/tcp | cut -d : -f 2)"
 
     # Each version has a login of its own, and the third makes its token itself.
     influx1=$(docker run -d --rm -m 300m -p 127.0.0.1::8086 -e INFLUXDB_HTTP_AUTH_ENABLED=true -e INFLUXDB_ADMIN_USER=ann -e INFLUXDB_ADMIN_PASSWORD=s3cret \
