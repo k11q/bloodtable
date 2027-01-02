@@ -49,8 +49,11 @@ keeps_passwords() {
     act keys '^+w' click 998 136 click 832 580 shot password-remove click 320 400 shot password-removed
     if saved; then exit 1; fi
     quit
-    # As UTF-8, and as Windows writes text.
-    if LC_ALL=C grep -rlaP "$secret|$(sed 's/./&\\x00/g' <<< $secret)" "$own" "$LOCALAPPDATA" "$out"; then echo "The password is in a file"; exit 1; fi
+    # As UTF-8, and as Windows writes text. It has to find both where they are.
+    leaks() { LC_ALL=C grep -rlaP "$secret|$(sed 's/./&\\x00/g' <<< $secret)" "$@"; }
+    printf %s $secret > "$work/plain"; iconv -t UTF-16LE "$work/plain" > "$work/wide"
+    leaks "$work/plain"; leaks "$work/wide"
+    if leaks "$own" "$LOCALAPPDATA" "$out"; then echo "The password is in a file"; exit 1; fi
 }
 case "$1" in
 window)
