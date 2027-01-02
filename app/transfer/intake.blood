@@ -26,6 +26,10 @@ pub struct Intake {
     pub asks: bool = false
     /// What a problem does to the rest of it.
     pub upset: bloodtable.session.Upset = .Undo
+    /// What becomes of values that are no number where one belongs.
+    pub misfit: bloodtable.session.Misfit = .Send
+    /// The first rows, as far as they go somewhere.
+    pub grid: datagrid.Grid = datagrid.Grid.new(datagrid.Layout.new([], 0, ROW_H))
     /// The rows of the table go first.
     pub empties: bool = false
     /// SQL runs without a look at foreign keys.
@@ -46,8 +50,9 @@ pub struct Intake {
     pub hidden: bool = false
 }
 
-/// What is being chosen: where the rows go, what happens with those that are there, what finds them, what a problem does, or the type of a new column.
-@derive(Copy, Eq, Show) pub enum IntakeMenu { Table, Mode, By, Upset, Kind(u64) }
+/// What is being chosen: where the rows go, what happens with those that are there, what finds them, what a problem does,
+/// what becomes of values that do not fit, or the type of a new column.
+@derive(Copy, Eq, Show) pub enum IntakeMenu { Table, Mode, By, Upset, Misfit, Kind(u64) }
 
 /// What a click changes about a new column.
 @derive(Copy, Eq, Show) pub enum Flip { Take, Key, Empty }
@@ -68,6 +73,9 @@ pub enum IntakeMsg {
     Flip { at: u64, what: Flip }
     Empties
     Unlinked
+    Grid { action: datagrid.Action, view: datagrid.Size }
+    /// Goes to the next value that does not fit.
+    NextMisfit(datagrid.Size)
     /// How values of CSV and Excel are read.
     Trims
     Single
@@ -100,7 +108,8 @@ pub fn Workspace.import(mut w: Workspace, path: str) { w.import_as(path, std.pat
 pub fn Workspace.import_as(mut w: Workspace, path: str, file: str, kind: ImportKind = .Named) {
     if !w.is_free() { return }
     w.jobs.intake = w.intake_of(path, file, kind, .Shown)
-    if w.jobs.intake is .Some(_) { w.look_again() }
+    // Somebody sees here which values do not fit, before anything is added.
+    if w.jobs.intake.clone() is .Some(i) { w.look_anew(Intake { misfit: .Skip, ..i }) }
 }
 
 /// The table that the rows of a file go to: the one that is shown if it can take them, or else the one that is called like the file.
@@ -397,6 +406,7 @@ pub fn Workspace.on_intake(mut w: Workspace, move msg: IntakeMsg) {
         if !w.busy { w.look_again() }
         return
     }
+    if msg is .Grid { .. } | .NextMisfit(_) { w.look_around(i, msg); return }
     if w.busy { return }
     if msg is .Other { if w.jobs.pile is .None { w.wants.file = .Some(.Import(.Named)) }; return }
     if msg is .Show {
@@ -446,7 +456,7 @@ priv fn Workspace.change_intake(mut w: Workspace, move i: Intake, msg: IntakeMsg
             return
         }
         .Start => { w.start_import(); return }
-        .Read(_) | .Close | .Show | .Save | .Copy | .StopSoon | .Other | .Null(_) => {}
+        .Read(_) | .Close | .Show | .Save | .Copy | .StopSoon | .Other | .Null(_) | .Grid { .. } | .NextMisfit(_) => {}
     }
     w.jobs.intake = .Some(i)
 }
@@ -504,6 +514,8 @@ priv fn Workspace.into(w: Workspace, i: Intake, format: rowtext.Format) -> blood
         out.empties = i.empties
         if i.mode != .Add { out.mode = i.mode; out.by = i.by.clone() }
     }
+    out.numbers = w.number_columns(i)
+    out.misfit = i.misfit
     if i.fresh is .Some(f) {
         out.table = bloodtable.look.table_name(bloodtable.session.Table { schema: f.schema.clone(), name: f.name.clone() }, w.dialect())
         out.makes = w.makes(f)
@@ -554,6 +566,7 @@ priv fn Workspace.pick_intake(mut w: Workspace, i: Intake, k: u64) {
             }
         }
         .Upset => if k < w.upsets(i).len() { i.upset = w.upsets(i)[k] }
+        .Misfit => if k < MISFITS.len() { i.misfit = MISFITS[k] }
         .By => if i.keys is .Some(keys) && k < keys.len() { i.by = keys[k].clone() }
         .Kind(at) => {
             let kinds = w.kinds(i, at)
@@ -578,6 +591,7 @@ pub fn Workspace.stops(w: Workspace, i: Intake) -> Option<str> {
     if i.format is .None { return .None }
     if p.count == 0 { return .Some("The file has no rows.") }
     if i.asks { return .Some("Loading the columns…") }
+    if w.arriving_rows(i) == 0 { return .Some("No row is left, because each has a value that does not fit.") }
     if i.fresh is .Some(f) {
         if std.text.trim(f.name) == "" { return .Some("The new ${w.noun()} needs a name.") }
         if w.place_of(f.schema, f.name) is .Some(_) { return .Some("There is already a ${w.noun()} ${f.name}. Choose it above, or write another name.") }
@@ -648,7 +662,7 @@ pub fn Workspace.doubts(w: Workspace, i: Intake) -> Vec<str> {
         let .Some(to) = i.takes[c] else { continue }
         let name = i.columns[to].clone()
         let .Some(table) = i.table else { continue }
-        if p.columns[c].odd is .Some((row, text)) && is_number_kind(w.kind_of(table, name)) {
+        if p.columns[c].odd is .Some((row, text)) && i.misfit == .Send && is_number_kind(w.kind_of(table, name)) {
             out.push("Row ${row} has “${text}” for ${name}, which is a number.")
         }
         if p.columns[c].empty is .Some(row) && table.key.contains(name) { out.push("Row ${row} has nothing for ${name}, which is part of the key.") }
@@ -665,8 +679,9 @@ pub fn Workspace.kind_of(w: Workspace, table: bloodtable.session.Table, column: 
     ""
 }
 
-priv fn is_number_kind(kind: str) -> bool {
+pub fn is_number_kind(kind: str) -> bool {
     let low = std.text.lower(kind)
+    if low.starts_with("nullable(") { low = low["nullable(".len()..low.len()].clone() }
     let end: u64 = 0
     while end < low.len() && std.text.is_ascii_lower(low.byte(end)) { end += 1 }
     match low[0..end] {
