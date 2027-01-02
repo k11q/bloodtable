@@ -21,7 +21,8 @@ tools_of_microsoft() {
     export INCLUDE="$(cygpath -w "$root/tools/windows");$(sed -n 's/^INCLUDE=//p' "$work/vars")"
     export LIB="$(cygpath -w "$work/lib");$(sed -n 's/^LIB=//p' "$work/vars")"
 }
-start() { "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; }
+# Windows lets only the first window come to the front by itself, so its title is clicked.
+start() { "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
 quit() { act keys '^q'; for _ in {1..20}; do kill -0 $p 2>/dev/null || return 0; sleep 1; done; act shot app-stays; return 1; }
 # A real server and the real Credential Manager: a password is typed once, is there after a new start, is in no file, and goes with its connection.
 keeps_passwords() {
@@ -35,9 +36,9 @@ keeps_passwords() {
     saved() { cmdkey //list | grep -q bloodtable/a; }
     echo '{"version": 1, "connections": [{"id": "a", "name": "Shop", "engine": "Postgres", "user": "me", "database": "shop",
         "place": {"Host": {"host": "127.0.0.1", "port": 5432}}}]}' > "$own/bloodtable/connections.json"
-    ! saved
+    if saved; then exit 1; fi
     start; act keys 127.0 keys '{ENTER}' shot password-asks keys $secret keys '{TAB}' keys ' ' shot password-typed keys '{ENTER}' shot password-opened
-    opened; saved; quit; ! opened
+    opened; saved; quit; if opened; then exit 1; fi
     start; act shot password-again; opened
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Format-List Name, CommandLine" > "$out/programs.txt"
     act keys '^+p' keys 'Edit Connection' keys '{ENTER}' shot password-form keys '{ESC}'
