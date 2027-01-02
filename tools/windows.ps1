@@ -1,4 +1,4 @@
-# Uses the screen for tools/windows.sh, one step after the other: `shot NAME`, `keys KEYS` as SendKeys has them, `click X Y`.
+# Uses the screen for tools/windows.sh, one step after the other: `shot NAME`, `keys KEYS` as SendKeys has them, `click X Y`, `about FILE`.
 param([string]$out, [Parameter(ValueFromRemainingArguments)][string[]]$steps)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -20,6 +20,7 @@ while ($i -lt $steps.Count) {
             [Win.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [Win.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep 3; $i += 3
         }
+        'about' { (Get-Item $steps[$i + 1]).VersionInfo | Format-List ProductName, ProductVersion, FileDescription, FileVersion, LegalCopyright; $i += 2 }
         default { throw "No step is called $($steps[$i])" }
     }
 }
