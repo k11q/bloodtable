@@ -1,0 +1,383 @@
+/// Answers requests from an Oracle Database. `oracle_wire.blood` has the connection.
+namespace bloodtable.session
+
+/// Puts the words that the statements of this file have into them.
+priv fn oracle_sql(sql: str) -> str { sql.replace("OWNERS", ORACLE_OWNERS).replace("OWN_FIRST", ORACLE_FIRST).replace("ITS_TYPE", ORACLE_TYPE) }
+
+/// What the whole database has of something, up to what the app can list.
+priv fn oracle_all(mut o: Oracle, sql: str) -> Vec<Vec<str>>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    oracle_texts(mut o, "${oracle_sql(sql)} fetch first ${CATALOG_ROWS} rows only")?
+}
+
+/// What one table or program has of something.
+priv fn oracle_one(mut o: Oracle, sql: str, schema: str, name: str) -> Vec<Vec<str>>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    oracle_texts(mut o, about_thing(oracle_sql(sql), Thing { kind: .Type, schema: schema.clone(), name: name.clone() }, .Oracle))?
+}
+
+/// Those who own something that the user made. The server has many more for itself.
+priv const ORACLE_OWNERS: str = "(select username from all_users where oracle_maintained = 'N' or username = user)"
+/// The schema of the user comes first.
+priv const ORACLE_FIRST: str = "case when owner = sys_context('userenv', 'current_schema') then 0 else 1 end"
+/// The type of `c`, as someone would write it.
+priv const ORACLE_TYPE: str = "case when c.data_type in ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR') then c.data_type || '(' || c.char_length || case when c.char_used = 'C' and c.data_type not like 'N%' then ' CHAR' end || ')' when c.data_type = 'RAW' then 'RAW(' || c.data_length || ')' when c.data_type = 'NUMBER' and c.data_precision is not null then 'NUMBER(' || c.data_precision || case when c.data_scale <> 0 then ',' || c.data_scale end || ')' when c.data_type = 'NUMBER' and c.data_scale = 0 then 'INTEGER' when c.data_type = 'FLOAT' then 'FLOAT(' || c.data_precision || ')' when c.data_type_owner is not null and c.data_type_owner not in ('SYS', 'PUBLIC') then c.data_type_owner || '.' || c.data_type else c.data_type end"
+priv const ORACLE_NO_IMPORT: str = "Files cannot be imported here."
+
+pub fn oracle_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let o = oracle_open(url, door, errand)?
+        defer o.close()
+        let .Serve { talk, writable, start, manual } = errand else { return .Some(.Tested { server: "Oracle ${o.conn.version()}", ms: 0 }) }
+        o.limit = start.limit
+        let bad = run_start(talk, start) { sql => o.started = std.sys.Clock.now(); oracle_reply(mut o, talk, sql, 1) }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        // After its start, the server needs seconds for its own tables, which are no statement of the user.
+        o.limit = 0
+        if start.quiet { reply(talk, .Alive) } else { reply(talk, oracle_lists(mut o, talk)?) }
+        o.limit = start.limit
+        serve(talk) { request =>
+            o.started = std.sys.Clock.now()
+            let r = guarded(writable, request, .Oracle) {
+                within(oracle_state(o), manual, request, .Oracle) { step =>
+                    if step is .Some(word) { oracle_turn(mut o, word) } else { oracle_answer(mut o, talk, request) }
+                }
+            }
+            // Such as the locks of a `select for update`.
+            if !writable && !(r is .Lost(_)) && oracle_state(o) == .Open && (try oracle_end(mut o, false)) is .Err(e) { r = oracle_failure(e) }
+            (r, oracle_state(o))
+        }
+    } catch { e => {
+        let r = oracle_failure(e)
+        if r is .Failed(message) { errand.blame(oracle_cause(message)) }
+        .Some(r)
+    } }
+}
+
+priv fn oracle_failure(e: OracleError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()) } }
+
+/// Begins or ends a transaction.
+priv fn oracle_turn(mut o: Oracle, word: str) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if word == "begin" {
+        o.held = true
+        return .Done(0)
+    }
+    try { oracle_end(mut o, word == "commit")?; .Done(0) } catch { e => oracle_failure(e) }
+}
+
+/// Runs a statement of the user and keeps up to `limit` rows.
+priv fn oracle_run(mut o: Oracle, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let began = std.sys.Clock.now()
+    let a = oracle_ask(mut o, sql, limit + 1)?
+    if a.warning is .Some(text) { say(talk, [text.clone()]) }
+    if a.columns.is_empty() { return .Done(a.count.to_i64()) }
+    if !a.rows.is_empty() { reply(talk, .Timed(Timing { first: .Some((std.sys.Clock.now() - began) / bloodtable.MS_NS) })) }
+    let out = Rows { columns: [c.name.clone() for c in a.columns], kinds: [oracle_kind_of(c.kind) for c in a.columns] }
+    loop {
+        for row in a.rows {
+            if out.rows.len() == limit { out.more = true; break }
+            out.rows.push(oracle_cells(mut o, a.columns, row)?)
+        }
+        if out.more || !a.more { return .Rows(out) }
+        oracle_more(mut o, mut a, limit + 1 - out.rows.len())?
+    }
+}
+
+/// The same as an answer.
+priv fn oracle_reply(mut o: Oracle, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } { try { oracle_run(mut o, talk, sql, limit)? } catch { e => oracle_failure(e) } }
+
+priv fn oracle_answer(mut o: Oracle, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match request {
+            .Tables => oracle_lists(mut o, talk)?
+            .Browse { table, look, offset, rows } => oracle_run(mut o, talk, bloodtable.look.page_sql(table, look, .Oracle, rows + 1, offset), rows)?
+            .Values { column, sql } => values_of(column, oracle_run(mut o, talk, sql, bloodtable.MOST_VALUES)?)
+            .Count { table, look, exact, few } => count_rows(table, look, exact, few, .Oracle) { sql => oracle_reply(mut o, talk, sql, 1) }
+            .Explain { sql, .. } => oracle_explain(mut o, sql)?
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                oracle_reply(mut o, talk, sql, request.most())
+            }
+            .Save(changes) => oracle_save(mut o, changes)?
+            .Export(e) => oracle_export(mut o, talk, e)?
+            .Structure(table) => oracle_structure(mut o, table)?
+            .Things => .Things(things_of(oracle_all(mut o, ORACLE_THINGS)?))
+            .Thing(t) => .Thing(Definition { sql: oracle_thing(mut o, t)? })
+            .Alter { statements, kind } => {
+                // Nothing may be lost that someone else wrote meanwhile.
+                if kind is .Thing { thing, was: .Some(was), .. } && oracle_thing(mut o, thing)? != was.sql { return .Failed(THING_CHANGED) }
+                oracle_alter(mut o, statements)
+            }
+            .Whole(sql) => oracle_whole(mut o, sql)?
+            .Ping => { oracle_step(mut o, "select 1 from dual")?; .Alive }
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Import(_) => .Failed(ORACLE_NO_IMPORT)
+            _ => usual(talk, request, .Oracle)
+        }
+    } catch { e => oracle_failure(e) }
+}
+
+priv const ORACLE_TABLES: str = "select owner, name, kind from (select owner, table_name as name, 't' as kind from all_tables where nested = 'NO' and secondary = 'N' and dropped = 'NO' and (iot_type is null or iot_type = 'IOT') and table_name not like 'MLOG$$\\_%' escape '\\' union all select owner, view_name, 'v' from all_views) where owner in OWNERS order by OWN_FIRST, owner, name"
+/// Each of these is among the tables too.
+priv const ORACLE_STORED: str = "select owner, mview_name from all_mviews where owner in OWNERS"
+priv const ORACLE_KEYS: str = "select c.owner, c.table_name, k.column_name from all_constraints c join all_cons_columns k on k.owner = c.owner and k.constraint_name = c.constraint_name where c.constraint_type = 'P' and c.status = 'ENABLED' and c.owner in OWNERS order by c.owner, c.table_name, k.position"
+priv const ORACLE_COLUMNS: str = "select c.owner, c.table_name, c.column_name, ITS_TYPE from all_tab_columns c where c.owner in OWNERS order by c.owner, c.table_name, c.column_id"
+priv const ORACLE_LINKS: str = "select c.owner, c.table_name, c.constraint_name, a.column_name, r.owner as other, r.table_name as leads_to, b.column_name as its_column from all_constraints c join all_constraints r on r.owner = c.r_owner and r.constraint_name = c.r_constraint_name join all_cons_columns a on a.owner = c.owner and a.constraint_name = c.constraint_name join all_cons_columns b on b.owner = r.owner and b.constraint_name = r.constraint_name and b.position = a.position where c.constraint_type = 'R' and c.owner in OWNERS order by c.owner, c.table_name, c.constraint_name, a.position"
+priv const ORACLE_THINGS: str = "select case object_type when 'FUNCTION' then 'f' when 'PROCEDURE' then 'p' when 'PACKAGE' then 'k' when 'SEQUENCE' then 's' else 't' end, owner, object_name from all_objects where object_type in ('FUNCTION', 'PROCEDURE', 'PACKAGE', 'SEQUENCE', 'TYPE') and generated = 'N' and object_name not like 'ISEQ$$$$%' and owner in OWNERS order by OWN_FIRST, owner, object_name"
+
+/// Sends the tables and the views with the types of their columns, which filters and changes need, and returns what is in them.
+priv fn oracle_lists(mut o: Oracle, talk: Talk) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let (tables, places): (Vec<Table>, std.Map<str, u64>) = ([], std.Map.new())
+    for row in oracle_all(mut o, ORACLE_TABLES)? {
+        places.insert("${row[0]}\n${row[1]}", tables.len())
+        tables.push(Table { schema: row[0].clone(), name: row[1].clone(), is_view: row[2] == "v" })
+    }
+    for row in oracle_all(mut o, ORACLE_STORED)? {
+        if (try places.get("${row[0]}\n${row[1]}")) is .Ok(i) {
+            tables[i].is_view = true
+            tables[i].is_stored = true
+        }
+    }
+    for row in oracle_all(mut o, ORACLE_KEYS)? { if (try places.get("${row[0]}\n${row[1]}")) is .Ok(i) { tables[i].key.push(row[2].clone()) } }
+    for row in oracle_all(mut o, ORACLE_COLUMNS)? {
+        if (try places.get("${row[0]}\n${row[1]}")) is .Ok(i) { tables[i].types.all.push(Typed { name: row[2].clone(), kind: row[3].clone() }) }
+    }
+    reply(talk, .Tables(tables.clone()))
+    let all = typed_catalog(tables)
+    if all is .Catalog(c) {
+        let c = c.clone()
+        add_links(mut c, oracle_all(mut o, ORACLE_LINKS)?)
+        all = .Catalog(c)
+    }
+    all
+}
+
+/// One value as a whole.
+priv fn oracle_whole(mut o: Oracle, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let a = oracle_ask(mut o, sql, 1)?
+    if a.rows.is_empty() { return .Failed(NO_ROW) }
+    let kind = a.columns[0].kind
+    match oracle_take(mut o, kind, a.rows[0][0], if kind == .Blob { MAX_BYTES } else { MAX_WHOLE_BYTES + 1 })? {
+        .Null => .Whole(.None)
+        .Bytes { start, size } => whole_bytes(start, "${size}")
+        .Text { text, whole: true } => whole(text)
+        _ => .Failed("This value is too large to show, or of a type that this app does not know.")
+    }
+}
+
+/// The server writes its plan into a table that only this session sees.
+priv fn oracle_explain(mut o: Oracle, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    oracle_step(mut o, "explain plan for ${sql}")?
+    let steps = oracle_texts(
+        mut o,
+        "select id, parent_id, trim(operation || ' ' || options), '', trim(object_name || ' ' || coalesce(access_predicates, filter_predicates)), cardinality, cost from plan_table where plan_id = (select max(plan_id) from plan_table) order by id"
+    )?
+    let lines = oracle_texts(mut o, "select plan_table_output from table(dbms_xplan.display)")?
+    plan_rows(plans.server(steps), std.text.join([line[0].clone() for line in lines], "\n"))
+}
+
+/// Applies all changes, or none of them, also in the user's own transaction.
+priv fn oracle_save(mut o: Oracle, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    if !o.has_all_letters { oracle_check_letters(mut o, changes)? }
+    let alone = oracle_state(o) == .None
+    if alone { o.held = true } else { oracle_step(mut o, "savepoint bloodtable_save")? }
+    let done: Option<OracleError> = try {
+        for change in changes { if oracle_ask(mut o, change.sql, 1)?.count != 1 { fail OracleError.Said(CONFLICT) } }
+        .None
+    } catch { e => .Some(e) }
+    if done is .Some(e) {
+        if e is .Lost(_) { fail e }
+        // Also after the user stopped it.
+        o.stop = .None
+        o.limit = 0
+        if alone { oracle_end(mut o, false)? } else { oracle_step(mut o, "rollback to savepoint bloodtable_save")? }
+        fail e
+    }
+    if alone { oracle_end(mut o, true)? }
+    .Saved
+}
+
+/// The letters in these statements that not every character set has, each once.
+pub fn rare_letters(statements: [str]) -> str {
+    let out = ""
+    for sql in statements {
+        for c in sql.chars() {
+            let one = ""
+            one.push_char(std.text.Char.check(c) ?? ' ')
+            if one.len() > 1 && !out.contains(one) { out.push(one) }
+        }
+    }
+    out
+}
+
+/// Refuses letters that the database does not have, because the server would put others in their place without a word.
+priv fn oracle_check_letters(mut o: Oracle, changes: [Change])
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let letters = rare_letters([change.sql.clone() for change in changes])
+    if letters == "" { return }
+    if oracle_texts(mut o, "select ${oracle.quoted(letters)} from dual")? != [[letters.clone()]] {
+        fail OracleError.Said("This database cannot hold all of these letters, so nothing was saved. Its character set is not Unicode.")
+    }
+}
+
+/// The server keeps each of these at once, so what ran before a failure stays.
+priv fn oracle_alter(mut o: Oracle, statements: [str]) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..statements.len {
+        if (try oracle_step(mut o, statements[i])) is .Err(e) {
+            if e is .Said(m) && i > 0 { return .Failed("${m}\n${cass_before(i, "statement")} did run, and cannot be undone.") }
+            return oracle_failure(e)
+        }
+    }
+    .Altered
+}
+
+priv fn oracle_export(mut o: Oracle, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let out = try { export_out(e, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = e.outlets(.Oracle)
+    for i in 0..outlets.len() {
+        e.each(talk, i)
+        let a = oracle_ask(mut o, outlets[i].sql, ORACLE_STEP)?
+        if a.columns.is_empty() { fail OracleError.Said("This has no rows to export.") }
+        out.start(
+            outlets[i].format, [c.name.clone() for c in a.columns],
+            rowtext.Options { dates: [oracle_kind_of(c.kind) == .Date for c in a.columns], ..outlets[i].options.clone() }
+        )
+        loop {
+            for row in a.rows { if !out.is_broken() { out.row(oracle_values(mut o, a.columns, row)?) } }
+            if !a.more || out.is_broken() { break }
+            oracle_more(mut o, mut a, ORACLE_STEP)?
+        }
+    }
+    out.finish()
+}
+
+priv fn oracle_structure(mut o: Oracle, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone(), key: table.key.clone() }
+    for row in oracle_one(
+        mut o,
+        "select c.column_name, ITS_TYPE, c.nullable, c.data_default, c.virtual_column, c.identity_column, m.comments from all_tab_cols c left join all_col_comments m on m.owner = c.owner and m.table_name = c.table_name and m.column_name = c.column_name where c.owner = SCHEMA and c.table_name = NAME and c.hidden_column = 'NO' order by c.column_id",
+        table.schema, table.name
+    )? {
+        let text = std.text.trim(row[3]).clone()
+        let (virtual, counts) = (row[4] == "YES", row[5] == "YES")
+        out.columns.push(
+            structure.Column {
+                name: row[0].clone(), kind: row[1].clone(), nullable: row[2] == "Y", key: table.key.contains(row[0])
+                default: if virtual || counts { "" } else { text.clone() }
+                more: if virtual { "generated always as (${text})" } else if counts { "generated as identity" } else { "" }, comment: row[6].clone()
+            }
+        )
+    }
+    if out.columns.is_empty() { return .Failed(NO_TABLE) }
+    for row in oracle_one(mut o, ORACLE_COMMENT, table.schema, table.name)? { out.comment = row[0].clone() }
+    let sql = if table.is_stored { oracle_stored(mut o, table)? } else {
+        oracle_made(mut o, if table.is_view { "VIEW" } else { "TABLE" }, table.schema, table.name)?
+    }
+    if table.is_view && !table.is_stored { return .Structure { found: out, sql } }
+    oracle_parts(mut o, table, mut out)?
+    .Structure { found: out, sql }
+}
+
+priv const ORACLE_COMMENT: str = "select comments from all_tab_comments where owner = SCHEMA and table_name = NAME and comments is not null"
+
+/// The indexes, foreign keys, checks and triggers.
+priv fn oracle_parts(mut o: Oracle, table: Table, mut out: structure.Structure)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    for row in oracle_one(
+        mut o,
+        "select i.index_name, i.uniqueness, i.index_type, c.column_name, c.descend, e.column_expression from all_indexes i join all_ind_columns c on c.index_owner = i.owner and c.index_name = i.index_name left join all_ind_expressions e on e.index_owner = i.owner and e.index_name = i.index_name and e.column_position = c.column_position where i.table_owner = SCHEMA and i.table_name = NAME and not exists (select 1 from all_constraints k where k.owner = i.table_owner and k.table_name = i.table_name and k.constraint_type = 'P' and k.index_name = i.index_name) order by i.index_name, c.column_position",
+        table.schema, table.name
+    )? {
+        let last = out.indexes.len()
+        if last == 0 || out.indexes[last - 1].name != row[0] {
+            out.indexes.push(
+                structure.Index {
+                    name: row[0].clone(), unique: row[1] == "UNIQUE",
+                    kind: if row[2] is "NORMAL" | "FUNCTION-BASED NORMAL" { "" } else { std.text.lower(row[2]) }
+                }
+            )
+            last += 1
+        }
+        let text = "${if row[5] == "" { sqltext.name_as(row[3], .Oracle) } else { row[5].clone() }}${if row[4] == "DESC" { " desc" } else { "" }}"
+        out.indexes[last - 1].columns.push(if out.indexes[last - 1].columns == "" { text } else { ", ${text}" })
+    }
+    let links = oracle_one(
+        mut o,
+        "select c.constraint_name, a.column_name, r.owner, r.table_name, b.column_name, c.delete_rule from all_constraints c join all_constraints r on r.owner = c.r_owner and r.constraint_name = c.r_constraint_name join all_cons_columns a on a.owner = c.owner and a.constraint_name = c.constraint_name join all_cons_columns b on b.owner = r.owner and b.constraint_name = r.constraint_name and b.position = a.position where c.constraint_type = 'R' and c.owner = SCHEMA and c.table_name = NAME order by c.constraint_name, a.position",
+        table.schema, table.name
+    )?
+    add_own_links(links, .Oracle, mut out)
+    for row in oracle_one(
+        mut o,
+        "select constraint_name, search_condition_vc from all_constraints where constraint_type = 'C' and owner = SCHEMA and table_name = NAME and search_condition_vc not like '\"%\" IS NOT NULL' order by constraint_name",
+        table.schema, table.name
+    )? { out.checks.push(structure.Check { name: row[0].clone(), sql: row[1].clone() }) }
+    for row in oracle_one(
+        mut o,
+        "select s.name, s.text from all_triggers t join all_source s on s.owner = t.owner and s.name = t.trigger_name and s.type = 'TRIGGER' where t.table_owner = SCHEMA and t.table_name = NAME order by s.name, s.line",
+        table.schema, table.name
+    )? {
+        let last = out.triggers.len()
+        if last > 0 && out.triggers[last - 1].name == row[0] { out.triggers[last - 1].sql.push(row[1]) }
+        else { out.triggers.push(structure.Trigger { name: row[0].clone(), sql: "create or replace ${row[1]}" }) }
+    }
+}
+
+/// The text of a program as it was written, or the statement that makes a sequence.
+priv fn oracle_thing(mut o: Oracle, t: Thing) -> str
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    if t.kind == .Sequence { return oracle_made(mut o, "SEQUENCE", t.schema, t.name)? }
+    let noun = std.text.upper(bloodtable.noun_of(t.kind))
+    let out: Vec<(str, str)> = []
+    for row in oracle_one(mut o, "select type, text from all_source where owner = SCHEMA and name = NAME order by type, line", t.schema, t.name)? {
+        if row[0] != noun && row[0] != "${noun} BODY" { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == row[0] { out[last - 1].1.push(row[1]) } else { out.push((row[0].clone(), "create or replace ${row[1]}")) }
+    }
+    if out.is_empty() { return "-- ${NO_THING}" }
+    // The line with only a slash ends each of them.
+    if out.len() == 1 { std.text.trim_end(out[0].1).clone() } else { "${std.text.join([std.text.trim_end(sql).clone() for (_, sql) in out], "\n/\n\n")}\n/" }
+}
+
+priv const ORACLE_PLAIN: str = "begin dbms_metadata.set_transform_param(dbms_metadata.session_transform, 'SEGMENT_ATTRIBUTES', false); dbms_metadata.set_transform_param(dbms_metadata.session_transform, 'SQLTERMINATOR', true); end;"
+
+priv const ORACLE_STORED_AS: str = "select build_mode, refresh_method, refresh_mode, rewrite_enabled, query from all_mviews where owner = SCHEMA and mview_name = NAME"
+
+/// The statement that makes a materialized view. `dbms_metadata` needs up to a minute for the first one after the server started.
+priv fn oracle_stored(mut o: Oracle, table: Table) -> str
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let rows = oracle_one(mut o, ORACLE_STORED_AS, table.schema, table.name)?
+    if rows.is_empty() { return "-- ${NO_TABLE}" }
+    let row = rows[0]
+    let name = "${sqltext.name_as(table.schema, .Oracle)}.${sqltext.name_as(table.name, .Oracle)}"
+    let build = if row[0] == "PREBUILT" { "ON PREBUILT TABLE" } else { "BUILD ${row[0]}" }
+    let refresh = if row[1] == "NEVER" { "NEVER REFRESH" } else { "REFRESH ${row[1]} ON ${row[2]}" }
+    let rewrite = if row[3] == "Y" { "\nENABLE QUERY REWRITE" } else { "" }
+    "CREATE MATERIALIZED VIEW ${name}\n${build}\n${refresh}${rewrite}\nAS ${std.text.trim(row[4])};"
+}
+
+/// The statement that makes something, as the server writes it, or why it does not tell. Others only get to see that of their own.
+priv fn oracle_made(mut o: Oracle, what: str, schema: str, name: str) -> str
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    oracle_step(mut o, ORACLE_PLAIN)?
+    match try oracle_one(mut o, "select dbms_metadata.get_ddl('${what}', NAME, SCHEMA) from dual", schema, name) {
+        .Ok(rows) => std.text.trim(rows[0][0]).clone()
+        .Err(.Said(m)) => "-- ${m.split("\n")[0]}"
+        .Err(e) => fail e
+    }
+}

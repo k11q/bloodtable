@@ -29,7 +29,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${dynamo:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${oracle:-} ${dynamo:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -109,6 +109,11 @@ if docker info >/dev/null 2>&1; then
     wait_for "$scylla" logged "$scylla" 'serving'
     export BLOODTABLE_TEST_SCYLLA="scylla://localhost:$(docker port "$scylla" 9042/tcp | cut -d : -f 2)"
     export BLOODTABLE_TEST_SCYLLA_TLS="scylla://localhost:$(docker port "$scylla" 9142/tcp | cut -d : -f 2)"
+
+    # Oracle allows its free edition for tests. Without TLS, because that would need a wallet of its own. It has all its memory from the start.
+    oracle=$(docker run -d --rm -m 2500m -p 127.0.0.1::1521 -e ORACLE_PASSWORD=test -e APP_USER=ann -e APP_USER_PASSWORD=test gvenzl/oracle-free:23.26.4-slim)
+    wait_for "$oracle" logged "$oracle" 'DATABASE IS READY TO USE'
+    export BLOODTABLE_TEST_ORACLE="oracle://ann:test@localhost:$(docker port "$oracle" 1521/tcp | cut -d : -f 2)/FREEPDB1"
 
     # It takes any keys, and keeps everything in memory.
     dynamo=$(docker run -d --rm -m 700m -p 127.0.0.1::8000 amazon/dynamodb-local:3.3.2)

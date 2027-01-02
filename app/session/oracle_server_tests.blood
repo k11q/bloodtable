@@ -1,0 +1,357 @@
+/// Tests against a real Oracle Database. `check.sh` starts it; without it these are skipped.
+namespace bloodtable.oracle_server_tests
+
+priv fn url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let url = std.sys.Env.var("BLOODTABLE_TEST_ORACLE") ?? ""
+    if url == "" { std.r#test.skip("no test server") }
+    url
+}
+
+priv fn target(url: str) -> bloodtable.session.Target { .Oracle(bloodtable.session.Address { url: url.clone() }) }
+
+priv fn admin(url: str) -> str { url.replace("ann:test@", "system:test@") }
+
+/// A name that no other test has, in the letters that Oracle likes.
+priv fn fresh(what: str) -> str needs { std.r#test.Asserts, std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(5)? } catch { _ => { std.r#test.fail_msg("no random numbers"); [] } }
+    "${what}_${std.text.upper(std.enc.hex_str(bytes))}"
+}
+
+/// The tables, and the replies to `requests`.
+priv fn ask(
+    url: str, requests: Vec<bloodtable.session.Request>, writable: bool = true, limit: u64 = 0
+) -> (Vec<bloodtable.session.Table>, Vec<bloodtable.session.Reply>)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable, start: bloodtable.session.Start { limit } }, [r.clone() for r in requests])?
+    if !(all[0] is .Tables(_)) { std.r#test.fail_msg("${all[0]}") }
+    (if all[0] is .Tables(tables) { tables.clone() } else { [] }, [all[i].clone() for i in 1..all.len()])
+}
+
+/// Runs these statements, and returns the tables after them.
+priv fn made(url: str, statements: [str]) -> Vec<bloodtable.session.Table>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let (_, r) = ask(url, [.Run(statements.to_vec())])?
+    if !(r[0] is .Done(_)) { std.r#test.fail_msg("${r[0]}") }
+    ask(url, [])?.0
+}
+
+priv fn rows_of(r: bloodtable.session.Reply) -> bloodtable.session.Rows {
+    if r is .Rows(rows) { rows.clone() } else { bloodtable.session.Rows { columns: ["${r}"] } }
+}
+
+priv fn firsts(r: bloodtable.session.Reply) -> Vec<str> {
+    match r { .Rows(rows) => [if r[0] is .Text(text) { text.clone() } else { "${r[0]}" } for r in rows.rows], _ => ["${r}"] }
+}
+
+priv fn named(all: [bloodtable.session.Table], name: str) -> bloodtable.session.Table {
+    for t in all { if t.name == name { return t.clone() } }
+    bloodtable.session.Table { name: "missing" }
+}
+
+priv fn browse(
+    t: bloodtable.session.Table, look: bloodtable.look.Look = bloodtable.look.Look {}, offset: u64 = 0, rows: u64 = 300
+) -> bloodtable.session.Request {
+    .Browse { table: t.clone(), look: look.clone(), offset, rows }
+}
+
+priv fn thing(kind: bloodtable.session.ThingKind, name: str) -> bloodtable.session.Thing {
+    bloodtable.session.Thing { kind, schema: "ANN", name: name.clone() }
+}
+
+priv fn when(column: str, compare: bloodtable.look.Compare, value: str = "", path: str = "") -> bloodtable.look.Look {
+    bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: column.clone(), compare, value: value.clone(), path: path.clone() }] }
+}
+
+@timeout(ms: 120000) @tag("local") test "Oracle says what it is, or why not, and never the password" {
+    provide { bloodtable.session.Machine } {
+        let url = url()
+        assert bloodtable.session_tests.ask(.Test(target(url)), [])?[0] is .Tested { server, .. } && server.starts_with("Oracle 23.")
+        for (wrong, why) in [
+            (url.replace("ann:test@", "ann:s3cret@"), "ORA-01017"), (url.replace("/FREEPDB1", "/NOTHERE"), "ORA-12514"),
+            (url.replace("/FREEPDB1", "/?sid=NOTHERE"), "ORA-12505")
+            ("${url}?sslmode=require", "encrypted connection failed")
+        ] {
+            let r = bloodtable.session_tests.ask(.Test(target(wrong)), [])?[0].clone()
+            if !(r is .Failed(m) && m.contains(why) && !m.contains("s3cret")) { std.r#test.fail_msg("${why}: ${r}") }
+        }
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "tables, views and programs of Oracle are listed by schema, with what makes them" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("A"))
+        let _ = made(admin(url), ["grant create view, create materialized view, create sequence, create procedure, create type, create trigger to ann"])?
+        let all = made(url, [
+            "create table ${a}_TO (x number, \"y é\" varchar2(10 char), primary key (x, \"y é\"))"
+            "create table TT (id number(10) generated always as identity primary key, x number, \"y é\" varchar2(10 char) default 'a', up generated always as (upper(\"y é\")) virtual, price number(8,2) check (price > 0), foreign key (x, \"y é\") references TT_TO on delete cascade)"
+                .replace("TT", a)
+            "create index ${a}_I on ${a} (price desc, lower(\"y é\"))", "comment on table ${a} is 'all of it'", "comment on column ${a}.price is 'in euros'"
+            "create view ${a}_V as select id, price from ${a}", "create materialized view ${a}_M as select id from ${a}"
+            "create sequence ${a}_S start with 5", "create type ${a}_T as object (a number)", "create function ${a}_F return number is begin return 1; end;"
+            "create package ${a}_P is procedure go; end;", "create package body ${a}_P is procedure go is begin null; end; end;"
+            "create trigger ${a}_R before insert on ${a} for each row begin null; end;"
+        ])?
+        let (t, v, m) = (named(all, a), named(all, "${a}_V"), named(all, "${a}_M"))
+        assert t.schema == "ANN" && t.key == ["ID"] && !t.is_view && v.is_view && !v.is_stored && m.is_stored && named(all, "${a}_TO").key == ["X", "y é"]
+        assert [(c.name.clone(), c.kind.clone()) for c in t.types.all] == [
+            ("ID", "NUMBER(10)"), ("X", "NUMBER"), ("y é", "VARCHAR2(10 CHAR)"), ("UP", "VARCHAR2(10 CHAR)"), ("PRICE", "NUMBER(8,2)")
+        ]
+        assert ![x.schema == "SYS" for x in all].contains(true)
+        let (_, r) = ask(
+            url,
+            [
+                .Structure(t.clone()), .Structure(v), .Structure(m), .Things, .Thing(thing(.Function, "${a}_F")), .Thing(thing(.Package, "${a}_P")),
+                .Thing(thing(.Sequence, "${a}_S"))
+            ],
+            false
+        )?
+        let .Structure { found, sql } = r[0].clone() else { std.r#test.fail_msg("${r[0]}"); return }
+        assert sql.contains("CREATE TABLE \"ANN\".\"${a}\"") && found.comment == "all of it" && found.columns[4].comment == "in euros"
+            && std.text.trim(found.columns[2].default) == "'a'"
+        assert found.columns[0].more == "generated as identity" && found.columns[3].more.contains("UPPER") && found.checks.len() == 1
+            && found.triggers.len() == 1
+        assert found.indexes.len() == 1 && found.indexes[0].columns.contains("\"PRICE\" desc") && found.indexes[0].columns.contains("LOWER")
+        assert found.links.len() == 1 && found.links[0].to == "X, \"y é\"" && found.links[0].on_delete == "cascade"
+        assert r[1] is .Structure { sql, .. } && sql.contains("VIEW")
+        assert r[2] is .Structure { sql, .. } && sql.contains("MATERIALIZED VIEW") && sql.ends_with("REFRESH FORCE ON DEMAND\nAS select id from ${a};")
+        let .Things(things) = r[3].clone() else { std.r#test.fail_msg("${r[3]}"); return }
+        for one in [thing(.Function, "${a}_F"), thing(.Package, "${a}_P"), thing(.Sequence, "${a}_S"), thing(.Type, "${a}_T")] { assert things.contains(one) }
+        assert r[4] is .Thing(d) && d.sql.starts_with("create or replace function") && r[5] is .Thing(d) && d.sql.contains("package body") && r[6] is .Thing(d)
+            && d.sql.contains("START WITH")
+        // What is shown can be run again.
+        let .Thing(d) = r[5].clone() else { return }
+        let parts = [d.sql[s.start..s.end].clone() for s in sqltext.statements(d.sql, .Oracle)]
+        assert parts.len() == 2 && ask(url, [.Run(parts)])?.1[0] is .Done(_)
+    }
+}
+
+/// A column of each type, with two values as the app shows them.
+priv const KINDS: [(str, str, str); 21] = [
+    ("number(38)", "12345678901234567890123456789012345678", "-1"),
+    ("number", "-0.000000000000000000000000000000000000000001", "0"), ("number(10,2)", "1234.5", "-0.01"), ("float", "0.1", "1.5")
+    ("binary_double", "0.1", "NaN"), ("binary_float", "3.4028235e38", "-Infinity"),
+    ("varchar2(50 char)", "é\n\\ \"'; -- $$$$", " "), ("nvarchar2(50)", "é€😀'", "x")
+    ("char(5)", "ab   ", "abcde"), ("date", "2024-02-29 13:05:59", "0001-01-01 00:00:00"),
+    ("timestamp(9)", "2024-02-29 13:05:59.123456789", "1969-12-31 23:59:59")
+    ("timestamp with time zone", "2024-02-29 08:35:59.100 -04:30", "2024-01-01 00:00:00 +00:00"),
+    ("timestamp with local time zone", "2024-02-29 13:05:59 +00:00", "2024-01-01 00:00:00 +00:00")
+    ("interval year(9) to month", "+3-02", "-1-00"), ("interval day(9) to second(9)", "+5 03:04:05.000006", "-1 00:00:00")
+    ("clob", "it's é😀", "x"), ("nclob", "é€😀", "x"), ("boolean", "1", "0"), ("json", "{\"a\":[1,2],\"b\":\"é\"}", "[]")
+    ("varchar2(4000)", "a&b", "%")
+    ("urowid", "AAAR67AAEAAABJjAAF", "AAAR67AAEAAABJjAAA")
+]
+
+@timeout(ms: 120000) @tag("local") test "every type of Oracle comes back as it was written, and a condition on its old value holds" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("K"))
+        let columns = std.text.join(["c${i} ${KINDS[i].0}" for i in 0..KINDS.len], ", ")
+        let t = named(made(url, ["create table ${a} (id number primary key, r raw(2000), f blob, ${columns})"])?, a)
+        let empty = rows_of(ask(url, [browse(t)])?.1[0])
+        let e = bloodtable.edits.Edits { added: 1 }
+        e.set(empty, 0, 0, .Some("1"))
+        for col in 1..3 { e.put(bloodtable.edits.Edit { row: 0, col, value: .Some("00ff"), is_bytes: true }, false) }
+        for i in 0..KINDS.len { e.set(empty, 0, i + 3, .Some("${KINDS[i].1}")) }
+        let (_, r) = ask(url, [.Save(e.changes(t, empty, .Oracle)), browse(t)])?
+        if r[0] != .Saved { std.r#test.fail_msg("${r[0]}") }
+        let rows = rows_of(r[1])
+        let wrong: Vec<str> = []
+        // Each only if it is as it was loaded, one after the other, so that a failure says which.
+        let steps: Vec<bloodtable.session.Request> = []
+        for i in 0..KINDS.len {
+            if rows.rows[0][i + 3] != .Text("${KINDS[i].1}") { wrong.push("${KINDS[i].0}: ${rows.rows[0][i + 3]}") }
+            let next = bloodtable.edits.Edits {}
+            next.set(rows, 0, i + 3, .Some("${KINDS[i].2}"))
+            steps.push(.Save(next.changes(t, rows, .Oracle)))
+        }
+        for col in 1..3 {
+            let next = bloodtable.edits.Edits {}
+            next.put(bloodtable.edits.Edit { row: 0, col, value: .Some("0102"), is_bytes: true }, false)
+            steps.push(.Save(next.changes(t, rows, .Oracle)))
+        }
+        steps.push(browse(t))
+        let (_, r) = ask(url, steps)?
+        for i in 0..KINDS.len + 2 { if r[i] != .Saved { wrong.push("${if i < KINDS.len { KINDS[i].0 } else { "bytes" }}: ${r[i]}") } }
+        let after = rows_of(r[KINDS.len + 2])
+        for i in 0..KINDS.len { if after.rows[0][i + 3] != .Text("${KINDS[i].2}") { wrong.push("${KINDS[i].0} then: ${after.rows[0][i + 3]}") } }
+        if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n")) }
+        assert after.rows[0][1] == .Blob { start: [1, 2], size: 2 } && after.rows[0][2] == .Blob { start: [1, 2], size: 2 }
+        // All become NULL, also by an empty text, and the old ones do not fit any more.
+        let none = bloodtable.edits.Edits {}
+        for i in 0..KINDS.len { none.set(after, 0, i + 3, if i % 2 == 0 { .None } else { .Some("") }) }
+        let (_, r) = ask(
+            url,
+            [
+                .Save(none.changes(t, after, .Oracle)), browse(t), .Save(none.changes(t, after, .Oracle)),
+                .Save(bloodtable.edits.Edits { deleted: [0] }.changes(t, after, .Oracle)), browse(t)
+            ]
+        )?
+        assert r[0] == .Saved && [true for cell in rows_of(r[1]).rows[0] if cell == .Null].len() == KINDS.len
+        assert r[2] == .Failed(bloodtable.session.CONFLICT) && r[3] == .Saved && rows_of(r[4]).rows.is_empty()
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "filters, pages, counts and values of Oracle" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("F"))
+        let t = named(made(url, [
+            "create table ${a} (id number primary key, n number, name varchar2(20), note clob, at timestamp with time zone, j json, r raw(4), d date, f blob)"
+            "insert into TT select level, mod(level, 10) / 4, 'Name_' || level, case when mod(level, 2) = 0 then to_clob('note ' || level) end, timestamp '2024-01-01 00:00:00 +00:00' + numtodsinterval(level, 'hour'), '{\"a\": {\"b\": ' || level || '}}', hextoraw('0' || mod(level, 10)), date '2024-01-01' + level, hextoraw('ff') from dual connect by level <= 1000"
+                .replace("TT", a)
+        ])?, a)
+        for (look, count) in [
+            (when("N", .Equals, "0.5"), 100u64), (when("N", .Contains, "0.5"), 100), (when("NAME", .Contains, "E_10"), 12),
+            (when("NAME", .StartsWith, "name_999"), 1), (when("NAME", .Matches, "_99[0-9]$$"), 10)
+            (when("NOTE", .Equals, "note 2"), 1), (when("NOTE", .IsEmpty), 500), (when("NOTE", .EndsWith, "00"), 10), (when("NOTE", .Matches, "^note 1.$$"), 5),
+            (when("AT", .AtMost, "2024-01-01 12:00:00 +02:00"), 10)
+            (when("D", .Less, "2024-01-11"), 9), (when("D", .Contains, "2024-01-1"), 10), (when("J", .Greater, "990", "a.b"), 10)
+            (when("J", .Equals, "7", "a.b"), 1)
+            (when("J", .Equals, "{\"a\":{\"b\":5}}"), 1)
+            (when("R", .Equals, "0x05"), 100), (when("R", .Contains, "05"), 100), (when("F", .Equals, "0xff"), 1000), (when("ID", .InList, "1, 2, 3"), 3),
+            (when("NOTE", .InList, "note 2, note 4"), 2), (when("J", .Contains, "\"b\":12"), 11)
+        ] {
+            let (_, r) = ask(url, [.Count { table: t.clone(), look: look.clone(), exact: true }, browse(t, look, 0, 1000)])?
+            let found = rows_of(r[1])
+            if !(r[0] is .Counted { total: .Some(.Exact(n)), .. } && n == count) || found.rows.len() != count {
+                std.r#test.fail_msg("${look.conditions}: ${r[0]} ${found.rows.len()} ${found.columns}")
+            }
+        }
+        let by_note = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "NOTE", descending: true }, bloodtable.look.Sort { column: "F" }] }
+        let (_, r) = ask(url, [
+            browse(t, by_note), browse(t, by_note, 300), browse(t, by_note, 900), .Count { table: t.clone(), look: bloodtable.look.Look {}, exact: false }
+            .Values {
+                column: "NOTE", sql: bloodtable.look.values_sql(t, "NOTE", bloodtable.look.Look {}, .Oracle, 5)
+            }, .Values { column: "", sql: bloodtable.tethers_sql(t, .Oracle) }
+        ])?
+        assert rows_of(r[0]).more && rows_of(r[1]).rows.len() == 300 && rows_of(r[2]).rows.len() == 100 && !rows_of(r[2]).more
+        assert r[3] is .Counted { total: .Some(.Exact(1000)), .. } && r[4] is .Values { rows, .. } && rows.rows[0] == [.Null, .Text("500")]
+            && r[5] is .Values { .. }
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "a program runs as a whole, a mistake has its place, and a plan is shown" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("P"))
+        let _ = made(url, ["create table ${a} (id number)"])?
+        let script = "begin\n  for i in 1..3 loop insert into ${a} values (i); end loop;\nend;\n/\nselect count(*) from ${a};\nselect id,\n  nothere from ${a}"
+        let parts = [script[s.start..s.end].clone() for s in sqltext.statements(script, .Oracle)]
+        assert parts.len() == 3
+        let (_, r) = ask(url, [
+            .Run([parts[0].clone(), parts[1].clone()]), .Run([parts[2].clone()]), .Explain {
+                sql: "select * from ${a} where id = 1", measure: false
+            }, .Run(["select count(*) from ${a}"])
+            .Run(["create or replace procedure ${a}_X as begin nothere; end;"]), .Run(["begin raise_application_error(-20001, 'my own'); end;"])
+        ])?
+        assert firsts(r[0]) == ["3"] && r[1] is .Failed(m) && m.contains("ORA-00904") && m.contains("Line 2, column 3 of the statement")
+        assert r[2] is .Rows(rows) && rows.plan is .Some(p) && p.raw.contains("TABLE ACCESS") && firsts(r[3]) == ["3"] && r[5] is .Failed(m)
+            && m.contains("my own")
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "transactions of Oracle, and what ends them by itself" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("T"))
+        let t = named(made(url, ["create table ${a} (id number primary key, v varchar2(10))", "insert into ${a} values (1, 'a')"])?, a)
+        let count = bloodtable.session.Request.Run(["select count(*) from ${a}"])
+        let bad = bloodtable.session.Change { sql: "update ${a} set v = 'b' where id = 7" }
+        let good = bloodtable.session.Change { sql: "update ${a} set v = 'b' where id = 1" }
+        let (_, r) = ask(url, [
+            .Run(["savepoint s", "insert into ${a} values (2, 'b')"]), .EndTransaction { commit: false }, count.clone()
+            .RunTogether(["insert into ${a} values (3, 'c')", "insert into ${a} values (1, 'c')"]), count.clone()
+            .Save([good.clone(), bad.clone()]), browse(t),
+            .Run(["savepoint s", "insert into ${a} values (4, 'd')"]), .Save([good, bad]), .EndTransaction { commit: true }, count.clone()
+            .Run(["savepoint s", "insert into ${a} values (5, 'e')", "create table ${a}_N (a number)"]), .EndTransaction { commit: false }, count
+        ])?
+        assert r[1] == .Ended { commit: false } && firsts(r[2]) == ["1"] && r[3] is .Failed(m) && m.contains("undone") && firsts(r[4]) == ["1"]
+        assert r[5] == .Failed(bloodtable.session.CONFLICT) && rows_of(r[6]).rows == [[.Text("1"), .Text("a")]] && r[8] == .Failed(bloodtable.session.CONFLICT)
+            && firsts(r[10]) == ["2"]
+        // Making a table kept what was done before it.
+        assert firsts(r[13]) == ["3"]
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "Stop ends a statement of Oracle, and the connection is good after it" {
+    provide { bloodtable.session.Machine } {
+        let url = url()
+        for sql in ["select count(*) from all_objects a, all_objects b, all_objects c", "begin loop null; end loop; end;"] {
+            let (_, r) = ask(url, [.Run([sql.clone()]), .Run(["select 7 from dual"])], true, 1)?
+            if r[0] != .Failed(bloodtable.session.TOO_LONG) || firsts(r[1]) != ["7"] { std.r#test.fail_msg("${r}") }
+        }
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "a read-only connection of Oracle changes nothing" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("R"))
+        let _ = made(url, ["create table ${a} (id number)", "insert into ${a} values (1)"])?
+        let (_, r) = ask(url, [
+            .Run(["delete from ${a}"]), .Run(["begin delete from ${a}; end;"]),
+            .Run(["select * from ${a} for update"]), .Alter { statements: ["drop table ${a}"] }, .Run(["select count(*) from ${a}"])
+        ], false)?
+        for i in [0u64, 1, 3] { assert r[i] is .Failed(m) && m.contains("read-only") }
+        assert firsts(r[4]) == ["1"] && ask(url, [.Run(["update ${a} set id = 2"])], true, 3)?.1[0] == .Done(1)
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "long values of Oracle come as their start, as a whole when asked, and into files" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("L"))
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let t = named(made(url, [
+            "create table ${a} (id number primary key, c clob, b blob, x xmltype)"
+            "declare c clob; b blob; begin dbms_lob.createtemporary(c, true); dbms_lob.createtemporary(b, true); for i in 1..25 loop dbms_lob.append(c, rpad('é', 10000, 'é')); dbms_lob.append(b, utl_raw.copies('0102', 5000)); end loop; insert into TT values (1, c, b, xmltype('<a/>')); insert into TT values (2, empty_clob(), empty_blob(), null); commit; end;"
+                .replace("TT", a)
+        ])?, a)
+        let one = when("ID", .Equals, "1").conditions
+        let path = dir.join("a.json")?
+        let (_, r) = ask(url, [
+            browse(t), .Whole(bloodtable.look.value_sql(t, "C", one.clone(), .Oracle)), .Whole(bloodtable.look.bytes_sql(t, "B", one, .Oracle))
+            .Export(bloodtable.session.Export { table: a.clone(), sql: "select id, c from ${a} order by id", path: path.clone(), format: .Json })
+            .Export(bloodtable.session.Export { table: a, sql: "select x from ${a}", path: dir.join("b.json")?, format: .Json })
+        ])?
+        let rows = rows_of(r[0])
+        assert rows.rows[0][1] is .Partial(text) && text.starts_with("é") && rows.rows[0][2] is .Blob { start, size: 250000 } && start.len() == 1000
+            && rows.rows[0][3] is .Partial(_)
+        assert rows.rows[1][1] == .Text("") && rows.rows[1][2] == .Blob { start: [], size: 0 }
+        assert r[1] is .Whole(.Some(text)) && "${text}" == "é".repeat(250000) && r[2] is .Bytes(b) && b.bytes.len() == 250000
+        assert r[3] == .Exported(2) && std.sys.Fs.read_text(path)?.contains("é".repeat(250000)) && r[4] is .Failed(m) && m.contains("Leave this column out")
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "a page of 1,000 rows of Oracle is there soon" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("S"))
+        let t = named(made(url, [
+            "create table ${a} (id number primary key, a varchar2(100), b number, c date, d timestamp, e clob)"
+            "insert into ${a} select level, rpad('a', 100, 'b'), level / 3, sysdate, systimestamp, to_clob('note ' || level) from dual connect by level <= 5000"
+        ])?, a)
+        let start = std.sys.Clock.now()
+        let (_, r) = ask(url, [.Ping, browse(t, bloodtable.look.Look {}, 0, 1000), browse(t, bloodtable.look.Look {}, 1000, 1000), .Ping])?
+        let ms = (std.sys.Clock.now() - start) / bloodtable.MS_NS
+        assert rows_of(r[1]).rows.len() == 1000 && rows_of(r[2]).rows[0][0] == .Text("1001") && ms < 30000
+    }
+}
+
+@timeout(ms: 120000) @tag("local") test "a change whose connection ends is not sent again" {
+    provide { bloodtable.session.Machine } {
+        let (url, a) = (url(), fresh("G"))
+        let _ = made(url, ["create table ${a} (id number)"])?
+        // A job of the server ends the session while its statement runs.
+        let end =
+            "declare s varchar2(50); begin select sid || ',' || serial# into s from v$$session where sid = sys_context('userenv', 'sid'); dbms_scheduler.create_job(job_name => 'TT_J', job_type => 'PLSQL_BLOCK', job_action => 'begin execute immediate ''alter system disconnect session ''''' || s || ''''' immediate''; end;', enabled => true); insert into TT values (1); dbms_session.sleep(20); end;"
+                .replace("TT", a)
+        let (_, r) = ask(admin(url), [.Run([end.replace("into ${a}", "into ann.${a}")]), .Run(["select 1 from dual"])])?
+        if !(r[0] is .Lost(m) && m.contains("not sent again")) { std.r#test.fail_msg("${r}") }
+        assert r.len() == 1 && firsts(ask(url, [.Run(["select count(*) from ${a}"])])?.1[0]) == ["0"]
+    }
+}

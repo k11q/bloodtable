@@ -1,0 +1,101 @@
+/// Writes values into SQL. What is no value of its type becomes a text in quotes, so nothing in it can become part of the statement.
+namespace oracle
+
+/// The most bytes of a text in quotes. Servers with long texts take more, which the protocol does not tell.
+priv const QUOTED: u64 = 4000
+
+pub fn quoted(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// What `told` wrote, as SQL. Oracle takes an empty text for NULL.
+pub fn literal(kind: Kind, text: str) -> str {
+    match kind {
+        .Number if is_number(text) => text.clone()
+        .Float | .Double => {
+            let (name, end) = if kind == .Float { ("binary_float", "f") } else { ("binary_double", "d") }
+            match text {
+                "Infinity" => "${name}_infinity"
+                "-Infinity" => "-${name}_infinity"
+                "NaN" => "${name}_nan"
+                _ => if is_number(text) { "${text}${end}" } else { quoted(text) }
+            }
+        }
+        .Date if is_shape(text, "0000-00-00 00:00:00") => "to_date(${quoted(text)}, 'YYYY-MM-DD HH24:MI:SS')"
+        .Timestamp | .Zoned | .Local if is_time(text) => "timestamp ${quoted(text)}"
+        .Months if text.len() > 4 && is_span(text, "-") => "interval ${quoted(unsigned(text))} year(9) to month"
+        .Seconds if text.len() > 9 && is_span(text, " :.") => "interval ${quoted(unsigned(text))} day(9) to second(9)"
+        .Boolean if text is "true" | "false" => text.clone()
+        .Raw | .LongRaw if is_hex(text) => "hextoraw('${text[2..text.len()]}')"
+        .Blob if is_hex(text) => "to_blob(hextoraw('${text[2..text.len()]}'))"
+        .National => "n${quoted(text)}"
+        .Clob => in_parts(text, "to_clob(", ")")
+        .Nclob => in_parts(text, "to_nclob(n", ")")
+        .Json if text.len() > QUOTED => "json(${in_parts(text, "to_clob(", ")")})"
+        _ => quoted(text)
+    }
+}
+
+/// The sign of an interval stays only if it is a minus.
+priv fn unsigned(text: str) -> str { if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() } }
+
+/// Long text as many short ones, which together are one.
+priv fn in_parts(text: str, before: str, after: str) -> str {
+    let (out, at) = ("", 0u64)
+    loop {
+        // Every quote counts twice.
+        let end = text.floor_char_boundary(std.num.min(at + QUOTED / 2, text.len()))
+        out.push("${before}${quoted(text[at..end])}${after}")
+        at = end
+        if at == text.len() { return out }
+        out.push(" || ")
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Digits with at most one point among them, and maybe a minus before and an exponent after.
+priv fn is_number(text: str) -> bool {
+    let (b, at) = (std.bytes.of_str(text), 0u64)
+    if at < b.len() && b[at] == '-' { at += 1 }
+    let (digits, points) = (0u64, 0u64)
+    while at < b.len() && (is_digit(b[at]) || b[at] == '.') { if b[at] == '.' { points += 1 } else { digits += 1 }; at += 1 }
+    if digits == 0 || points > 1 { return false }
+    if at == b.len() { return true }
+    if !(b[at] is 'e' | 'E') { return false }
+    at += 1
+    if at < b.len() && b[at] is '-' | '+' { at += 1 }
+    let first = at
+    while at < b.len() && is_digit(b[at]) { at += 1 }
+    at == b.len() && at > first
+}
+
+/// Whether `text` looks like `shape`, where 0 stands for any digit.
+priv fn is_shape(text: str, shape: str) -> bool {
+    if text.len() != shape.len() { return false }
+    for i in 0..shape.len() { if if shape.byte(i) == '0' { !is_digit(text.byte(i)) } else { text.byte(i) != shape.byte(i) } { return false } }
+    true
+}
+
+/// A date with its time, maybe with parts of a second and a zone.
+priv fn is_time(text: str) -> bool {
+    if text.len() < 19 { return false }
+    let b = std.bytes.of_str(text)
+    if !is_shape(std.text.from_utf8_lossy(b[0..19]), "0000-00-00 00:00:00") { return false }
+    let at: u64 = 19
+    if at < b.len() && b[at] == '.' {
+        at += 1
+        let first = at
+        while at < b.len() && is_digit(b[at]) { at += 1 }
+        if at == first || at > first + 9 { return false }
+    }
+    let rest = std.text.from_utf8_lossy(b[at..b.len()])
+    rest == "" || is_shape(rest, " +00:00") || is_shape(rest, " -00:00")
+}
+
+priv fn is_span(text: str, marks: str) -> bool {
+    let b = std.bytes.of_str(text)
+    if !(b[0] is '+' | '-') || !is_digit(b[1]) { return false }
+    for c in b[1..b.len()] { if !is_digit(c) && !std.bytes.of_str(marks).contains(c) { return false } }
+    true
+}
+
+priv fn is_hex(text: str) -> bool { text.len() > 2 && text.starts_with("0x") && (try std.enc.hex_decode_vec(text[2..text.len()])) is .Ok(_) }
