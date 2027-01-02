@@ -1,5 +1,5 @@
 // Writes the pictures of the app's icon into a folder that iconutil makes an .icns of. The drawing is the one for the Dock.
-#include "../packages/macshell/mac/macshell.m"
+#include "../packages/host/mac/host.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
