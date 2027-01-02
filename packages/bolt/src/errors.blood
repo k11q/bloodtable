@@ -1,0 +1,75 @@
+/// What can go wrong, and whether a statement may have run.
+namespace bolt
+
+/// Where something is in a statement. Lines and columns count from 1, and `offset` from 0. A letter outside of the basic plane, such as an
+/// emoji, counts twice.
+@derive(Copy, Eq, Show) pub struct Spot { pub line: u64, pub column: u64, pub offset: u64 }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The address, the login or the call cannot be used, and nothing was sent.
+    Config(str)
+    Tls(str)
+    /// The connection cannot be used any more.
+    Lost(str)
+    /// The server does not take this user.
+    Refused(str)
+    /// The server said no. The connection can still be used, but a transaction that was open is rolled back.
+    Said { code: str, message: str, at: Option<Spot> }
+    /// `going` said so, and the server has ended the statement. The connection can still be used. If it was `finished`, that came too late.
+    Stopped { finished: bool }
+    /// One row is larger than `MOST`. It was not read, so the connection cannot be used any more.
+    Large
+}
+
+/// Whether the statement may have changed something. One with `call { … } in transactions` commits in between, so after any error a part of it may be
+/// there, which cannot be seen here.
+pub fn Error.is_unsure(e: Error) -> bool {
+    match e {
+        .Config(_) | .Tls(_) | .Refused(_) => false
+        .Lost(_) | .Large => true
+        .Stopped { finished } => finished
+        // Errors of the client are found before the commit. Others can come from the commit itself, or from a cluster that changes its leader.
+        .Said { code, .. } => !code.starts_with("Neo.ClientError.")
+    }
+}
+
+/// Reads what the server says in a `FAILURE`. From version 5.7 on, the code has another name.
+priv fn said(m: [(str, Value)]) -> Error fails { Bad } {
+    let code = entry_text(m, "neo4j_code")
+    if code == "" { code = entry_text(m, "code") }
+    let message = entry_text(m, "message")
+    if message == "" { message = entry_text(m, "description") }
+    if code == "" && message == "" { fail Bad {} }
+    Error.Said { at: spot(m, message), code, message }
+}
+
+priv fn spot(m: [(str, Value)], message: str) -> Option<Spot> {
+    // The cause often knows it better than what it led to.
+    let (at, depth): (Vec<(str, Value)>, u64) = (m.to_vec(), 0)
+    let out: Option<Spot> = .None
+    while !at.is_empty() && depth < DEPTH {
+        let place = entry_map(entry_map(at, "diagnostic_record"), "_position")
+        let (line, column, offset) = (entry_int(place, "line"), entry_int(place, "column"), entry_int(place, "offset"))
+        if line > 0 && column > 0 && offset >= 0 { out = .Some(Spot { line: line.to_u64(), column: column.to_u64(), offset: offset.to_u64() }) }
+        at = entry_map(at, "cause")
+        depth += 1
+    }
+    if out is .Some(_) { out } else { written_spot(message) }
+}
+
+/// Older servers only write it into the message, such as `(line 1, column 8 (offset: 7))`.
+priv fn written_spot(message: str) -> Option<Spot> {
+    let numbers: Vec<u64> = []
+    let rest = message.clone()
+    for mark in ["(line ", ", column ", " (offset: "] {
+        let from = (rest.find(mark) ?? return .None) + mark.len()
+        let end = from
+        while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+        numbers.push(std.num.parse_u64(rest[from..end]) ?? return .None)
+        rest = rest[end..rest.len()].clone()
+    }
+    // The server says 0 where it knows no place.
+    if numbers[0] == 0 || numbers[1] == 0 { return .None }
+    .Some(Spot { line: numbers[0], column: numbers[1], offset: numbers[2] })
+}

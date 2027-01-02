@@ -2,7 +2,7 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, InfluxDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
@@ -750,7 +750,7 @@ The diagram changes tables too. The panel at the right shows the columns and for
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
 tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
 
-Redis, MongoDB, DynamoDB, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
+Redis, MongoDB, DynamoDB, Neo4j, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -1027,6 +1027,22 @@ an SSH server that leads to a socket, because there is only one server at the en
   - A statement is never sent twice. **Stop** ends it on the server. If the server does not confirm that within seconds, as while it sleeps, the connection is closed.
   - There is no import, backup, export as SQL, copying to another connection, search in all tables, list of activity or form for tables, and nothing runs by the clock. The first connection after the server started can take
     a few seconds longer.
+- Neo4j: **tested with Neo4j 2026.11.0 Community in Docker, and not with Aura, a cluster or the Enterprise edition.** It needs Neo4j 5 or later. Addresses such as `neo4j://host`, `bolt://host`
+  and `neo4j+s://host` can be pasted, and the port is 7687. Queries are written in Cypher.
+  - **With TLS, only version 1.3 works**, and the encryption of a Neo4j of your own is off until someone sets it up. SSH is another safe way. The password only goes over the network with TLS, except to
+    this Mac or through SSH. For `neo4j+ssc://` and `bolt+ssc://`, name the file with the certificate: this app trusts nobody without one.
+  - Labels and types of relationships are listed, and each opens as rows with a column for each property that one of them has. A relationship also shows the nodes at both of its ends.
+    `elementId(n)` is the id that Neo4j gives, which can change when a node is deleted and made again. Pages, sorting, filters, counts and the values of a property work. In a condition of your own the node
+    or relationship is called `n`, such as `n.age > 10`.
+  - A typed value finds every type that it can be: `42` finds the number and the text, and `2020-01-31` the date and the text. Lists, points and nodes need a condition of your own.
+  - Numbers keep all of their digits, and times their nanoseconds. A time with the name of a zone, such as Europe/Paris, is shown in UTC with that name.
+  - **Nodes and relationships are not edited here.** Write Cypher to change them. Safe Mode asks first, and a connection that only reads refuses it, as does the server. What is not known to only read
+    counts as a change, such as procedures of plugins and `load csv`.
+  - Each statement is saved at once, and never sent twice. **Stop** ends it on the server and takes back what it did. `call { … } in transactions` saves in parts, so after Stop or an error the parts
+    that were saved stay, and the app says so.
+  - The structure of a label has its properties with their types, its indexes and its constraints, and is only shown. Neo4j reads nodes to find the properties.
+  - There is no picture of the graph, import, backup, export as SQL, diagram, list of activity, search in all labels or transaction that stays open, and `$name` is not asked for. An export of a label
+    reads it twice, because only the nodes say which columns there are. A cluster is reached through the one server in the address.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
@@ -1178,6 +1194,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/structure/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
 | `app/session/oracle.blood`, `app/session/oracle_wire.blood` | Asks Oracle, and keeps track of its transactions, which no word begins |
 | `app/rows/oraclelook.blood`, `app/rows/oracleedits.blood` | Filters and changes for Oracle, with values written as the type of the column wants them |
+| `app/session/neo4j.blood`, `app/session/neo4j_wire.blood` | Asks Neo4j, and makes rows of its nodes and relationships |
+| `app/rows/cypherlook.blood`, `packages/sqltext/src/cypher.blood` | Which nodes a label shows, and what Cypher does |
 | `app/session/influx.blood`, `app/session/influx_wire.blood`, `app/session/influx_rows.blood` | Asks InfluxDB, sends each request once, and reads JSON and the CSV of Flux |
 | `app/rows/influxlook.blood`, `packages/sqltext/src/influx.blood` | Which points a table shows, and what InfluxQL, Flux and SQL do |
 | `app/session/server.blood` | When to use TLS, and which certificates to trust |
@@ -1231,6 +1249,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
 | `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back |
 | `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
+| `packages/bolt/` | Speaks Bolt, the protocol of Neo4j, and writes its values as text |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |

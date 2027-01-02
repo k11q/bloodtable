@@ -1,0 +1,412 @@
+/// One connection to one server. Nothing is ever sent twice, and no other server is asked, whatever this one says.
+namespace bolt
+
+/// Who connects: how the program is called, such as `app/1.0`, and the user and the password if there are any.
+pub struct Client {
+    pub name: str
+    pub login: Option<Login> = .None
+    /// Nobody else can listen on the way to the server, such as on this computer or through SSH. Otherwise a login needs TLS.
+    pub is_private: bool = false
+    /// The address as the user wrote it, such as `db.example:7687`, if a cluster may pass statements on to the member that can run them.
+    pub routed: Option<str> = .None
+}
+
+/// Cannot be shown, so that the password is in no message by accident.
+pub struct Login { pub user: str, pub password: str }
+
+/// Where and how statements run.
+@derive(Eq, Show) pub struct Way {
+    /// Empty for the usual one of the user.
+    pub database: str = ""
+    /// The server refuses what changes data. Neo4j does not promise that it always will, so it must not be the only guard.
+    pub only_reads: bool = false
+}
+
+/// What the server tells at the end of a statement.
+@derive(Eq, Show) pub struct Summary {
+    /// `r` if it only read, `rw` or `w` if it wrote, and `s` if it changed the schema.
+    pub kind: str = ""
+    /// Such as `nodes-created`.
+    pub counts: Vec<(str, i64)> = []
+    /// Warnings and hints.
+    pub notes: Vec<str> = []
+    /// Only after `explain` and `profile`.
+    pub plan: Option<Value> = .None
+}
+
+pub linear struct Conn {
+    /// Such as `Neo4j/5.26.0`.
+    pub server: str
+    pub version: (u8, u8)
+    pub summary: Summary = Summary {}
+    priv wire: httpwire.Wire
+    /// What came, and how much of it was looked at.
+    priv raw: std.bytes.Bytes
+    priv at: u64 = 0
+    /// Cut out of everything that the server says.
+    priv secret: str = ""
+    priv state: State = .Ready
+    priv in_transaction: bool = false
+    /// How many columns the rows have.
+    priv width: u64 = 0
+    /// How many requests have no answer yet.
+    priv owed: u64 = 0
+    /// The last request.
+    priv last: u8 = 0
+}
+
+@derive(Copy, Eq, Show) priv enum State {
+    Ready
+    /// Rows are there, which were not asked for.
+    Waiting
+    /// Rows are on their way.
+    Coming
+    Dead
+}
+
+priv enum Answer { Success(Vec<(str, Value)>), Record(Vec<Value>), Ignored, Failure(Error) }
+
+/// The most of one message, which has at most one row.
+pub const MOST: u64 = 64_000_000
+/// How many rows are on their way at once.
+priv const STEP: i64 = 1000
+/// How long sending one statement may take.
+priv const SEND_NS: u64 = 60_000_000_000
+/// How long the server may take to end a statement.
+priv const RESET_NS: u64 = 10_000_000_000
+priv const CUT: str = "The server closed the connection."
+priv const STRANGE: str = "The server sent something that is not from Neo4j."
+priv const LATE: str = "The server did not answer in time."
+priv const CLOSED: str = "The connection is closed."
+priv const EXPIRED: str = "The password has to be changed first. Another program can do that with: alter current user set password from '…' to '…'"
+priv const BUSY: str = "The statement before is not finished."
+
+priv const HELLO: u8 = 0x01
+priv const GOODBYE: u8 = 0x02
+priv const RESET: u8 = 0x0f
+priv const RUN: u8 = 0x10
+priv const BEGIN: u8 = 0x11
+priv const COMMIT: u8 = 0x12
+priv const ROLLBACK: u8 = 0x13
+priv const DISCARD: u8 = 0x2f
+priv const PULL: u8 = 0x3f
+priv const LOGON: u8 = 0x6a
+priv const SUCCESS: u8 = 0x70
+priv const RECORD: u8 = 0x71
+priv const IGNORED: u8 = 0x7e
+priv const FAILURE: u8 = 0x7f
+
+/// Connects and logs in. Uses `socket` if there is one, which must lead to `server`. With `roots`, the server must prove with TLS that it is `server.host`
+/// before anything is sent.
+pub fn Conn.open(
+    server: httpwire.Server, move socket: Option<std.os.Fd>, move roots: Option<tls.TrustStore>, client: Client, going: || -> bool
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if client.login is .Some(_) && roots is .None && !client.is_private {
+        if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        fail Error.Config("Others on the network could read the password, so nothing was sent.")
+    }
+    let until = std.sys.Clock.now() + server.timeout_ms * 1000000
+    let wire = try { httpwire.connect(server, move socket, move roots)? } catch { e => fail wrong(e) }
+    let c = Conn {
+        server: "", version: (0, 0), wire, raw: std.bytes.Bytes.new(), secret: if client.login is .Some(l) { l.password.clone() } else { "" }
+    }
+    errdefer c.close()
+    let late = false
+    try {
+        shake(mut c) { => late = std.sys.Clock.now() > until; !late && going() }?
+        c.greet(client) { => late = std.sys.Clock.now() > until; !late && going() }?
+    } catch { e => fail if late { Error.Lost(LATE) } else { e } }
+    c
+}
+
+/// The server ends what still runs.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } { let Conn { wire, .. } = move c; wire.close() }
+
+priv fn wrong(e: httpwire.Error) -> Error {
+    match e {
+        .Config(m) => .Config(m.clone()), .Tls(m) => .Tls(m.clone()), .Io(m) | .Protocol(m) => .Lost(m.clone()), .Stopped => .Stopped { finished: false }
+    }
+}
+
+priv fn Conn.greet(mut c: Conn, client: Client, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let login: Vec<(str, Value)> = match client.login {
+        .Some(l) => [("scheme", .Text("basic")), ("principal", .Text(l.user.clone())), ("credentials", .Text(l.password.clone()))]
+        .None => [("scheme", .Text("none"))]
+    }
+    let apart = c.version >= (5, 1)
+    let hello: Vec<(str, Value)> = [("user_agent", .Text(client.name.clone()))]
+    if c.version >= (5, 3) { hello.push(("bolt_agent", .Map([("product", .Text(client.name.clone()))]))) }
+    if client.routed is .Some(address) { hello.push(("routing", .Map([("address", .Text(address.clone()))]))) }
+    // Times with the name of a zone are only certain with it.
+    if c.version == (4, 3) || c.version == (4, 4) { hello.push(("patch_bolt", .List([.Text("utc")]))) }
+    if !apart { for pair in login { hello.push(pair.clone()) } }
+    let told = c.enter(HELLO, hello) { => going() }?
+    c.server = entry_text(told, "server")
+    if c.server == "" { fail strange(mut c) }
+    if apart { told = c.enter(LOGON, login) { => going() }? }
+    // It takes the login, and then refuses every statement but one.
+    if entry(told, "credentials_expired") == .Bool(true) { fail Error.Refused(EXPIRED) }
+}
+
+/// Sends a part of the login. After a no, the server closes the connection.
+priv fn Conn.enter(mut c: Conn, op: u8, extra: [(str, Value)], going: || -> bool) -> Vec<(str, Value)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.send(op, [.Map(extra.to_vec())])?
+    let heard = c.answer { => going() }?
+    match heard {
+        .Success(m) => m
+        .Failure(.Said { code, message, .. }) => {
+            c.state = .Dead
+            fail if code.starts_with("Neo.ClientError.Security.") { Error.Refused(message) } else { Error.Lost(message) }
+        }
+        _ => fail strange(mut c)
+    }
+}
+
+/// Begins a statement and returns the names of its columns. Its rows come with `next`, and only when they end it is finished: what it changes is kept
+/// after that, or after `finish`. It is sent once. If it fails, `Error.is_unsure` says whether that is certain.
+///
+/// In a transaction, `way` is that of `begin`.
+pub fn Conn.run(mut c: Conn, cypher: str, parameters: [(str, Value)], way: Way, going: || -> bool) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.ready()?
+    c.summary = Summary {}
+    c.send(RUN, [.Text(cypher.clone()), .Map(parameters.to_vec()), .Map(if c.in_transaction { [] } else { extra(way) })])?
+    let told = c.agreed { => going() }?
+    let .List(fields) = entry(told, "fields") else { fail strange(mut c) }
+    let names = texts(fields) ?? fail strange(mut c)
+    c.width = names.len()
+    c.state = .Waiting
+    names
+}
+
+priv fn extra(way: Way) -> Vec<(str, Value)> {
+    let out: Vec<(str, Value)> = []
+    if way.only_reads { out.push(("mode", .Text("r"))) }
+    if way.database != "" { out.push(("db", .Text(way.database.clone()))) }
+    out
+}
+
+/// The next row, or `None` after the last, when `summary` tells the rest. The server waits while nobody asks for more.
+pub fn Conn.next(mut c: Conn, going: || -> bool) -> Option<Vec<Value>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        match c.state {
+            .Ready => return .None
+            .Dead => fail Error.Lost(CLOSED)
+            .Waiting => { c.send(PULL, [.Map([("n", .Int(STEP))])])?; c.state = .Coming }
+            .Coming => {}
+        }
+        if (c.arrived { => going() })? is .Some(row) { return .Some(row) }
+    }
+}
+
+/// A row that was asked for, or nothing at the end of them.
+priv fn Conn.arrived(mut c: Conn, going: || -> bool) -> Option<Vec<Value>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let heard = c.heard { => going() }?
+    match heard {
+        .Record(row) => if row.len() == c.width { .Some(row) } else { fail strange(mut c) }
+        .Success(m) => { c.ended(m)?; .None }
+        .Failure(e) => fail c.failed(e)
+        .Ignored => fail strange(mut c)
+    }
+}
+
+/// Lets a statement run to its end without its other rows, so that what it changes is kept. `stop` is quicker for one that only reads.
+pub fn Conn.finish(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // Those that were asked for come first.
+    while c.state == .Coming { let _ = c.arrived { => going() }? }
+    if c.state != .Waiting { return }
+    c.send(DISCARD, [.Map([("n", .Int(-1))])])?
+    let told = c.agreed { => going() }?
+    c.ended(told)?
+    if c.state != .Ready { fail strange(mut c) }
+}
+
+/// Ends the statement or the transaction on the server, and takes back what it changed. Returns whether the statement had already finished.
+pub fn Conn.stop(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.state == .Dead { fail Error.Lost(CLOSED) }
+    if c.state == .Ready && !c.in_transaction { return true }
+    c.reset()?
+}
+
+pub fn Conn.begin(mut c: Conn, way: Way, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.ready()?
+    if c.in_transaction { fail Error.Config("A transaction is already open.") }
+    c.send(BEGIN, [.Map(extra(way))])?
+    let _ = c.agreed { => going() }?
+    c.in_transaction = true
+}
+
+pub fn Conn.commit(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { c.leave(COMMIT) { => going() }? }
+
+pub fn Conn.rollback(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { c.leave(ROLLBACK) { => going() }? }
+
+/// Whether `begin` worked, and nothing ended it since.
+pub fn Conn.is_in_transaction(c: Conn) -> bool { c.in_transaction }
+
+priv fn Conn.leave(mut c: Conn, op: u8, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.ready()?
+    if !c.in_transaction { fail Error.Config("No transaction is open.") }
+    c.send(op, [])?
+    let _ = c.agreed { => going() }?
+    c.in_transaction = false
+}
+
+priv fn Conn.ready(c: Conn) fails { Error } {
+    match c.state { .Ready => {}, .Dead => fail Error.Lost(CLOSED), .Waiting | .Coming => fail Error.Config(BUSY) }
+}
+
+/// Reads the end of some rows, or of all.
+priv fn Conn.ended(mut c: Conn, m: [(str, Value)]) fails { Error } {
+    c.state = match entry(m, "has_more") { .Bool(true) => .Waiting, .Bool(false) | .Null => .Ready, _ => fail strange(mut c) }
+    if c.state == .Ready { c.summary = summary(m) }
+}
+
+priv fn summary(m: [(str, Value)]) -> Summary {
+    let out = Summary { kind: entry_text(m, "type") }
+    for (name, value) in entry_map(m, "stats") { if value is .Int(n) { out.counts.push((name.clone(), n)) } }
+    for name in ["profile", "plan"] { if out.plan is .None && entry(m, name) is .Map(p) { out.plan = .Some(.Map(p)) } }
+    // The first name is that of version 5.6 and later, where the list also says that all went well.
+    for name in ["statuses", "notifications"] {
+        let .List(all) = entry(m, name) else { continue }
+        for one in all {
+            let .Map(n) = one else { continue }
+            if name == "statuses" && entry_text(n, "neo4j_code") == "" { continue }
+            let text = entry_text(n, "description")
+            out.notes.push(if text == "" { entry_text(n, "title") } else { text })
+        }
+    }
+    out
+}
+
+/// What the server says to a request that has no rows.
+priv fn Conn.agreed(mut c: Conn, going: || -> bool) -> Vec<(str, Value)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let heard = c.heard { => going() }?
+    match heard { .Success(m) => m, .Failure(e) => fail c.failed(e), _ => fail strange(mut c) }
+}
+
+/// An answer. If `going` ends it, the server ends the statement too.
+priv fn Conn.heard(mut c: Conn, going: || -> bool) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try { c.answer { => going() }? } catch {
+        Error.Stopped { .. } => { let finished = c.reset()?; fail Error.Stopped { finished } }
+        e => fail e
+    }
+}
+
+/// After an error, the server ignores everything until this. If that fails, the error is still the one to tell.
+priv fn Conn.failed(mut c: Conn, e: Error) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = (try c.reset()) is .Ok(_)
+    e.clone()
+}
+
+/// Makes the connection ready again, whatever runs. The server ends that at once, and then answers everything that was asked before. Returns whether
+/// the last request had already worked to its end.
+priv fn Conn.reset(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let until = std.sys.Clock.now() + RESET_NS
+    let last = c.last
+    c.send(RESET, [])?
+    let finished = false
+    while c.owed > 0 {
+        let heard = try { c.answer { => std.sys.Clock.now() < until }? } catch { e => {
+            c.state = .Dead
+            fail if e is .Stopped { .. } { Error.Lost(LATE) } else { e }
+        } }
+        match heard {
+            .Record(_) | .Ignored if c.owed > 0 => {}
+            // In a transaction, only its commit counts.
+            .Success(m) => if c.owed > 0 {
+                finished = last == COMMIT || (last is PULL | DISCARD) && !c.in_transaction && entry(m, "has_more") != .Bool(true)
+            }
+            .Failure(_) if c.owed > 0 => {}
+            _ => { c.state = .Dead; fail Error.Lost(CUT) }
+        }
+    }
+    c.state = .Ready
+    c.in_transaction = false
+    finished
+}
+
+/// Nothing that comes after this could be trusted.
+priv fn strange(mut c: Conn) -> Error { c.state = .Dead; .Lost(STRANGE) }
+
+priv fn Conn.send(mut c: Conn, op: u8, fields: [Value]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // What nobody asked for would be taken for the answer to this.
+    if c.owed == 0 { for b in c.raw.view_range(c.at, c.raw.len()) { if b != 0 { fail strange(mut c) } } }
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0xb0 | fields.len.to_u8())
+    body.push_byte(op)
+    for f in fields { try { push_value(mut body, f)? } catch { Bad {} => fail Error.Config("A parameter has a type that cannot be sent.") } }
+    if body.len() > MOST { fail Error.Config("The statement is larger than 64 MB.") }
+    let message = std.bytes.Bytes.with_capacity(body.len() + 2 * (body.len() / 65535) + 4)
+    let at: u64 = 0
+    while at < body.len() {
+        let size = std.num.min(body.len() - at, 65535)
+        message.push_u16_be(size.to_u16())
+        message.push_bytes(body.view_range(at, at + size))
+        at += size
+    }
+    message.push_u16_be(0)
+    transmit(mut c, message)?
+    c.owed += 1
+    c.last = op
+}
+
+priv fn transmit(mut c: Conn, message: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try { c.wire.send(message, std.sys.Clock.now() + SEND_NS)? } catch { e => { c.state = .Dead; fail wrong(e) } }
+}
+
+/// Waits until `count` more bytes are there.
+priv fn need(mut c: Conn, count: u64, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.raw.len() - c.at >= count { return }
+    c.raw.consume(c.at)
+    c.at = 0
+    while c.raw.len() < count {
+        let some = try { c.wire.receive(mut c.raw, { => going() })? } catch { e => { if e != .Stopped { c.state = .Dead }; fail wrong(e) } }
+        if !some { c.state = .Dead; fail Error.Lost(CUT) }
+    }
+}
+
+/// Reads one message, which comes in pieces with their sizes. An empty piece ends it, and before it begins only says that the server is still there.
+/// What was read stays if `going` ends it, so that the next call goes on there.
+priv fn Conn.answer(mut c: Conn, going: || -> bool) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        // Where the pieces are, before any of them is taken.
+        let (end, size): (u64, u64) = (0, 0)
+        loop {
+            need(mut c, end + 2) { => going() }?
+            let piece = (c.raw.byte(c.at + end).to_u64() << 8) | c.raw.byte(c.at + end + 1).to_u64()
+            end += 2
+            if piece == 0 { break }
+            size += piece
+            if size > MOST { c.state = .Dead; fail Error.Large }
+            end += piece
+        }
+        let body = std.bytes.Bytes.with_capacity(size)
+        let at = c.at
+        while body.len() < size {
+            let piece = (c.raw.byte(at).to_u64() << 8) | c.raw.byte(at + 1).to_u64()
+            body.push_bytes(c.raw.view_range(at + 2, at + 2 + piece))
+            at += 2 + piece
+        }
+        c.at += end
+        if size > 0 { return try { c.meaning(body.view_of())? } catch { Bad {} => fail strange(mut c) } }
+    }
+}
+
+priv fn Conn.meaning(mut c: Conn, b: [u8]) -> Answer fails { Bad } {
+    let (at, left) = (2u64, MOST_VALUES)
+    if b.len < 2 || c.owed == 0 { fail Bad {} }
+    if b[1] == IGNORED && b[0] & 0xf0 == 0xb0 { c.owed -= 1; return .Ignored }
+    if b[0] != 0xb1 { fail Bad {} }
+    let value = value_at(b, mut at, mut left)?
+    if at != b.len { fail Bad {} }
+    if b[1] == RECORD { if value is .List(row) { return .Record(row.clone()) }; fail Bad {} }
+    let .Map(m) = value else { fail Bad {} }
+    c.owed -= 1
+    match b[1] { SUCCESS => .Success(m), FAILURE => .Failure(c.hidden(said(m)?)), _ => fail Bad {} }
+}
+
+/// The error without the password, should the server repeat it.
+priv fn Conn.hidden(c: Conn, e: Error) -> Error {
+    if c.secret != "" && e is .Said { code, message, at } { .Said { code: code.replace(c.secret, "…"), message: message.replace(c.secret, "…"), at } } else { e.clone() }
+}
