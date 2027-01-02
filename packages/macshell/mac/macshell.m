@@ -590,14 +590,6 @@ int32_t blood_macshell_closing(void) {
     return window != nil && (window.styleMask & NSWindowStyleMaskClosable) && e.locationInWindow.y > window.contentLayoutRect.size.height - 40;
 }
 
-int32_t blood_macshell_swap(const uint8_t *one, uint64_t one_len, const uint8_t *other, uint64_t other_len) {
-    @autoreleasepool {
-        NSString *a = [[NSString alloc] initWithBytes:one length:one_len encoding:NSUTF8StringEncoding];
-        NSString *b = [[NSString alloc] initWithBytes:other length:other_len encoding:NSUTF8StringEncoding];
-        return a != nil && b != nil && renamex_np(a.fileSystemRepresentation, b.fileSystemRepresentation, RENAME_SWAP) == 0;
-    }
-}
-
 // `SecItemDelete` refuses if another version of the app saved the password, but these older functions do not. Whether it is gone.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
