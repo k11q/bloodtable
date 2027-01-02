@@ -65,6 +65,7 @@ There is no download for Linux yet, but the app can be built there. `.github/wor
 - Passwords are kept by the keyring of the desktop, where these pages say Keychain. GNOME Keyring was tried. KWallet and KeePassXC offer the same service, and were not. If it is locked, the desktop asks you to unlock it. If you do not, the app asks for the password
 - Without a keyring, the app says so and asks for passwords each time. They are never written into a file, but can come from a variable, a file or a command. Sentinels with their own password then do not work
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
+- On GNOME, the window opens through X11, because it would have no title bar with Wayland yet. On a screen that is scaled by a fraction, such as 150%, it can look a little blurred. With `BLOODTABLE_WAYLAND=1` it uses Wayland anyway
 - Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
 - Symbols are drawings of our own font, which the app writes to `~/.cache/bloodtable`, or where `XDG_CACHE_HOME` says. An SVG in a cell is drawn if it
   has only shapes: one with text, pictures, styles or filters stays text
