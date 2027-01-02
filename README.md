@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Cloudflare D1, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, MongoDB, DynamoDB, etcd, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, D1, MongoDB, DynamoDB, etcd, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -142,7 +142,7 @@ its saved password is deleted, so that it cannot reach another server.
 
 **Import…**, in the menu of **+** above the list, takes over the connections of TablePlus, Sequel Ace, DBeaver, DataGrip and other JetBrains apps,
 Beekeeper Studio, MySQL Workbench, and Navicat (from **Export Connections**). It also finds databases in a project
-folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring and .NET. You choose what to
+folder: in `.env` and compose files, and in the settings of Rails, Prisma, WordPress, Spring, .NET and Wrangler. You choose what to
 keep before anything is saved. With **Passwords too**, those of the app come along. If they are in the Keychain, macOS asks you about
 each one. Saved queries come along from Beekeeper Studio and DBeaver. SSH keys that TablePlus copied have to be chosen again.
 What you have already is marked, and you can skip it, add a copy, or replace the old one, which keeps its group, tags and safety.
@@ -888,8 +888,8 @@ anything runs, the database is read again, and if it is not as it was compared, 
 except in MySQL and MariaDB, which stop at the first statement that fails. **Compare also** adds triggers,
 functions and types, and the order of columns, which PostgreSQL cannot change. Sequences, users and options of tables are not compared or not changed.
 The list can be filtered by name and by what happens, and **Definitions** shows the SQL of both side by side. The SQL for what is chosen can be copied,
-saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite and
-libSQL.
+saved as a file or opened in a tab. **Save this comparison** puts it into the list of **Compare Structure with…** for both of its connections. This works for PostgreSQL, MySQL, MariaDB, SQLite,
+libSQL and Cloudflare D1.
 
 **Copy to a connection…** in the menu of one or several tables, or of selected rows, writes them to another connection, also
 of another kind. Choose the name and schema there. A new table gets fitting types, its key, its simple indexes and the foreign
@@ -1124,6 +1124,17 @@ an SSH server that leads to a socket, because there is only one server at the en
   statement by hanging up. If the server then does not answer, the app says that it cannot tell, and connects again. After a few seconds without use
   the server forgets settings that you made with `pragma`, except those under **Run after connecting**. `attach`, `vacuum` and
   temporary tables do not exist there. A table cannot be built again while a view uses it, or while any view is broken: drop the view first.
+- Cloudflare D1: **tested with a server on this Mac that answers as the documents of Cloudflare say, and not yet with a real account.** Enter the ID of the account and a
+  token, and choose a database, or paste `d1://:TOKEN@ACCOUNT_ID/DATABASE`. The ID is in the dashboard under **Workers & Pages**, and a token with the right
+  **Account, D1, Edit** is made at `dash.cloudflare.com/profile/api-tokens`. It is only sent to `api.cloudflare.com`, always encrypted.
+  - Tables, views, pages, filters, sorting, structure, indexes and triggers are as for SQLite. **Only the app makes a connection read-only**; a token with D1 Read is safer.
+  - Whole numbers of any size are shown and saved exactly. Only what a statement such as `insert … returning` gives back is rounded by D1 above 9007199254740991, and then it says **about**.
+  - A save goes as one batch: all changes or none, and only if each row is as it was loaded. Cloudflare promises that a batch is one transaction only for its Workers, so the app
+    checks it first. If it cannot see that, it only saves one row at a time and changes no structure. If Cloudflare fails after a change may have run, the app says that it does not know, and sends nothing again.
+  - There are no transactions that stay open, so **Commit** and `begin` do not exist; several statements can still run in one transaction. `attach`, `vacuum`, temporary tables and
+    most of `pragma` do not exist either. Foreign keys are always on, so a table that others lead to cannot be built again.
+  - Files cannot be imported or copied into it: use `wrangler d1 execute` for that. A backup reads one table after the other, so changes meanwhile can be in a part of it.
+  - D1 allows 30 seconds and 50 MB for one answer, 100 columns, 100 values in a statement, 50 bytes in a pattern of `like`, and Cloudflare 1200 requests in five minutes. A page takes two.
 - PGlite: a running statement cannot be stopped, and only one program can be connected.
 - Only TLS 1.3.
 - When something took longer than 20 seconds and you are in another app, a notification says that it ended. macOS asks
@@ -1248,6 +1259,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/oraclelook.blood`, `app/rows/oracleedits.blood` | Filters and changes for Oracle, with values written as the type of the column wants them |
 | `app/session/neo4j.blood`, `app/session/neo4j_wire.blood` | Asks Neo4j, and makes rows of its nodes and relationships |
 | `app/rows/cypherlook.blood`, `packages/sqltext/src/cypher.blood` | Which nodes a label shows, and what Cypher does |
+| `app/session/d1.blood` | Asks Cloudflare D1, and sends what belongs together as one batch |
 | `app/session/etcd.blood`, `app/session/etcd_wire.blood`, `app/session/etcd_run.blood` | Asks etcd for keys and members, logs in, and runs commands |
 | `app/session/etcdkeys.blood`, `packages/sqltext/src/etcd.blood` | Keys as rows with filters and changes, and what each command does |
 | `app/session/influx.blood`, `app/session/influx_wire.blood`, `app/session/influx_rows.blood` | Asks InfluxDB, sends each request once, and reads JSON and the CSV of Flux |
@@ -1311,6 +1323,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/rowtext/` | Writes rows as CSV, JSON, SQL or Markdown, and reads CSV and JSON |
 | `packages/sqltext/` | Splits SQL into statements, tells if one changes something, completes and formats it, and fills in values |
 | `packages/structure/` | Reads what a table is made of, and writes the SQL that changes it |
+| `packages/d1/` | The requests and answers of Cloudflare D1, and what it refuses, in words |
 | `packages/dbml/` | Reads and writes DBML, the plan of a database as text |
 | `packages/tablemap/` | Places tables, and the lines between them |
 | `packages/charts/` | Turns columns into series, points and axes with round steps |
