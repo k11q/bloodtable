@@ -40,15 +40,31 @@ app)
     blood pkg fetch; blood check > /dev/null
     blood build bloodtable.main -o "$work/bloodtable" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -80; exit 1; }
     Xvfb :9 -screen 0 1280x800x24 > /dev/null 2>&1 & sleep 2
-    mkdir "$work/home"
-    HOME=$work/home XDG_CONFIG_HOME= DISPLAY=:9 "$work/bloodtable" > "$out/app-run.log" 2>&1 & p=$!
-    sleep 15
-    DISPLAY=:9 import -window root "$out/app.png"
-    find "$work/home" -type f > "$out/app-files.txt"
-    kill -0 $p || { wait $p || echo "The app ended with $?"; cat "$out/app-run.log"; exit 1; }
-    kill $p;;
+    export DISPLAY=:9 HOME=$work/home XDG_CONFIG_HOME=$work/home/conf XDG_CACHE_HOME=
+    mkdir -p "$XDG_CONFIG_HOME/bloodtable"
+    sqlite3 "$work/shop.db" "create table orders (id integer primary key, city text); insert into orders (city) values ('Oslo'), ('Lima')"
+    cat > "$XDG_CONFIG_HOME/bloodtable/connections.json" <<J
+{"version": 1, "connections": [
+    {"id": "a", "name": "Shop", "engine": "Postgres", "user": "me", "database": "shop", "place": {"Host": {"host": "127.0.0.1", "port": 1}}},
+    {"id": "b", "name": "Orders", "engine": "Sqlite", "place": {"File": {"0": "$work/shop.db"}}}
+]}
+J
+    start() { "$work/bloodtable" "$@" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; }
+    shot() { import -window root "$out/$1.png"; kill -0 $p || { cat "$out/app-run.log"; exit 1; }; }
+    press() { xdotool windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)" "$@"; sleep 3; }
+    start; shot app
+    press type Shop; press key Return; shot app-password
+    press type hunter2hunter2; press key Return; shot app-failure
+    kill $p; start "$work/shop.db"; shot app-database; kill $p
+    (cd "$work/home"; find . -type f -not -path '*mesa*') | tee "$out/app-files.txt"
+    if grep -rl hunter2hunter2 "$work/home"; then echo "The password is in a file"; exit 1; fi;;
 tests)
     blood pkg fetch
     blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
-    tail -5 "$out/tests.log";;
+    tail -5 "$out/tests.log"
+    grep -i skip "$out/tests.log" | head -40
+    # Temporary: DuckDB itself, once.
+    curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-amd64.tar.gz | tar xz -C "$work" libduckdb.so
+    DUCKDB_LIBRARY=$work/libduckdb.so blood test bloodtable.duckdb_tests > "$out/duckdb.log" 2>&1 || { tail -40 "$out/duckdb.log"; exit 1; }
+    tail -3 "$out/duckdb.log";;
 esac
