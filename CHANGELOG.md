@@ -9,6 +9,7 @@ The newest changes are first. A release has the lines below its version.
 - On Linux, the logos, the coloured drawings and the symbols are there. An SVG in a cell is drawn if it has only shapes
 - On Linux, the keys are written as words, such as Ctrl+Shift+O, and none needs the Super key or one that GNOME or KDE take. In a terminal, Control and a letter reach the program, and Ctrl+Shift+C and Ctrl+Shift+V copy and paste
 - On Linux, passwords are saved in the keyring of the desktop, tried with GNOME Keyring. Without one, the app says why it asks each time
+- The notes of a new version are shown without the marks around bold words
 
 ## 0.2.1
 
