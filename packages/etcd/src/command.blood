@@ -1,0 +1,166 @@
+/// A small part of what `etcdctl` can do, with the same words.
+namespace etcd
+
+@derive(Eq, Show) pub enum Command {
+    /// Without a `revision`, the newest. A `limit` of 0 is none.
+    Get { keys: Range, limit: u64 = 0, revision: u64 = 0, names: bool = false, counts: bool = false }
+    /// If it `keeps`, the key stays with the lease that it has. Otherwise it gets this one, or none.
+    Put { key: Vec<u8>, value: Vec<u8>, lease: u64 = 0, keeps: bool = false }
+    Delete(Range)
+    /// A new lease for so many seconds.
+    Grant(u64)
+    Revoke(u64)
+    Left { lease: u64, keys: bool = false }
+    Leases
+    Members
+    Status
+}
+
+@derive(Eq, Show) pub struct Problem { pub message: str }
+
+/// What a command does.
+@derive(Copy, Eq, Show) pub enum Effect { Reads, Changes, Destroys }
+
+/// How each command begins, to complete it.
+pub const COMMANDS: [str; 9] = [
+    "del", "endpoint status", "get", "lease grant", "lease list", "lease revoke", "lease timetolive", "member list", "put"
+]
+
+priv const KNOWN: str = "get, put, del, lease grant, lease revoke, lease timetolive, lease list, member list and endpoint status"
+
+/// The words of a line, apart into flags with their values and the others.
+priv struct Words { rest: Vec<Vec<u8>> = [], flags: Vec<(str, str)> = [] }
+
+/// `words` can be any bytes, as keys and values can.
+pub fn command(words: [Vec<u8>]) -> Command fails { Problem } {
+    if words.is_empty() { fail Problem { message: "This is no command." } }
+    let first = std.text.from_utf8_lossy(words[0])
+    let pair = first is "lease" | "member" | "endpoint" && words.len > 1
+    let name = if pair { "${first} ${std.text.from_utf8_lossy(words[1])}" } else { first }
+    if ![c == name for c in COMMANDS].contains(true) { fail Problem { message: "${name} is not supported here. What can be used is ${KNOWN}." } }
+    let w = apart(name, words[(if pair { 2 } else { 1 })..words.len])?
+    let (least, most): (u64, u64) = match name {
+        "get" | "del" => (1, 2), "put" => (2, 2), "member list" | "endpoint status" | "lease list" => (0, 0), _ => (1, 1)
+    }
+    if w.rest.len() < least || w.rest.len() > most { fail Problem { message: usage(name) } }
+    match name {
+        "get" => Command.Get {
+            keys: w.range()?, limit: w.number("--limit")?, revision: w.number("--rev")?, names: w.has("--keys-only"), counts: w.has("--count-only")
+        }
+        "del" => Command.Delete(w.range()?)
+        "put" => {
+            if w.has("--lease") && w.has("--ignore-lease") { fail Problem { message: "Use only one of --lease and --ignore-lease." } }
+            let lease = if w.has("--lease") { lease_id(w.flag("--lease"))? } else { 0 }
+            Command.Put { key: filled(w.rest[0])?, value: w.rest[1].clone(), lease, keeps: w.has("--ignore-lease") }
+        }
+        "lease grant" => {
+            let seconds = std.num.parse_u64(w.text(0)) ?? 0
+            if seconds == 0 { fail Problem { message: usage(name) } }
+            Command.Grant(seconds)
+        }
+        "lease revoke" => Command.Revoke(lease_id(w.text(0))?)
+        "lease timetolive" => Command.Left { lease: lease_id(w.text(0))?, keys: w.has("--keys") }
+        "lease list" => Command.Leases
+        "member list" => Command.Members
+        _ => Command.Status
+    }
+}
+
+priv fn usage(name: str) -> str {
+    match name {
+        "get" => "Write get KEY, get FIRST END, or get KEY --prefix."
+        "del" => "Write del KEY, del FIRST END, or del KEY --prefix."
+        "put" => "Write put KEY VALUE. Text with spaces needs quotes."
+        "lease grant" => "Write lease grant SECONDS."
+        "lease revoke" | "lease timetolive" => "Write ${name} ID. The ID is the one that lease list shows."
+        _ => "${name} has nothing behind it."
+    }
+}
+
+/// The flags of a command, each with whether it has a value.
+priv fn flags(name: str) -> Vec<(str, bool)> {
+    match name {
+        "get" => [("--prefix", false), ("--from-key", false), ("--limit", true), ("--rev", true), ("--keys-only", false), ("--count-only", false)]
+        "del" => [("--prefix", false), ("--from-key", false)]
+        "put" => [("--lease", true), ("--ignore-lease", false)]
+        "lease timetolive" => [("--keys", false)]
+        _ => []
+    }
+}
+
+priv fn apart(name: str, words: [Vec<u8>]) -> Words fails { Problem } {
+    let out = Words {}
+    let (i, ended): (u64, bool) = (0, false)
+    while i < words.len {
+        let text = std.text.from_utf8_lossy(words[i])
+        i += 1
+        if ended || !text.starts_with("-") || text == "-" { out.rest.push(words[i - 1].clone()); continue }
+        if text == "--" { ended = true; continue }
+        let equals = text.find("=") ?? text.len()
+        let flag = text[0..equals].clone()
+        let found = [valued for (f, valued) in flags(name) if f == flag]
+        if found.is_empty() {
+            fail Problem { message: "${name} does not have ${flag} here. Write -- before a key or a value that starts with a dash." }
+        }
+        if out.has(flag) { fail Problem { message: "${flag} is there twice." } }
+        if !found[0] && equals < text.len() { fail Problem { message: "${flag} has no value." } }
+        let value = if equals < text.len() { text[equals + 1..text.len()].clone() } else { "" }
+        if found[0] && equals == text.len() {
+            if i == words.len { fail Problem { message: "${flag} needs a value." } }
+            value = std.text.from_utf8_lossy(words[i])
+            i += 1
+        }
+        out.flags.push((flag, value))
+    }
+    out
+}
+
+priv fn Words.has(w: Words, flag: str) -> bool { [name == flag for (name, _) in w.flags].contains(true) }
+
+priv fn Words.flag(w: Words, flag: str) -> str {
+    for (name, value) in w.flags { if name == flag { return value.clone() } }
+    ""
+}
+
+priv fn Words.text(w: Words, at: u64) -> str { std.text.from_utf8_lossy(w.rest[at]) }
+
+priv fn Words.number(w: Words, flag: str) -> u64 fails { Problem } {
+    if !w.has(flag) { return 0 }
+    std.num.parse_u64(w.flag(flag)) ?? fail Problem { message: "${flag} needs a number." }
+}
+
+priv fn Words.range(w: Words) -> Range fails { Problem } {
+    let (prefix, from) = (w.has("--prefix"), w.has("--from-key"))
+    if [x for x in [prefix, from, w.rest.len() == 2] if x].len() > 1 { fail Problem { message: "Use only one of --prefix, --from-key and a second key." } }
+    if prefix { return starting(w.rest[0]) }
+    if from { return since(w.rest[0]) }
+    let key = filled(w.rest[0])?
+    if w.rest.len() == 1 { return one(key) }
+    let out = Range { from: key, to: filled(w.rest[1])? }
+    if out.is_empty() { fail Problem { message: "The second key must come after the first one." } }
+    out
+}
+
+priv fn filled(key: Vec<u8>) -> Vec<u8> fails { Problem } {
+    if key.is_empty() { fail Problem { message: "A key cannot be empty. With --prefix, that means all keys." } }
+    key.clone()
+}
+
+/// Its tools write a lease as a number with the base 16.
+pub fn lease_text(id: u64) -> str { std.bigint.BigInt.from_u64(id).to_str_radix(16) }
+
+priv fn lease_id(text: str) -> u64 fails { Problem } {
+    let id = std.num.parse_u64_radix(text, 16) ?? 0
+    if id == 0 { fail Problem { message: "${text} is not the ID of a lease." } }
+    id
+}
+
+/// Taking away a lease deletes its keys, and nobody knows here how many.
+pub fn Command.effect(c: Command) -> Effect {
+    match c {
+        .Put { .. } | .Grant(_) => .Changes
+        .Delete(keys) => if keys.is_one() { .Changes } else { .Destroys }
+        .Revoke(_) => .Destroys
+        .Get { .. } | .Left { .. } | .Leases | .Members | .Status => .Reads
+    }
+}

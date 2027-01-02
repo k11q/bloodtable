@@ -1,0 +1,157 @@
+/// Sends requests to the gateway of etcd, as JSON over HTTP. Each one has its own connection. The password and the token never leave this file,
+/// except to the server.
+namespace bloodtable.session
+
+/// The most of an answer that is read. The server itself takes values of up to 1.5 MB, if it is not set up for more.
+priv const ETCD_MOST: u64 = 64_000_000
+priv const ETCD_ONCE: str = "It is not known whether this was saved. It was not sent again."
+priv const NOT_ETCD: str = "This server is not etcd."
+
+@derive(Eq, Show) priv enum EtcdFail {
+    /// The server said no.
+    Fault(etcd.Fault)
+    /// This app said no, or stopped it.
+    Said(str)
+    /// The answer is larger than `ETCD_MOST`.
+    Large
+    Lost(str)
+}
+
+priv struct Etcd {
+    door: bloodtable.route.Door
+    server: httpwire.Server
+    ca_file: Option<str>
+    encrypted: bool
+    /// Empty if nobody has to log in.
+    user: str
+    password: str
+    /// What the server gave for them. It runs out after a while.
+    token: str = ""
+    writable: bool = false
+    pages: Option<EtcdPages> = .None
+    stop: Option<sqlite.Stopper> = .None
+    /// In seconds, or 0, for all that one request of the user takes, which `started` then.
+    limit: u64 = 0
+    started: u64 = 0
+}
+
+/// How to reach the server. Refuses to send keys and a password where others can read them.
+priv fn etcd_config(url: str, door: bloodtable.route.Door) -> Etcd fails { EtcdFail } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail EtcdFail.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail EtcdFail.Said("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    if !encrypted && !bloodtable.server.is_private(url, door) {
+        fail EtcdFail.Said("Others on the network could read the keys and the password, so nothing was sent. Turn on the encryption, or connect through SSH.")
+    }
+    if c.user == "" && found.password != "" { fail EtcdFail.Said("Authentication failed: there is a password, but no user.") }
+    Etcd {
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+        door: door.clone(), encrypted, ca_file: server.ca_file.clone(), user: c.user.clone(), password: found.password.clone()
+    }
+}
+
+priv fn etcd_text(e: EtcdFail) -> str {
+    match e { .Fault(f) => f.text(), .Said(m) | .Lost(m) => m.clone(), .Large => "The answer is larger than 64 MB. Ask for fewer keys with --limit." }
+}
+
+priv fn etcd_failure(e: EtcdFail) -> Reply { if e is .Lost(m) { .Lost(m.clone()) } else { .Failed(etcd_text(e)) } }
+
+/// Why it must end now, or nothing.
+priv fn etcd_why(e: Etcd) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if e.stop is .Some(s) && s.is_stopped() { return STOPPED }
+    if e.limit > 0 && std.sys.Clock.now() - e.started > e.limit * bloodtable.SECOND_NS { TOO_LONG } else { "" }
+}
+
+/// Gets a token for the user, if there is one. Returns what the user should know.
+priv fn etcd_login(mut e: Etcd) -> str
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    e.token = ""
+    if e.user == "" { return "" }
+    match try etcd_send(e, etcd.login(e.user, e.password)) {
+        .Ok(v) => {
+            e.token = etcd.token(v)
+            // It becomes a line of each request.
+            if e.token == "" || [b <= 32 || b == 127 for b in std.bytes.of_str(e.token)].contains(true) { fail EtcdFail.Said(NOT_ETCD) }
+            ""
+        }
+        .Err(.Fault(f)) if f.is_open() => {
+            e.user = ""
+            "This server has no login turned on, so everyone who reaches it can read and change all keys."
+        }
+        .Err(p) => fail p
+    }
+}
+
+/// Asks for something that only reads. If the token ran out, it gets another one and asks once more.
+priv fn etcd_ask(mut e: Etcd, ask: etcd.Ask) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    match try etcd_send(e, ask) {
+        .Err(.Fault(f)) if f.has_expired() && e.user != "" => {
+            let _ = etcd_login(mut e)?
+            etcd_send(e, ask)?
+        }
+        .Err(p) => fail p
+        .Ok(v) => v
+    }
+}
+
+/// Sends something that changes keys, once, whatever happens. Says if it is not known whether that worked.
+priv fn etcd_change(mut e: Etcd, ask: etcd.Ask) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    // The server has no setting that refuses changes.
+    if !e.writable { fail EtcdFail.Said(READ_ONLY) }
+    // A new token cannot have run out.
+    let _ = etcd_login(mut e)?
+    let why = etcd_why(e)
+    if why != "" { fail EtcdFail.Said(why) }
+    match try etcd_send(e, ask) {
+        .Ok(v) => v
+        .Err(.Fault(f)) if f.is_sure() => fail EtcdFail.Fault(f)
+        .Err(.Said(m)) if !(m == STOPPED || m == TOO_LONG) => fail EtcdFail.Said(m)
+        .Err(.Lost(m)) => fail EtcdFail.Lost("${m}\n${ETCD_ONCE}")
+        .Err(p) => fail EtcdFail.Said("${etcd_text(p)}\n${ETCD_ONCE}")
+    }
+}
+
+/// Sends one request and reads all of the answer.
+priv fn etcd_send(e: Etcd, ask: etcd.Ask) -> std.json.Value
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if e.token != "" { headers.push(("Authorization", e.token.clone())) }
+    let (status, text) = etcd_exchange(e, httpwire.Request { path: ask.path.clone(), headers, body: ask.body.clone() })?
+    if status >= 400 { fail EtcdFail.Fault(etcd.fault(status, text)) }
+    let found: Option<std.json.Value> = try std.json.Value.parse(text)
+    if status == 200 && found is .Some(v) && v is .Object { .. } { return v }
+    fail EtcdFail.Lost("${NOT_ETCD} It answered with status ${status}.")
+}
+
+priv fn etcd_exchange(e: Etcd, request: httpwire.Request) -> (u16, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let why = etcd_why(e)
+    if why != "" { fail EtcdFail.Said(why) }
+    let roots: Option<tls.TrustStore> = if e.encrypted {
+        .Some(
+            match e.ca_file {
+                .Some(file) => try { bloodtable.server.roots(file)? } catch { p => fail EtcdFail.Said("${p}") }
+                .None => try { tls.TrustStore.system()? } catch { p => fail EtcdFail.Said("${p}") }
+            }
+        )
+    } else { .None }
+    let socket = try { bloodtable.route.open(e.door)? } catch { p => fail EtcdFail.Lost("${p}") }
+    let answer = try {
+        httpwire.send_while(e.server, move socket, move roots, request) { => why = etcd_why(e); why == "" }?
+    } catch { p => fail etcd_wrong(p, why) }
+    defer answer.close()
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let more = try { answer.read_while(mut raw) { => why = etcd_why(e); why == "" }? } catch { p => fail etcd_wrong(p, why) }
+        if raw.len() > ETCD_MOST { fail EtcdFail.Large }
+        if !more { return (answer.status, std.text.from_utf8_lossy(raw.view_of())) }
+    }
+}
+
+priv fn etcd_wrong(e: httpwire.Error, why: str) -> EtcdFail {
+    match e { .Stopped => .Said(why.clone()), .Tls(m) => .Said("${NO_TLS}${m}"), .Config(m) => .Said(m.clone()), .Io(m) | .Protocol(m) => .Lost(m.clone()) }
+}

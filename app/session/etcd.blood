@@ -1,0 +1,284 @@
+/// Answers requests from etcd. `etcd_wire.blood` sends them, and `etcdkeys.blood` says how keys become rows.
+namespace bloodtable.session
+
+/// How many names of keys are listed together, and how many such lists the search for prefixes may take.
+priv const ETCD_NAMES: u64 = 1000
+priv const ETCD_LOOKS: u64 = 100
+/// How many values are read first, and how many bytes of them together once it is known how long they are.
+priv const ETCD_FIRST: u64 = 20
+priv const ETCD_TOGETHER: u64 = 4_000_000
+/// For how many leases of a page the rest is asked for, which takes a request for each.
+priv const ETCD_LEASES: u64 = 100
+priv const ETCD_CLASH: str = "A key was added, changed or deleted by someone else since these were loaded, so nothing was saved."
+
+/// Where the pages begin that were loaded before, all as they were at one revision. `at` is the page that is shown.
+priv struct EtcdPages { keys: etcd.Range, revision: u64 = 0, marks: Vec<(u64, Vec<u8>)> = [], at: u64 = 0 }
+
+pub fn etcd_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let e = etcd_config(url, door)?
+        if errand is .Serve { talk, writable, start, .. } {
+            e.stop = .Some(talk.stop.sqlite)
+            e.limit = start.limit
+            e.writable = writable
+        }
+        e.started = std.sys.Clock.now()
+        let (version, told) = etcd_greet(mut e)?
+        let .Serve { talk, writable, start, .. } = errand else { return .Some(.Tested { server: "etcd ${version}", ms: 0 }) }
+        let bad = run_start(talk, start) { line => try { etcd_run(mut e, line, 1)? } catch { p => etcd_failure(p) } }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        e.started = std.sys.Clock.now()
+        if start.quiet { reply(talk, .Alive) } else {
+            let (tables, lacks) = etcd_tables(mut e)?
+            say(talk, [line.clone() for line in [told, lacks] if line != ""])
+            reply(talk, .Tables(tables))
+        }
+        serve(talk) { request => (guarded(writable, request, .Etcd) { etcd_answer(mut e, talk, request) }, .None) }
+    } catch { p => {
+        let r = etcd_failure(p)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+/// Finds out whether this is etcd, which version, and whether it takes the login. Also what the user should know.
+priv fn etcd_greet(mut e: Etcd) -> (str, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let (status, text) = etcd_exchange(e, httpwire.Request { method: "GET", path: "/version" })?
+    let found: Option<std.json.Value> = try std.json.Value.parse(text)
+    let version = if found is .Some(v) && status == 200 { etcd.text_at(v, "etcdserver") } else { "" }
+    if version == "" { fail EtcdFail.Said(NOT_ETCD) }
+    let parts = [std.num.parse_u64(p) ?? 0 for p in "${version}.0".split(".")]
+    if parts[0] < 3 || parts[0] == 3 && parts[1] < 4 {
+        fail EtcdFail.Said("This server is etcd ${version}. The app needs 3.4 or later.")
+    }
+    let told = etcd_login(mut e)?
+    // The first answer needs no login, and every user may have this one.
+    let _ = etcd_ask(mut e, etcd.Command.Members.ask())?
+    (version, told)
+}
+
+priv fn etcd_answer(mut e: Etcd, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    e.started = std.sys.Clock.now()
+    if request is .Browse { look, .. } | .Count { look, .. } { if bloodtable.etcdkeys.refusal(look) is .Some(why) { return .Failed(why) } }
+    try {
+        match request {
+            .Tables => {
+                let (tables, lacks) = etcd_tables(mut e)?
+                say(talk, if lacks == "" { [] } else { [lacks] })
+                reply(talk, .Tables(tables))
+                .Catalog(sqltext.Catalog {})
+            }
+            .Browse { table, look, offset, rows } => etcd_browse(mut e, bloodtable.etcdkeys.range(table, look), offset, rows)?
+            .Count { table, look, exact, .. } => {
+                let keys = bloodtable.etcdkeys.range(table, look)
+                let n = if keys.is_empty() { 0 } else { etcd.found(etcd_ask(mut e, etcd.Command.Get { keys, counts: true }.ask())?).count }
+                .Counted { table: table.clone(), look: look.clone(), total: .Some(.Exact(n)), exact }
+            }
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, line =>
+                e.started = std.sys.Clock.now()
+                try { etcd_run(mut e, line, request.most())? } catch { p => etcd_failure(p) }
+            }
+            .Save(changes) => etcd_save(mut e, changes)?
+            .Whole(line) => etcd_whole(mut e, line)?
+            .Ping => { let _ = etcd_ask(mut e, etcd.Command.Members.ask())?; .Alive }
+            .Sessions => etcd_activity(mut e)?
+            .Vitals { .. } => etcd_vitals(mut e)?
+            .EndSession { .. } => .Failed("Members of a cluster are not ended here.")
+            .Explain { .. } => .Failed("etcd has no plans.")
+            .Values { .. } => .Failed("etcd cannot list values.")
+            .Structure(_) => .Failed("Keys have no structure.")
+            .Alter { .. } => .Failed("Change keys with commands.")
+            .Export(_) | .Dump(_) | .Import(_) => .Failed("Files are not supported for etcd yet. Rows can be copied.")
+            _ => usual(talk, request, .Etcd)
+        }
+    } catch { p => etcd_failure(p) }
+}
+
+/// All keys, and the prefixes that several can share. Also what one should know about them.
+priv fn etcd_tables(mut e: Etcd) -> (Vec<Table>, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let (names, whole) = try { etcd_folders(mut e)? } catch {
+        EtcdFail.Fault(f) if f.is_denied() && e.user != "" => return (etcd_own_tables(mut e)?, "This user may only read a part of the keys.")
+        p => fail p
+    }
+    let out: Vec<Table> = [bloodtable.etcdkeys.table("*")]
+    for name in names { if (try std.text.from_utf8(name)) is .Ok(text) { out.push(bloodtable.etcdkeys.table("${text}*")) } }
+    (out, if whole { "" } else { "There are more prefixes than the ${names.len()} in the list. Filter all keys by the start of another one." })
+}
+
+/// The prefixes that end with a slash, without reading all keys: after each one it goes on behind it. Where there is only one, those in it are
+/// more useful. Also whether these are all.
+priv fn etcd_folders(mut e: Etcd) -> (Vec<Vec<u8>>, bool)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let (found, inside, left): (Vec<Vec<u8>>, Vec<u8>, u64) = ([], [], ETCD_LOOKS)
+    loop {
+        let (names, rest): (Vec<Vec<u8>>, etcd.Range) = ([], etcd.starting(inside))
+        loop {
+            if left == 0 { return (names, false) }
+            left -= 1
+            let some = etcd.found(etcd_ask(mut e, etcd.Command.Get { keys: rest.clone(), limit: ETCD_NAMES, names: true }.ask())?)
+            for p in some.pairs {
+                if etcd.folder(p.key, inside) is .Some(name) && (names.is_empty() || names[names.len() - 1] != name) { names.push(name) }
+            }
+            if !some.more || some.pairs.is_empty() { break }
+            let last = some.pairs[some.pairs.len() - 1].key.clone()
+            rest.from = if etcd.folder(last, inside) is .Some(name) { etcd.after(name) } else { etcd.behind(last) }
+            if rest.is_empty() { break }
+        }
+        if names.is_empty() { return (found, true) }
+        if names.len() > 1 { return (names, true) }
+        inside = names[0].clone()
+        found = names
+    }
+}
+
+/// What the roles of the user let it read.
+priv fn etcd_own_tables(mut e: Etcd) -> Vec<Table>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let names: Vec<str> = []
+    for role in etcd.roles(etcd_ask(mut e, etcd.roles_of(e.user))?) {
+        for keys in etcd.readable(etcd_ask(mut e, etcd.rights_of(role))?) {
+            let .Ok(text) = try std.text.from_utf8(keys.from) else { continue }
+            let name = if keys.is_one() { text } else { "${text}*" }
+            if !names.contains(name) { names.push(name) }
+        }
+    }
+    names.sort()
+    [bloodtable.etcdkeys.table(name) for name in names]
+}
+
+/// Gives `on` up to `most` keys with their values, and never more at once than fits. Returns the key that comes next, if there is one.
+/// A `revision` of 0 becomes the newest, and then stays.
+@inline
+priv fn etcd_each(mut e: Etcd, keys: etcd.Range, mut revision: u64, most: u64, on: |etcd.Pair| -> ()) -> Option<Vec<u8>>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let (rest, left, step) = (keys.clone(), most, ETCD_FIRST)
+    while left > 0 && !rest.is_empty() {
+        let limit = std.num.min(step, left)
+        let some = match try etcd_ask(mut e, etcd.Command.Get { keys: rest.clone(), limit, revision }.ask()) {
+            .Ok(v) => etcd.found(v)
+            .Err(.Large) if limit > 1 => { step = limit / 2; continue }
+            .Err(p) => fail p
+        }
+        if revision == 0 { revision = some.revision }
+        if some.pairs.is_empty() { return .None }
+        let bytes = 0u64
+        for p in some.pairs { bytes += p.value.len(); on(p) }
+        rest.from = etcd.behind(some.pairs[some.pairs.len() - 1].key)
+        if !some.more { return .None }
+        left = left.saturating_sub(some.pairs.len())
+        step = std.num.max(std.num.min(ETCD_TOGETHER * some.pairs.len() / (bytes + 1), ETCD_NAMES), 1)
+    }
+    if rest.is_empty() { .None } else { .Some(rest.from.clone()) }
+}
+
+/// One page. The next ones are of the same revision, and loading it again takes the newest.
+priv fn etcd_browse(mut e: Etcd, keys: etcd.Range, offset: u64, count: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let known = std.mem.replace(mut e.pages, .None)
+    let pages = if known is .Some(p) && p.keys == keys && offset > 0 { p } else { EtcdPages { keys: keys.clone() } }
+    if pages.at == offset { pages.revision = 0 }
+    let from = if offset == 0 { keys.from.clone() } else { etcd_place(mut e, pages, offset)? }
+    let (found, revision): (Vec<etcd.Pair>, u64) = ([], pages.revision)
+    let rows: Vec<Vec<Cell>> = []
+    let next = etcd_each(mut e, etcd.Range { from, ..keys.clone() }, mut revision, count) { p =>
+        rows.push(etcd_row(p))
+        found.push(etcd.Pair { value: [], ..p.clone() })
+    }?
+    let leases = etcd_rests(mut e, found)?
+    for i in 0..rows.len() { rows[i].push(etcd_rest(found[i].lease, leases)) }
+    pages.revision = revision
+    pages.at = offset
+    pages.marks = [m.clone() for m in pages.marks if m.0 <= offset]
+    if next is .Some(key) { pages.marks.push((offset + rows.len(), key.clone())) }
+    e.pages = .Some(pages)
+    .Rows(
+        Rows {
+            columns: bloodtable.etcdkeys.columns(), kinds: [.Text, .Text, .Number, .Number, .Number, .Text, .Number], rows, more: next is .Some(_)
+        }
+    )
+}
+
+/// The key that a page begins with. If it is not known, because the connection is new, the names before it are counted.
+priv fn etcd_place(mut e: Etcd, pages: EtcdPages, offset: u64) -> Vec<u8>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    for (at, key) in pages.marks { if at == offset { return key.clone() } }
+    let (rest, left) = (pages.keys.clone(), offset)
+    while left > 0 {
+        let some = etcd.found(etcd_ask(mut e, etcd.Command.Get { keys: rest.clone(), limit: std.num.min(left, ETCD_NAMES), names: true }.ask())?)
+        if some.pairs.is_empty() { break }
+        rest.from = etcd.behind(some.pairs[some.pairs.len() - 1].key)
+        left = left.saturating_sub(some.pairs.len())
+        if !some.more { break }
+    }
+    rest.from.clone()
+}
+
+/// The cells of a key, without the last one.
+priv fn etcd_row(p: etcd.Pair) -> Vec<Cell> {
+    [
+        key_cell(p.key), etcd_cell(p.value), .Text("${p.version}"), .Text("${p.created}"), .Text("${p.changed}")
+        if p.lease == 0 { .Null } else { .Text(etcd.lease_text(p.lease)) }
+    ]
+}
+
+priv fn etcd_cell(value: Vec<u8>) -> Cell {
+    if (try std.text.from_utf8(value)) is .Ok(text) { full_cell(text) } else { blob_cell(value, value.len()) }
+}
+
+/// What is left of the first leases of these keys, in seconds.
+priv fn etcd_rests(mut e: Etcd, found: [etcd.Pair]) -> Vec<etcd.Lease>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let out: Vec<etcd.Lease> = []
+    for p in found {
+        if out.len() == ETCD_LEASES { break }
+        if p.lease == 0 || [l.id == p.lease for l in out].contains(true) { continue }
+        out.push(etcd.lease(etcd_ask(mut e, etcd.Command.Left { lease: p.lease }.ask())?))
+    }
+    out
+}
+
+/// A lease that is over is about to delete its keys. One that was not asked about is when someone opens the cell.
+priv fn etcd_rest(lease: u64, known: [etcd.Lease]) -> Cell {
+    if lease == 0 { return .Null }
+    for l in known { if l.id == lease { return .Text("${l.left ?? 0}") } }
+    .Partial("…")
+}
+
+/// Reads one value, or the rest of its lease. `line` has the column and the key.
+priv fn etcd_whole(mut e: Etcd, line: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let words = sqltext.redis_words(line) ?? []
+    let some = etcd.found(etcd_ask(mut e, etcd.Command.Get { keys: etcd.one(words[1]) }.ask())?)
+    if some.pairs.is_empty() { return .Failed(NO_ROW) }
+    let p = some.pairs[0].clone()
+    match std.text.from_utf8_lossy(words[0]) {
+        "value" => if (try std.text.from_utf8(p.value)) is .Ok(text) { whole(text) } else { whole_bytes(p.value.clone()) }
+        "ttl" => if etcd_rest(p.lease, etcd_rests(mut e, [p])?) is .Text(left) { .Whole(.Some(left)) } else { .Whole(.None) }
+        _ => .Failed(NO_ROW)
+    }
+}
+
+/// Saves all changes or none, if nobody changed one of the keys since.
+priv fn etcd_save(mut e: Etcd, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let (all, unchanged): (Vec<etcd.Command>, Vec<(Vec<u8>, u64)>) = ([], [])
+    for c in changes {
+        let .Ok(command) = try sqltext.etcd_command(c.sql) else { return .Failed("This change cannot be sent.") }
+        all.push(command)
+        for check in c.checks { if check is .Unchanged { key, revision } { unchanged.push((std.bytes.of_str(key), std.num.parse_u64(revision) ?? 0)) } }
+    }
+    // Without its revision, a change could undo what someone else did.
+    if unchanged.len() != all.len() { return .Failed("This change cannot be sent.") }
+    match try etcd_change(mut e, etcd.transaction(unchanged, all)) {
+        .Ok(v) => if etcd.has_changed(v) { .Saved } else { .Failed(ETCD_CLASH) }
+        .Err(.Fault(f)) => .Failed("${f.text()}\nNothing was saved.")
+        .Err(p) => fail p
+    }
+}
