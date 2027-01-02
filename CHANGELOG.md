@@ -2,11 +2,12 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.3.0
 
-- Neo4j: labels and types of relationships as rows with filters, sorting and pages, queries in Cypher that show nodes, relationships and paths, plans, and the indexes and constraints of a label. Encrypted connections need TLS 1.3; SSH is another safe way. Nodes are only read here, and a statement of your own can change them
 - An early version for Linux: a package for Ubuntu and Debian on x86-64, which says when a newer one is out. **Linux** in the README says how to install it and what does not work there
+- Neo4j: labels and types of relationships as rows with filters, sorting and pages, queries in Cypher that show nodes, relationships and paths, plans, and the indexes and constraints of a label. Encrypted connections need TLS 1.3; SSH is another safe way. Nodes are only read here, and a statement of your own can change them
 - On Linux, the logos, the coloured drawings and the symbols are there. An SVG in a cell is drawn if it has only shapes
+- On Linux, the keys are written as words, such as Ctrl+Shift+O, and none needs the Super key or one that GNOME or KDE take. In a terminal, Control and a letter reach the program, and Ctrl+Shift+C and Ctrl+Shift+V copy and paste
 - On Linux, passwords are saved in the keyring of the desktop, tried with GNOME Keyring. Without one, the app says why it asks each time
 - The notes of a new version are shown without the marks around bold words
 

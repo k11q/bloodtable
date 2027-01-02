@@ -73,7 +73,24 @@ damaged download. The package itself is not signed, so it does not protect you f
 
 `.github/workflows/linux.yml` has all that is needed to build it, and `packaging/linux/deb.sh` makes the package.
 
-- Control is the key that these pages and the menus call ⌘, and the Super key is ⌃. There is no menu bar: the search finds all commands
+- The keys are written as words there, and Control and Alt take the place of ⌘ and ⌥: ⇧⌘O is Ctrl+Shift+O. No shortcut needs the Super key. There is no menu bar: the search finds all commands, and **Keyboard Shortcuts** lists them
+- These have another key, because the desktop has theirs, or other apps use one that people know:
+
+  | | |
+  | --- | --- |
+  | Previous, next tab | Ctrl+Page Up, Ctrl+Page Down |
+  | Last used tab, the one used longest ago | Ctrl+Tab, Ctrl+Shift+Tab. They go there at once, without the list |
+  | Previous, next connection | Ctrl+Alt+Page Up, Ctrl+Alt+Page Down |
+  | Back, forward | Ctrl+Alt+, and Ctrl+Alt+. |
+  | Find and replace | Ctrl+H |
+  | Redo | Ctrl+Y, and Ctrl+Shift+Z |
+  | Suggest what comes next | Ctrl+Space |
+  | Previous, next statement | Alt+Page Up, Alt+Page Down |
+  | First, last page | Ctrl+Home, Ctrl+End |
+  | Move by words, delete a word | Ctrl with an arrow, Backspace or Delete |
+
+- In a terminal, Control and a letter reach the program. The app has Ctrl+Shift+C, V and A to copy, paste and select all, Ctrl+Shift+F to find and Ctrl+Shift+W to close the tab. Alt is always Meta
+- With Vim or Emacs keys, Control belongs to them in the editor, such as Ctrl+R and Ctrl+W, and the app gets what they do not know. Ctrl+Q always quits the app, so neither they nor a terminal get it
 - Passwords are kept by the keyring of the desktop, where these pages say Keychain. GNOME Keyring was tried. KWallet and KeePassXC offer the same service, and were not. If it is locked, the desktop asks you to unlock it. If you do not, the app asks for the password
 - Without a keyring, the app says so and asks for passwords each time. They are never written into a file, but can come from a variable, a file or a command. Sentinels with their own password then do not work
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
