@@ -1,0 +1,130 @@
+/// Filters and changes for Oracle, as SQL. `app/session/oracle_server_tests.blood` runs such statements.
+namespace bloodtable.oraclelook_tests
+
+priv fn table() -> bloodtable.session.Table {
+    bloodtable.session.Table {
+        schema: "ANN", name: "Items", key: ["ID"],
+        types: bloodtable.session.Types { all: [
+            bloodtable.session.Typed { name: name.clone(), kind: kind.clone() }
+            for (name, kind) in [
+                ("ID", "NUMBER(10)"), ("NAME", "VARCHAR2(20 CHAR)"), ("SEEN", "DATE"),
+                ("AT", "TIMESTAMP(6) WITH TIME ZONE"), ("NOTE", "CLOB"), ("RAW", "RAW(16)"), ("FILE", "BLOB")
+                ("PARTS", "JSON"), ("SHAPE", "MDSYS.SDO_GEOMETRY")
+            ]
+        ] }
+    }
+}
+
+priv fn when(column: str, compare: bloodtable.look.Compare, value: str = "", second: str = "", path: str = "") -> bloodtable.look.Condition {
+    bloodtable.look.Condition { column: column.clone(), compare, value: value.clone(), second: second.clone(), path: path.clone() }
+}
+
+test "filters of Oracle have values of the column's type" {
+    for (c, sql) in [
+        (when("ID", .Equals, "5"), "\"ID\" = 5"), (when("ID", .Greater, "5 or 1=1"), "\"ID\" > '5 or 1=1'"), (when("NAME", .Equals), "\"NAME\" is null")
+        (when("NAME", .NotEquals), "\"NAME\" is not null"), (when("NAME", .IsEmpty), "\"NAME\" is null"),
+        (when("NAME", .InList, "a, it's"), "(\"NAME\" = 'a' or \"NAME\" = 'it''s')")
+        (when("NAME", .NotInList, "a"), "not (\"NAME\" = 'a')"), (when("NAME", .Contains, "5%"), "upper(\"NAME\") like upper('%5!%%') escape '!'")
+        (when("ID", .NotContains, "1"), "upper(regexp_replace(to_char(\"ID\"), '^(-?)\\.', '\\10.')) not like upper('%1%') escape '!'")
+        (
+            when("SEEN", .Between, "2024-01-01 00:00:00", "2024-01-02"),
+            "(\"SEEN\" >= to_date('2024-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS') and \"SEEN\" <= '2024-01-02')"
+        )
+        (when("AT", .Less, "2024-01-01 00:00:00 +02:00"), "\"AT\" < timestamp '2024-01-01 00:00:00 +02:00'")
+        (when("NOTE", .Equals, "a"), "dbms_lob.compare(\"NOTE\", to_clob('a')) = 0"), (when("NOTE", .NotEmpty), "dbms_lob.getlength(\"NOTE\") > 0")
+        (when("RAW", .Equals, "0x00ff"), "\"RAW\" = hextoraw('00ff')"), (when("PARTS", .NotEquals, "{}"), "not json_equal(\"PARTS\", '{}')")
+        (
+            when("PARTS", .Equals, "x", "", "a.0"), "json_value(\"PARTS\", '$$.\"a\"[0]' null on error) = 'x'"
+        ), (when("NAME", .Matches, "^a"), "regexp_like(\"NAME\", '^a')")
+    ] {
+        let found = bloodtable.look.as_filter(bloodtable.look.Look { conditions: [c.clone()] }, .Oracle, table())
+        assert found == sql
+    }
+}
+
+test "pages, counts and lists of values of Oracle" {
+    let t = table()
+    let look = bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "NOTE", descending: true }] }
+    assert bloodtable.look.page_sql(t, look, .Oracle, 11, 20)
+        == "select * from \"ANN\".\"Items\" order by dbms_lob.substr(\"NOTE\", 1000, 1) desc, \"ID\" offset 20 rows fetch next 11 rows only"
+    // Without a key, equal rows still have an order.
+    let bare = bloodtable.session.Table { key: [], ..t.clone() }
+    assert bloodtable.look.page_sql(bare, look, .Oracle, 11, 0).contains(" desc, rowid offset 0")
+        && !bloodtable.look.page_sql(bare, bloodtable.look.Look {}, .Oracle, 11, 0).contains("order by")
+    assert bloodtable.look.few_sql(t, .Oracle, 5) == "select count(*) from (select 1 from \"ANN\".\"Items\" fetch first 5 rows only)"
+    assert bloodtable.look.values_sql(t, "NAME", bloodtable.look.Look {}, .Oracle, 9)
+        == "select \"NAME\", count(*) from \"ANN\".\"Items\" group by \"NAME\" order by count(*) desc, \"NAME\" fetch first 9 rows only"
+    assert bloodtable.look.value_sql(
+        t, "NOTE", [when("ID", .Equals, "1")], .Oracle
+    ) == "select \"NOTE\" from \"ANN\".\"Items\" where \"ID\" = 1 fetch first 1 rows only"
+}
+
+priv fn loaded() -> bloodtable.session.Rows {
+    bloodtable.session.Rows {
+        columns: [c.name.clone() for c in table().types.all]
+        rows: [
+            [
+                .Text("1"), .Text("it's"), .Text("2024-01-02 03:04:05"), .Null, .Text("long"), .Blob { start: [0, 255], size: 2 },
+                .Blob { start: [1], size: 3 }, .Text("{\"a\":1}"), .Partial("(This type is not shown)")
+            ]
+        ]
+    }
+}
+
+test "a row of Oracle is only changed while it is as it was loaded" {
+    let (t, rows) = (table(), loaded())
+    let e = bloodtable.edits.Edits { deleted: [] }
+    e.set(rows, 0, 1, .Some("b'"))
+    e.set(rows, 0, 3, .Some("2024-01-02 03:04:05 +01:00"))
+    e.put(bloodtable.edits.Edit { row: 0, col: 5, value: .Some("0a"), is_bytes: true }, false)
+    e.put(bloodtable.edits.Edit { row: 0, col: 6, value: .None }, false)
+    assert e.oracle_refusal(t, rows) is .None && [c.sql.clone() for c in e.changes(t, rows, .Oracle)] == [
+        "update \"ANN\".\"Items\" set \"NAME\" = 'b''', \"AT\" = timestamp '2024-01-02 03:04:05 +01:00', \"RAW\" = hextoraw('0a'), \"FILE\" = null where \"ID\" = 1 and \"NAME\" = 'it''s' and \"AT\" is null and nvl(length(rawtohex(\"RAW\")), 0) = 4 and substr(rawtohex(\"RAW\"), 1, 4) = '00FF' and dbms_lob.getlength(\"FILE\") = 3 and dbms_lob.substr(\"FILE\", 1, 1) = hextoraw('01')"
+    ]
+    let gone = bloodtable.edits.Edits { deleted: [0] }
+    assert [c.sql.clone() for c in gone.changes(t, rows, .Oracle)] == ["delete from \"ANN\".\"Items\" where \"ID\" = 1"]
+    let new = bloodtable.edits.Edits { added: 2 }
+    new.set(rows, 1, 0, .Some("2"))
+    new.set(rows, 1, 4, .Some("n"))
+    new.set_default(rows, 1, 1)
+    assert [c.sql.clone() for c in new.changes(t, rows, .Oracle)] == [
+        "insert into \"ANN\".\"Items\" (\"ID\", \"NOTE\") values (2, to_clob('n'))", "insert into \"ANN\".\"Items\" (\"ID\") values (default)"
+    ]
+}
+
+test "what Oracle cannot compare or take is refused with the reason" {
+    let (t, rows) = (table(), loaded())
+    assert bloodtable.edits.oracle_locked(t, "SHAPE") is .Some(why) && why.contains("SDO_GEOMETRY") && bloodtable.edits.oracle_locked(t, "NOTE") is .None
+    rows.rows[0][4] = .Partial("lo…")
+    let e = bloodtable.edits.Edits {}
+    e.set(rows, 0, 4, .Some("x"))
+    assert e.oracle_refusal(t, rows) is .Some(why) && why.contains("Open it once")
+    let large = bloodtable.edits.Edits {}
+    large.put(bloodtable.edits.Edit { row: 0, col: 6, value: .Some("00".repeat(2001)), is_bytes: true }, false)
+    assert large.oracle_refusal(t, rows) is .Some(why) && why.contains("2000 bytes")
+}
+
+test "an empty text becomes NULL in the grid, and the app says so" {
+    let w = bloodtable.things_tests.holding(.Oracle)
+    w.tables[0].key = ["n"]
+    w.on(.PickTable(0))
+    w.receive(.Rows(bloodtable.session.Rows { columns: ["n", "name"], rows: [[.Text("1"), .Text("a")]] }))
+    assert w.set_cells(datagrid.Span { first: 0, end: 1 }, 1, .Some("")) && w.tab.edits.cells[0].value is .None
+    assert w.tab.status == "Oracle keeps an empty text as NULL."
+}
+
+test "the app asks before Oracle commits what waits, and only then" {
+    let w = bloodtable.things_tests.holding(.Oracle)
+    w.send_warned(bloodtable.Confirm.new(.Ping, "", ["begin null; end;", "drop table t"], []))
+    assert w.confirm is .Some(c) && "${c.sql.text()}" == "begin null; end;\ndrop table t;"
+    for (sql, open, asks) in [
+        ("create table t (a int)", true, true), ("create table t (a int)", false, false), ("rollback", true, false), ("commit", true, false)
+        ("savepoint b", true, false), ("insert into t values (1)", true, false), ("alter session set nls_sort = binary", true, false)
+    ] {
+        let w = bloodtable.things_tests.holding(.Oracle)
+        if open { w.commits.transaction = .Open }
+        w.send_safely(.Run([sql.clone()]), "", [sql.clone()])
+        if (w.confirm is .Some(_)) != asks { std.r#test.fail_msg("${sql} ${open}") }
+        if w.confirm is .Some(c) { assert c.losses.len() == 1 && c.losses[0].contains("Oracle commits the open transaction") }
+    }
+}
