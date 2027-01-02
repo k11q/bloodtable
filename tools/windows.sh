@@ -23,8 +23,7 @@ tools_of_microsoft() {
 }
 # Windows lets only the first window come to the front by itself, so the others are put away and its title is clicked.
 start() { powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"; "$work/bloodtable.exe" >> "$out/app-run.log" 2>&1 & p=$!; sleep 12; act click 300 38; }
-# The first time leads from a connection to the list.
-quit() { for _ in 1 2 3; do act keys '%{F4}'; kill -0 $p 2>/dev/null || return 0; done; act shot app-stays; return 1; }
+quit() { act keys '^q'; if kill -0 $p 2>/dev/null; then act shot app-stays; return 1; fi; }
 # A real server and the real Credential Manager: a password is typed once, is there after a new start, is in no file, and goes with its connection.
 keeps_passwords() {
     local secret=hunter2hunter2 own=$work/own
@@ -40,9 +39,10 @@ keeps_passwords() {
     if saved; then exit 1; fi
     start; act keys 127.0 keys '{ENTER}' shot password-asks keys $secret keys '{TAB}' keys ' ' shot password-typed keys '{ENTER}' shot password-opened
     opened; saved; quit; if opened; then exit 1; fi
-    start; act keys 127.0 keys '{ENTER}' shot password-again; opened
+    # It opens by itself what was open.
+    start; act shot password-again; opened
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Format-List Name, CommandLine" > "$out/programs.txt"
-    act keys '^+w' click 916 688 shot password-form
+    act keys '^+w' click 120 88 keys 127.0 click 916 688 shot password-form
     powershell -NoProfile -Command "Set-Clipboard ('x' * 2561)"
     act click 500 330 keys '^v' click 663 630 shot password-long
     kill $p; start; act keys 127.0 keys '{ENTER}' shot password-kept; opened
@@ -95,12 +95,16 @@ app)
     start; act shot app; kill -0 $p || { cat "$out/app-run.log"; exit 1; }
     act click 753 409 shot app-sample
     act keys '^+o' keys orders shot app-find keys '{ENTER}' shot app-table
+    act keys '^+n' keys '^q' shot app-unsaved keys '{ESC}' keys '{ESC}' keys '^z' shot app-undone
     act keys '^t' keys 'select status, max{(}id{)} as last from orders group by status' keys '^{ENTER}' shot app-query
-    act keys '^,' shot app-settings keys '{ESC}'
+    # The SQL of the sample is kept nowhere, so it asks, also while a dialog is open.
+    act keys '^,' shot app-settings keys '^q' shot app-quits
     kill -0 $p || { cat "$out/app-run.log"; exit 1; }
+    act click 343 409
+    if kill -0 $p 2>/dev/null; then act shot app-stays; exit 1; fi
     # The query reached the database, and had rows.
     grep 'max(id)' "$work/roaming/bloodtable/history.jsonl" | grep -v '"failed":true'
-    kill $p; (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt"
+    (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt"
     keeps_passwords;;
 tests)
     tools_of_microsoft
