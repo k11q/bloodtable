@@ -60,7 +60,10 @@ J
     press type --delay 100 127.0; shot app-search
     press key Return; shot app-password
     press type --delay 100 hunter2hunter2; press key Return; shot app-failure
-    kill $p; start "$work/shop.db"; shot app-database; kill $p
+    kill $p; start "$work/shop.db"; shot app-database
+    # It quits also with an open connection, which the button of the window only closes.
+    press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"; press key ctrl+q; sleep 3
+    if kill -0 $p 2>/dev/null; then shot app-stays; echo "Control-Q does not quit"; exit 1; fi
     # Keys are words, and in a terminal Control belongs to the program.
     echo '{"version": 1, "settings": {"terminal": true}}' > "$XDG_CONFIG_HOME/bloodtable/settings.json"
     start "$work/shop.db"; press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"
