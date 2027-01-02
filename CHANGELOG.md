@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- More files to download: a `.rpm`, an AppImage and a `.tar.gz` for Linux, and a `.dmg` for the Mac. Those for Linux say when a newer version is out. The README says which one is for whom
+
 ## 0.3.0
 
 - An early version for Linux: a package for Ubuntu and Debian on x86-64, which says when a newer one is out. **Linux** in the README says how to install it and what does not work there
