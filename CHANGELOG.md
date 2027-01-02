@@ -2,6 +2,14 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- The diagram, boards and the server activity have their buttons in one bar at the bottom. The activity says who waits for whom
+- Export and import use the whole window, with the options at the left and the file or its rows at the right. An import finds values that are no numbers before anything is added, and leaves their rows out, makes them NULL or sends them as they are
+- The settings use the whole window, with their pages at the left and groups on each page. A page can be reset by itself, and the themes for light and dark are chosen there
+- The search also finds commands of the menu bar, and says how many rows a table has. Command-1 to 6 choose one kind
+- Dropping tables asks for the name of the table, says how many rows go and which tables lead to it, and offers a backup first. Return cancels where something would be lost
+
 ## 0.1.3
 
 - InfluxDB 1, 2 and 3: measurements and tables with a range of time that you choose, filters, and queries in InfluxQL, Flux and SQL. The app asks before it reads the points of all times. Points are only read
