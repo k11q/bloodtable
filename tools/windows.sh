@@ -43,6 +43,7 @@ B
     sleep 10; act shot window
     kill -0 $p || { wait $p || echo "The window ended with $?"; cat "$out/window.log"; exit 1; }
     kill $p;;
+probe) powershell -NoProfile -ExecutionPolicy Bypass -File tools/probe/p.ps1 | tee "$out/probe.txt";;
 packages)
     # Tests of a package would also run those of the app that use it, so the app is empty here.
     cp -R packages package.lock workspace.blood "$work"
@@ -50,8 +51,8 @@ packages)
     printf 'namespace bloodtable\n\npub fn main() -> u8 { 0 }\n' > "$work/app/main.blood"
     cd "$work"
     blood pkg fetch; blood check --all-errors 2>&1 | tee "$out/packages-check.log" | tail -60
-    blood test --skip-tag local > "$out/packages.log" 2>&1 || true
-    grep -v advice "$out/packages.log" | tail -80;;
+    blood test --skip-tag local > "$out/packages.log" 2>&1 || { grep -v advice "$out/packages.log" | tail -80; exit 1; }
+    tail -1 "$out/packages.log";;
 app)
     tools_of_microsoft
     blood pkg fetch; blood check > /dev/null
