@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -28,3 +29,5 @@ int32_t blood_host_foreground(int32_t fd) { return tcgetpgrp(fd); }
 void blood_host_alone(void) { umask(077); }
 
 void blood_host_end_after(uint32_t seconds) { alarm(seconds); }
+
+void blood_host_no_wayland(void) { unsetenv("WAYLAND_DISPLAY"); }
