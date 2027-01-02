@@ -1,0 +1,85 @@
+/// What D1 refuses, in words.
+namespace d1
+
+/// Those on https://developers.cloudflare.com/d1/sql-api/sql-statements/, and what it reads for its own modules.
+priv const PRAGMAS: str = "|table_list|table_info|table_xinfo|index_list|index_info|index_xinfo|quick_check|foreign_key_check|foreign_key_list|case_sensitive_like|ignore_check_constraints|legacy_alter_table|recursive_triggers|reverse_unordered_selects|foreign_keys|defer_foreign_keys|optimize|data_version|page_size|encoding|"
+
+/// Why D1 would not run `sql`, as far as its text shows.
+pub fn refusal(sql: str) -> Option<str> {
+    let all = words(sql)
+    if all.is_empty() { return .None }
+    match all[0] {
+        "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => .Some(
+            "D1 has no transactions that stay open. To run several statements together or not at all, mark them and choose to run them in one transaction."
+        )
+        "attach" | "detach" => .Some("D1 cannot attach other databases.")
+        "vacuum" => .Some("D1 has no VACUUM. Cloudflare takes care of the file.")
+        "create" if all.len() > 1 && all[1] is "temp" | "temporary" => .Some("D1 has no temporary tables.")
+        "pragma" => {
+            // The name can have a schema before it.
+            let at: u64 = if all.len() > 3 && all[2] == "." { 3 } else { 1 }
+            let name = if all.len() > at { all[at].clone() } else { "" }
+            if !PRAGMAS.contains("|${name}|") { return .Some("D1 does not allow PRAGMA ${name}.") }
+            if all.len() > at + 1 && name == "foreign_keys" { return .Some("D1 always checks foreign keys. For one batch, PRAGMA defer_foreign_keys = on lets it check them at the end.") }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Why there is no result. `sure` if nothing was run, `is_login` if the token or its rights are the problem.
+@derive(Eq, Show) pub struct Fault { pub message: str, pub sure: bool = true, pub is_login: bool = false }
+
+/// The words for an answer that is no result.
+pub fn fault(status: u16, body: str) -> Fault {
+    let (code, said) = first_error(body)
+    if status == 429 && code != 7429 {
+        return Fault { message: "Cloudflare takes no more requests for now. It allows 1200 in five minutes for everything that you do there. Wait five minutes." }
+    }
+    match code {
+        10000 | 9109 | 7403 | 1000 | 1001 | 6003 | 6111 => Fault { message: said, is_login: true }
+        7003 => Fault { message: "Cloudflare does not know this account. Look at the ID of the account." }
+        7404 => Fault { message: "There is no such database in this account." }
+        7429 => Fault { message: "The database has too much to do, so Cloudflare did not run this. Try again later.\n${said}", sure: status < 500 }
+        _ if status is 401 | 403 => Fault { message: said, is_login: true }
+        // The same code stands for an error of SQLite, which undoes everything, and for a fault of Cloudflare, after which nobody knows.
+        _ => Fault { message: explained(said, status), sure: status < 500 && is_sqlite(said) }
+    }
+}
+
+priv fn first_error(body: str) -> (u64, str) {
+    if (try json(body)) is .Ok(v) && v.get_view("errors") is .Some(.List { items }) && items.len() > 0 {
+        let code: u64 = if items[0].get_view("code") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+        return (code, text(items[0], "message"))
+    }
+    (0, "")
+}
+
+priv fn is_sqlite(said: str) -> bool { said.contains("SQLITE_") && !(said.contains("SQLITE_IOERR") || said.contains("SQLITE_INTERNAL")) }
+
+/// The message as SQLite has it, with what it means at D1.
+priv fn explained(said: str, status: u16) -> str {
+    if said == "" { return "Cloudflare answered with the status ${status}." }
+    let out = said.replace("D1_ERROR: ", "")
+    let end: Option<u64> = try out.rfind(": SQLITE_")
+    if end is .Some(at) { out = out[0..at].clone() }
+    // The place is that in the SQL of this app around it.
+    let place: Option<u64> = try out.rfind(" at offset ")
+    if place is .Some(at) { out = out[0..at].clone() }
+    let low = std.text.lower(said)
+    for (part, meaning) in LIMITS { if low.contains(part) { return "${out}\n${meaning}" } }
+    out
+}
+
+priv const LIMITS: [(str, str); 10] = [
+    ("not authorized", "D1 does not allow this.")
+    ("like or glob pattern too complex", "D1 allows 50 bytes in a pattern of LIKE, so look for a shorter text.")
+    ("too many sql variables", "D1 allows 100 values in a statement. Change fewer columns at once.")
+    ("too many columns", "D1 allows 100 columns.")
+    ("sqlite_toobig", "D1 allows 100 KB for a statement and 2 MB for a value or a row.")
+    ("maximum response size", "D1 gives at most 50 MB at once. Read fewer rows or columns.")
+    ("exceeded timeout", "D1 allows 30 seconds. Change fewer rows at once.")
+    ("cpu time limit", "The statement has to look at too much. An index or a filter can help.")
+    ("memory limit", "The statement needs too much memory. Read fewer rows or columns.")
+    ("sqlite_auth", "D1 does not allow this.")
+]
