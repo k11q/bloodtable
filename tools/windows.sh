@@ -55,7 +55,7 @@ packages)
 app)
     tools_of_microsoft
     blood pkg fetch; blood check > /dev/null
-    blood build bloodtable.main -o "$work/bloodtable.exe" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -120; exit 1; }
+    blood build bloodtable.main --dev -o "$work/bloodtable.exe" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -120; exit 1; }
     export APPDATA="$(cygpath -w "$work/roaming")" LOCALAPPDATA="$(cygpath -w "$work/local")"
     mkdir "$work/roaming" "$work/local"
     "$work/bloodtable.exe" > "$out/app-run.log" 2>&1 & p=$!
