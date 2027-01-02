@@ -9,6 +9,7 @@ The newest changes are first. A release has the lines below its version.
 - In a small window, the buttons below the rows keep their size and place when the panel of the row opens
 - The app can be built for Linux and runs there. There is no download for it yet, and **Linux** in the README says what does not work
 - CockroachDB: after a read that fails partway, the connection works again. Before, it stayed stuck in a transaction
+- SQL Server: the cache hits in the server activity are never above 100%
 
 ## 0.2.0
 
