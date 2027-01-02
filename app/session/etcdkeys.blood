@@ -1,0 +1,136 @@
+/// The keys of etcd as tables, so that they can be shown and changed like rows. A table is all keys that start alike, such as `/registry/pods/*`.
+namespace bloodtable.etcdkeys
+
+/// Each key is a row with these.
+pub fn columns() -> Vec<str> { ["key", "value", "version", "create_revision", "mod_revision", "lease", "ttl"] }
+
+priv const KEY: u64 = 0
+priv const VALUE: u64 = 1
+priv const REVISION: u64 = 4
+
+priv const NO_NULL: str = "A key has a value, which can be empty. Delete the row to delete the key."
+priv const NO_COMPARE: str = "etcd only knows how a key starts, and which keys come before or after another."
+
+pub fn table(name: str) -> bloodtable.session.Table { bloodtable.session.Table { name: name.clone(), key: ["key"] } }
+
+/// The keys that a table has. Without a star at its end, it is the one with this name.
+pub fn keys_of(name: str) -> etcd.Range {
+    if name.ends_with("*") { etcd.starting(std.bytes.of_str(name[0..name.len() - 1])) } else { etcd.one(std.bytes.of_str(name)) }
+}
+
+pub fn compares() -> Vec<bloodtable.look.Compare> { [.Equals, .StartsWith, .Greater, .Less, .AtLeast, .AtMost, .Between] }
+
+/// Why `look` cannot be used for keys, if it cannot. etcd would read every key for anything else.
+pub fn refusal(look: bloodtable.look.Look) -> Option<str> {
+    if !look.sort.is_empty() { return .Some("etcd gives keys in the order of their names, and no other.") }
+    if look.off { return .None }
+    if look.sql is .Some(_) { return .Some("etcd has no language to filter with.") }
+    let on = [c.clone() for c in look.conditions if c.on]
+    for c in on {
+        if c.column != "key" || c.path != "" { return .Some("etcd can only filter by key.") }
+        if !compares().contains(c.compare) { return .Some(NO_COMPARE) }
+    }
+    if look.any && on.len() > 1 { .Some("etcd has no \"or\". Ask for one after the other.") } else { .None }
+}
+
+/// The keys of a table that `look` finds, which are always next to each other.
+pub fn range(table: bloodtable.session.Table, look: bloodtable.look.Look) -> etcd.Range {
+    let out = keys_of(table.name)
+    if look.off { return out }
+    for c in look.conditions { if c.on { out = out.within(fitting(c)) } }
+    out
+}
+
+priv fn fitting(c: bloodtable.look.Condition) -> etcd.Range {
+    let (key, all) = (std.bytes.of_str(c.value), etcd.starting([]))
+    match c.compare {
+        .StartsWith => etcd.starting(key)
+        .Greater => etcd.since(etcd.behind(key))
+        .AtLeast => etcd.since(key)
+        .Less => etcd.Range { to: key, ..all }
+        .AtMost => etcd.Range { to: etcd.behind(key), ..all }
+        .Between => etcd.Range { from: key, to: etcd.behind(std.bytes.of_str(c.second)) }
+        // The others never come here, because of `refusal`.
+        _ => etcd.one(key)
+    }
+}
+
+/// The command that reads these keys, with more flags.
+pub fn get(keys: etcd.Range, more: [str]) -> str {
+    let (named, flags): (Vec<Vec<u8>>, Vec<str>) = ([keys.from.clone()], [])
+    if keys == etcd.starting([]) {
+        named = [[]]
+        flags.push("--prefix")
+    } else if keys == etcd.starting(keys.from) {
+        flags.push("--prefix")
+    } else if keys == etcd.since(keys.from) {
+        flags.push("--from-key")
+    } else if !keys.is_one() {
+        named.push(keys.to.clone())
+    }
+    for f in more { flags.push(f.clone()) }
+    line("get", named, flags)
+}
+
+/// A command as someone would write it.
+priv fn line(name: str, named: [Vec<u8>], flags: [str]) -> str {
+    let out: Vec<Vec<u8>> = [std.bytes.of_str(name)]
+    let dashed = [!n.is_empty() && n[0] == '-' for n in named].contains(true)
+    if !dashed { for n in named { out.push(n.clone()) } }
+    for f in flags { out.push(std.bytes.of_str(f)) }
+    if dashed {
+        out.push(std.bytes.of_str("--"))
+        for n in named { out.push(n.clone()) }
+    }
+    sqltext.redis_line(out)
+}
+
+/// Why a cell cannot be changed, if it cannot. A row that is not loaded is a new one.
+pub fn locked(column: str, is_new: bool) -> Option<str> {
+    match column {
+        "value" => .None
+        "key" => if is_new { .None } else { .Some("A key cannot be renamed. Add another one, and delete this.") }
+        "lease" | "ttl" => .Some("A value keeps its lease here. To give it another one, write put KEY VALUE --lease=ID.")
+        _ => .Some("The server counts this itself.")
+    }
+}
+
+/// Why `e` cannot be saved, if it cannot.
+pub fn unfit(e: bloodtable.edits.Edits, rows: bloodtable.session.Rows) -> Option<str> {
+    let loaded = rows.rows.len()
+    for edit in e.cells {
+        if edit.row < loaded && edit.col == VALUE && edit.value is .None { return .Some(NO_NULL) }
+    }
+    let names = [typed(e, row, KEY) for row in loaded..loaded + e.added if !e.is_deleted(row)]
+    if names.contains("") { return .Some("Enter a name for each key.") }
+    names.sort()
+    for i in 1..names.len() { if names[i] == names[i - 1] { return .Some("Two keys would have the name ${names[i]}.") } }
+    .None
+}
+
+priv fn typed(e: bloodtable.edits.Edits, row: u64, col: u64) -> str { if e.get(row, col) is .Some(edit) { edit.value ?? "" } else { "" } }
+
+/// The commands that save `e`, which are sent together. Each needs the key to be as it was loaded.
+pub fn changes(e: bloodtable.edits.Edits, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let out: Vec<bloodtable.session.Change> = []
+    for row in 0..rows.rows.len() {
+        let .Text(key) = rows.rows[row][KEY].clone() else { continue }
+        let .Text(revision) = rows.rows[row][REVISION].clone() else { continue }
+        let sql = if e.is_deleted(row) { line("del", [std.bytes.of_str(key)], []) }
+            else if e.get(row, VALUE) is .Some(edit) { line("put", [std.bytes.of_str(key), bytes_of(edit)], ["--ignore-lease"]) }
+            else { continue }
+        out.push(bloodtable.session.Change { sql, checks: [.Unchanged { key, revision }] })
+    }
+    for row in rows.rows.len()..rows.rows.len() + e.added {
+        if e.is_deleted(row) { continue }
+        let key = typed(e, row, KEY)
+        let value: Vec<u8> = if e.get(row, VALUE) is .Some(edit) { bytes_of(edit) } else { [] }
+        out.push(bloodtable.session.Change { sql: line("put", [std.bytes.of_str(key), value], []), checks: [.Unchanged { key, revision: "0" }] })
+    }
+    out
+}
+
+priv fn bytes_of(edit: bloodtable.edits.Edit) -> Vec<u8> {
+    let text = edit.value ?? ""
+    if edit.is_bytes { std.enc.hex_decode_vec(text) ?? [] } else { std.bytes.of_str(text) }
+}

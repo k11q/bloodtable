@@ -1,0 +1,77 @@
+#!/bin/bash
+# What is checked on Windows, in Git Bash: `tools/windows.sh window`, `packages`, `app` or `tests`. What it finds goes to build/windows.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD; out=$root/build/windows; mkdir -p "$out"
+work=$(mktemp -d)
+# GNU tar of Git would come before the one that Blood needs (anomalyco/blood#14733).
+blood() { PATH="/c/Windows/System32:$PATH" command blood "$@"; }
+act() { powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$root/tools/windows.ps1")" "$(cygpath -w "$out")" "$@"; }
+# There is no graphics card.
+export BLOOD_UI_FORCE_WARP=1
+# `sqlite` and `duckdb` are written for Unix, and use the SQLite of Windows with this.
+tools_of_microsoft() {
+    vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+    printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat" > nul\r\n@set\r\n' "$vs" > "$work/vars.bat"
+    cmd //c "$(cygpath -w "$work/vars.bat")" | tr -d '\r' > "$work/vars"
+    mkdir "$work/lib"
+    IFS=';' read -ra libs <<< "$(sed -n 's/^LIB=//p' "$work/vars")"
+    for lib in "${libs[@]}"; do [ ! -f "$lib/winsqlite3.lib" ] || cp "$lib/winsqlite3.lib" "$work/lib/sqlite3.lib"; done
+    [ -f "$work/lib/sqlite3.lib" ]
+    export INCLUDE="$(cygpath -w "$root/tools/windows");$(sed -n 's/^INCLUDE=//p' "$work/vars")"
+    export LIB="$(cygpath -w "$work/lib");$(sed -n 's/^LIB=//p' "$work/vars")"
+}
+case "$1" in
+window)
+    mkdir "$work/src"
+    printf 'Package {\n    name: "hello"\n    entry: "hello.main"\n    src: "src"\n    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]\n}\n' > "$work/package.blood"
+    cat > "$work/src/main.blood" <<'B'
+namespace hello
+
+@derive(Copy, Eq) enum Msg { Noop }
+@derive(Copy) struct State {}
+
+fn draw(_s: State, mut v: ui.View<Msg>) { v.label("bloodtable says hello to Windows") }
+
+fn on(mut _s: State, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move cmds }
+
+pub fn main() -> u8 { provide { ui.WindowHost } { ui.run("Hello", 480.0, 240.0, State {}, draw, on) } }
+B
+    cd "$work"
+    blood pkg lock; blood pkg fetch; blood build hello.main -o hello.exe
+    ./hello.exe > "$out/window.log" 2>&1 & p=$!
+    sleep 10; act shot window
+    kill -0 $p || { wait $p || echo "The window ended with $?"; cat "$out/window.log"; exit 1; }
+    kill $p;;
+packages)
+    # Tests of a package would also run those of the app that use it, so the app is empty here.
+    cp -R packages package.lock workspace.blood "$work"
+    mkdir "$work/app"; cp app/package.blood "$work/app"
+    printf 'namespace bloodtable\n\npub fn main() -> u8 { 0 }\n' > "$work/app/main.blood"
+    cd "$work"
+    blood pkg fetch; blood check --all-errors 2>&1 | tee "$out/packages-check.log" | tail -60
+    blood test --skip-tag local > "$out/packages.log" 2>&1 || { grep -v advice "$out/packages.log" | tail -80; exit 1; }
+    tail -1 "$out/packages.log";;
+app)
+    tools_of_microsoft
+    blood pkg fetch; blood check > /dev/null
+    blood build bloodtable.main --dev -o "$work/bloodtable.exe" > "$out/app.log" 2>&1 || { grep -v advice "$out/app.log" | tail -120; exit 1; }
+    export APPDATA="$(cygpath -w "$work/roaming")" LOCALAPPDATA="$(cygpath -w "$work/local")"
+    mkdir "$work/roaming" "$work/local"
+    "$work/bloodtable.exe" > "$out/app-run.log" 2>&1 & p=$!
+    sleep 12; act shot app; kill -0 $p || { cat "$out/app-run.log"; exit 1; }
+    act click 753 409 shot app-sample
+    act keys '^+o' keys orders shot app-find keys '{ENTER}' shot app-table
+    act keys '^t' keys 'select status, max{(}id{)} as last from orders group by status' keys '^{ENTER}' shot app-query
+    act keys '^,' shot app-settings keys '{ESC}'
+    kill -0 $p || { cat "$out/app-run.log"; exit 1; }
+    # The query reached the database, and had rows.
+    grep 'max(id)' "$work/roaming/bloodtable/history.jsonl" | grep -v '"failed":true'
+    kill $p; (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt";;
+tests)
+    tools_of_microsoft
+    blood pkg fetch
+    blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -250; exit 1; }
+    tail -5 "$out/tests.log"
+    grep -i skip "$out/tests.log" | head -60;;
+esac

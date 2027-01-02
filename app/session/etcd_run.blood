@@ -1,0 +1,138 @@
+/// What the commands of the user do in etcd, and what its cluster says about itself.
+namespace bloodtable.session
+
+priv fn etcd_rows(columns: [str], rows: Vec<Vec<Cell>>, more: bool = false) -> Reply {
+    .Rows(Rows { columns: columns.to_vec(), kinds: [.Text for _ in columns], rows: rows.clone(), more })
+}
+
+priv fn flag_cell(on: bool) -> Cell { .Text("${on}") }
+
+/// Runs a command of the user and keeps up to `most` keys.
+priv fn etcd_run(mut e: Etcd, line: str, most: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let command = try { sqltext.etcd_command(line)? } catch { p => fail EtcdFail.Said(p.message) }
+    match command {
+        .Get { counts: true, .. } => etcd_rows(["count"], [[.Text("${etcd.found(etcd_ask(mut e, command.ask())?).count}")]])
+        .Get { names: true, .. } => etcd_names(mut e, command, most)?
+        .Get { keys, limit, revision, .. } => {
+            let (rows, at): (Vec<Vec<Cell>>, u64) = ([], revision)
+            let next = etcd_each(mut e, keys, mut at, if limit == 0 { most } else { std.num.min(limit, most) }) { p => rows.push(etcd_row(p)) }?
+            let columns = bloodtable.etcdkeys.columns()
+            etcd_rows(columns[0..columns.len() - 1], rows, next is .Some(_))
+        }
+        .Put { .. } => { let _ = etcd_change(mut e, command.ask())?; .Done(1) }
+        .Delete(_) => .Done(etcd.deleted(etcd_change(mut e, command.ask())?).to_i64())
+        .Grant(_) => {
+            let made = etcd.lease(etcd_change(mut e, command.ask())?)
+            etcd_rows(["lease", "ttl"], [[.Text(etcd.lease_text(made.id)), .Text("${made.left ?? 0}")]])
+        }
+        .Revoke(id) => { let _ = etcd_change(mut e, command.ask())?; etcd_rows(["lease", "state"], [[.Text(etcd.lease_text(id)), .Text("revoked")]]) }
+        .Left { .. } => {
+            let found = etcd.lease(etcd_ask(mut e, command.ask())?)
+            let .Some(left) = found.left else { return .Failed("This lease is over, or there never was one.") }
+            let head: Vec<Cell> = [.Text(etcd.lease_text(found.id)), .Text("${left}"), .Text("${found.granted}")]
+            let keys = if found.keys.is_empty() { [Cell.Null].to_vec() } else { [key_cell(k) for k in found.keys] }
+            etcd_rows(["lease", "ttl", "granted_ttl", "key"], [[head[0].clone(), head[1].clone(), head[2].clone(), k.clone()] for k in keys])
+        }
+        .Leases => etcd_rows(["lease"], [[.Text(etcd.lease_text(id))] for id in etcd.leases(etcd_ask(mut e, command.ask())?)])
+        .Members => etcd_rows(
+            ["id", "name", "peer_urls", "client_urls", "is_learner"],
+            [
+                [
+                    .Text(etcd.lease_text(m.id)), .Text(m.name.clone()), .Text(std.text.join(m.peers, ", ")), .Text(std.text.join(m.clients, ", "))
+                    flag_cell(m.learner)
+                ]
+                for m in etcd.members(etcd_ask(mut e, command.ask())?)
+            ]
+        )
+        .Status => etcd_status_rows(etcd.status(etcd_ask(mut e, command.ask())?))
+    }
+}
+
+/// Only the names, as many together as one list has.
+priv fn etcd_names(mut e: Etcd, command: etcd.Command, most: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let .Get { keys, limit, revision, .. } = command.clone() else { return .Done(0) }
+    let (rows, more, left): (Vec<Vec<Cell>>, bool, u64) = ([], true, if limit == 0 { most } else { std.num.min(limit, most) })
+    while more && left > 0 {
+        let some = etcd.found(etcd_ask(mut e, etcd.Command.Get { keys: keys.clone(), limit: std.num.min(left, ETCD_NAMES), revision, names: true }.ask())?)
+        revision = if revision == 0 { some.revision } else { revision }
+        for p in some.pairs { rows.push([key_cell(p.key)]) }
+        more = some.more && !some.pairs.is_empty()
+        left = left.saturating_sub(some.pairs.len())
+        if more { keys.from = etcd.behind(some.pairs[some.pairs.len() - 1].key) }
+    }
+    etcd_rows(["key"], rows, more)
+}
+
+priv fn etcd_status_rows(s: etcd.Status) -> Reply {
+    etcd_rows(
+        ["member", "version", "db_size", "db_size_in_use", "is_leader", "is_learner", "raft_term", "raft_index", "raft_applied_index", "errors"],
+        [
+            [
+                .Text(etcd.lease_text(s.member)), .Text(s.version.clone()), .Text("${s.size}"), .Text("${s.used}"), flag_cell(s.leader == s.member)
+                flag_cell(s.learner), .Text("${s.term}"), .Text("${s.index}"), .Text("${s.applied}"), .Text(std.text.join(s.errors, ", "))
+            ]
+        ]
+    )
+}
+
+priv const ETCD_HIDDEN: str = "This user may not see the state of the server. In etcd 3.4, only root may."
+
+/// The state of the member that this is connected to, or nothing if the user may not see it.
+priv fn etcd_state(mut e: Etcd) -> Option<etcd.Status>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    match try etcd_ask(mut e, etcd.Command.Status.ask()) {
+        .Ok(v) => .Some(etcd.status(v))
+        .Err(.Fault(f)) if f.is_denied() => .None
+        .Err(p) => fail p
+    }
+}
+
+priv fn etcd_activity(mut e: Etcd) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let state = etcd_state(mut e)?
+    let members = etcd.members(etcd_ask(mut e, etcd.Command.Members.ask())?)
+    .Sessions(Activity { sessions: etcd_sessions(members, state), missing: if state is .None { ETCD_HIDDEN } else { "" } })
+}
+
+/// The members of the cluster, where others have their sessions. `app` is where they talk to each other, and `database` what each one is.
+/// Only the one that answered says more about itself.
+pub fn etcd_sessions(members: [etcd.Member], state: Option<etcd.Status>) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for m in members {
+        let role = if m.name == "" { "Not started" } else if m.learner { "Learner" } else if state is .Some(s) && s.leader == m.id { "Leader" }
+            else if state is .None { "" } else { "Follower" }
+        let sql = if state is .Some(s) && s.member == m.id { etcd_about(s) }
+            else { "# This app is connected to another member. This one was not asked, because nobody named its address." }
+        out.push(
+            Session {
+                id: etcd.lease_text(m.id), user: m.name.clone(), client: std.text.join(m.clients, ", "), app: std.text.join(m.peers, ", ")
+                database: role, sql
+            }
+        )
+    }
+    out
+}
+
+priv fn etcd_about(s: etcd.Status) -> str {
+    let out = "# This app is connected to this member.\n# etcd ${s.version}, term ${s.term}, ${s.applied} of ${s.index} entries of the log applied"
+    if s.leader == 0 { out.push("\n# The cluster has no leader now, so it takes no changes.") }
+    for line in s.errors { out.push("\n# ${line.replace("\n", " ")}") }
+    out
+}
+
+priv fn etcd_vitals(mut e: Etcd) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { EtcdFail } {
+    let .Some(s) = etcd_state(mut e)? else { return .Vitals(Vitals { missing: ETCD_HIDDEN }) }
+    .Vitals(
+        Vitals {
+            all: [
+                Vital { name: SIZE, measure: .Bytes, value: s.size, most: s.quota }, Vital { name: "In use", measure: .Bytes, value: s.used }
+                Vital { name: "Changes", measure: .Rate, value: s.revision }, Vital { name: "Revision", measure: .Count, value: s.revision }
+                Vital { name: "Term", measure: .Count, value: s.term }
+                Vital { name: "Not applied yet", measure: .Count, value: s.index.saturating_sub(s.applied) }
+            ]
+        }
+    )
+}

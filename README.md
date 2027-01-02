@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, etcd, Neo4j, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, MongoDB, DynamoDB, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, MongoDB, DynamoDB, etcd, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -122,6 +122,19 @@ damaged download. The files themselves are not signed, so that does not protect 
 - Symbols are drawings of our own font, which the app writes to `~/.cache/bloodtable`, or where `XDG_CACHE_HOME` says. An SVG in a cell is drawn if it
   has only shapes: one with text, pictures, styles or filters stays text
 - Runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
+
+## Windows
+
+The app starts on Windows, and that is an early step: there is no download, and nobody has used it there for real work. `.github/workflows/windows.yml` builds it
+on a machine of GitHub with Windows Server 2025, and `tools/windows.sh` takes pictures of it there. The keys are those of **Linux** above.
+
+- Passwords are not kept: the app asks each time. They can come from a variable, a file or a command instead. They are never written into a file
+- The files of the app are in `%APPDATA%\bloodtable`, and what it can make again is in `%LOCALAPPDATA%\bloodtable`. They have the rights of those folders, so that only
+  you, administrators and Windows itself can read them. The app does not check the rights of a `pgpass.conf`
+- A command of a connection starts only programs that end with `.exe`, and its paths need `/`, because a backslash is a sign of its own there, as in a shell
+- SQLite is the one that comes with Windows. DuckDB files cannot be opened yet
+- Not there yet: terminals, the `bloodtable` command, AI apps, Unix sockets, Kerberos, runs by the clock, notifications, updates, fonts beyond the four that
+  come with Windows, and following light and dark. What only works on a Mac, as **Linux** says, does not work here either
 
 ## Build
 
@@ -806,7 +819,7 @@ The diagram changes tables too. The panel at the right shows the columns and for
 of a right click adds and deletes them, and a drag from the dot at the edge of a column to another column makes a foreign key. Changes wait, in as many
 tables as you like, until you **Save** them together. **Review** shows them and their SQL first, and ⌘Z takes them back one by one.
 
-Redis, MongoDB, DynamoDB, Neo4j, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
+Redis, etcd, MongoDB, DynamoDB, Neo4j, InfluxDB, Elasticsearch, ClickHouse, Cassandra and ScyllaDB have no foreign keys, so they have no diagram.
 
 You see all the SQL of a change first, and what would be lost with it. Dropping a column or changing its type always asks,
 also where changes run at once. Afterwards:
@@ -1053,6 +1066,24 @@ an SSH server that leads to a socket, because there is only one server at the en
   - Something that changes items is never sent twice, also if DynamoDB is busy or the connection breaks, and the app then says if it is not known whether it ran. What only reads is asked for up to six times.
   - Tables and indexes are made and changed in the console of AWS or with its CLI. There is no import, backup, export as SQL, transaction that stays open, plan, list of activity or search in all
     tables. What reads a whole table does not run by itself on a board or again every few seconds, and nothing runs by the clock. Keys with a session token only work through a profile.
+- etcd: **tested with etcd 3.4.45 and 3.7.5 in Docker, each with one member, and not with a cluster of several or with Kubernetes.** It needs etcd 3.4 or later. Addresses such as
+  `etcd://host` and `https://host:2379` can be pasted, and the port is 2379. The app speaks to the JSON gateway of etcd, which is on unless someone turned it off.
+  - You log in with a user and a password, or without. Keys and passwords only go over the network with TLS, except to this Mac or through SSH. **There are no certificates of your own, so a
+    server that asks for one, such as that of most Kubernetes clusters, cannot be reached.** A connection has one address, and does not go to another member by itself.
+  - The list has all keys and their prefixes up to a slash, which the app finds without reading every key. If there are very many, it says that some are missing. A user who may
+    only read a part sees the prefixes of its roles.
+  - Keys are rows with their value, version, revisions, lease and the seconds that are left of it. The next page shows the keys as they were when the first was loaded. If the server has
+    compacted that revision since, the app says so, and you load the keys again. For more than 100 leases on a page, the time is asked for when you open the cell.
+  - Filters are only for the key: how it starts, and what comes before or after it. There is no other sorting and no search in values, because etcd would have to read every key.
+  - A value is shown as text, JSON or hex. A key that is no text is shown too, but only commands can change it, such as `put "\xff" a`. A key cannot be renamed.
+  - A save changes all keys or none, and only if nobody changed one of them since it was loaded. A value keeps its lease. etcd takes up to 128 changes at once, if it is not set up for more.
+  - **Only the app makes a connection read-only**, because etcd has no setting for that. A user whose role only reads is safer.
+  - The editor takes these commands of `etcdctl`: `get`, `put`, `del`, `lease grant`, `lease revoke`, `lease timetolive`, `lease list`, `member list` and `endpoint status`. Others are refused, such as those that
+    change members, users or roles, compact, defragment, take snapshots or watch. Safe Mode asks before those that write, and always before `lease revoke` and a `del` of several keys.
+    A `put` of your own replaces what is there and its lease, as `etcdctl` does.
+  - What changes keys is never sent twice, and if the connection breaks, the app says that it is not known whether it ran.
+  - The server activity lists the members of the cluster. Only the one you are connected to says how it is, and the app does not ask the others. In etcd 3.4, only root may see that state.
+  - There is no import, export, backup, diagram or search in all keys, and nothing runs by the clock.
 - InfluxDB: **tested with InfluxDB 1.13.2, InfluxDB 2.10.3 and InfluxDB 3 Core 3.12.4, each in Docker, and not with InfluxDB Cloud or Enterprise.** Choose the version in the form, because each
   has a language and a login of its own. The app asks the server for its version, and says so if it is another.
   - Version 1 has a user, a password and InfluxQL. Version 2 has an organization, a token and Flux, and a text that begins like InfluxQL runs as InfluxQL. Version 3 has a token and SQL. The
@@ -1253,6 +1284,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/oraclelook.blood`, `app/rows/oracleedits.blood` | Filters and changes for Oracle, with values written as the type of the column wants them |
 | `app/session/neo4j.blood`, `app/session/neo4j_wire.blood` | Asks Neo4j, and makes rows of its nodes and relationships |
 | `app/rows/cypherlook.blood`, `packages/sqltext/src/cypher.blood` | Which nodes a label shows, and what Cypher does |
+| `app/session/etcd.blood`, `app/session/etcd_wire.blood`, `app/session/etcd_run.blood` | Asks etcd for keys and members, logs in, and runs commands |
+| `app/session/etcdkeys.blood`, `packages/sqltext/src/etcd.blood` | Keys as rows with filters and changes, and what each command does |
 | `app/session/influx.blood`, `app/session/influx_wire.blood`, `app/session/influx_rows.blood` | Asks InfluxDB, sends each request once, and reads JSON and the CSV of Flux |
 | `app/rows/influxlook.blood`, `packages/sqltext/src/influx.blood` | Which points a table shows, and what InfluxQL, Flux and SQL do |
 | `app/session/server.blood` | When to use TLS, and which certificates to trust |
@@ -1299,6 +1332,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/dynamo/` | Reads and writes the values of DynamoDB, and says what its errors mean |
+| `packages/etcd/` | The keys and commands of etcd, as its JSON gateway takes and answers them |
 | `packages/aescbc/` | AES in CBC mode, for the login of Oracle and the passwords of other apps |
 | `packages/sigv4/` | Signs requests to AWS |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
@@ -1306,7 +1340,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
 | `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back |
 | `packages/dbus/` | Speaks with the session bus of Linux, and with the keyring of the desktop on it |
-| `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
+| `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C. What Linux and Windows have of it is in C |
 | `packages/bolt/` | Speaks Bolt, the protocol of Neo4j, and writes its values as text |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |

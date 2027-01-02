@@ -1,0 +1,87 @@
+/// The keys of etcd as tables.
+namespace bloodtable.etcdkeys_tests
+
+priv fn rows() -> bloodtable.session.Rows {
+    let rest: Vec<bloodtable.session.Cell> = [.Text("1"), .Text("2")]
+    bloodtable.session.Rows { columns: bloodtable.etcdkeys.columns(), rows: [
+        [.Text("/a b"), .Text("x"), rest[0].clone(), rest[1].clone(), .Text("7"), .Text("ff"), .Text("41")]
+        [.Text("-k"), .Partial("xxx"), rest[0].clone(), rest[1].clone(), .Text("8"), .Null, .Null]
+        [.Partial("\"\\xff\""), .Text("x"), rest[0].clone(), rest[1].clone(), .Text("9"), .Null, .Null]
+    ] }
+}
+
+priv fn look(compare: bloodtable.look.Compare, value: str, second: str = "") -> bloodtable.look.Look {
+    bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "key", compare, value: value.clone(), second: second.clone() }] }
+}
+
+priv fn said(name: str, look: bloodtable.look.Look) -> str { bloodtable.look.page_sql(bloodtable.etcdkeys.table(name), look, .Etcd, 5, 0) }
+
+test "a filter becomes one range of keys, which etcd reads without the others" {
+    assert said("*", bloodtable.look.Look {}) == "get \"\" --prefix --limit=5" && said("/x/*", bloodtable.look.Look {}) == "get /x/ --prefix --limit=5"
+    assert said("/x/*", look(.StartsWith, "/x/a")) == "get /x/a --prefix --limit=5" && said("*", look(.Equals, "/x")) == "get /x --limit=5"
+    assert said("*", look(.AtLeast, "/x")) == "get /x --from-key --limit=5" && said("/x/*", look(.AtLeast, "/x/b")) == "get /x/b /x0 --limit=5"
+    assert said("/x/*", look(.Less, "/x/b")) == "get /x/ /x/b --limit=5" && said("*", look(.Between, "a", "c")) == "get a \"c\\x00\" --limit=5"
+    assert said("-x", bloodtable.look.Look {}) == "get --limit=5 -- -x"
+    assert bloodtable.etcdkeys.range(bloodtable.etcdkeys.table("/x/*"), look(.StartsWith, "/y")).is_empty()
+    assert bloodtable.look.count_sql(bloodtable.etcdkeys.table("*"), look(.Equals, "a"), .Etcd) == "get a --count-only"
+    for compare in bloodtable.look.compares(.Etcd) { assert bloodtable.etcdkeys.refusal(look(compare, "a", "b")) is .None }
+}
+
+test "every command that is shown is one that runs" {
+    for name in ["*", "/x/*", "-x", "-x*", "a b"] {
+        for l in [bloodtable.look.Look {}, look(.AtMost, "zz"), look(.Greater, "-"), look(.AtLeast, "b")] {
+            if bloodtable.etcdkeys.range(bloodtable.etcdkeys.table(name), l).is_empty() { continue }
+            let command = sqltext.etcd_command(said(name, l))?
+            assert command is .Get { keys, limit, .. } && limit == 5 && keys == bloodtable.etcdkeys.range(bloodtable.etcdkeys.table(name), l)
+        }
+    }
+}
+
+test "what would read every key is refused" {
+    let other = bloodtable.look.Look { conditions: [bloodtable.look.Condition { column: "value", value: "x" }] }
+    for bad in [
+        look(.Contains, "x"), look(.NotEquals, "x"), other.clone(), bloodtable.look.Look { sort: [bloodtable.look.Sort { column: "version" }] }
+        bloodtable.look.Look { sql: .Some("x") }
+        bloodtable.look.Look { any: true, conditions: [look(.Equals, "a").conditions[0].clone(), look(.Equals, "b").conditions[0].clone()] }
+    ] { assert bloodtable.look.refusal(bad, .Etcd) is .Some(_) }
+    assert bloodtable.look.refusal(bloodtable.look.Look { off: true, ..other }, .Etcd) is .None
+}
+
+test "each change has the revision that it was loaded with, and keeps the lease" {
+    let (e, r) = (bloodtable.edits.Edits {}, rows())
+    e.set(r, 0, 1, .Some("1\n2"))
+    e.toggle_deleted(1)
+    e.added = 2
+    e.set(r, 3, 0, .Some("/new"))
+    e.set(r, 3, 1, .Some("{}"))
+    e.set(r, 4, 0, .Some("-e"))
+    let out = bloodtable.edits.Edits.changes(e, bloodtable.etcdkeys.table("*"), r, .Etcd)
+    assert [c.sql.clone() for c in out] == ["put \"/a b\" \"1\\n2\" --ignore-lease", "del -- -k", "put /new {}", "put -- -e \"\""]
+    assert [c.checks.clone() for c in out] == [
+        [.Unchanged { key: "/a b", revision: "7" }], [.Unchanged { key: "-k", revision: "8" }], [.Unchanged { key: "/new", revision: "0" }]
+        [.Unchanged { key: "-e", revision: "0" }]
+    ]
+}
+
+test "a value of bytes is saved as it is" {
+    let (e, r) = (bloodtable.edits.Edits {}, rows())
+    e.put(bloodtable.edits.Edit { row: 0, col: 1, value: .Some("ff00"), is_bytes: true }, false)
+    let out = bloodtable.etcdkeys.changes(e, r)
+    assert sqltext.etcd_command(out[0].sql)? == .Put { key: std.bytes.of_str("/a b"), value: [255, 0], keeps: true }
+}
+
+test "only values change, and a new key needs a name of its own" {
+    for column in bloodtable.etcdkeys.columns() {
+        assert (bloodtable.etcdkeys.locked(column, false) is .None) == (column == "value")
+        assert (bloodtable.etcdkeys.locked(column, true) is .None) == (column is "key" | "value")
+    }
+    let (e, r) = (bloodtable.edits.Edits { added: 2 }, rows())
+    assert bloodtable.etcdkeys.unfit(e, r) is .Some(_)
+    e.set(r, 3, 0, .Some("a"))
+    e.set(r, 4, 0, .Some("a"))
+    assert bloodtable.etcdkeys.unfit(e, r) is .Some(why) && why.contains("the name a")
+    e.toggle_deleted(4)
+    assert bloodtable.etcdkeys.unfit(e, r) is .None
+    e.set(r, 0, 1, .None)
+    assert bloodtable.etcdkeys.unfit(e, r) is .Some(why) && why.contains("can be empty")
+}

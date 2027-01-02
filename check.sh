@@ -29,7 +29,7 @@ if docker info >/dev/null 2>&1; then
         --entrypoint sh postgres:16-alpine -c 'install -o postgres -m 600 /certs/server.key /tmp/server.key &&
         exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.pem -c ssl_key_file=/tmp/server.key')
     keys=$(mktemp -d)
-    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${oracle:-} ${neo4j:-} ${dynamo:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
+    trap 'kill ${relay:-} 2>/dev/null || true; docker stop "$server" ${mysql:-} ${mariadb:-} ${ssh:-} ${cockroach:-} ${tidb:-} ${redis:-} ${valkey:-} ${clickhouse:-} ${mongo:-} ${libsql:-} ${elastic:-} ${opensearch:-} ${trino:-} ${cassandra:-} ${scylla:-} ${oracle:-} ${neo4j:-} ${dynamo:-} ${etcd:-} ${etcd_old:-} ${influx1:-} ${influx2:-} ${influx3:-} ${spread:-} ${replicas:-} ${near:-} ${nearby:-} >/dev/null; rm -r "$keys"' EXIT
     # The image starts a temporary server first, which listens only on its own socket.
     wait_for "$server" docker exec "$server" pg_isready -q -h 127.0.0.1
     address=$(docker port "$server" 5432/tcp)
@@ -125,6 +125,20 @@ if docker info >/dev/null 2>&1; then
     wait_for "$neo4j" logged "$neo4j" 'Started\.'
     export BLOODTABLE_TEST_NEO4J="neo4j://neo4j:test-1234@localhost:$(docker port "$neo4j" 7687/tcp | cut -d : -f 2)"
 
+    # The newest has logins and TLS, and a token that runs out after three seconds without a request. The oldest that works has neither.
+    etcd_old=$(docker run -d --rm -m 200m -e ETCD_UNSUPPORTED_ARCH=arm64 -p 127.0.0.1::2379 "gcr.io/etcd-development/etcd:v3.4.45-$(docker version -f '{{.Server.Arch}}')" \
+        /usr/local/bin/etcd --data-dir /tmp/d --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379)
+    etcd=$(docker run -d --rm -m 300m --user 0 -p 127.0.0.1::2379 -p 127.0.0.1::2381 -v "$PWD/app/testdata:/certs:ro" gcr.io/etcd-development/etcd:v3.7.5 \
+        /usr/local/bin/etcd --data-dir /tmp/d --listen-client-urls http://0.0.0.0:2379,https://0.0.0.0:2381 --advertise-client-urls http://127.0.0.1:2379 \
+        --cert-file /certs/server.pem --key-file /certs/server.key --auth-token simple --auth-token-ttl 3)
+    wait_for "$etcd_old" docker exec "$etcd_old" /usr/local/bin/etcdctl endpoint health
+    wait_for "$etcd" docker exec "$etcd" /usr/local/bin/etcdctl endpoint health
+    for line in 'user add root:test' 'user grant-role root root' 'user add ann:test' 'role add part' 'role grant-permission part readwrite /own/ --prefix' \
+        'user grant-role ann part' 'auth enable'; do docker exec "$etcd" /usr/local/bin/etcdctl $line >/dev/null; done
+    export BLOODTABLE_TEST_ETCD_OLD="etcd://$(docker port "$etcd_old" 2379/tcp)"
+    export BLOODTABLE_TEST_ETCD="etcd://root:test@$(docker port "$etcd" 2379/tcp)"
+    export BLOODTABLE_TEST_ETCD_TLS="etcd://root:test@localhost:$(docker port "$etcd" 2381/tcp | cut -d : -f 2)"
+
     # Each version has a login of its own, and the third makes its token itself.
     influx1=$(docker run -d --rm -m 300m -p 127.0.0.1::8086 -e INFLUXDB_HTTP_AUTH_ENABLED=true -e INFLUXDB_ADMIN_USER=ann -e INFLUXDB_ADMIN_PASSWORD=s3cret \
         -e INFLUXDB_DB=metrics influxdb:1.13.2-alpine)
@@ -173,6 +187,7 @@ if docker info >/dev/null 2>&1; then
     export BLOODTABLE_TEST_PROXY="${proxy_port##*:}"
     export BLOODTABLE_TEST_SSH_CODE="${code_port##*:}"
     export BLOODTABLE_TEST_SSH="${port##*:}" BLOODTABLE_TEST_SSH_POSTGRES="$(inside "$server")" BLOODTABLE_TEST_SSH_MYSQL="$(inside "$mysql")" BLOODTABLE_TEST_SSH_CLICKHOUSE="$(inside "$clickhouse")" BLOODTABLE_TEST_SSH_MONGO="$(inside "$mongo")" BLOODTABLE_TEST_SSH_LIBSQL="$(inside "$libsql")"
+    export BLOODTABLE_TEST_SSH_ETCD="$(inside "$etcd")"
 
     # The same servers again, where only the SSH server and the proxy get to.
     near=$(docker run -d --rm -m 300m -v "$PWD/app/testdata:/testdata:ro" --entrypoint sh redis:8-alpine /testdata/redis.sh inside)

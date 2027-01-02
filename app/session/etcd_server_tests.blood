@@ -1,0 +1,299 @@
+/// Tests against etcd 3.4.45 without a login, and 3.7.5 with one. `check.sh` starts them; without them these are skipped. Each has keys of its own.
+namespace bloodtable.etcd_server_tests
+
+priv fn url(name: str) -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let found = std.sys.Env.var("BLOODTABLE_TEST_${name}") ?? ""
+    if found == "" { std.r#test.skip("no test server") }
+    found
+}
+
+priv fn both() -> Vec<str> needs { std.r#test.Asserts, std.sys.Env } { [url("ETCD_OLD"), url("ETCD")] }
+
+priv fn target(url: str) -> bloodtable.session.Target { .Etcd(bloodtable.session.Address { url: url.clone() }) }
+
+/// The replies to `requests`, after the tables.
+priv fn ask(url: str, requests: Vec<bloodtable.session.Request>, writable: bool = true) -> Vec<bloodtable.session.Reply>
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let all = bloodtable.session_tests.ask(.Open { target: target(url), writable }, [r.clone() for r in requests])?
+    let out = [r.clone() for r in all if r != .Apart]
+    if !(out[0] is .Tables(_)) { std.r#test.fail_msg("${out[0]}") }
+    out[1..out.len()].to_vec()
+}
+
+priv fn rows_of(r: bloodtable.session.Reply) -> bloodtable.session.Rows {
+    if r is .Rows(rows) { rows.clone() } else { bloodtable.session.Rows { columns: ["${r}"] } }
+}
+
+priv fn page(name: str, offset: u64 = 0, rows: u64 = 300) -> bloodtable.session.Request {
+    .Browse { table: bloodtable.etcdkeys.table(name), look: bloodtable.look.Look {}, offset, rows }
+}
+
+/// Adds keys as the grid does, as many together as the server takes.
+priv fn added(names: [str]) -> Vec<bloodtable.session.Request> {
+    let out: Vec<bloodtable.session.Request> = []
+    let at = 0u64
+    while at < names.len() {
+        let end = std.num.min(at + 100, names.len())
+        out.push(.Save([
+            bloodtable.session.Change { sql: "put ${name} v", checks: [.Unchanged { key: name.clone(), revision: "0" }] } for name in names[at..end]
+        ]))
+        at = end
+    }
+    out
+}
+
+@tag("local") test "both versions say what they are, and something else is not taken for it" {
+    provide { bloodtable.session.Machine } {
+        let safe = "${url("ETCD_TLS")}?sslmode=require&sslrootcert=app/testdata/ca.pem"
+        for (url, version) in [(url("ETCD_OLD"), "3.4.45"), (url("ETCD"), "3.7.5"), (safe, "3.7.5")] {
+            let r = bloodtable.session_tests.ask(.Test(target(url)), [])?[0].clone()
+            if !(r is .Tested { server, .. } && server == "etcd ${version}") { std.r#test.fail_msg("${r}") }
+        }
+        let bad = url("ETCD").replace("root:test", "root:wrong")
+        assert bloodtable.session_tests.ask(.Test(target(bad)), [])?[0] is .Failed(m) && m.contains("Authentication failed") && !m.contains("wrong@")
+        // Without a login, where one is needed.
+        let none = bloodtable.session_tests.ask(.Test(target(url("ETCD").replace("root:test@", ""))), [])?[0].clone()
+        if !(none is .Failed(m) && m.contains("user")) { std.r#test.fail_msg("${none}") }
+        // Its certificate is not one that this Mac knows.
+        assert bloodtable.session_tests.ask(.Test(target("${url("ETCD_TLS")}?sslmode=require")), [])?[0] is .Failed(_)
+        assert bloodtable.session_tests.ask(.Test(target("etcd://localhost:1")), [])?[0] is .Failed(_) | .Lost(_)
+    }
+}
+
+@tag("local") test "etcd answers through SSH, with its login" {
+    provide { bloodtable.session.Machine } {
+        for s in bloodtable.route_tests.servers() {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.join("home")?
+            bloodtable.route_tests.accept(s, home)?
+            let host = url("SSH_ETCD")
+            let through = bloodtable.session.Target.Etcd(
+                bloodtable.session.Address {
+                    url: "etcd://root:test@${host}:2379"
+                    route: .Ssh { server: bloodtable.route_tests.with_key(s), password: "", to_host: host.clone(), to_port: 2379 }
+                }
+            )
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+                let r = bloodtable.session_tests.ask(.Test(through), [])?[0].clone()
+                if !(r is .Tested { .. }) { std.r#test.fail_msg("${r}") }
+            }
+        }
+    }
+}
+
+/// Only this test goes to a second page or compacts, because that is for all keys of a server.
+@tag("local") test "many keys are read page by page at one revision, and it is said when that is gone" {
+    provide { bloodtable.session.Machine } {
+        for url in both() {
+            let names = ["/pages/${10000 + i}" for i in 0..2500]
+            let _ = ask(url, [.Run(["del /pages/ --prefix"])])?
+            for r in ask(url, added(names))? { if r != .Saved { std.r#test.fail_msg("${r}") } }
+            let r = ask(
+                url,
+                [
+                    page("/pages/*", 0, 1000), .Run(["put /pages/10000a new", "del /pages/12000"]), page("/pages/*", 1000, 1000), page("/pages/*", 2000, 1000)
+                    page("/pages/*", 0, 1000), .Count { table: bloodtable.etcdkeys.table("/pages/*"), look: bloodtable.look.Look {}, exact: true }
+                ]
+            )?
+            let pages = [rows_of(one) for one in r if one is .Rows(_)]
+            assert [p.rows.len() for p in pages] == [1000, 1000, 500, 1000] && pages[1].more && !pages[2].more
+            let seen: Vec<str> = []
+            for p in pages[0..3] { for row in p.rows { if row[0] is .Text(name) { seen.push(name.clone()) } } }
+            // As it was when the first page was loaded.
+            assert seen == names && pages[3].rows[1][0] == .Text("/pages/10000a")
+            assert r[r.len() - 1] is .Counted { total: .Some(.Exact(2500)), .. }
+            compacted(url)?
+        }
+    }
+}
+
+/// Loads a page, lets the server forget its revision, and asks for the next one.
+priv fn compacted(url: str)
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let said = ""
+    let r = with_pause(url, [page("/pages/*", 0, 1000)], [page("/pages/*", 1000, 1000), page("/pages/*", 0, 1000)]) { =>
+        let answer: Option<str> = try forgotten(url)
+        said = answer ?? ""
+    }?
+    if !said.contains("header") { std.r#test.fail_msg(said) }
+    if !(r[1] is .Failed(m) && m.contains("compacted")) { std.r#test.fail_msg("${r[1]}") }
+    assert r[2] is .Rows(again) && again.rows.len() == 1000
+}
+
+/// Lets the server forget everything before now, and returns its answer.
+priv fn forgotten(url: str) -> str
+    needs {
+        std.r#test.Asserts, std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error, httpwire.Error, connections.BadUrl, std.json.Bad
+    } {
+    let .Text(revision) = rows_of(ask(url, [.Run(["put /pages/x 1"]), .Run(["get /pages/x"])])?[1]).rows[0][4].clone() else { return "" }
+    let token = if url.contains("root:") {
+        etcd.token(std.json.Value.parse(sent(url, "/v3/auth/authenticate", "{\"name\":\"root\",\"password\":\"test\"}", "")?)?)
+    } else { "" }
+    sent(url, "/v3/kv/compaction", "{\"revision\":\"${revision}\",\"physical\":true}", token)?
+}
+
+/// What this app itself never sends.
+priv fn sent(url: str, path: str, body: str, token: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { httpwire.Error, connections.BadUrl } {
+    let .Host { host, port } = connections.read_url(url)?.connection.place else { return "" }
+    let headers: Vec<(str, str)> = if token == "" { [] } else { [("Authorization", token.clone())] }
+    let answer = httpwire.send(httpwire.Server { host, port }, .None, .None, httpwire.Request { path: path.clone(), headers, body: body.clone() })?
+    defer answer.close()
+    let raw = std.bytes.Bytes.new()
+    while answer.read(mut raw)? {}
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// The replies to `before` and `after` on one connection, with `between` after the first of them.
+@inline
+priv fn with_pause(
+    url: str, before: Vec<bloodtable.session.Request>, after: Vec<bloodtable.session.Request>, between: || -> ()
+) -> Vec<bloodtable.session.Reply>
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let stop = bloodtable.session_tests.stop()?
+    let to = std.sync.Channel.unbounded<bloodtable.session.Request>()
+    defer to.release()
+    let from = std.sync.Channel.unbounded<bloodtable.session.Answer>()
+    defer from.release()
+    let out: Vec<bloodtable.session.Reply> = []
+    scope {
+        let worker = fork {
+            bloodtable.session.work(
+                bloodtable.session.Talk { link: bloodtable.session_tests.LINK, requests: to, replies: from, stop }
+                .Open { target: target(url), writable: true }
+            )
+        }
+        for request in before { let _ = to.send(request.clone()) }
+        while out.len() < before.len() && bloodtable.session_tests.next(from) is .Ok(a) { if a.reply is .Rows(_) | .Failed(_) { out.push(a.reply) } }
+        between()
+        for request in after { let _ = to.send(request.clone()) }
+        to.close()
+        worker.join_ok()
+    }
+    from.close()
+    while from.try_recv() is .Ok(a) { if a.reply is .Rows(_) | .Failed(_) | .Saved { out.push(a.reply.clone()) } }
+    out
+}
+
+/// Waits until a token is over. It is the clock of the server that counts.
+priv fn outlive() needs { std.sys.Clock } { std.time.sleep(std.time.millis(5000)) }
+
+@tag("local") test "a token that ran out is renewed, and a change gets a new one" {
+    provide { bloodtable.session.Machine } {
+        let _ = ask(url("ETCD"), [.Run(["put /late/a 1"])])?
+        let r = with_pause(url("ETCD"), [page("/late/*")], [page("/late/*")]) { => outlive() }?
+        assert r.len() == 2 && rows_of(r[1]) == rows_of(r[0]) && rows_of(r[1]).rows.len() == 1
+        let revision = if rows_of(r[0]).rows[0][4] is .Text(n) { n.clone() } else { "" }
+        let save = bloodtable.session.Change { sql: "put /late/a 2 --ignore-lease", checks: [.Unchanged { key: "/late/a", revision }] }
+        let r = with_pause(url("ETCD"), [page("/late/*")], [.Save([save])]) { => outlive() }?
+        assert r[1] == .Saved
+    }
+}
+
+@tag("local") test "a value keeps its lease when it changes, and a change of somebody else is never overwritten" {
+    provide { bloodtable.session.Machine } {
+        for url in both() {
+            let _ = ask(url, [.Run(["del /edit/ --prefix"])])?
+            let made = rows_of(ask(url, [.Run(["lease grant 600"])])?[0])
+            let .Text(lease) = made.rows[0][0].clone() else { return }
+            let bytes = "put /edit/b \"\\xff\\x00\""
+            let r = ask(url, [.Run(["put /edit/a \"{}\" --lease=${lease}", "${bytes}", "put /edit/c 1"]), page("/edit/*")])?
+            let old = rows_of(r[r.len() - 1])
+            assert old.rows[0][5] == .Text(lease.clone()) && old.rows[0][6] is .Text(left) && (std.num.parse_u64(left) ?? 0) > 500
+            assert old.rows[1][1] == .Blob { start: [255, 0], size: 2 } && old.rows[1][5] == .Null
+            let e = bloodtable.edits.Edits { added: 1 }
+            e.set(old, 0, 1, .Some("{\"n\": \"ü\\n\"}"))
+            e.toggle_deleted(2)
+            e.set(old, 3, 0, .Some("/edit/d e"))
+            e.set(old, 3, 1, .Some(""))
+            let save = bloodtable.session.Request.Save(bloodtable.etcdkeys.changes(e, old))
+            // The second time, nothing is as it was loaded.
+            let r = ask(url, [save.clone(), page("/edit/*"), save.clone(), page("/edit/*"), .Whole("value \"/edit/b\""), .Whole("ttl /edit/a")])?
+            if r[0] != .Saved { std.r#test.fail_msg("${r[0]}") }
+            let now = rows_of(r[1])
+            assert [row[0].clone() for row in now.rows] == [.Text("/edit/a"), .Text("/edit/b"), .Text("/edit/d e")] && now.rows[2][1] == .Text("")
+            assert now.rows[0][1] == .Text("{\"n\": \"ü\\n\"}") && now.rows[0][2] == .Text("2") && now.rows[0][5] == .Text(lease.clone())
+            assert r[2] is .Failed(m) && m.contains("someone else") && [row[4].clone() for row in rows_of(r[3]).rows] == [row[4].clone() for row in now.rows]
+            assert r[4] is .Bytes(_) && r[5] is .Whole(.Some(_))
+            let names = ["/edit/many${i}" for i in 0..129]
+            let many = [bloodtable.session.Change { sql: "put ${name} v", checks: [.Unchanged { key: name.clone(), revision: "0" }] } for name in names]
+            let r = ask(url, [.Save(many), .Run(["get /edit/many --prefix --count-only"])])?
+            assert r[0] is .Failed(m) && m.contains("Nothing was saved") && rows_of(r[1]).rows == [[.Text("0")]]
+            // The lease takes its key with it.
+            let r = ask(url, [.Run(["lease timetolive ${lease} --keys"]), .Run(["lease revoke ${lease}"]), .Run(["get /edit/a --count-only"])])?
+            assert rows_of(r[0]).rows[0][3] == .Text("/edit/a") && rows_of(r[2]).rows == [[.Text("0")]]
+        }
+    }
+}
+
+@tag("local") test "commands run, and read-only refuses those that change" {
+    provide { bloodtable.session.Machine } {
+        for url in both() {
+            assert ask(url, [.Run(["put /run/a 1"])], false)?[0] is .Failed(m) && m.contains("read-only")
+            let r = ask(
+                url,
+                [
+                    .Run(["del /run/ --prefix"]), .Run(["put /run/a 1"]), .Run(["put /run/b 2"]), .Run(["get /run/ --prefix --keys-only"])
+                    .Run(["get /run/a"]), .Run(["del /run/a"]), .Run(["lease list"]), .Run(["member list"]), .Run(["endpoint status"]), .Run(["get --nonsense"])
+                ]
+            )?
+            assert r[1] == .Done(1) && rows_of(r[3]).rows == [[.Text("/run/a")], [.Text("/run/b")]] && rows_of(r[4]).rows[0][1] == .Text("1")
+            assert r[5] == .Done(1) && rows_of(r[6]).columns == ["lease"] && rows_of(r[7]).rows.len() == 1 && rows_of(r[8]).rows[0][4] == .Text("true")
+            assert r[9] is .Failed(_)
+        }
+    }
+}
+
+@tag("local") test "the activity has the member and its state" {
+    provide { bloodtable.session.Machine } {
+        for url in both() {
+            let r = ask(url, [.Sessions, .Vitals { size: true }])?
+            assert r[0] is .Sessions(a) && a.missing == "" && a.sessions.len() == 1 && a.sessions[0].database == "Leader"
+            assert r[0] is .Sessions(a) && a.sessions[0].sql.contains("etcd 3.")
+            assert r[1] is .Vitals(v) && v.missing == "" && v.all[0].value > 0
+        }
+    }
+}
+
+@tag("local") test "a user who may only read a part sees that part" {
+    provide { bloodtable.session.Machine } {
+        let _ = ask(url("ETCD"), [.Run(["put /own/a 1"])])?
+        let all = bloodtable.session_tests.every_answer(
+            .Open { target: target(url("ETCD").replace("root:", "ann:")), writable: true }, [page("/own/*"), .Run(["get /late/a"]), .Run(["put /late/b 1"])]
+        )?
+        let r = [a.reply.clone() for a in all if a.reply is .Said(_) | .Tables(_) | .Rows(_) | .Failed(_)]
+        assert r[0] is .Said(lines) && lines[0].contains("only read a part") && r[1] is .Tables(t) && [one.name.clone() for one in t] == ["/own/*"]
+        assert rows_of(r[2]).rows.len() == 1 && r[3] is .Failed(_) && r[4] is .Failed(m) && m.contains("permission")
+    }
+}
+
+@tag("local") test "a page of large values is read in parts" {
+    provide { bloodtable.session.Machine } {
+        for url in both() {
+            let long = "x".repeat(1000000)
+            let lines = ["put /large/${i} ${long}" for i in 0..6]
+            let r = ask(url, [.Run(lines), page("/large/*"), .Whole("value /large/5"), .Run(["del /large/ --prefix"])])?
+            let found = [one.clone() for one in r if one is .Rows(_) | .Whole(_)]
+            assert rows_of(found[0]).rows.len() == 6 && rows_of(found[0]).rows[5][1] is .Partial(_) && found[1] is .Whole(.Some(text)) && text.len() == 1000000
+        }
+    }
+}
