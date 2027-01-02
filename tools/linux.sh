@@ -55,7 +55,7 @@ J
     press() { xdotool "$@"; sleep 3; }
     start; shot app
     press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"
-    press type --delay 100 Shop; shot app-search
+    press type --delay 100 127.0; shot app-search
     press key Return; shot app-password
     press type --delay 100 hunter2hunter2; press key Return; shot app-failure
     kill $p; start "$work/shop.db"; shot app-database; kill $p
