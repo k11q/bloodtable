@@ -12,10 +12,14 @@ pub linear struct Conn {
     priv taken: u64 = 0
     priv turn: u8 = 0
     priv fields: u8 = FIELDS
+    priv newer: bool = false
+    priv early: u32 = 0
     priv national: u64 = 0
     /// The statement that the server still remembers.
     priv cursor: u64 = 0
     priv open: bool = false
+    /// The rest of an answer can still come, so that the next one would be taken for another.
+    priv broken: bool = false
     priv version: str = ""
 }
 
@@ -118,6 +122,8 @@ pub fn Conn.query(mut c: Conn, sql: str, most: u32, keep: bool, going: || -> boo
         h = c.ask(c.statement("", kind, columns, rows, false), next, false) { => going() }?
     }
     let a = answer_of(h, columns, [])
+    // It says 1, whatever the block did.
+    if kind == .Block { a.count = 0 }
     // The server can wait with the rows until they are asked for.
     if lacks && a.more && a.rows.is_empty() { c.more(mut a, most) { => going() }? }
     a
@@ -147,14 +153,11 @@ pub fn Conn.read(mut c: Conn, lob: Lob, most: u32, going: || -> bool) -> (Vec<u8
         if data.len() > MOST { fail Error.Large }
         had += some
     }
-    if lob.kind == .Blob { return (data, count == lob.size) }
+    if lob.kind is .Blob | .Json { return (data, count == lob.size) }
     // The place says how the text is kept: in UTF-16, which can be turned around, or as UTF-8.
     if lob.kind != .Nclob && lob.place[6] & 0x80 == 0 { return (data, count == lob.size) }
     let low = lob.kind != .Nclob && lob.place[7] & 0x40 != 0
-    let end = data.len()
-    // It can end in the middle of a character.
-    if count < lob.size && end >= 2 && data[if low { end - 1 } else { end - 2 }] & 0xfc == 0xd8 { end -= 2 }
-    let .Some(text) = utf16(data[0..end], low) else { fail Error.Said { code: 0, message: "The text is damaged.", at: .None, unsure: false } }
+    let .Some(text) = utf16(if count < lob.size { whole_units(data, low) } else { data }, low) else { fail Error.Said { code: 0, message: "The text is damaged.", at: .None, unsure: false } }
     (std.bytes.of_str(text), count == lob.size)
 }
 
@@ -199,18 +202,20 @@ priv fn answer_of(h: Heard, columns: [Column], before: [Value]) -> Answer {
 /// These end the session, so the connection is of no use after them.
 priv fn is_end(code: u64) -> bool { code is 28 | 600 | 1012 | 1033 | 1034 | 1041 | 1089 | 1090 | 1092 | 2396 | 2399 | 3113 | 3114 | 3135 | 12153 | 12537 | 12547 | 12570 | 12583 | 27146 | 28511 }
 
-priv fn Conn.hearing(c: Conn, ask: Ask, most: u64, before: [Value]) -> Heard { Heard { ask, fields: c.fields, national: c.national, most, before: before.to_vec() } }
+priv fn Conn.hearing(c: Conn, ask: Ask, most: u64, before: [Value]) -> Heard { Heard { ask, fields: c.fields, newer: c.newer, early: c.early > 0, national: c.national, most, before: before.to_vec() } }
 
 priv fn Conn.login(mut c: Conn, client: Client, dice: [u8], going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let out = std.bytes.Bytes.new()
     out.push_bytes([GREETING, 6, 0])
     out.push_str(client.name)
     out.push_byte(0)
+    c.early = client.early
     let h = c.ask(out, c.hearing(.Greeting, 0, []), false) { => going() }?
     if h.fields < FIELDS_12_1 { fail Error.Refused(TOO_OLD) }
     c.fields = h.fields
+    c.newer = h.newer
     c.national = h.national
-    let _ = c.ask(capabilities(), c.hearing(.Greeting, 0, []), false) { => going() }?
+    let _ = c.ask(capabilities(c.fields), c.hearing(.Greeting, 0, []), false) { => going() }?
     let login = client.login
     let first = [("AUTH_TERMINAL", "unknown", 0u64), ("AUTH_PROGRAM_NM", client.name.clone(), 0), ("AUTH_MACHINE", "unknown", 0), ("AUTH_PID", "0", 0), ("AUTH_SID", "unknown", 0)]
     c.turn += 1
@@ -397,7 +402,7 @@ priv fn Conn.statement(mut c: Conn, sql: str, sort: Sort, define: [Column], rows
     for _ in 0..5 { out.push_byte(0) }
     push_int(mut out, if query { 1 } else { 0 })
     for _ in 0..5 { out.push_byte(0) }
-    for one in define { push_define(mut out, one, c.fields) }
+    for one in define { push_define(mut out, one, c.fields, c.early) }
     out
 }
 
@@ -424,6 +429,8 @@ priv fn Conn.is_reset(c: Conn, p: Packet) -> bool { p.kind == MARKER && p.end - 
 priv fn Conn.ask(mut c: Conn, out: std.bytes.Bytes, h: Heard, unsure: bool, going: || -> bool) -> Heard
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if out.len() > MOST { fail Error.Said { code: 0, message: "The statement is larger than 64 MB.", at: .None, unsure: false } }
+    if c.broken { fail Error.Lost(CUT) }
+    c.broken = true
     let (sent, room) = (0u64, c.size - 10)
     while sent < out.len() {
         let end = std.num.min(sent + room, out.len())
@@ -440,7 +447,7 @@ priv fn Conn.ask(mut c: Conn, out: std.bytes.Bytes, h: Heard, unsure: bool, goin
     while !h.done {
         // shortcut: a value of many MB in one message (LONG) is read again with each packet, upgrade when somebody has such
         let before = at
-        let lacks = try { hear(mut h, c.body.view_of(), mut at)?; false } catch { Short {} => true, Bad {} => fail Error.Lost(STRANGE) }
+        let lacks = try { hear(mut h, c.body.view_of(), mut at)?; false } catch { Short {} => true, Bad {} => fail Error.Lost("${STRANGE} It is in message ${c.body.byte(before)}, ${at - before} bytes from its start.") }
         if !lacks { continue }
         c.body.consume(before)
         at = 0
@@ -471,6 +478,7 @@ priv fn Conn.ask(mut c: Conn, out: std.bytes.Bytes, h: Heard, unsure: bool, goin
     // If the server answers as if nothing had happened, it can still say later that it stopped.
     if until > 0 && !(broken && h.code == CANCELLED) { fail Error.Stopped }
     if is_end(h.code) { fail Error.Lost(h.message.clone()) }
+    c.broken = false
     if h.code != 0 && !(h.code == NO_MORE && h.columns is .Some(_)) { fail Error.Said { code: h.code, message: h.message.clone(), at: h.at, unsure } }
     h
 }

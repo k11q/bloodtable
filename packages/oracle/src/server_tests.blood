@@ -1,0 +1,132 @@
+/// Tests against a real server, which `check.sh` starts. Without it, these are skipped.
+namespace oracle
+
+priv fn server_url() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    let url = std.sys.Env.var("BLOODTABLE_TEST_ORACLE") ?? ""
+    if url == "" { std.r#test.skip("no test server") }
+    url
+}
+
+priv fn dialled(url: str, password: str = "test", target: Target = .Service("FREEPDB1"), user: str = "ann", early: u32 = 0) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let port = std.num.parse_u64(url[(url.find("localhost:") ?? 0) + 10..url.find_from("/", 12) ?? url.len()]) ?? 1521
+    Conn.open(httpwire.Server { host: "localhost", port: port.to_u16() }, .None, .None, target, Client { name: "bloodtable", login: Login { user: user.clone(), password: password.clone() }, early }, "") { => true }?
+}
+
+/// The rows of a statement, in pages of `most`, with large objects read as a whole, or its error.
+priv fn rows(mut c: Conn, sql: str, most: u32 = 100) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<Vec<str>> = []
+    try {
+        let a = c.query(sql, most, false) { => true }?
+        loop {
+            for row in a.rows {
+                let line: Vec<str> = []
+                for i in 0..row.len() {
+                    line.push(match row[i] {
+                        .Null => "null"
+                        .Hidden => "hidden"
+                        .Bytes(raw) => told(a.columns[i].kind, raw).text.clone()
+                        .Large(lob) => if lob.size == lob.start.len() { told(lob.kind, lob.start).text.clone() } else { let (raw, _) = c.read(lob, MOST.to_u32()) { => true }?; told(lob.kind, raw).text.clone() }
+                    })
+                }
+                out.push(line)
+            }
+            if !a.more { break }
+            c.more(mut a, most) { => true }?
+        }
+    } catch { e => out.push(["${e}"]) }
+    out
+}
+
+priv fn done(mut c: Conn, sql: str) needs { std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try c.query(sql, 1, true) { => true }) is .Err(e) { std.r#test.fail_msg("${sql}: ${e}") }
+}
+
+/// A name that no other test has.
+priv fn fresh(what: str) -> str needs { std.sys.Random } fails { std.os.Errno } { "${what}_${std.text.upper(std.enc.hex_str(std.sys.Random.bytes(5)?))}" }
+
+@tag("local") test "a real server: each kind of value is the same after it went there and came back" {
+    provide { std.sys.Host } {
+        let (url, name) = (server_url(), fresh("V")?)
+        let values: [(str, Kind, str)] = [
+            ("number", .Number, "12345678901234567890123456789012345678"), ("number", .Number, "-0.5"), ("number", .Number, "0"), ("binary_double", .Double, "0.1"), ("binary_float", .Float, "-Infinity")
+            ("varchar2(100)", .Text, "it's é\n€😀"), ("nvarchar2(50)", .National, "é€😀'"), ("char(3)", .Text, "a  "), ("date", .Date, "2024-02-29 13:05:59"), ("date", .Date, "0001-01-01 00:00:00")
+            ("timestamp(9)", .Timestamp, "2024-02-29 13:05:59.123456789"), ("timestamp with time zone", .Zoned, "2024-02-29 08:35:59.100 -04:30"), ("timestamp with local time zone", .Local, "2024-02-29 13:05:59 +00:00")
+            ("interval year(9) to month", .Months, "-3-02"), ("interval day(9) to second(9)", .Seconds, "+5 03:04:05.000006"), ("raw(4)", .Raw, "0x00ff"), ("blob", .Blob, "0x00ff"), ("boolean", .Boolean, "1")
+            ("clob", .Clob, "é😀".repeat(3000)), ("nclob", .Nclob, "é😀".repeat(3000)), ("clob", .Clob, "x"), ("nclob", .Nclob, "é"), ("json", .Json, "{\"a\":[1,2],\"b\":\"é\"}"), ("json", .Json, "[\"${"é".repeat(9000)}\"]")
+        ]
+        let parts: Vec<str> = []
+        for i in 0..values.len { parts.push("c${i} ${values[i].0}") }
+        for early in [0u32, 50, 100000] {
+            let c = dialled(url, "test", .Service("FREEPDB1"), "ann", early)?
+            defer c.close()
+            if early == 0 { done(mut c, "create table ${name} (${std.text.join(parts, ", ")})") }
+            done(mut c, "delete from ${name}")
+            done(mut c, "insert into ${name} values (${std.text.join([literal(kind, text) for (_, kind, text) in values], ", ")})")
+            let found = rows(mut c, "select * from ${name}")
+            if found.len() != 1 || found[0].len() != values.len { std.r#test.fail_msg("${found}") }
+            for i in 0..values.len { if found[0][i] != values[i].2 { std.r#test.fail_msg("${early} ${values[i].0}: ${found[0][i].len()} ${found[0][i][0..found[0][i].floor_char_boundary(99)]}") } }
+            let none = rows(mut c, "select '', cast(null as number), empty_clob(), to_clob(null) from dual")
+            if none != [["null", "null", "", "null"]] { std.r#test.fail_msg("${early} ${none}") }
+        }
+    }
+}
+
+@tag("local") test "a real server: pages, and values that are as the ones before them" {
+    provide { std.sys.Host } {
+        let c = dialled(server_url())?
+        defer c.close()
+        let all = rows(mut c, "select level, 'same', case when level > 5 then 'b' end, to_clob('x' || level) from dual connect by level <= 250", 7)
+        assert all.len() == 250 && all[249] == ["250", "same", "b", "x250"] && all[0] == ["1", "same", "null", "x1"]
+    }
+}
+
+@tag("local") test "a real server: errors have their place, and a program is one statement" {
+    provide { std.sys.Host } {
+        let (c, name) = (dialled(server_url())?, fresh("E")?)
+        defer c.close()
+        assert (try c.query("select 'é' ||  nothere from dual", 1, false) { => true }) is .Err(.Said { code: 904, at: .Some(16), unsure: false, message }) && message.contains("NOTHERE")
+        done(mut c, "create table ${name} (a number primary key)")
+        assert c.query("begin for i in 1..3 loop insert into ${name} values (i); end loop; end;", 1, false) { => true }?.count == 0 && c.in_transaction()
+        assert (try c.query("begin insert into ${name} values (4); insert into ${name} values (1); end;", 1, false) { => true }) is .Err(.Said { code: 1, unsure: true, .. })
+        // What the program did before its error is undone, and what was there before it is not.
+        assert rows(mut c, "select count(*) from ${name}") == [["3"]]
+        c.rollback({ => true })?
+        assert rows(mut c, "select count(*) from ${name}") == [["0"]] && !c.in_transaction()
+        assert c.query("create or replace procedure ${name}_p as begin nothere; end;", 1, false) { => true }?.warning is .Some(_)
+    }
+}
+
+@tag("local") test "a real server: stopping, and the connection after it" {
+    provide { std.sys.Host } {
+        let c = dialled(server_url())?
+        defer c.close()
+        for sql in ["select count(*) from all_objects a, all_objects b, all_objects c", "begin loop null; end loop; end;"] {
+            let until = std.sys.Clock.now() + 1000000000
+            assert (try c.query(sql, 1, false) { => std.sys.Clock.now() < until }) is .Err(.Said { code: 1013, .. }) && rows(mut c, "select 7 from dual") == [["7"]]
+        }
+    }
+}
+
+@tag("local") test "a real server: a connection that the server ends is lost, and its change is not sent again" {
+    provide { std.sys.Host } {
+        let (url, name) = (server_url(), fresh("G")?)
+        let (c, admin) = (dialled(url)?, dialled(url, "test", .Service("FREEPDB1"), "system")?)
+        defer { c.close(); admin.close() }
+        done(mut c, "create table ${name} (a number)")
+        let id = rows(mut c, "select sys_context('userenv', 'sid') from dual")[0][0].clone()
+        let serial = rows(mut admin, "select serial# from v$$session where sid = ${id}")[0][0].clone()
+        assert c.query("insert into ${name} values (1)", 1, false) { => true }?.count == 1
+        done(mut admin, "alter system disconnect session '${id},${serial}' immediate")
+        assert (try c.query("insert into ${name} values (2)", 1, true) { => true }) is .Err(.Lost(_)) && rows(mut admin, "select count(*) from ann.${name}") == [["0"]]
+    }
+}
+
+@tag("local") test "a real server: who cannot come in, and why" {
+    provide { std.sys.Host } {
+        let url = server_url()
+        for (password, target, why) in [("wrong", Target.Service("FREEPDB1"), "ORA-01017"), ("test", .Service("nothere"), "ORA-12514"), ("test", .Sid("nothere"), "ORA-12505")] {
+            match try dialled(url, password, target) { .Ok(c) => { c.close(); std.r#test.fail_msg("came in") }, .Err(e) => { assert "${e}".contains(why) } }
+        }
+    }
+}

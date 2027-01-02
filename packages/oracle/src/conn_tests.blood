@@ -61,7 +61,7 @@ priv fn serve(listener: std.os.Fd, acts: [Act]) -> Vec<str> needs { std.sys.Net 
 
 priv fn send_hex(fd: std.os.Fd, hex: str) needs { std.sys.Net } { let _ = (try std.sys.Net.send(fd, raw_of(hex))) is .Ok(_) }
 
-priv fn play(acts: [Act], statements: [str] = [], patience_ms: u64 = 5000, target: Target = .Service("XEPDB1"), about: str = "", password: str = "tiger") -> Played
+priv fn play(acts: [Act], statements: [str] = [], patience_ms: u64 = 5000, target: Target = .Service("XEPDB1"), about: str = "", password: str = "tiger", early: u32 = 0) -> Played
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -69,7 +69,7 @@ priv fn play(acts: [Act], statements: [str] = [], patience_ms: u64 = 5000, targe
     scope {
         let playing = fork { serve(listener, acts) }
         let (out, until) = ("", std.sys.Clock.now() + patience_ms * 1000000)
-        let client = Client { name: "bloodtable", login: Login { user: "scott", password: password.clone() } }
+        let client = Client { name: "bloodtable", login: Login { user: "scott", password: password.clone() }, early }
         try { talk(mut out, httpwire.Server { host: "127.0.0.1", port }, target, client, about, statements, until)? } catch { e => out.push("${e} ${e.is_unsure()}") }
         Played { out, heard: playing.join_ok() }
     }
@@ -92,13 +92,14 @@ priv fn talk(mut out: str, server: httpwire.Server, target: Target, client: Clie
         let a = try { c.query(sql, 2, sql.starts_with("keep")) { => std.sys.Clock.now() < until }? } catch {
             // The connection is still good.
             Error.Said { code, at, unsure, .. } => { out.push("said ${code} ${at ?? 0} ${unsure};"); continue }
-            e => fail e
+            // Its answer can still come, so nothing else may be asked.
+            e => { if (try c.rollback { => true }) is .Ok(_) { out.push("went on") }; fail e }
         }
         loop {
             for row in a.rows {
                 for i in 0..row.len() {
                     if row[i] is .Large(_) { last = row[i].clone() }
-                    out.push(match row[i] { .Null => "null,", .Bytes(raw) => "${told(a.columns[i].kind, raw).text},", .Large(lob) => "<${lob.size}>,", .Hidden => "hidden," })
+                    out.push(match row[i] { .Null => "null,", .Bytes(raw) => "${told(a.columns[i].kind, raw).text},", .Large(lob) => "<${lob.size}${std.text.from_utf8_lossy(lob.start)}>,", .Hidden => "hidden," })
                 }
                 out.push("|")
             }
@@ -172,10 +173,10 @@ test "rows that come only when they are asked for, and a statement that is kept 
     }
 }
 
-priv fn failing(code_hex: str, message: str, place: str = "00") -> str {
+priv fn failing(code_hex: str, message: str, place: str = "00", more: str = "") -> str {
     let b = std.bytes.Bytes.new()
     push_field(mut b, std.bytes.of_str(message))
-    "0400000000000000${place}0000000000000000000000000000000000000000${code_hex}00${std.enc.hex_str(b.view_of())}"
+    "0400000000000000${place}0000000000000000000000000000000000000000${code_hex}00${more}${std.enc.hex_str(b.view_of())}"
 }
 
 test "an error says where it is, and the connection goes on" {
@@ -196,6 +197,25 @@ test "an error says where it is, and the connection goes on" {
             // The server ended the session, so nobody knows.
             let p = play(logged_in([.Hear, .Say(failing("020c29", "ORA-03113: end-of-file")), .Hear]), ["delete from t"])?
             assert p.out == "19.0.0: ${Error.Lost("ORA-03113: end-of-file")} true" && p.heard.len() == 6
+        }
+    }
+}
+
+test "a server of 23ai says two things more before the message, and its large objects come with their rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Dice } {
+            let acts: Vec<Act> = [.Hear, .Raw(ACCEPTED.clone())]
+            for said in [
+                GREETED.replace("37000000000000000c", "370000000000000018"), TYPED.clone(), "${ASKED_12}0000", "${PROVEN_12}0000"
+                failing("0203ae", "ORA-00942: no table", "00", "0000"), "${FOUR_GONE}0000"
+            ] { acts.push(.Hear); acts.push(.Say(said.clone())) }
+            let p = play(acts, ["select a from nothere", "begin x; end;"])?
+            // A block says 1 or more, whatever it did.
+            assert p.out == "19.0.0: said 942 0 false;0 changed, open true;"
+            // The flag, the form and the text stand before the place.
+            let row = FIRST_ROW.replace("01280105021fc428", "01280105021fc401020369010361626328")
+            let p = play(logged_in([.Hear, .Say(ALL_COLUMNS.clone()), .Hear, .Say(row), .Hear, .Say(READ_TEXT.clone()), .Hear, .Say(SECOND_ROW.clone())]), ["select * from v"], 5000, .Service("XEPDB1"), "", "tiger", 50)?
+            assert p.out.contains("<5abc>,") && p.heard[6].contains("0203690101320")
         }
     }
 }
@@ -290,7 +310,7 @@ test "what a hostile server sends is refused before it costs anything" {
                 "ff", "0702c102", "${columns}060001010000000000${"0702c102".repeat(3)}", "100001640400ffff00", columns.replace("0002000a", "00ee000a")
                 // A size that no value can have, and bits for a row that is not there.
                 "${columns}07fe047fffffff", "${columns}1501010007"
-            ] { assert play(logged_in([.Hear, .Say(body.clone())]), ["select a from t"])?.out == "19.0.0: ${Error.Lost(STRANGE)} true" }
+            ] { assert play(logged_in([.Hear, .Say(body.clone())]), ["select a from t"])?.out.contains("${STRANGE} It is in message") }
             assert play(logged_in([.Hear, .Raw("7fffffff060000000000")]), ["select a from t"])?.out == "19.0.0: ${Error.Lost(STRANGE)} true"
         }
     }

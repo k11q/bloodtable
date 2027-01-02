@@ -29,8 +29,11 @@ priv const MOST_COLUMNS: u64 = 4096
 
 priv struct Heard {
     ask: Ask
-    /// The version of the messages.
+    /// The version of the messages, and whether the server is of `FIELDS_20` or newer.
     fields: u8
+    newer: bool = false
+    /// Whether large objects come with their start.
+    early: bool = false
     national: u64 = 0
     asked: Asked = Asked { pairs: [], verifier: 0 }
     columns: Option<Vec<Column>> = .None
@@ -116,6 +119,7 @@ priv fn Heard.greeting(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } 
     if can.len() < 8 { fail Bad {} }
     h.national = more[mark].to_u64() * 256 + more[mark + 1].to_u64()
     h.fields = std.num.min(h.fields, can[7])
+    h.newer = can[7] >= FIELDS_20
     h.done = true
 }
 
@@ -136,6 +140,8 @@ priv fn Heard.outcome(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
     for _ in 0..3 { if int(b, mut at)? != 0 { fail Bad {} } }
     let code = int(b, mut at)?
     let count = int(b, mut at)?
+    // What kind of statement it was, and a checksum.
+    if h.newer { skip(b, mut at, 2)? }
     if code != 0 { let said = field(b, mut at)? ?? []; h.message = std.text.from_utf8_lossy(said).trim() }
     if flags & 0x20 != 0 && h.warning is .None { h.warning = .Some("It was created, but with errors.") }
     h.open = state & 2 != 0
@@ -229,7 +235,8 @@ priv fn column(b: [u8], mut at: u64, fields: u8) -> Column fails { Short, Bad } 
     let name = text(b, mut at)?
     // The schema and the name of an object's type.
     for _ in 0..2 { let _ = sized(b, mut at)? }
-    skip(b, mut at, 2)?
+    skip(b, mut at, 1)?
+    let about = int(b, mut at)?
     let kind: Kind = match head[0] {
         1 | 96 => if form == 2 { .National } else { .Text }
         2 | 3 => .Number
@@ -243,10 +250,9 @@ priv fn column(b: [u8], mut at: u64, fields: u8) -> Column fails { Short, Bad } 
         102 => .Cursor
         109 => .Object
         112 => if form == 2 { .Nclob } else { .Clob }
-        113 => .Blob
+        // JSON is marked by 0x100.
+        113 => if about & 0x100 != 0 { .Json } else { .Blob }
         114 => .Bfile
-        119 => .Json
-        127 => .Vector
         180 => .Timestamp
         181 => .Zoned
         182 => .Months
@@ -261,7 +267,7 @@ priv fn column(b: [u8], mut at: u64, fields: u8) -> Column fails { Short, Bad } 
 }
 
 /// Whether the server sends these only after it was told how.
-priv fn needs_define(c: Column) -> bool { c.kind is .Clob | .Nclob | .Blob | .Json | .Vector }
+priv fn needs_define(c: Column) -> bool { c.kind is .Clob | .Nclob | .Blob | .Json }
 
 priv fn Heard.row(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
     let .Some(all) = h.columns else { fail Bad {} }
@@ -270,13 +276,13 @@ priv fn Heard.row(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
     let size: u64 = 0
     for i in 0..all.len() {
         let same = if h.sent is .Some(bits) { i / 8 >= bits.len() || bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 } else { false }
-        let value = if !same { value_of(all[i], b, mut at, h.fields, h.national)? } else {
+        let value = if !same { value_of(all[i], b, mut at, h.fields, h.national, h.early)? } else {
             let before = if h.rows.len() > 0 { h.rows[h.rows.len() - 1] } else { h.before }
             if i >= before.len() { fail Bad {} }
             before[i].clone()
         }
         // A few bytes can stand for a large value of the row before.
-        size += match value { .Bytes(raw) => raw.len(), .Large(lob) => lob.place.len(), _ => 1 }
+        size += match value { .Bytes(raw) => raw.len(), .Large(lob) => lob.place.len() + lob.start.len(), _ => 1 }
         if h.size + size > MOST { fail Bad {} }
         row.push(value)
     }
@@ -285,7 +291,7 @@ priv fn Heard.row(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
     h.sent = .None
 }
 
-priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64) -> Value fails { Short, Bad } {
+priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64, early: bool) -> Value fails { Short, Bad } {
     // For these, nothing is sent at all.
     if c.size == 0 && !(c.kind is .Long | .LongRaw | .Urowid) { return .Null }
     match c.kind {
@@ -298,22 +304,23 @@ priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64) -> 
         }
         // The first value only tells the size of the second.
         .Urowid => if field(b, mut at)? is .None { .Null } else { .Bytes(urowid(field(b, mut at)? ?? [])?) }
-        .Clob | .Nclob | .Blob => {
+        .Clob | .Nclob | .Blob | .Json => {
             if int(b, mut at)? == 0 { return .Null }
             let size = int(b, mut at)?
             skip(b, mut at, 1)?
+            let start: Vec<u8> = []
+            if early {
+                // How the text is written, if it is any.
+                let set = match c.form { 0 => UTF8.to_u64(), 2 => national, _ => 0 }
+                if c.form != 0 { if byte(b, mut at)? == 1 { set = int(b, mut at)? }; let _ = byte(b, mut at)? }
+                start = field(b, mut at)? ?? []
+                if set == UTF16 { start = [b for b in std.bytes.of_str(utf16(whole_units(start, false), false) ?? "")] } else if set != UTF8.to_u64() { start = [] }
+            }
             let place = field(b, mut at)? ?? []
             if place.len() < 8 { fail Bad {} }
-            .Large(Lob { size, kind: c.kind, place })
+            .Large(Lob { size, kind: c.kind, start, place })
         }
         .Bfile => if sized(b, mut at)? is .None { .Null } else { .Hidden }
-        // All of it comes at once, and then the place where it is.
-        .Json | .Vector => {
-            if int(b, mut at)? == 0 { return .Null }
-            skip(b, mut at, 2)?
-            for _ in 0..2 { let _ = field(b, mut at)? }
-            .Hidden
-        }
         .Object => {
             for _ in 0..3 { let _ = sized(b, mut at)? }
             skip(b, mut at, 1)?

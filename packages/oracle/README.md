@@ -1,7 +1,7 @@
 # oracle
 
 Talks to Oracle Database 12.1 and newer, in pure [Blood](https://blood-lang.org), without Oracle's client. Oracle does not publish its protocol, so
-this follows what [python-oracledb](https://github.com/oracle/python-oracledb) does. It has not been tried with a real server yet.
+this follows what [python-oracledb](https://github.com/oracle/python-oracledb) does. It was tried with Oracle Database 23.26.4 Free, without TLS.
 
 One connection goes to one server, the one you name. A statement is sent once, and never again by itself. What a server sends is checked against the
 bytes that are there before memory is set aside for it.
@@ -29,7 +29,9 @@ loop {
   good. Otherwise it is `Stopped`.
 - `Error.is_unsure` tells whether a statement that failed may have run.
 - `told` writes a value without rounding, also numbers with 38 digits. If it is not `whole`, it was not understood. `literal` turns it back into SQL.
-- CLOB and BLOB come as a place, and `Conn.read` reads from there. Objects, JSON, vectors, BFILE and cursors come as `Hidden`.
+- CLOB and BLOB come as a place, and `Conn.read` reads from there. With `Client.early`, their start comes with the row, which is a hundred times faster
+  for a page of short ones. If `start` is all of it, do not read: a short JSON has nothing at its place.
+- JSON comes as its text, a vector as a CLOB and a BOOLEAN as the number 1 or 0. Objects, XMLTYPE, BFILE and cursors come as `Hidden`.
 
 There are no bound values, no batches and no results that a block returns by itself.
 
