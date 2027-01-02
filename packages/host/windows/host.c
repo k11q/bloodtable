@@ -23,7 +23,7 @@ void blood_host_end_after(uint32_t seconds) {
     if (thread) CloseHandle(thread);
 }
 
-// Into the Recycle Bin. What does not fit there stays where it is, instead of being gone for good.
+// Into the Recycle Bin. Windows asks before something that does not fit there is gone for good.
 int32_t blood_host_trash(const uint8_t *path, uint64_t len) {
     if (len == 0 || len > INT32_MAX) return 0;
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, NULL, 0);

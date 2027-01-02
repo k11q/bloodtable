@@ -43,7 +43,6 @@ B
     sleep 10; act shot window
     kill -0 $p || { wait $p || echo "The window ended with $?"; cat "$out/window.log"; exit 1; }
     kill $p;;
-probe) powershell -NoProfile -ExecutionPolicy Bypass -File tools/probe/p.ps1 | tee "$out/probe.txt";;
 packages)
     # Tests of a package would also run those of the app that use it, so the app is empty here.
     cp -R packages package.lock workspace.blood "$work"
@@ -66,6 +65,8 @@ app)
     act keys '^t' keys 'select status, max{(}id{)} as last from orders group by status' keys '^{ENTER}' shot app-query
     act keys '^,' shot app-settings keys '{ESC}'
     kill -0 $p || { cat "$out/app-run.log"; exit 1; }
+    # The query reached the database, and had rows.
+    grep 'max(id)' "$work/roaming/bloodtable/history.jsonl" | grep -v '"failed":true'
     kill $p; (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt";;
 tests)
     tools_of_microsoft
