@@ -2,13 +2,15 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.4.0
 
 - Convex: connect with the URL of a deployment and a deploy key, go through its tables page by page, filter documents, export them, and write queries in JavaScript. Values are exact. Documents are only read, because Convex changes them only with functions of the deployment. Tested with a self-hosted server, and not yet with an account at Convex
 - Cloudflare D1: connect with the ID of an account and a token, choose a database, and use it like SQLite. Whole numbers are exact, a save changes all rows or none, and a change that may have run is never sent again. Tested with a played server, and not yet with a real account
 - More files to download: a `.rpm`, an AppImage and a `.tar.gz` for Linux, and a `.dmg` for the Mac. Those for Linux say when a newer version is out. The README says which one is for whom
 - An early version for Windows on x86-64: an installer for one user and a `.zip`, which say when a newer version is out. Only a machine has tried it, and Windows warns about it, because it has no certificate. Passwords are saved in the Credential Manager. **Windows** in the README says how to install it and what is missing
 - etcd 3.4 and later: keys by prefix and page by page at one revision, values as text, JSON or hex with their revisions and the rest of their lease, changes that are only saved if nobody else changed the key since, commands such as `get`, `put`, `del` and `lease list`, and the members of the cluster in the server activity. There are no certificates of your own yet, so most clusters of Kubernetes cannot be reached
+- On Linux, Ctrl+Q quits the app also with an open connection. It went to the list of connections first
+- A new connection is saved once if its login to Microsoft cannot be kept. The form stayed open, and saving again made a second one
 - The app is 20% smaller, and starts as fast as before
 - Numbers in SQLite files have all of their digits, such as 0.30000000000000004. With a SQLite before 3.53, as on Ubuntu 24.04, they were shown with 15, and a copy of the row got those
 
