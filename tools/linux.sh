@@ -1,5 +1,5 @@
 #!/bin/bash
-# What is checked on Linux: `tools/linux.sh window`, `packages`, `app` or `tests`. What it finds goes to build/linux. `app` calls `keyring`.
+# What is checked on Linux: `tools/linux.sh window`, `packages`, `app`, `package` or `tests`. What it finds goes to build/linux. `app` calls `keyring`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$PWD/build/linux; mkdir -p "$out"
@@ -105,6 +105,12 @@ keyring)
     kill $p; start; shot keyring-again; opened
     kill $p; lock; start; shot keyring-locked
     press key Escape; shot keyring-refused; kill $p;;
+package)
+    blood pkg fetch
+    blood build bloodtable.main -o "$work/bloodtable" --release > "$out/release.log" 2>&1 || { grep -v advice "$out/release.log" | tail -80; exit 1; }
+    packaging/linux/deb.sh "$work/bloodtable" ~/.local/wgpu-native/lib/libwgpu_native.so
+    cp build/bloodtable-linux-x86_64.deb "$out"; dpkg-deb -I "$out/bloodtable-linux-x86_64.deb"; dpkg-deb -c "$out/bloodtable-linux-x86_64.deb"
+    docker run --rm -v "$PWD/build:/build" -v "$PWD/packaging/linux/try.sh:/try.sh:ro" ubuntu:24.04 bash /try.sh;;
 tests)
     blood pkg fetch
     blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
