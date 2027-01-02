@@ -59,7 +59,16 @@ address like `postgres://` that another app hands over, only fills in the form, 
 
 ## Linux
 
-There is no download for Linux yet, but the app can be built there. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
+There is no download for Linux yet, but a package for Ubuntu 24.04 or later and Debian 13 or later, on x86-64, can be built there. Ubuntu 24.04 was tried. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
+
+```sh
+blood pkg fetch && blood build bloodtable.main -o build/bloodtable --release
+packaging/linux/deb.sh build/bloodtable ~/.local/wgpu-native/lib/libwgpu_native.so
+sudo apt install ./build/bloodtable-linux-x86_64.deb       # and to remove it: sudo apt remove bloodtable
+```
+
+Removing it keeps your settings and passwords.
+
 
 - The keys are written as words there, and Control and Alt take the place of ⌘ and ⌥: ⇧⌘O is Ctrl+Shift+O. No shortcut needs the Super key. There is no menu bar: the search finds all commands, and **Keyboard Shortcuts** lists them
 - These have another key, because the desktop has theirs, or other apps use one that people know:
