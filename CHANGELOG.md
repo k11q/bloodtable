@@ -6,7 +6,7 @@ The newest changes are first. A release has the lines below its version.
 
 - Cloudflare D1: connect with the ID of an account and a token, choose a database, and use it like SQLite. Whole numbers are exact, a save changes all rows or none, and a change that may have run is never sent again. Tested with a played server, and not yet with a real account
 - More files to download: a `.rpm`, an AppImage and a `.tar.gz` for Linux, and a `.dmg` for the Mac. Those for Linux say when a newer version is out. The README says which one is for whom
-- The app starts on Windows, where it is built and tried by a machine. There is no download yet, and it asks for passwords each time. **Windows** in the README says what is missing
+- The app starts on Windows, where it is built and tried by a machine. There is no download yet. Passwords are saved in the Credential Manager. **Windows** in the README says what is missing
 - etcd 3.4 and later: keys by prefix and page by page at one revision, values as text, JSON or hex with their revisions and the rest of their lease, changes that are only saved if nobody else changed the key since, commands such as `get`, `put`, `del` and `lease list`, and the members of the cluster in the server activity. There are no certificates of your own yet, so most clusters of Kubernetes cannot be reached
 
 ## 0.3.0

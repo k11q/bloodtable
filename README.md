@@ -128,7 +128,9 @@ damaged download. The files themselves are not signed, so that does not protect 
 The app starts on Windows, and that is an early step: there is no download, and nobody has used it there for real work. `.github/workflows/windows.yml` builds it
 on a machine of GitHub with Windows Server 2025, and `tools/windows.sh` takes pictures of it there. The keys are those of **Linux** above.
 
-- Passwords are not kept: the app asks each time. They can come from a variable, a file or a command instead. They are never written into a file
+- Passwords and tokens are kept by the Credential Manager, where these pages say Keychain. They belong to your account of Windows, stay on this computer, and are never
+  written into a file of the app. Other programs that you run can read them there. It takes 2560 bytes at most, and the app refuses what is longer. If you change one there
+  by hand, the app cannot read it: remove it there, and type it in the app again
 - The files of the app are in `%APPDATA%\bloodtable`, and what it can make again is in `%LOCALAPPDATA%\bloodtable`. They have the rights of those folders, so that only
   you, administrators and Windows itself can read them. The app does not check the rights of a `pgpass.conf`
 - A command of a connection starts only programs that end with `.exe`, and its paths need `/`, because a backslash is a sign of its own there, as in a shell
@@ -1285,6 +1287,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/shell/update.blood`, `app/shell/updates.blood` | New versions of the app: asking, checking and replacing itself, and what the window says about it |
 | `app/shell/draw_updatecard.blood` | The card that tells of a new version |
 | `app/connections/keychain.blood` | Removes passwords that another version saved |
+| `app/connections/credentials.blood` | The Credential Manager, which has the Keychain's place on Windows |
 | `app/connections/keyring.blood` | What has the Keychain's place on Linux, and waits there until it is unlocked |
 | `bin/boot` | How long the window takes to open, such as `bin/boot $PWD/build/bloodtable 20` |
 | `bin/app`, `packaging` | The app bundle, the installer, the Homebrew cask and what a release says |
