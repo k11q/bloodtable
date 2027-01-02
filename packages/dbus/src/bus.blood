@@ -1,0 +1,155 @@
+/// One connection to the session bus. Waits at most as long as it is told to, whatever the other side does.
+namespace dbus
+
+/// Why something did not work. The words of the other side are left out, because nobody knows what is in them.
+@derive(Eq, Show) pub enum Problem {
+    /// There is no bus, or nobody on it with that name, for this reason.
+    Missing(str)
+    /// The answer was an error with this name.
+    Denied(str)
+    /// The other side broke off, or sent what makes no sense.
+    Broken
+    /// There was no answer in time, or `going` ended the wait.
+    Late
+    /// The keyring is locked.
+    Locked
+    /// The user closed the question of the keyring.
+    Dismissed
+    /// Nothing is saved there.
+    NotFound
+}
+
+pub linear struct Bus {
+    priv wire: httpwire.Wire
+    /// What came and was not looked at yet.
+    priv raw: std.bytes.Bytes
+    priv serial: u32 = 0
+    /// Signals that came before an answer.
+    priv signals: Vec<Message> = []
+    /// How long an answer may take.
+    priv patience_ms: u64
+}
+
+/// Nobody needs more of them. The oldest go first.
+priv const MOST_SIGNALS: u64 = 64
+/// The longest line while logging in.
+priv const MOST_LINE: u64 = 1000
+pub const BUS: str = "org.freedesktop.DBus"
+
+/// Where the bus of this user is.
+pub fn address() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(folder) { "unix:path=${folder}/bus" } else { "" }
+}
+
+/// The first socket in `address` that has a path. Others, such as `unix:abstract=`, cannot be opened with the library of Blood.
+pub fn socket_in(address: str) -> Option<str> {
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        for pair in one.replace("unix:", "").split(",") {
+            if !pair.starts_with("path=") { continue }
+            let path = ""
+            if (try std.enc.push_percent_decode(mut path, pair[5..pair.len()])) is .Ok(_) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// Connects and logs in as the user of this process, which the bus learns from the socket.
+pub fn Bus.open(address: str, patience_ms: u64, going: || -> bool) -> Bus needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if address == "" { fail Problem.Missing("There is no session bus.") }
+    let .Some(path) = socket_in(address) else { fail Problem.Missing("The address of the session bus cannot be used: ${address}") }
+    let fd = try { std.sys.Unix.connect(path)? } catch { std.sys.IoError { .. } => fail Problem.Missing("The session bus at ${path} cannot be reached.") }
+    let wire = try { httpwire.wire(move fd)? } catch { _ => fail Problem.Broken }
+    let b = Bus { wire, raw: std.bytes.Bytes.new(), patience_ms }
+    errdefer b.close()
+    let until = std.sys.Clock.now() + patience_ms * 1_000_000
+    b.send("\0AUTH EXTERNAL\r\n", until)?
+    if !b.line(until, { => going() })?.starts_with("DATA") { fail Problem.Missing("The session bus does not accept this user.") }
+    b.send("DATA\r\n", until)?
+    if !b.line(until, { => going() })?.starts_with("OK ") { fail Problem.Missing("The session bus does not accept this user.") }
+    b.send("BEGIN\r\n", until)?
+    let _ = b.call(Message { kind: CALL, to: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: "Hello" }, { => going() })?
+    b
+}
+
+pub fn Bus.close(move b: Bus) needs { std.sys.Net, std.sys.Poll } { let Bus { wire, .. } = move b; wire.close() }
+
+priv fn Bus.send(mut b: Bus, bytes: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    try { b.wire.send(std.bytes.Bytes.from_vec(bytes.to_vec()), until)? } catch { _ => fail Problem.Broken }
+}
+
+/// Waits for more bytes.
+priv fn Bus.more(mut b: Bus, until: u64, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    // Asked here too, because it is only asked below while nothing comes.
+    if std.sys.Clock.now() >= until || !going() { fail Problem.Late }
+    let came = try { b.wire.receive(mut b.raw, { => std.sys.Clock.now() < until && going() })? } catch {
+        httpwire.Error.Stopped => fail Problem.Late
+        _ => fail Problem.Broken
+    }
+    if !came { fail Problem.Broken }
+}
+
+priv fn Bus.line(mut b: Bus, until: u64, going: || -> bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    loop {
+        if (try b.raw.view_of().to_vec().index_of('\n')) is .Ok(at) {
+            let text = std.text.from_utf8_lossy(b.raw.view_range(0, at))
+            b.raw.consume(at + 1)
+            return text
+        }
+        if b.raw.len() > MOST_LINE { fail Problem.Broken }
+        b.more(until, { => going() })?
+    }
+}
+
+priv fn Bus.next(mut b: Bus, until: u64, going: || -> bool) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    loop {
+        let size = try { size_of(b.raw.view_of())? } catch { Bad {} => fail Problem.Broken }
+        if size is .Some(n) && b.raw.len() >= n {
+            let m = try { decode(b.raw.view_range(0, n))? } catch { Bad {} => fail Problem.Broken }
+            b.raw.consume(n)
+            return m
+        }
+        b.more(until, { => going() })?
+    }
+}
+
+/// Sends a call and waits for its answer.
+pub fn Bus.call(mut b: Bus, call: Message, going: || -> bool) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    b.serial += 1
+    let bytes = Message { serial: b.serial, ..call.clone() }.encode()
+    if bytes.len() > MOST { fail Problem.Broken }
+    let until = std.sys.Clock.now() + b.patience_ms * 1_000_000
+    b.send(bytes.view_of(), until)?
+    loop {
+        let m = b.next(until, { => going() })?
+        if m.kind == SIGNAL {
+            if b.signals.len() == MOST_SIGNALS { let _ = (try b.signals.remove(0)) is .Ok(_) }
+            b.signals.push(m)
+        } else if m.answers == b.serial {
+            if m.kind == ANSWER { return m }
+            if m.kind == ERROR { fail refused(m.error) }
+        }
+    }
+}
+
+/// What the bus says if nobody has the name that was called, and nobody can be started for it.
+priv fn refused(name: str) -> Problem {
+    if name == "${BUS}.Error.ServiceUnknown" || name == "${BUS}.Error.NameHasNoOwner" || name.starts_with("${BUS}.Error.Spawn.") {
+        .Missing("No keyring is running, such as GNOME Keyring or KWallet.")
+    } else { .Denied(name.clone()) }
+}
+
+/// Asks the bus to pass on signals that fit `rule`.
+pub fn Bus.listen(mut b: Bus, rule: str, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let call = Message { kind: CALL, to: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: "AddMatch", body: [.Text(rule.clone())] }
+    let _ = b.call(call, { => going() })?
+}
+
+/// The next signal, also one that came before.
+pub fn Bus.signal(mut b: Bus, until: u64, going: || -> bool) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if !b.signals.is_empty() { return b.signals.remove(0) ?? fail Problem.Broken }
+    loop {
+        let m = b.next(until, { => going() })?
+        if m.kind == SIGNAL { return m }
+    }
+}
