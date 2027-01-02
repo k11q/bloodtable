@@ -217,7 +217,7 @@ into the app instead.
 | Command-R | Load the list of tables and the shown table again. Unsaved changes stay, and no query runs again |
 | Control-Option-Command-F | Filter the list of tables. Arrows and Return open one, Command-Return in a new tab, Escape clears |
 | Command-click, Shift-click | Select several tables in the list |
-| Shift-Command-O | Find a table, a saved query or an earlier one |
+| Shift-Command-O | Find a table, a saved query, an earlier one or a command of the menu bar |
 | Command-K | Switch to another database of this server |
 | Control-Command-C | Switch to another connection, open or saved |
 | Command-1 to 6, in the search window | Search everything, tables, queries, the history, databases or connections |
@@ -239,7 +239,7 @@ into the app instead.
 The menu bar has the same commands. You can give every command there another key, or none, under **Keys** in the settings.
 **Services** in the app's menu gives the selected SQL to other apps, for example into a new note.
 
-The search in the settings looks through all of them, and **Reset all…** at the bottom gives everything its usual value again. SQL and data can have
+The search in the settings looks through all of them, **Reset this page** gives one page its usual values again, and **Reset all…** does it everywhere. SQL and data can have
 their own fonts. Dates can be shown in another form, without changing what you copy or save. Under **Data** you also
 choose the text that is shown for NULL, whether rows have numbers, whether selecting a row opens the panel at the side, whether a JSON value
 opens as a tree or as text, what copying whole rows gives, up to how many rows a table is counted by itself, how many results of a run
