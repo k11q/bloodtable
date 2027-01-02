@@ -8,6 +8,9 @@ The newest changes are first. A release has the lines below its version.
 - The diagram, boards and the server activity have their buttons in one bar at the bottom. The activity says who waits for whom
 - Export and import use the whole window, with the options at the left and the file or its rows at the right. An import finds values that are no numbers before anything is added, and leaves their rows out, makes them NULL or sends them as they are
 - In a small window, the buttons below the rows keep their size and place when the panel of the row opens
+- The settings use the whole window, with their pages at the left and groups on each page. A page can be reset by itself, and the themes for light and dark are chosen there
+- The search also finds commands of the menu bar, and says how many rows a table has. Command-1 to 6 choose one kind
+- Dropping tables asks for the name of the table, says how many rows go and which tables lead to it, and offers a backup first. Return cancels where something would be lost
 
 ## 0.1.3
 
