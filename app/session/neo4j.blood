@@ -1,0 +1,297 @@
+/// Answers requests from Neo4j. `neo4j_wire.blood` has the connection.
+namespace bloodtable.session
+
+/// The most properties that are a column of their own.
+priv const NEO_WIDE: u64 = 500
+priv const NEO_READS: str = "Nodes and relationships of Neo4j are only read here. Write a statement to change something."
+priv const NEO_ODD: str = "While the rows were read, others with new properties came. Export them again."
+
+pub fn neo_errand(url: str, door: bloodtable.route.Door, errand: Errand) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // The worker itself stops.
+    if errand is .Halt(_) { return .None }
+    try {
+        let n = neo_open(url, door, errand)?
+        defer n.close()
+        let .Serve { talk, writable, start, .. } = errand else { return .Some(.Tested { server: n.conn.server.replace("/", " "), ms: 0 }) }
+        n.cut = talk.cut
+        n.limit = start.limit
+        n.writable = writable
+        let bad = run_start(talk, start) { sql => n.started = std.sys.Clock.now(); neo_reply(mut n, talk, sql, 1) }
+        if bad is .Some(_) { return bad }
+        begin(talk, start, .Tables)
+        n.started = std.sys.Clock.now()
+        if start.quiet { reply(talk, .Alive) } else { reply(talk, neo_lists(mut n, talk)?) }
+        serve(talk) { request => (guarded(writable, request, .Cypher) { n.started = std.sys.Clock.now(); neo_answer(mut n, talk, request) }, .None) }
+    } catch { e => {
+        let r = neo_failure(e)
+        if r is .Failed(message) { errand.blame(text_cause(message)) }
+        .Some(r)
+    } }
+}
+
+priv fn neo_failure(e: NeoError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()) } }
+
+priv fn neo_answer(mut n: Neo, talk: Talk, request: Request) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if request is .Browse { look, .. } | .Count { look, .. } && bloodtable.look.refusal(look, .Cypher) is .Some(why) { return .Failed(why) }
+    try {
+        match request {
+            .Tables => neo_lists(mut n, talk)?
+            .Databases => .Databases([row[0].clone() for row in neo_texts(mut n, "show databases yield name return distinct name order by name")?])
+            .Browse { table, look, offset, rows } => neo_browse(mut n, table, look, offset, rows)?
+            // The server keeps the number of all nodes with a label, so without a filter it is there at once.
+            .Count { table, look, exact, few } => {
+                let found = count_rows(table, look, exact || !look.is_filtered(), few, .Cypher) { sql => neo_reply(mut n, talk, sql, 1) }
+                if found is .Counted { total, .. } { .Counted { table: table.clone(), look: look.clone(), total, exact } } else { found }
+            }
+            .Values { column, sql } => neo_values(mut n, column, sql)?
+            .Run(all) | .RunFully(all) | .RunTogether(all) | .RunSome { statements: all, .. } => run_each(talk, all) { _, sql =>
+                n.started = std.sys.Clock.now()
+                neo_reply(mut n, talk, sql, request.most())
+            }
+            .Explain { sql, measure } => neo_explain(mut n, sql, measure)?
+            .Export(e) => neo_export(mut n, talk, e)?
+            .Structure(table) => neo_structure(mut n, table)?
+            .Whole(sql) => neo_whole(mut n, sql)?
+            .Ping => { let _ = neo_texts(mut n, "return 1")?; .Alive }
+            .Dump(_) => .Failed(ONLY_ROWS)
+            .Save(_) | .Import(_) | .Alter { .. } => .Failed(NEO_READS)
+            _ => usual(talk, request, .Cypher)
+        }
+    } catch { e => neo_failure(e) }
+}
+
+/// Runs a statement of the user and keeps up to `limit` rows.
+priv fn neo_reply(mut n: Neo, talk: Talk, sql: str, limit: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = Rows {}
+    let kinds: Vec<Option<Kind>> = []
+    let cut = n.cut
+    let names = try {
+        neo_each(mut n, sql) { names, row =>
+            if out.rows.len() == limit { out.more = true; return false }
+            if kinds.is_empty() { kinds = [.None for _ in names] }
+            for i in 0..row.len { kinds[i] = neo_kinds(kinds[i], row[i]) }
+            out.rows.push([neo_cell(v, cut) for v in row])
+            true
+        }?
+    } catch { e => return neo_failure(e) }
+    say(talk, neo_notes(n.conn.summary))
+    if names.is_empty() { return .Done(-1) }
+    out.kinds = if kinds.is_empty() { [.Text for _ in names] } else { [k ?? .Text for k in kinds] }
+    out.columns = names
+    .Rows(out)
+}
+
+/// The kind of a column that has one more value. Values of several kinds are only text together.
+priv fn neo_kinds(old: Option<Kind>, v: bolt.Value) -> Option<Kind> {
+    if v == .Null { return old }
+    .Some(if old is .Some(k) && k != neo_kind(v) { .Text } else { neo_kind(v) })
+}
+
+/// What a statement did, such as `2 nodes created`, and what the server warns of.
+pub fn neo_notes(s: bolt.Summary) -> Vec<str> {
+    let did = ["${n} ${name.replace("-", " ")}" for (name, n) in s.counts if n > 0]
+    let out: Vec<str> = if did.is_empty() { [] } else { [std.text.join(did, ", ")] }
+    for note in s.notes { out.push(note.clone()) }
+    out
+}
+
+/// Nodes or relationships as rows: first the columns that all have, and then one for each property that any of them has.
+pub struct NeoRows { rows: MongoRows = MongoRows {}, cut: u64 = MAX_VALUE_BYTES }
+
+pub fn NeoRows.add(mut r: NeoRows, all: [(str, bolt.Value)]) {
+    let row: Vec<Cell> = [.Missing for _ in r.rows.columns]
+    let rest: Vec<(str, bolt.Value)> = []
+    for (name, v) in all {
+        if (try r.rows.places.get(name)) is .Err(_) && r.rows.columns.len() >= NEO_WIDE { rest.push((name.clone(), v.clone())); continue }
+        r.rows.put(mut row, name, neo_cell(v, r.cut), neo_kind(v))
+    }
+    if !rest.is_empty() { r.rows.put(mut row, MONGO_REST, .Partial(bolt.told(.Map(rest), r.cut).text), .Text) }
+    r.rows.rows.push(row)
+}
+
+/// A node, or a relationship with its two ends, as names and values. Anything else has only the columns of the statement.
+pub fn neo_spread(names: [str], row: [bolt.Value]) -> Vec<(str, bolt.Value)> {
+    let (out, inside): (Vec<(str, bolt.Value)>, Vec<(str, bolt.Value)>) = ([], [])
+    match row[0] {
+        .Node(n) => {
+            out = [(bloodtable.cypherlook.ID, .Text(n.element.clone())), (bloodtable.cypherlook.LABELS, .Text(std.text.join(n.labels, ", ")))]
+            inside = n.properties.clone()
+        }
+        .Relation(r) => {
+            out = [(bloodtable.cypherlook.ID, .Text(r.element.clone()))]
+            for i in 1..row.len { out.push((names[i].clone(), row[i].clone())) }
+            inside = r.properties.clone()
+        }
+        _ => return [(names[i].clone(), row[i].clone()) for i in 0..row.len]
+    }
+    // The server sends them in any order.
+    inside.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in inside { out.push(pair.clone()) }
+    out
+}
+
+priv fn neo_browse(mut n: Neo, table: Table, look: bloodtable.look.Look, offset: u64, rows: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let found = NeoRows { cut: n.cut }
+    let _ = neo_each(mut n, bloodtable.look.page_sql(table, look, .Cypher, rows + 1, offset)) { names, row =>
+        if found.rows.rows.len() == rows { found.rows.more = true; return false }
+        found.add(neo_spread(names, row))
+        true
+    }?
+    let out = found.rows.done()
+    // Without them, no filter could be chosen.
+    if out.columns.is_empty() { out.columns = bloodtable.cypherlook.own_columns(table); out.kinds = [.Text for _ in out.columns] }
+    .Rows(out)
+}
+
+priv fn neo_values(mut n: Neo, column: str, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let (out, cut) = (Rows { columns: [column.clone(), "count"], kinds: [.Text, .Number] }, n.cut)
+    let _ = neo_each(mut n, sql) { _, row =>
+        if out.rows.len() == bloodtable.MOST_VALUES { out.more = true; return false }
+        // A filter cannot have these as they are shown.
+        let odd = row[0] is .List(_) | .Map(_) | .Node(_) | .Relation(_) | .Path(_) | .Point { .. } | .Vector { .. } | .Uuid(_)
+        out.rows.push([if odd { .Partial("") } else { neo_cell(row[0], cut) }, neo_cell(row[1], cut)])
+        true
+    }?
+    .Values { column: column.clone(), rows: out }
+}
+
+/// One value as a whole.
+priv fn neo_whole(mut n: Neo, sql: str) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let found: Option<bolt.Value> = .None
+    let _ = neo_each(mut n, sql) { _, row => found = .Some(row[0].clone()); false }?
+    match found {
+        .None => .Failed(NO_ROW)
+        .Some(.Null) => .Whole(.None)
+        .Some(.Bytes(b)) => whole_bytes(b)
+        .Some(v) => whole(bolt.told(v, MAX_WHOLE_BYTES).text)
+    }
+}
+
+/// Sends the labels and the types of relationships, and returns the same for what the editor suggests.
+priv fn neo_lists(mut n: Neo, talk: Talk) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let tables: Vec<Table> = []
+    for (schema, sql) in [
+        (sqltext.LABELS, "call db.labels() yield label return label order by label")
+        (sqltext.TYPES, "call db.relationshipTypes() yield relationshipType return relationshipType order by relationshipType")
+    ] { for row in neo_texts(mut n, sql)? { tables.push(Table { schema: "${schema}", name: row[0].clone(), key: [bloodtable.cypherlook.ID] }) } }
+    reply(talk, .Tables(tables.clone()))
+    typed_catalog(tables)
+}
+
+/// The properties with their types, which the server finds out by reading, and the indexes and the constraints.
+priv fn neo_structure(mut n: Neo, table: Table) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let out = structure.Structure { schema: table.schema.clone(), name: table.name.clone() }
+    let (name, types) = (sqltext.literal(table.name, .Cypher), bloodtable.cypherlook.is_type(table))
+    let properties = if types {
+        "call db.schema.relTypeProperties() yield relType, propertyName, propertyTypes, mandatory where relType = ${sqltext.literal(":`${table.name}`", .Cypher)}"
+    } else { "call db.schema.nodeTypeProperties() yield nodeLabels, propertyName, propertyTypes, mandatory where ${name} in nodeLabels" }
+    for row in neo_texts(mut n, "${properties} return propertyName, propertyTypes, mandatory order by propertyName")? { neo_property(mut out, row) }
+    let (made, kind) = ("", if types { "RELATIONSHIP" } else { "NODE" })
+    let own = "entityType, labelsOrTypes, properties, createStatement"
+    for row in neo_texts(mut n, "show indexes yield name, type, owningConstraint, ${own} where entityType = '${kind}' and ${name} in labelsOrTypes return name, properties, type, owningConstraint, createStatement order by name")? {
+        out.indexes.push(structure.Index { name: row[0].clone(), columns: row[1].clone(), kind: std.text.lower(row[2]), unique: row[3] != "" })
+        // The statement of its constraint makes it too.
+        if row[3] == "" { made.push("${row[4]};\n") }
+    }
+    for row in neo_texts(mut n, "show constraints yield name, type, ${own} where entityType = '${kind}' and ${name} in labelsOrTypes return name, properties, type, createStatement order by name")? {
+        out.checks.push(structure.Check { name: row[0].clone(), sql: "${std.text.lower(row[2]).replace("_", " ")} (${row[1]})" })
+        made.push("${row[3]};\n")
+    }
+    .Structure { found: out, sql: made }
+}
+
+/// Nodes with other labels beside this one are told apart there, so a property can come several times.
+priv fn neo_property(mut out: structure.Structure, row: [str]) {
+    // A label without any properties has one line that says so.
+    if row[0] == "" { return }
+    let kinds = row[1].replace(" NOT NULL", "")
+    for i in 0..out.columns.len() {
+        if out.columns[i].name != row[0] { continue }
+        for k in kinds.split(", ") { if !out.columns[i].kind.split(", ").contains(k) { out.columns[i].kind.push(", ${k}") } }
+        out.columns[i].nullable = out.columns[i].nullable || row[2] != "true"
+        return
+    }
+    out.columns.push(structure.Column { name: row[0].clone(), kind: kinds, nullable: row[2] != "true" })
+}
+
+/// Shows how a statement would run, or how it ran. The app only measures what reads.
+priv fn neo_explain(mut n: Neo, sql: str, measure: bool) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let word = if measure { "profile" } else { "explain" }
+    try { let _ = neo_each(mut n, "${word} ${sql}") { _, _ => true }? } catch { e => fail if e is .Said(m) { NeoError.Said(neo_shifted(m, sql, word)) } else { e } }
+    let .Some(.Map(top)) = n.conn.summary.plan.clone() else { return .Failed("The server sent no plan.") }
+    let steps: Vec<plans.Step> = []
+    neo_steps(mut steps, top, 0)
+    plan_rows(steps, neo_text(bolt.entry(neo_map(top, "args"), "string-representation")))
+}
+
+/// The same message with its place in `sql` alone, without the word that stood before it.
+priv fn neo_shifted(message: str, sql: str, word: str) -> str {
+    let mark = "Line 1, column "
+    let at = message.rfind(mark) ?? return message.clone()
+    let rest = message[at + mark.len()..message.len()]
+    let column = std.num.parse_u64(rest[0..rest.find(" ") ?? rest.len()]) ?? return message.clone()
+    "${message[0..at]}${line_and_column(sql, std.num.max(column.saturating_sub(word.len() + 1), 1))}"
+}
+
+priv fn neo_map(m: [(str, bolt.Value)], name: str) -> Vec<(str, bolt.Value)> { match bolt.entry(m, name) { .Map(all) => all, _ => [] } }
+
+priv fn neo_number(m: [(str, bolt.Value)], name: str) -> f64 { std.num.parse_f64(neo_text(bolt.entry(m, name))) ?? 0.0 }
+
+/// Adds a step and those below it. What it costs is how often it reads from the database, which is only known once it ran.
+pub fn neo_steps(mut out: Vec<plans.Step>, m: [(str, bolt.Value)], depth: u64) {
+    let (args, name) = (neo_map(m, "args"), neo_text(bolt.entry(m, "operatorType")))
+    let details = neo_text(bolt.entry(args, "Details"))
+    let ran = bolt.entry(args, "Rows") != .Null
+    if ran { details = "${details}${if details == "" { "" } else { " · " }}${bloodtable.count(neo_number(args, "Rows").to_u64(), "row")}, read ${neo_number(args, "DbHits").to_u64()} times" }
+    out.push(plans.Step { depth, name: name[0..name.find("@") ?? name.len()].clone(), details, rows: neo_number(args, "EstimatedRows"), cost: neo_number(args, "DbHits") })
+    if bolt.entry(m, "children") is .List(all) { for one in all { if one is .Map(below) && depth < 1000 { neo_steps(mut out, below, depth + 1) } } }
+}
+
+/// Writes the rows as they come. Which properties there are is only known after all were read, so for a label or a type they are read twice.
+priv fn neo_export(mut n: Neo, talk: Talk, e: Export) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NeoError } {
+    let out = try { export_out(e, talk)? } catch { problem => return .Failed(problem.message) }
+    errdefer out.abort()
+    let outlets = e.outlets(.Cypher)
+    for k in 0..outlets.len() {
+        e.each(talk, k)
+        let (sql, columns, known): (str, Vec<str>, std.Set<str>) = (outlets[k].sql.clone(), [], std.Set.new())
+        let names = neo_each(mut n, sql) { names, row =>
+            if !e.by_app { return false }
+            for (name, _) in neo_spread(names, row) { if known.insert(name.clone()) { columns.push(name.clone()) } }
+            true
+        }?
+        if columns.is_empty() { columns = names }
+        out.start(outlets[k].format, columns, outlets[k].options)
+        let problem = ""
+        let _ = neo_each(mut n, sql) { names, row =>
+            let all = if e.by_app { neo_spread(names, row) } else { [(names[i].clone(), row[i].clone()) for i in 0..row.len] }
+            problem = neo_row(mut out, columns, all, e.by_app)
+            problem == "" && !out.is_broken()
+        }?
+        if problem != "" { out.abort(); return .Failed(problem) }
+    }
+    out.finish()
+}
+
+/// Writes one row, or returns why it cannot be written.
+priv fn neo_row(mut out: bloodtable.files.Out, columns: Vec<str>, all: [(str, bolt.Value)], by_name: bool) -> str needs { std.sys.Fs } {
+    if by_name { for (name, _) in all { if !columns.contains(name) { return NEO_ODD } } }
+    let values: Vec<rowtext.Value> = []
+    for i in 0..columns.len() {
+        let v: bolt.Value = if by_name { bolt.entry(all, columns[i]) } else { all[i].1.clone() }
+        let .Some(one) = neo_value(v) else { return "A value of ${columns[i]} is of a type that this app does not know. Leave it out." }
+        values.push(one)
+    }
+    out.row(values)
+    ""
+}

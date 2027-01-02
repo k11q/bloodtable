@@ -1,0 +1,219 @@
+/// Which nodes and relationships of Neo4j to show, in Cypher. Each of them is called `n` there, also in a condition that someone writes.
+namespace bloodtable.cypherlook
+
+/// The columns that are no properties. Their names are what Cypher calls them.
+pub const ID: str = "elementId(n)"
+pub const LABELS: str = "labels(n)"
+pub const START: str = "startNode(n)"
+pub const END: str = "endNode(n)"
+/// The labels as the rows show them, such as `Admin, Person`.
+priv const LABELS_TEXT: str = "substring(reduce(s = '', l in labels(n) | s + ', ' + l), 2)"
+
+pub fn is_type(table: bloodtable.session.Table) -> bool { table.schema == sqltext.TYPES }
+
+/// The columns that every row has.
+pub fn own_columns(table: bloodtable.session.Table) -> Vec<str> { if is_type(table) { [ID, START, END].to_vec() } else { [ID, LABELS].to_vec() } }
+
+priv fn is_own(column: str) -> bool { column == ID || column == LABELS || column == START || column == END }
+
+/// What a column is in Cypher.
+/// shortcut: a property called `elementId(n)` or like the other three cannot be reached, until someone has one.
+priv fn value(column: str) -> str { if column == LABELS { LABELS_TEXT } else if is_own(column) { column.clone() } else { "n.${sqltext.name_as(column, .Cypher)}" } }
+
+priv fn source(table: bloodtable.session.Table, look: bloodtable.look.Look) -> str {
+    let name = sqltext.name_as(table.name, .Cypher)
+    let found = conditions(look)
+    let filter = if !look.is_filtered() { "" } else if look.sql is .Some(_) { " where (${found})" } else { " where ${found}" }
+    "match ${if is_type(table) { "()-[n:${name}]->()" } else { "(n:${name})" }}${filter}"
+}
+
+/// The statement that reads all that `look` finds: whole nodes or relationships, or only these `columns`.
+pub fn all(table: bloodtable.session.Table, look: bloodtable.look.Look, columns: [str] = []) -> str {
+    let what = if columns.len > 0 { std.text.join(["${value(c)} as ${sqltext.name_as(c, .Cypher)}" for c in columns], ", ") }
+        else if is_type(table) { "n, ${START}, ${END}" } else { "n" }
+    let order = ["${value(s.column)}${if s.descending { " desc" } else { "" }}" for s in look.sort]
+    // Nodes that are equal could otherwise be on two pages or on none. Without any order, sorting them all would be slow for a large label.
+    if !order.is_empty() && ![s.column == ID for s in look.sort].contains(true) { order.push("${ID}") }
+    "${source(table, look)} return ${what}${if order.is_empty() { "" } else { " order by ${std.text.join(order, ", ")}" }}"
+}
+
+pub fn page(table: bloodtable.session.Table, look: bloodtable.look.Look, limit: u64, offset: u64) -> str {
+    "${all(table, look)}${if offset > 0 { " skip ${offset}" } else { "" }} limit ${limit}"
+}
+
+pub fn one(table: bloodtable.session.Table, column: str, move conditions: Vec<bloodtable.look.Condition>) -> str {
+    "${source(table, bloodtable.look.Look { conditions })} return ${value(column)} limit 1"
+}
+
+pub fn count(table: bloodtable.session.Table, look: bloodtable.look.Look) -> str { "${source(table, look)} return count(n)" }
+
+/// Counts no further than `most`.
+pub fn few(table: bloodtable.session.Table, most: u64) -> str { "${source(table, bloodtable.look.Look {})} with n limit ${most} return count(n)" }
+
+/// The values of a column, the most common first.
+pub fn values(table: bloodtable.session.Table, column: str, look: bloodtable.look.Look, most: u64) -> str {
+    "${source(table, look)} return ${value(column)} as value, count(*) as count order by count desc, value limit ${most}"
+}
+
+/// Why it cannot be read like this, if it cannot.
+pub fn refusal(look: bloodtable.look.Look) -> Option<str> {
+    for c in look.conditions {
+        if !c.on || look.off || look.sql is .Some(_) { continue }
+        if c.path != "" { return .Some("Write a condition to look inside a value, such as n.list[0] = 1.") }
+        if (c.column == START || c.column == END) && !looks_inside(c.compare) {
+            return .Some("Only a part of its texts can be looked for in a node. Write a condition for more, such as ${c.column}.name = 'Ann'.")
+        }
+    }
+    .None
+}
+
+/// The conditions as someone would write them.
+pub fn conditions(look: bloodtable.look.Look) -> str {
+    if look.sql is .Some(sql) { return sql.clone() }
+    std.text.join([condition(c) for c in look.conditions if c.on], if look.any { " or " } else { " and " })
+}
+
+priv fn looks_inside(c: bloodtable.look.Compare) -> bool { c is .Contains | .NotContains | .StartsWith | .EndsWith | .Matches }
+
+priv fn condition(c: bloodtable.look.Condition) -> str {
+    let (name, text) = (value(c.column), sqltext.literal(c.value, .Cypher))
+    if looks_inside(c.compare) {
+        let inside = c.column == START || c.column == END
+        let own = if inside { "x" } else if c.column == ID || c.column == LABELS { name.clone() } else { "toStringOrNull(${name})" }
+        let found = match c.compare {
+            .StartsWith => "toLower(${own}) starts with toLower(${text})"
+            .EndsWith => "toLower(${own}) ends with toLower(${text})"
+            // Cypher compares a pattern with all of a text, and others look for it anywhere.
+            .Matches => "${own} =~ ${sqltext.literal("(?s).*(?:${c.value}).*", .Cypher)}"
+            _ => "toLower(${own}) contains toLower(${text})"
+        }
+        if inside { found = "any(x in [k in keys(${name}) | toStringOrNull(${name}[k])] where ${found})" }
+        return if c.compare == .NotContains { "not ${found}" } else { found }
+    }
+    match c.compare {
+        .Equals => among(name, likes(c.column, c.value))
+        .NotEquals => "not ${among(name, likes(c.column, c.value))}"
+        .Greater => ordered(name, c, ">")
+        .Less => ordered(name, c, "<")
+        .AtLeast => ordered(name, c, ">=")
+        .AtMost => ordered(name, c, "<=")
+        .Between => {
+            let (low, high) = (likes(c.column, c.value), likes(c.column, c.second))
+            let both: Vec<str> = ["${name} >= ${low[low.len() - 1]} and ${name} <= ${high[high.len() - 1]}"]
+            if low.len() > 1 && high.len() > 1 { both = ["${name} >= ${low[0]} and ${name} <= ${high[0]}", both[0].clone()] }
+            "(${std.text.join(both, " or ")})"
+        }
+        .InList => among(name, listed(c))
+        .NotInList => "not ${among(name, listed(c))}"
+        .InListOrNull => "(${among(name, listed(c))} or ${name} is null)"
+        .NotNull => "${name} is not null"
+        .IsEmpty => "(${name} is null or ${name} = '')"
+        .NotEmpty => "${name} <> ''"
+        _ => "${name} is null"
+    }
+}
+
+priv fn listed(c: bloodtable.look.Condition) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in bloodtable.look.split_list(c.value) { for one in likes(c.column, v) { out.push(one.clone()) } }
+    out
+}
+
+priv fn among(name: str, all: Vec<str>) -> str { if all.len() == 1 { "${name} = ${all[0]}" } else { "${name} in [${std.text.join(all, ", ")}]" } }
+
+priv fn ordered(name: str, c: bloodtable.look.Condition, sign: str) -> str {
+    let all = ["${name} ${sign} ${one}" for one in likes(c.column, c.value)]
+    if all.len() == 1 { all[0].clone() } else { "(${std.text.join(all, " or ")})" }
+}
+
+/// A typed value in every way that it can be meant, the text last. In Cypher, 30 and '30' are never equal, and a property can be a number in one node and a
+/// text in the next.
+priv fn likes(column: str, text: str) -> Vec<str> {
+    let as_text = sqltext.literal(text, .Cypher)
+    if is_own(column) { return [as_text] }
+    let t = std.text.trim(text).clone()
+    if is_plain_number(t) || (t is "true" | "false" | "Infinity" | "-Infinity") { return [t, as_text] }
+    let call = if day_end(t) == t.len() && t != "" { "date" } else if t.starts_with("P") && is_duration(t) { "duration" } else { clock_kind(t) }
+    if call == "" { return [as_text] }
+    // Where a zone has a name, the rows show the time of UTC.
+    if call == "datetime" && t.ends_with("]") {
+        let at = t.find("[") ?? t.len()
+        let (moment, zone) = (sqltext.literal(t[0..at], .Cypher), sqltext.literal(t[at + 1..t.len() - 1], .Cypher))
+        return ["datetime({datetime: datetime(${moment}), timezone: ${zone}})", as_text]
+    }
+    ["${call}(${sqltext.literal(t, .Cypher)})", as_text]
+}
+
+priv fn digits(t: str, from: u64) -> u64 {
+    let end = from
+    while end < t.len() && std.text.is_ascii_digit(t.byte(end)) { end += 1 }
+    end
+}
+
+/// Such as `-1.5e3`. One that begins with a zero is a code of some kind, and a longer one than Cypher knows can only be a text.
+priv fn is_plain_number(t: str) -> bool {
+    let start: u64 = if t.starts_with("-") { 1 } else { 0 }
+    let end = digits(t, start)
+    if end == start || end > start + 1 && t.byte(start) == '0' { return false }
+    if end == t.len() { let n: Option<i64> = try std.num.parse_i64(t); return n is .Some(_) }
+    if t.byte(end) == '.' { let from = end + 1; end = digits(t, from); if end == from { return false } }
+    if end < t.len() && (t.byte(end) is 'e' | 'E') {
+        let from = if end + 1 < t.len() && (t.byte(end + 1) is '-' | '+') { end + 2 } else { end + 1 }
+        end = digits(t, from)
+        if end == from { return false }
+    }
+    end == t.len()
+}
+
+/// Where the day at the start of `t` ends, such as `2020-01-31` or `+12345-01-31`, or 0.
+priv fn day_end(t: str) -> u64 {
+    let start: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let at = digits(t, start)
+    if at < start + 4 { return 0 }
+    for _ in 0u64..2 {
+        if at >= t.len() || t.byte(at) != '-' || digits(t, at + 1) != at + 3 { return 0 }
+        at += 3
+    }
+    at
+}
+
+/// What makes a time of `t`, with a day before it or not, or nothing.
+priv fn clock_kind(t: str) -> str {
+    let day = day_end(t)
+    if day > 0 && (day >= t.len() || t.byte(day) != 'T') { return "" }
+    let from = if day > 0 { day + 1 } else { 0 }
+    let at = digits(t, from)
+    if at != from + 2 || at >= t.len() || t.byte(at) != ':' || digits(t, at + 1) != at + 3 { return "" }
+    let end = t.find("[") ?? t.len()
+    if end < t.len() && (day == 0 || !t.ends_with("]")) { return "" }
+    let zoned = false
+    for i in at + 3..end {
+        let b = t.byte(i)
+        if b is 'Z' | '+' | '-' { zoned = true } else if !std.text.is_ascii_digit(b) && !(b is ':' | '.') { return "" }
+    }
+    if day > 0 { if zoned { "datetime" } else { "localdatetime" } } else if zoned { "time" } else { "localtime" }
+}
+
+/// Such as `P1Y2M3DT-0.5S`, with its units in their order.
+priv fn is_duration(t: str) -> bool {
+    let (units, at, some) = ("YMWDTHMS", 1u64, false)
+    while at < t.len() {
+        if t.byte(at) == 'T' {
+            units = units[(units.find("T") ?? return false) + 1..units.len()].clone()
+            at += 1
+            some = false
+            continue
+        }
+        let from = if t.byte(at) == '-' { at + 1 } else { at }
+        let end = digits(t, from)
+        if end == from { return false }
+        if end < t.len() && t.byte(end) == '.' { end = digits(t, end + 1) }
+        if end >= t.len() { return false }
+        let place = units.find(t[end..end + 1]) ?? return false
+        if (try units[0..place].find("T")) is .Ok(_) { return false }
+        units = units[place + 1..units.len()].clone()
+        at = end + 1
+        some = true
+    }
+    some
+}
