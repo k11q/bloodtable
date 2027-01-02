@@ -28,7 +28,13 @@ case "$1 $2" in
     *) exit 1;;
 esac
 S
-chmod +x "$t/bin/gh"
+# Busy once if there is a file `busy`.
+cat > "$t/bin/hdiutil" <<'S'
+#!/bin/sh
+if [ "$1" = attach ] && [ -e "$T/busy" ]; then rm "$T/busy"; echo "Resource busy" >&2; exit 1; fi
+exec /usr/bin/hdiutil "$@"
+S
+chmod +x "$t/bin/gh" "$t/bin/hdiutil"
 export PATH="$t/bin:$PATH"
 
 # draft VERSION BUNDLE_ID KEY OPTIONS
@@ -70,6 +76,9 @@ head -5 "$t/uploaded" | cmp -s - "$t/wanted" || wrong "it signed something else"
 # Each signature is another one. The tests of the app check that it takes them.
 tail -1 "$t/uploaded" | grep -qE '^signature [0-9a-f]{128}$' && [ "$(wc -l < "$t/uploaded")" -eq 6 ] || wrong "there is no signature"
 
+good; touch "$t/busy"; sign 1.2.0 || wrong "it gave up on an image that was busy once"
+[ ! -e "$t/busy" ] || wrong "it did not open the image"
+
 refuses "typed something else" no
 echo false > "$t/is-draft"; refuses "no draft"
 good; echo 0000 > "$t/commit"; refuses "another commit on GitHub"
@@ -80,6 +89,8 @@ draft 1.2.0 $id "NO KEY YET" runtime; refuses "does not know this key"
 draft 1.2.0 $id "$key" library; refuses "no hardened runtime"
 good; echo 0000 > "$t/draft/bloodtable-macos-arm64.dmg.sha256"; refuses "checksum of the image is wrong"
 other="app in the image is not the one in the zip"
+good; echo x > "$t/draft/bloodtable-macos-arm64.dmg"
+(cd "$t/draft" && shasum -a 256 bloodtable-macos-arm64.dmg > bloodtable-macos-arm64.dmg.sha256); refuses "image cannot be opened"
 good; echo x > "$t/make/Read me"; image; refuses "$other"
 good; ln -sfn /tmp "$t/make/Applications"; rm "$t/draft/bloodtable-macos-arm64.dmg"
 hdiutil create -quiet -fs APFS -srcfolder "$t/make" -format ULMO "$t/draft/bloodtable-macos-arm64.dmg"
