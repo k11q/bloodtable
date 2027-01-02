@@ -7,6 +7,7 @@ The newest changes are first. A release has the lines below its version.
 - Neo4j: labels and types of relationships as rows with filters, sorting and pages, queries in Cypher that show nodes, relationships and paths, plans, and the indexes and constraints of a label. Encrypted connections need TLS 1.3; SSH is another safe way. Nodes are only read here, and a statement of your own can change them
 - The app can be built for Linux and runs there. There is no download for it yet, and **Linux** in the README says what does not work
 - On Linux, the logos, the coloured drawings and the symbols are there. An SVG in a cell is drawn if it has only shapes
+- On Linux, the keys are written as words, such as Ctrl+Shift+O, and none needs the Super key or one that GNOME or KDE take. In a terminal, Control and a letter reach the program, and Ctrl+Shift+C and Ctrl+Shift+V copy and paste
 - On Linux, passwords are saved in the keyring of the desktop, tried with GNOME Keyring. Without one, the app says why it asks each time
 
 ## 0.2.1

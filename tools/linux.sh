@@ -61,6 +61,18 @@ J
     press key Return; shot app-password
     press type --delay 100 hunter2hunter2; press key Return; shot app-failure
     kill $p; start "$work/shop.db"; shot app-database; kill $p
+    # Keys are words, and in a terminal Control belongs to the program.
+    echo '{"version": 1, "settings": {"terminal": true}}' > "$XDG_CONFIG_HOME/bloodtable/settings.json"
+    start "$work/shop.db"; press windowfocus --sync "$(xdotool search --onlyvisible --name . | tail -1)"
+    press key ctrl+t; press type --delay 100 "select 1 as one"; press key ctrl+Return; shot keys-query
+    press key ctrl+Left; press key ctrl+BackSpace; press key shift+F10; shot keys-editor
+    press key Escape; press key ctrl+alt+slash; shot keys-list; press key Escape
+    press key ctrl+shift+p; press key Escape; press key ctrl+shift+o; press type --delay 100 tab; shot keys-find; press key Escape
+    press key ctrl+Prior; shot keys-tab
+    press key ctrl+grave; press type --delay 50 "sleep 99"; press key Return ctrl+c; press type --delay 50 "echo it goes on"; press key Return
+    press type --delay 50 "one two"; press key ctrl+w; shot keys-terminal
+    press mousemove 700 400 click 3; shot keys-terminal-menu; kill $p
+    rm "$XDG_CONFIG_HOME/bloodtable/settings.json"
     sudo systemctl start postgresql
     sudo -u postgres psql -qc "create role me login password 'hunter2hunter2'" -c "create database shop owner me"
     sed -i 's/"port": 1}/"port": 5432}/' "$XDG_CONFIG_HOME/bloodtable/connections.json"
