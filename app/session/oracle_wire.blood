@@ -1,0 +1,255 @@
+/// The connection to Oracle. What a statement does is kept at once, unless the user or a step of this app began a transaction.
+namespace bloodtable.session
+
+/// How many rows to ask for at once, however many are wanted.
+priv const ORACLE_STEP: u64 = 1000
+priv const ORACLE_LARGE: str = "The answer is larger than 64 MB, so the connection was closed. Read fewer rows at once, or fewer columns."
+priv const ORACLE_TLS: str = "This app only knows TLS 1.3, which Oracle has since 23ai. Older servers can be reached through SSH."
+/// Dates are read and written as this app shows them, whatever the language of the user is.
+priv const ORACLE_SETTINGS: str = "alter session set nls_date_format = 'YYYY-MM-DD HH24:MI:SS' nls_timestamp_format = 'YYYY-MM-DD HH24:MI:SS.FF' nls_timestamp_tz_format = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM' nls_numeric_characters = '.,' nls_comp = binary nls_sort = binary"
+
+@derive(Eq, Show) pub enum OracleError {
+    /// The server or this app said no. The next statement can still work.
+    Said(str)
+    Lost(str)
+}
+
+/// A value as far as it is here.
+priv enum OracleValue { Null, Text { text: str, whole: bool }, Bytes { start: Vec<u8>, size: u64 } }
+
+pub linear struct Oracle {
+    conn: oracle.Conn
+    stop: Option<sqlite.Stopper> = .None
+    /// In seconds, or 0. It counts for statements from `started` on.
+    limit: u64 = 0
+    /// How much of a value is kept.
+    cut: u64 = MAX_VALUE_BYTES
+    /// When the request began, which can read many times.
+    started: u64 = 0
+    /// What changes waits for a commit.
+    held: bool = false
+    /// The texts of the database can have all letters.
+    has_all_letters: bool = true
+}
+
+pub fn Oracle.close(move o: Oracle) needs { std.sys.Net, std.sys.Poll } { let Oracle { conn, .. } = move o; conn.close() }
+
+/// What is needed to log in.
+priv struct OracleWay { server: httpwire.Server, target: oracle.Target, client: oracle.Client, encrypted: bool, open: bool, ca_file: Option<str> }
+
+priv fn oracle_way(url: str, door: bloodtable.route.Door, cut: u64) -> OracleWay fails { OracleError } {
+    let server = bloodtable.server.server(url, door)
+    let (found, own) = try { (connections.read_url(server.url)?, connections.read_url(url)?) } catch { e => fail OracleError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail OracleError.Said("This is not the address of a server.") }
+    OracleWay {
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+        target: if c.options.starts_with("sid=") { .Sid(c.options[4..c.options.len()].clone()) } else { .Service(c.database.clone()) }
+        // One more than is shown, to tell whether there is more.
+        client: oracle.Client { name: "bloodtable", login: oracle.Login { user: c.user.clone(), password: found.password }, early: std.num.min(cut + 1, 100_000).to_u32() }
+        encrypted: c.tls == .Required
+        open: own.connection.tls == .Off
+        ca_file: server.ca_file.clone()
+    }
+}
+
+priv fn oracle_open(url: str, door: bloodtable.route.Door, errand: Errand) -> Oracle
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { OracleError } {
+    let (stop, cut): (Option<sqlite.Stopper>, u64) = if errand is .Serve { talk, .. } { (.Some(talk.stop.sqlite), talk.cut) } else { (.None, MAX_VALUE_BYTES) }
+    let way = oracle_way(url, door, cut)?
+    let conn = try { oracle_dial(way, door, "", stop, errand)? } catch {
+        // Some servers only answer on another port or host. It is asked once, and never another after that.
+        oracle.Error.Moved(there) => {
+            let next = OracleWay { server: httpwire.Server { host: there.host.clone(), port: there.port, ..way.server }, ..way }
+            let .Some(other) = door.to(there.host, there.port) else { fail OracleError.Said(bloodtable.route.ONE_SERVER) }
+            if !way.encrypted && !way.open && !bloodtable.server.is_private("oracle://${if there.host.contains(":") { "[${there.host}]" } else { there.host.clone() }}", other) {
+                fail OracleError.Said("The server sends this app on to ${there.host}, and the way there would not be encrypted.")
+            }
+            try { oracle_dial(next, other, there.about, stop, errand)? } catch { e => fail oracle_wrong(e, "", "") }
+        }
+        e => fail oracle_wrong(e, "", "")
+    }
+    let o = Oracle { conn, stop, cut }
+    errdefer o.close()
+    oracle_step(mut o, ORACLE_SETTINGS)?
+    let letters = oracle_texts(mut o, "select value from nls_database_parameters where parameter = 'NLS_CHARACTERSET'")?
+    o.has_all_letters = !letters.is_empty() && (letters[0][0] is "AL32UTF8" | "UTF8")
+    o
+}
+
+priv fn oracle_dial(way: OracleWay, door: bloodtable.route.Door, about: str, stop: Option<sqlite.Stopper>, errand: Errand) -> oracle.Conn
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { oracle.Error } {
+    // The certificates come first, because nothing may fail while a socket is open.
+    let roots: Option<tls.TrustStore> = if way.encrypted {
+        .Some(if way.ca_file is .Some(file) { try { bloodtable.server.roots(file)? } catch { e => fail oracle.Error.Config("${e}") } }
+            else { try { tls.TrustStore.system()? } catch { e => fail oracle.Error.Tls("${e}") } })
+    } else { .None }
+    let socket = try { bloodtable.route.reach(door, (way.server.host.clone(), way.server.port), way.server.timeout_ms, way.encrypted, errand)? } catch { e => fail oracle.Error.Lost("${e}") }
+    oracle.Conn.open(way.server, .Some(socket), move roots, way.target, way.client, about) { => !(stop is .Some(s) && s.is_stopped()) }?
+}
+
+/// What to tell about a failure of `sql`. `why` is why the app itself stopped it.
+priv fn oracle_wrong(e: oracle.Error, sql: str, why: str) -> OracleError {
+    let changes = sql != "" && sqltext.effect(sql, .Oracle) != .Reads
+    let note = if changes { "\n${ONCE}" } else { "" }
+    match e {
+        .Said { code, message, at, unsure } => {
+            let text = if code == 1013 && why != "" { why.clone() } else { message.clone() }
+            if at is .Some(at) && at < sql.len() && code != 1013 {
+                let before = [b for b in std.bytes.of_str(sql)[0..at] if b < 0x80 || b >= 0xc0].len()
+                text.push("\n${line_and_column(sql, before + 1)}")
+            }
+            // Otherwise all of a program is undone.
+            if unsure && sqltext.controls_transaction(sql, .Oracle) { text.push("\nWhat the program committed before that stays.") }
+            .Said(text)
+        }
+        .Config(m) => .Said(m.clone())
+        .Refused(m) => .Said(m.clone())
+        .Tls(m) => .Said("${NO_TLS}${m}\n${ORACLE_TLS}")
+        .Lost(m) => .Lost("${m}${note}")
+        .Large => .Lost("${ORACLE_LARGE}${note}")
+        .Stopped => .Lost("${if why == "" { STOPPED } else { why.clone() }} The server did not say that it did, so the connection was closed.${note}")
+        .Moved(there) => .Said("The server sends this app on to ${there.host}:${there.port}, and that one somewhere else again.")
+    }
+}
+
+/// Why a statement must end now, or nothing.
+priv fn oracle_why(stop: Option<sqlite.Stopper>, limit: u64, started: u64) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if stop is .Some(s) && s.is_stopped() { STOPPED }
+        else if limit > 0 && std.sys.Clock.now() - started > limit * bloodtable.SECOND_NS { TOO_LONG }
+        else { "" }
+}
+
+/// Sends a statement, once, whatever happens, and returns up to `most` of its rows.
+priv fn oracle_ask(mut o: Oracle, sql: str, most: u64) -> oracle.Answer
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let (stop, limit, started) = (o.stop, o.limit, o.started)
+    let why = oracle_why(stop, limit, started)
+    if why != "" { fail OracleError.Said(why) }
+    let keep = oracle_state(o) == .None
+    let result = try o.conn.query(sql, std.num.min(most, ORACLE_STEP).to_u32(), keep) { => why = oracle_why(stop, limit, started); why == "" }
+    o.held = oracle_holds(sql, o.held)
+    match move result { .Ok(a) => a, .Err(e) => fail oracle_wrong(e, sql, why) }
+}
+
+priv fn oracle_more(mut o: Oracle, mut a: oracle.Answer, most: u64)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let (stop, limit, started) = (o.stop, o.limit, o.started)
+    let why = ""
+    try { o.conn.more(mut a, std.num.min(most, ORACLE_STEP).to_u32()) { => why = oracle_why(stop, limit, started); why == "" }? } catch { e => fail oracle_wrong(e, "", why) }
+}
+
+/// Whether changes wait after `sql`, if they did or did not before. There is no word to begin a transaction, so a savepoint or its settings do.
+priv fn oracle_holds(sql: str, held: bool) -> bool {
+    let words = [std.text.lower(sql[t.start..t.end]) for t in sqltext.tokens(sql, .Oracle) if !(t.kind is .Space | .Comment)]
+    if words.is_empty() { return held }
+    match words[0] {
+        "commit" => false
+        "rollback" => held && words.contains("to")
+        "savepoint" => true
+        "set" => held || words.len() > 1 && words[1] == "transaction"
+        _ => held && sqltext.fits_transaction(sql, .Oracle)
+    }
+}
+
+priv fn oracle_state(o: Oracle) -> Transaction { if o.held || o.conn.in_transaction() { .Open } else { .None } }
+
+/// Runs something short that has no result.
+priv fn oracle_step(mut o: Oracle, sql: str)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } { let _ = oracle_ask(mut o, sql, 1)? }
+
+priv fn oracle_end(mut o: Oracle, commit: bool)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    o.held = false
+    if commit { try { o.conn.commit({ => true })? } catch { e => fail if oracle_wrong(e, "", "") is .Lost(m) { OracleError.Lost("${m}\nIt is not known whether the changes were committed.") } else { oracle_wrong(e, "", "") } } }
+    else { try { o.conn.rollback({ => true })? } catch { e => fail oracle_wrong(e, "", "") } }
+}
+
+/// All rows of a statement of this app, as texts.
+priv fn oracle_texts(mut o: Oracle, sql: str) -> Vec<Vec<str>>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let out: Vec<Vec<str>> = []
+    let a = oracle_ask(mut o, sql, ORACLE_STEP)?
+    loop {
+        for row in a.rows {
+            let texts: Vec<str> = []
+            for i in 0..row.len() { texts.push(if oracle_take(mut o, a.columns[i].kind, row[i], oracle.MOST)? is .Text { text, .. } { text.clone() } else { "" }) }
+            out.push(texts)
+        }
+        if !a.more { return out }
+        oracle_more(mut o, mut a, ORACLE_STEP)?
+    }
+}
+
+/// Reads up to `most` bytes or letters of a value, which is more than came with its row if that is a large object.
+priv fn oracle_take(mut o: Oracle, kind: oracle.Kind, v: oracle.Value, most: u64) -> OracleValue
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    match v {
+        .Null => .Null
+        .Hidden => .Text { text: "(This type is not shown)", whole: false }
+        .Bytes(raw) => if kind is .Raw | .LongRaw { .Bytes { start: raw.clone(), size: raw.len() } } else {
+            let told = oracle.told(kind, raw)
+            .Text { text: told.text, whole: told.whole }
+        }
+        .Large(lob) => {
+            let by_byte = lob.kind is .Blob | .Json
+            let (data, whole) = (lob.start.clone(), (if by_byte { lob.start.len() } else { letters_of(lob.start) }) == lob.size)
+            if !whole && data.len() < most {
+                let (stop, limit, started) = (o.stop, o.limit, o.started)
+                let why = ""
+                let (read, all) = try { o.conn.read(lob, std.num.min(most, oracle.MOST).to_u32()) { => why = oracle_why(stop, limit, started); why == "" }? } catch { e => fail oracle_wrong(e, "", why) }
+                data = read
+                whole = all
+            }
+            if lob.kind == .Blob { .Bytes { start: data, size: lob.size } } else { .Text { text: std.text.from_utf8_lossy(data), whole } }
+        }
+    }
+}
+
+/// How long the server says that a text is: letters outside of the basic plane count twice.
+priv fn letters_of(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if b < 0x80 || b >= 0xc0 { n += if b >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+
+priv fn oracle_kind_of(kind: oracle.Kind) -> Kind {
+    match kind {
+        .Number | .Float | .Double => .Number
+        .Boolean => .Bool
+        .Raw | .LongRaw | .Blob => .Bytes
+        .Date | .Timestamp | .Zoned | .Local => .Date
+        _ => .Text
+    }
+}
+
+priv fn oracle_cells(mut o: Oracle, columns: [oracle.Column], row: [oracle.Value]) -> Vec<Cell>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let out: Vec<Cell> = []
+    for i in 0..row.len {
+        out.push(match oracle_take(mut o, columns[i].kind, row[i], o.cut + 1)? {
+            .Null => .Null
+            .Text { text, whole } => if whole { full_cell(text, o.cut) } else if row[i] is .Large(_) { text_cell(text, o.cut) } else { .Partial(text) }
+            .Bytes { start, size } => blob_cell(start, size, o.cut)
+        })
+    }
+    out
+}
+
+/// The same for a file, where nothing may be missing.
+priv fn oracle_values(mut o: Oracle, columns: [oracle.Column], row: [oracle.Value]) -> Vec<rowtext.Value>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OracleError } {
+    let out: Vec<rowtext.Value> = []
+    for i in 0..row.len {
+        let c = columns[i]
+        out.push(match oracle_take(mut o, c.kind, row[i], oracle.MOST)? {
+            .Null => .Null
+            .Bytes { start, size } => if start.len() == size { .Bytes(start) } else { fail OracleError.Said("A value of ${c.name} is too large for a file.") }
+            // Without the name of its zone, the time is still the right one.
+            .Text { text, whole } => if !whole && c.kind != .Zoned { fail OracleError.Said("A value of ${c.name} is too large for a file, or of a type that this app does not know. Leave this column out.") }
+                // Such as `NaN`.
+                else if oracle_kind_of(c.kind) == .Number && !sqltext.is_number(text) { .Text(text) } else { value_of(oracle_kind_of(c.kind), text) }
+        })
+    }
+    out
+}

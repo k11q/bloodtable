@@ -1,0 +1,101 @@
+/// Conditions for Oracle, where an empty text is NULL, and large objects, JSON and bytes are each compared in a way of their own.
+namespace bloodtable.look
+
+/// What a type is to the driver, as the tables bring it along. `Object` has no way to be compared.
+pub fn oracle_kind(kind: str) -> oracle.Kind {
+    let low = std.text.lower(kind)
+    let end = low.find("(") ?? low.len()
+    match low[0..end] {
+        "" | "varchar2" | "varchar" | "char" => .Text
+        "nvarchar2" | "nchar" => .National
+        "number" | "integer" | "float" => .Number
+        "binary_float" => .Float
+        "binary_double" => .Double
+        "date" => .Date
+        "timestamp" => if low.contains("local time zone") { .Local } else if low.contains("time zone") { .Zoned } else { .Timestamp }
+        "interval year" => .Months
+        "interval day" => .Seconds
+        "raw" => .Raw
+        "rowid" => .Rowid
+        "urowid" => .Urowid
+        "boolean" => .Boolean
+        "clob" => .Clob
+        "nclob" => .Nclob
+        "blob" => .Blob
+        "json" => .Json
+        "long" => .Long
+        "long raw" => .LongRaw
+        _ => .Object
+    }
+}
+
+/// The column as the text that the rows show.
+priv fn oracle_text(name: str, kind: oracle.Kind) -> str {
+    match kind {
+        .Text | .National | .Clob | .Nclob => name.clone()
+        .Raw => "rawtohex(${name})"
+        .Blob => "rawtohex(dbms_lob.substr(${name}, 1000, 1))"
+        .Json => "json_serialize(${name} returning clob)"
+        // Otherwise 0.5 is .5.
+        .Number => "regexp_replace(to_char(${name}), '^(-?)\\.', '\\10.')"
+        _ => "to_char(${name})"
+    }
+}
+
+/// What to sort and group a column by.
+priv fn oracle_order(name: str, kind: str) -> str {
+    match oracle_kind(kind) { .Clob | .Nclob => "dbms_lob.substr(${name}, 1000, 1)", .Blob => "rawtohex(dbms_lob.substr(${name}, 1000, 1))", _ => name.clone() }
+}
+
+/// Compares a column with a value of its type. `sign` is one of `=`, `<>`, `<`, `>`, `<=` and `>=`.
+pub fn oracle_compare(name: str, sign: str, value: str, kind: oracle.Kind) -> str {
+    match kind {
+        .Clob | .Nclob | .Blob => "dbms_lob.compare(${name}, ${oracle.literal(kind, value)}) ${sign} 0"
+        // The order of fields and the gaps between them do not matter.
+        .Json if sign is "=" | "<>" => "${if sign == "=" { "" } else { "not " }}json_equal(${name}, ${oracle.literal(.Json, value)})"
+        .Json => "dbms_lob.compare(${oracle_text(name, kind)}, ${oracle.literal(.Clob, value)}) ${sign} 0"
+        _ => "${name} ${sign} ${oracle.literal(kind, value)}"
+    }
+}
+
+priv fn oracle_condition(whole: str, c: Condition, type_name: str) -> str {
+    let (name, kind) = (whole.clone(), oracle_kind(type_name))
+    if c.path != "" {
+        name = field_text(whole, c.path, .Oracle)
+        kind = .Text
+        if orders_numbers(c) { name = field_number(name, .Oracle); kind = .Number }
+    }
+    let text = oracle_text(name, kind)
+    let is_large = kind is .Clob | .Nclob | .Blob
+    match c.compare {
+        // Nothing equals NULL.
+        .Equals if c.value == "" => "${name} is null"
+        .NotEquals if c.value == "" => "${name} is not null"
+        .Equals => oracle_compare(name, "=", c.value, kind)
+        .NotEquals => oracle_compare(name, "<>", c.value, kind)
+        .Greater => oracle_compare(name, ">", c.value, kind)
+        .Less => oracle_compare(name, "<", c.value, kind)
+        .AtLeast => oracle_compare(name, ">=", c.value, kind)
+        .AtMost => oracle_compare(name, "<=", c.value, kind)
+        .Between => "(${oracle_compare(name, ">=", c.value, kind)} and ${oracle_compare(name, "<=", c.second, kind)})"
+        .Contains | .NotContains | .StartsWith | .EndsWith => "upper(${text}) ${if c.compare == .NotContains { "not " } else { "" }}like upper(${oracle_pattern(c)}) escape '!'"
+        .InList => oracle_among(name, c, kind)
+        .NotInList => "not ${oracle_among(name, c, kind)}"
+        .InListOrNull => "(${oracle_among(name, c, kind)} or ${name} is null)"
+        .IsNull => "${name} is null"
+        .NotNull => "${name} is not null"
+        .IsEmpty => if is_large { "(${name} is null or dbms_lob.getlength(${name}) = 0)" } else { "${name} is null" }
+        .NotEmpty => if is_large { "dbms_lob.getlength(${name}) > 0" } else { "${name} is not null" }
+        .Matches => "regexp_like(${text}, ${sqltext.literal(c.value, .Oracle)})"
+    }
+}
+
+/// A list there has room for only 1,000 values, and large objects cannot be in one.
+priv fn oracle_among(name: str, c: Condition, kind: oracle.Kind) -> str {
+    "(${std.text.join([oracle_compare(name, "=", v, kind) for v in split_list(c.value)], " or ")})"
+}
+
+priv fn oracle_pattern(c: Condition) -> str {
+    let (before, after) = (if c.compare == .StartsWith { "" } else { "%" }, if c.compare == .EndsWith { "" } else { "%" })
+    sqltext.literal("${before}${c.value.replace("!", "!!").replace("%", "!%").replace("_", "!_")}${after}", .Oracle)
+}

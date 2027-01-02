@@ -1,0 +1,102 @@
+/// Changes to rows of Oracle. The values are in the statements, each as its type wants it, so what is shown is what is sent.
+namespace bloodtable.edits
+
+/// The most bytes that fit into a statement as hex.
+priv const ORACLE_BYTES: u64 = 2000
+/// How many bytes of an old value are compared. Its length is too.
+priv const ORACLE_COMPARED: u64 = 20_000
+
+/// Why a column cannot be changed, if it cannot.
+pub fn oracle_locked(table: bloodtable.session.Table, column: str) -> Option<str> {
+    let kind = bloodtable.look.kind_in(table, column)
+    if bloodtable.look.oracle_kind(kind) is .Object | .Long | .LongRaw {
+        .Some("${column} has the type ${kind}, which cannot be compared, so nobody could tell if someone else changed it. Write a statement to change it.")
+    } else {
+        .None
+    }
+}
+
+/// Why these changes cannot be saved, if they cannot.
+pub fn Edits.oracle_refusal(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Option<str> {
+    for edit in e.cells {
+        if e.is_deleted(edit.row) { continue }
+        let column = rows.columns[edit.col]
+        if edit.is_bytes && (edit.value ?? "").len() > ORACLE_BYTES * 2 {
+            return .Some("${column}: only up to ${ORACLE_BYTES} bytes can be saved here, because more do not fit into a statement.")
+        }
+        if edit.row < rows.rows.len() && rows.rows[edit.row][edit.col] is .Partial(_) {
+            return .Some("Only the start of ${column} is here, so nobody could tell if someone else changed it. Open it once to load all of it.")
+        }
+    }
+    .None
+}
+
+/// Like `changes`. An empty text is NULL there.
+pub fn Edits.oracle_changes(e: Edits, table: bloodtable.session.Table, rows: bloodtable.session.Rows) -> Vec<bloodtable.session.Change> {
+    let (name, loaded) = (bloodtable.look.table_name(table, .Oracle), rows.rows.len())
+    let out: Vec<bloodtable.session.Change> = []
+    for row in e.deleted { if row < loaded { out.push(bloodtable.session.Change { sql: "delete from ${name} where ${oracle_place(table, rows, row)}" }) } }
+    for row in 0..loaded {
+        let edits = e.of_row(row)
+        if edits.is_empty() || e.is_deleted(row) { continue }
+        let sets = ["${sqltext.quote(rows.columns[edit.col], .Oracle)} = ${oracle_new(table, rows, edit)}" for edit in edits]
+        let fits = [oracle_same(table, rows, row, edit.col) for edit in edits]
+        out.push(
+            bloodtable.session.Change {
+                sql: "update ${name} set ${std.text.join(sets, ", ")} where ${oracle_place(table, rows, row)} and ${std.text.join(fits, " and ")}"
+            }
+        )
+    }
+    for row in loaded..loaded + e.added {
+        if e.is_deleted(row) { continue }
+        let edits = e.of_row(row)
+        // It cannot add a row without naming a column.
+        let names = if edits.is_empty() { sqltext.quote(rows.columns[0], .Oracle) } else { std.text.join([sqltext.quote(rows.columns[edit.col], .Oracle) for edit in edits], ", ") }
+        let values = if edits.is_empty() { "default" } else { std.text.join([oracle_new(table, rows, edit) for edit in edits], ", ") }
+        out.push(bloodtable.session.Change { sql: "insert into ${name} (${names}) values (${values})" })
+    }
+    out
+}
+
+priv fn oracle_new(table: bloodtable.session.Table, rows: bloodtable.session.Rows, edit: Edit) -> str {
+    if edit.is_default { return "default" }
+    let .Some(value) = edit.value else { return "null" }
+    if value == "" { return "null" }
+    let kind = bloodtable.look.oracle_kind(bloodtable.look.kind_in(table, rows.columns[edit.col]))
+    oracle.literal(kind, if edit.is_bytes { "0x${value}" } else { value.clone() })
+}
+
+priv fn oracle_place(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64) -> str {
+    let parts: Vec<str> = [if column(rows, key) is .Some(col) { oracle_same(table, rows, row, col) } else { "1 = 0" } for key in table.key]
+    // Never all rows.
+    if parts.is_empty() { "1 = 0" } else { std.text.join(parts, " and ") }
+}
+
+/// The condition that a cell still has the value that was loaded.
+priv fn oracle_same(table: bloodtable.session.Table, rows: bloodtable.session.Rows, row: u64, col: u64) -> str {
+    let name = sqltext.quote(rows.columns[col], .Oracle)
+    let kind = bloodtable.look.oracle_kind(bloodtable.look.kind_in(table, rows.columns[col]))
+    match rows.rows[row][col] {
+        .Null | .Missing => "${name} is null"
+        // Only a large object can be there and be empty.
+        .Text(text) if text == "" => "dbms_lob.getlength(${name}) = 0"
+        .Text(text) => bloodtable.look.oracle_compare(name, "=", text, kind)
+        .Blob { start, size } => oracle_same_bytes(name, start, size, kind == .Blob)
+        // `oracle_refusal` keeps these away.
+        .Partial(_) => "1 = 0"
+    }
+}
+
+priv fn oracle_same_bytes(name: str, start: [u8], size: u64, large: bool) -> str {
+    let parts: Vec<str> = [if large { "dbms_lob.getlength(${name}) = ${size}" } else { "nvl(length(rawtohex(${name})), 0) = ${size * 2}" }]
+    let (at, end) = (0u64, std.num.min(start.len, ORACLE_COMPARED))
+    while at < end {
+        let to = std.num.min(at + ORACLE_BYTES / 2, end)
+        let hex = std.enc.hex_str_in(start[at..to], .Upper)
+        parts.push(
+            if large { "dbms_lob.substr(${name}, ${to - at}, ${at + 1}) = hextoraw('${hex}')" } else { "substr(rawtohex(${name}), ${at * 2 + 1}, ${(to - at) * 2}) = '${hex}'" }
+        )
+        at = to
+    }
+    std.text.join(parts, " and ")
+}

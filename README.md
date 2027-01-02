@@ -2,13 +2,13 @@
 
 A native database client for macOS, written in [Blood](https://blood-lang.org).
 
-It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, MongoDB, DynamoDB, InfluxDB, Elasticsearch and OpenSearch databases,
+It opens SQLite and DuckDB files, and PostgreSQL, MySQL, MariaDB, CockroachDB, TiDB, PGlite, Redis, Valkey, ClickHouse, Trino, Cassandra, ScyllaDB, libSQL, Turso, Microsoft SQL Server, Oracle, MongoDB, DynamoDB, InfluxDB, Elasticsearch and OpenSearch databases,
 lists their tables, shows their rows, and runs SQL from an editor. You can also edit, add and delete rows in the grid. Nothing is
 written until you save, and a save applies all of your changes or none of them, except in Redis, Valkey, ClickHouse, Cassandra, ScyllaDB and Elasticsearch (see below).
 
 Before anything changes, the app shows you the SQL and asks. Each connection can also ask before
 everything, ask only before something that removes a lot, or be read-only, which the server itself
-then enforces. TiDB, Redis, Valkey, SQL Server, libSQL, MongoDB, DynamoDB, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
+then enforces. TiDB, Redis, Valkey, SQL Server, Oracle, libSQL, MongoDB, DynamoDB, InfluxDB, Elasticsearch, Trino, Cassandra and ScyllaDB cannot, so there only the app does. Asking goes by the text of a statement, so a query that calls a function which changes
 data is not noticed.
 
 Early development. Blood's TLS and cryptography have not been audited, so do not use this for
@@ -438,7 +438,7 @@ Backups and saved queries can run by themselves, also while bloodtable is closed
 - A run is every hour, every day, on some days of the week, or on a day of the month. Times end with 0 or 5 minutes. In a month without that day, it is the last day
 - A query becomes a CSV, JSON or Excel file. A backup is one SQL file for each database
 - Only your account can read the files. After a run that worked, the oldest files of that schedule are deleted, down to the number that you keep. A file that was changed since stays, and so does everything else in the folder
-- A query may only read. This is checked in its text, and the connection is opened so that the server refuses changes, where the server can do that. SQL Server cannot, so queries there do not run by the clock
+- A query may only read. This is checked in its text, and the connection is opened so that the server refuses changes, where the server can do that. SQL Server and Oracle cannot, so queries there do not run by the clock
 - A failure sends a notification, and a button shows it in the app until you look. The exact error is in **Past runs**
 
 What it cannot do:
@@ -1001,6 +1001,22 @@ an SSH server that leads to a socket, because there is only one server at the en
   - InfluxQL only sorts by time, has no NULL, and cannot list the values of a column. Versions 1 and 2 count points by reading them if there are several fields, and an export there
     reads the points twice, because only the points say which columns there are. Several tables of Flux become one, with all of their columns.
   - In version 3, two columns of a query cannot have the same name: give one another name with `as`. Version 3 cannot be changed with SQL at all.
+- Oracle: **tested with Oracle Database 23.26.4 Free in Docker, without TLS, and with no other version.** It speaks the protocol of 12.1 and later. The port is 1521. Enter the service as the
+  database, such as `FREEPDB1`, or write `sid=NAME` into the options. Addresses such as `jdbc:oracle:thin:@//host:1521/service` can be pasted, but names of `tnsnames.ora` cannot.
+  - **With TLS, only version 1.3 works, which Oracle has since 23ai.** Reach older servers through SSH, or on a network that you trust with **Encryption: Off**. There are no wallets, so an
+    Autonomous Database has to allow TLS without one. Oracle's own network encryption is not there, and a server that demands it is refused. You log in with a user and a password, and not as SYSDBA.
+  - Tables, views, materialized views, functions, procedures, packages, sequences and types are listed by schema, without the schemas of Oracle itself. The structure of a table and the text of a program are
+    only shown. Open the text in a new tab to change it. Where the server does not let you see a definition, the reason is there instead.
+  - **An empty text is NULL there**, so an empty cell is saved as NULL, and the app says so. Only a CLOB can be there and be empty.
+  - **`create`, `alter`, `drop`, `truncate`, `grant` and the like save everything that was done before them**, also if they fail. With an open transaction the app asks first. Otherwise each statement is kept at once.
+    To begin a transaction, run `savepoint a` or `set transaction`, which Oracle has instead of `begin`.
+  - A program from `begin` or `declare` to its `end;` is one statement. A line with only `/` ends it. What `dbms_output` writes is not shown.
+  - A change names the row by its primary key and has the condition that its values are as they were loaded. Tables without a primary key are not edited here. Up to 2000 bytes of a RAW or BLOB can be saved. LONG,
+    VECTOR, XMLTYPE, objects and BFILE cannot be changed, and the last three are not shown: use `xmlserialize` and the like. In a database whose character set is not Unicode, a save refuses letters that it does not have.
+  - BOOLEAN is shown as 1 and 0. A time with the name of a zone, such as Europe/Berlin, is shown in UTC and not changed.
+  - A statement is never sent twice. **Stop** ends it on the server. If the server does not confirm that within seconds, as while it sleeps, the connection is closed.
+  - There is no import, backup, export as SQL, copying to another connection, search in all tables, list of activity or form for tables, and nothing runs by the clock. The first connection after the server started can take
+    a few seconds longer.
 - SQL Server: with TLS, only the strict encryption of SQL Server 2022 and later works. Reach older ones through SSH, or on a network
   that you trust with **Encryption: Off**. You log in with a user and password, or with Microsoft Entra, but not with Windows. A save refuses
   letters that a `varchar` column does not have, but in an imported file the server turns them into others, such as `?`.
@@ -1150,6 +1166,8 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/rows/scheme.blood` | The Avro or Protobuf schema of a column |
 | `app/sidebar/databases.blood` | The lists of databases and schemas, and the SQL to change them |
 | `app/structure/maintain.blood` | What is done to a whole table, schema or database, from the form to the result |
+| `app/session/oracle.blood`, `app/session/oracle_wire.blood` | Asks Oracle, and keeps track of its transactions, which no word begins |
+| `app/rows/oraclelook.blood`, `app/rows/oracleedits.blood` | Filters and changes for Oracle, with values written as the type of the column wants them |
 | `app/session/influx.blood`, `app/session/influx_wire.blood`, `app/session/influx_rows.blood` | Asks InfluxDB, sends each request once, and reads JSON and the CSV of Flux |
 | `app/rows/influxlook.blood`, `packages/sqltext/src/influx.blood` | Which points a table shows, and what InfluxQL, Flux and SQL do |
 | `app/session/server.blood` | When to use TLS, and which certificates to trust |
@@ -1199,7 +1217,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/socks/` | Connects through a SOCKS5 proxy |
 | `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
-| `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back. The app does not use it yet |
+| `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back |
 | `packages/macshell/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
