@@ -2,7 +2,7 @@
 
 The newest changes are first. A release has the lines below its version.
 
-## Next
+## 0.2.0
 
 - The diagram, boards and the server activity have their buttons in one bar at the bottom. The activity says who waits for whom
 - Export and import use the whole window, with the options at the left and the file or its rows at the right. An import finds values that are no numbers before anything is added, and leaves their rows out, makes them NULL or sends them as they are
