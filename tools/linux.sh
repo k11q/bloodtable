@@ -119,7 +119,7 @@ keyring)
     press key Escape; shot keyring-refused; kill $p;;
 package)
     blood pkg fetch
-    blood build bloodtable.main -o "$work/bloodtable" --release > "$out/release.log" 2>&1 || { grep -v advice "$out/release.log" | tail -80; exit 1; }
+    blood build bloodtable.main -o "$work/bloodtable" --release --opt s > "$out/release.log" 2>&1 || { grep -v advice "$out/release.log" | tail -80; exit 1; }
     packaging/linux/packages.sh "$work/bloodtable" ~/.local/wgpu-native/lib/libwgpu_native.so
     file=build/bloodtable-linux-x86_64
     dpkg-deb -I $file.deb; dpkg-deb -c $file.deb; rpm -qp --requires --recommends $file.rpm; rpm -qlvp $file.rpm; tar -tvf $file.tar.gz; ls -l $file.*
