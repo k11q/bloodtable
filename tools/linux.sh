@@ -65,9 +65,5 @@ tests)
     blood pkg fetch
     blood test --skip-tag local > "$out/tests.log" 2>&1 || { grep -v advice "$out/tests.log" | tail -150; exit 1; }
     tail -5 "$out/tests.log"
-    grep -i skip "$out/tests.log" | head -40
-    # Temporary: DuckDB itself, once.
-    curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-amd64.tar.gz | tar xz -C "$work" libduckdb.so
-    DUCKDB_LIBRARY=$work/libduckdb.so blood test bloodtable.duckdb_tests > "$out/duckdb.log" 2>&1 || { tail -40 "$out/duckdb.log"; exit 1; }
-    tail -3 "$out/duckdb.log";;
+    grep -i skip "$out/tests.log" | head -40;;
 esac
