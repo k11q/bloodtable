@@ -60,7 +60,10 @@ app)
     mkdir "$work/roaming" "$work/local"
     "$work/bloodtable.exe" > "$out/app-run.log" 2>&1 & p=$!
     sleep 12; act shot app; kill -0 $p || { cat "$out/app-run.log"; exit 1; }
-    act click 640 400 shot app-sample
+    act click 753 409 shot app-sample
+    act keys '^+o' keys orders shot app-find keys '{ENTER}' shot app-table
+    act keys '^t' keys 'select count(*) as many, 7 as seven from orders' keys '^{ENTER}' shot app-query
+    kill -0 $p || { cat "$out/app-run.log"; exit 1; }
     kill $p; (cd "$work"; find roaming local -type f) | tee "$out/app-files.txt";;
 tests)
     tools_of_microsoft
