@@ -2,6 +2,8 @@
 #pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+// A right in Windows, and a name of its own in `duckdb`.
+#undef DELETE
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +31,12 @@ static inline const char *dlerror(void) {
     static _Thread_local char text[64];
     snprintf(text, sizeof text, "Windows cannot load it, with the error %lu.", GetLastError());
     return text;
+}
+
+static inline void *memmem(const void *in, size_t in_len, const void *what, size_t len) {
+    for (size_t i = 0; len <= in_len && i <= in_len - len; i++)
+        if (memcmp((const char *)in + i, what, len) == 0) return (char *)in + i;
+    return NULL;
 }
 
 static inline int clock_gettime(int which, struct timespec *out) {

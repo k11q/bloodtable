@@ -2,6 +2,10 @@
 
 The newest changes are first. A release has the lines below its version.
 
+## Next
+
+- The app starts on Windows, where it is built and tried by a machine. There is no download yet, and it asks for passwords each time. **Windows** in the README says what is missing
+
 ## 0.3.0
 
 - An early version for Linux: a package for Ubuntu and Debian on x86-64, which says when a newer one is out. **Linux** in the README says how to install it and what does not work there
