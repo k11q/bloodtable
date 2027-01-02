@@ -15,7 +15,7 @@ bloodtable is under the MIT licence. It is built with:
 The logos of the databases in `app/ui/logos.blood` are only there to say which database is meant. They are trademarks of their owners, who have nothing
 to do with bloodtable. Their colours were changed where they could not be read.
 
-- PostgreSQL, MySQL (only the dolphin), MariaDB, SQLite, DuckDB, Turso (for libSQL), CockroachDB (the mark of Cockroach Labs), TiDB, Redis,
+- PostgreSQL, MySQL (only the dolphin), MariaDB, SQLite, DuckDB, Turso (for libSQL), Cloudflare (for D1), CockroachDB (the mark of Cockroach Labs), TiDB, Redis,
   ClickHouse, MongoDB, Elasticsearch and InfluxDB are from [Simple Icons](https://simpleicons.org) 16.42.0, CC0
 - Microsoft SQL Server is from [Simple Icons](https://github.com/simple-icons/simple-icons/tree/12.0.0) 12, CC0, because newer ones do not have it
 - The rabbit for Trino, the temple for Oracle, the eye for Cassandra, the sea monster for ScyllaDB, the plates for DynamoDB, the gear for etcd and the three nodes for Neo4j were drawn for this app

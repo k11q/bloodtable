@@ -1,0 +1,277 @@
+/// SQLite at Cloudflare, over the REST API of D1. Each request stands alone, so no transaction stays open, and what belongs together goes as one batch.
+namespace bloodtable.session
+
+/// D1 itself gives up after 30 seconds.
+priv const D1_WAIT_NS: u64 = 90_000_000_000
+/// It gives at most 50 MB.
+priv const D1_MOST_BYTES: u64 = 80_000_000
+/// How many questions about tables go at once.
+priv const D1_ASKS: u64 = 50
+
+priv const D1_RAN: str = "It is not known whether this changed the database. It was not sent again, so look before you repeat it."
+priv const D1_NO_RIGHT: str = "The token is right, but it may not do this in this account. Look at the ID of the account, and give the token the right D1 Read, or D1 Edit to change something."
+priv const D1_STRANGE: str = "Cloudflare sent something that is not from D1."
+priv const D1_NO_BASE: str = "Choose a database first."
+priv const D1_APART: str = "D1 did not show that it runs several statements together or not at all, so nothing was sent. Save one row at a time, and change tables with single statements."
+priv const D1_CHANGED: str = "The structure of the database has changed meanwhile, so nothing was run. Load it again."
+priv const D1_LINKED: str = "The table has to be built again for this, and foreign keys lead to it. D1 cannot turn them off, so this could delete rows. Nothing was changed."
+/// Fails with these words, which undoes the batch, unless the statement before it changed one row.
+priv const D1_GUARD: str = "select case when changes() = 1 then 1 else json_extract('{}', 'bloodtable: ' || changes()) end"
+priv const D1_GUARDED: str = "bloodtable: "
+/// The tables to which foreign keys lead.
+priv const D1_LINKS: str = "select distinct lower(f.\"table\") from sqlite_schema t join pragma_foreign_key_list(t.name) f where t.type = 'table' and t.name not glob '_cf_*'"
+/// What all tables are made of, as one text.
+priv const D1_MADE: str = "(select group_concat(sql, ';') from (select sql from sqlite_schema order by type, name))"
+
+pub struct D1 {
+    site: bloodtable.web.Site
+    door: bloodtable.route.Door
+    account: str
+    token: str
+    timeout_ms: u64
+    stop: Option<sqlite.Stopper>
+    /// How many seconds a statement may take, or 0.
+    limit: u64
+    /// The ID of the database, if one was chosen.
+    base: Option<str> = .None
+    /// D1 showed that a batch is one transaction.
+    proven: bool = false
+    changes: i64 = 0
+    total: i64 = 0
+}
+
+priv const D1_SITE: bloodtable.web.Site = bloodtable.web.Site { host: connections.D1_HOST }
+
+/// Only a test has another `site`.
+pub fn d1_errand(url: str, door: bloodtable.route.Door, errand: Errand, site: bloodtable.web.Site = D1_SITE) -> Option<Reply>
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try { sqlite_serve(.D1(d1_open(url, door, errand, site)?), errand) } catch { e => .Some(sqlite_failure(e)) }
+}
+
+priv fn d1_open(url: str, door: bloodtable.route.Door, errand: Errand, site: bloodtable.web.Site) -> D1
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let found = try { connections.read_url(url)? } catch { e => fail trouble(e.message) }
+    let c = found.connection
+    let .Host { host: account, .. } = c.place.clone() else { fail trouble("This is not the ID of an account.") }
+    if found.password == "" { fail trouble("Cloudflare wants a token.") }
+    let (stop, limit): (Option<sqlite.Stopper>, u64) = if errand is .Serve { talk, start, .. } { (.Some(talk.stop.sqlite), start.limit) } else { (.None, 0) }
+    let d = D1 {
+        site: site.clone(), door: door.clone(), account, token: found.password.clone(), stop, limit,
+        timeout_ms: if c.connect_limit > 0 { c.connect_limit * 1000 } else { 15000 }
+    }
+    let all = d.databases(c.database)?
+    if c.database == "" { return d }
+    for one in all { if one.name == c.database || one.id == c.database { d.base = .Some(one.id.clone()); return d } }
+    fail trouble("There is no database “${c.database}” in this account.")
+}
+
+/// Those of the account, or only up to the one that is called `wanted`.
+pub fn D1.databases(d: D1, wanted: str = "") -> Vec<d1.Database>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let out: Vec<d1.Database> = []
+    let page: u64 = 1
+    loop {
+        let (status, body) = d.ask("GET", "/accounts/${d.account}/d1/database?per_page=1000&page=${page}")?
+        if status != 200 { fail trouble(d.refused(d1.fault(status, body))) }
+        let found = try { d1.databases(body)? } catch { _ => fail sqlite.Error { code: GONE, message: D1_STRANGE } }
+        // The last page is known by the empty one after it, because the server can have a smaller limit for a page.
+        let before = out.len()
+        for one in found { if !out.contains(one) { out.push(one.clone()) } }
+        let is_there = [wanted != "" && (one.name == wanted || one.id == wanted) for one in found].contains(true)
+        if is_there || out.len() == before { return out }
+        page += 1
+    }
+}
+
+priv fn D1.waits(d: D1, until: u64) -> bool needs { sqlite.Sys, std.sys.Clock } { std.sys.Clock.now() < until && !(d.stop is .Some(s) && s.is_stopped()) }
+
+/// The status of an answer and its body.
+priv fn D1.ask(d: D1, method: str, path: str, body: str = "") -> (u16, str)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let until = std.sys.Clock.now() + if d.limit > 0 { d.limit * bloodtable.SECOND_NS } else { D1_WAIT_NS }
+    let roots = try {
+        if d.site.trusts.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(d.site.trusts)? }
+    } catch { e => fail trouble("${e}") }
+    let socket = try { bloodtable.route.open(d.door)? } catch { e => fail sqlite.Error { code: GONE, message: "${e}" } }
+    let server = httpwire.Server { host: d.site.host.clone(), port: d.site.port, timeout_ms: d.timeout_ms }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${d.token}"), ("Content-Type", "application/json")]
+    let request = httpwire.Request { method: method.clone(), path: "/client/v4${path}", headers, body: body.clone() }
+    try {
+        let answer = httpwire.send_while(server, move socket, .Some(move roots), request) { => d.waits(until) }?
+        defer answer.close()
+        let raw = std.bytes.Bytes.new()
+        while answer.read_while(mut raw, { => d.waits(until) })? {
+            if raw.len() > D1_MOST_BYTES { fail httpwire.Error.Protocol("The answer is too long.") }
+        }
+        (answer.status, std.text.from_utf8_lossy(raw.view_of()))
+    } catch {
+        e => {
+            if e != .Stopped || std.sys.Clock.now() < until { fail hrana_wire(e) }
+            fail trouble(if d.limit > 0 { TOO_LONG } else { "Cloudflare did not answer in time." })
+        }
+    }
+}
+
+/// Runs `steps` as one batch, once. With `writes`, a failure says so if they may have run.
+priv fn D1.send(d: D1, steps: [d1.Step], writes: bool, has_marks: bool = false) -> Vec<d1.Result>
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let .Some(base) = d.base else { fail trouble(D1_NO_BASE) }
+    let (status, body) = try { d.ask("POST", "/accounts/${d.account}/d1/database/${base}/raw", d1.batch(steps))? } catch {
+        e => fail if writes { sqlite.Error { code: if e.code == GONE { GONE } else { 0 }, message: "${e.message}\n${D1_RAN}" } } else { e }
+    }
+    if (try d1.results(body, has_marks)) is .Ok(found) && status == 200 && found.len() == steps.len { return found }
+    if status == 200 && !d1.has_error(body) { fail trouble(if writes { "${D1_STRANGE}\n${D1_RAN}" } else { D1_STRANGE }) }
+    let f = d1.fault(status, body)
+    fail trouble(if writes && !f.sure { "${f.message}\n${D1_RAN}" } else { d.refused(f) })
+}
+
+/// What to say about `f`. Cloudflare gives the same answer for a wrong token and for a missing right, so this asks about the token.
+priv fn D1.refused(d: D1, f: d1.Fault) -> str
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !f.is_login { return f.message.clone() }
+    for owner in ["user", "accounts/${d.account}"] {
+        let asked = try d.ask("GET", "/${owner}/tokens/verify")
+        let .Ok((status, body)) = asked else { return "Cloudflare refused this token, or what it should do. ${f.message}" }
+        if status == 200 && d1.is_active(body) {
+            return "${D1_NO_RIGHT}\n${f.message}"
+        }
+    }
+    "Cloudflare does not accept this token. It is wrong, has ended, or was removed.\n${f.message}"
+}
+
+/// Runs one statement. `on` is as for `Lite.each`.
+pub fn D1.run(mut d: D1, q: Query, on: |[str], move Option<Vec<Field>>| -> bool) -> bool
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let (step, columns) = d.prepared(q)?
+    let found = d.send([step], sqltext.effect(q.sql, .Sqlite) != .Reads, !columns.is_empty())?[0].clone()
+    d.count(found)
+    if columns.is_empty() { columns = found.columns.clone() }
+    if !on(columns, .None) { return false }
+    for i in 0..found.rows.len() { if q.most == .Some(i) || !on(columns, .Some(fields_of(found.rows[i], q.cut)?)) { return true } }
+    false
+}
+
+priv fn D1.count(mut d: D1, r: d1.Result) { d.changes = r.changes; d.total += r.changes }
+
+/// What to send for `q`. If its values come with marks, also the names of its columns, which only the server knows.
+priv fn D1.prepared(d: D1, q: Query) -> (d1.Step, Vec<str>)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if d1.refusal(q.sql) is .Some(why) { fail trouble(why) }
+    let plain = d1.Step { sql: q.sql.clone(), values: q.values.clone() }
+    if !q.exact || !d1.can_nest(q.sql) { return (plain, []) }
+    let columns = d.send([d1.Step { sql: d1.columns_of(q.sql), values: q.values.clone() }], false)?[0].columns.clone()
+    let most: Option<u64> = if q.most is .Some(n) { .Some(n + 1) } else { .None }
+    let .Some(sql) = d1.marked(q.sql, columns.len(), most) else { return (plain, []) }
+    (d1.Step { sql, ..plain }, columns)
+}
+
+/// Runs all of `asks`, which only read, in few requests. One that fails gives `None`.
+pub fn D1.run_all(d: D1, asks: [Query], mut out: Vec<Option<Found>>)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if asks.is_empty() { return }
+    if asks.len <= D1_ASKS {
+        match try d.send([d1.Step { sql: q.sql.clone(), values: q.values.clone() } for q in asks], false) {
+            .Ok(found) => {
+                for r in found { out.push(.Some(Found { columns: r.columns.clone(), rows: [fields_of(row, .None)? for row in r.rows] })) }
+                return
+            }
+            .Err(e) => if e.code == GONE || e.stopped() { fail e } else if asks.len == 1 { out.push(.None); return }
+        }
+    }
+    // One that fails ends its batch, so it is looked for in halves.
+    let half = asks.len / 2
+    d.run_all(asks[0..half], mut out)?
+    d.run_all(asks[half..asks.len], mut out)?
+}
+
+/// Whether a batch is one transaction, which Cloudflare only writes about its Workers. This setting only lasts until the end of one,
+/// which SQLite notices when something is read.
+priv fn D1.is_whole(mut d: D1) -> bool
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if d.proven { return true }
+    let asks = ["pragma defer_foreign_keys = on", "select count(*) from sqlite_schema", "pragma defer_foreign_keys"]
+    match try d.send([d1.Step { sql: sql.clone() } for sql in asks], false) {
+        .Ok(found) => d.proven = found[2].rows == [[.Int("1")]]
+        .Err(e) => if e.code == GONE || e.stopped() { fail e }
+    }
+    d.proven
+}
+
+/// Saves all of `changes` or none. Without a transaction there can be only one, and then the answer says whether it found its row.
+pub fn D1.save(mut d: D1, changes: [Change]) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if !d.is_whole()? {
+        if changes.len != 1 { fail trouble(D1_APART) }
+        let found = d.send([d1.Step { sql: changes[0].sql.clone(), values: changes[0].values.clone() }], true)?
+        return if found[0].changes == 0 { .Failed(CONFLICT) } else { .Saved }
+    }
+    let steps: Vec<d1.Step> = []
+    for c in changes { steps.push(d1.Step { sql: c.sql.clone(), values: c.values.clone() }); steps.push(d1.Step { sql: D1_GUARD }) }
+    try { let _ = d.send(steps, true)? } catch { e => fail if e.message.contains(D1_GUARDED) { trouble(CONFLICT) } else { e } }
+    .Saved
+}
+
+/// Runs all of `statements` or none, and sends what each gave.
+pub fn D1.together(mut d: D1, talk: Talk, statements: [str], rows: u64) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    for sql in statements { if d1.refusal(sql) is .Some(why) { fail trouble(why) } }
+    if statements.len > 1 && !d.is_whole()? { fail trouble(D1_APART) }
+    let writes = [sqltext.effect(sql, .Sqlite) != .Reads for sql in statements].contains(true)
+    let found = try { d.send([d1.Step { sql: sql.clone() } for sql in statements], writes)? } catch {
+        e => fail if e.message.contains(D1_RAN) { e } else { trouble("${e.message}\n${UNDONE}") }
+    }
+    let last = Reply.Done(0)
+    for i in 0..found.len() {
+        send_part(talk, i, last)
+        d.count(found[i])
+        let shown = Found { columns: found[i].columns.clone(), rows: [fields_of(row, .Some(talk.cut + 4))? for row in found[i].rows] }
+        shown.more = shown.rows.len() > rows
+        shown.rows.truncate(rows)
+        last = sqlite_rows(shown, found[i].changes, talk.cut)
+    }
+    last
+}
+
+/// What the database is made of now, for `alter`.
+pub fn D1.made(d: D1) -> str
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    let found = d.send([d1.Step { sql: "select ${D1_MADE}" }], false)?
+    if found[0].rows[0][0] is .Text(text) { text.clone() } else { "" }
+}
+
+/// What a test of the connection says.
+pub fn D1.greeting(d: D1) -> str
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    if d.base is .None { return "Cloudflare D1, ${bloodtable.count(d.databases()?.len(), "database")}" }
+    let _ = d.made()?
+    "Cloudflare D1"
+}
+
+/// Runs all of `statements` or none, and only while the database is still `made` of this.
+pub fn D1.alter(mut d: D1, statements: [str], made: str) -> Reply
+    needs { sqlite.Sys, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sqlite.Error } {
+    for sql in statements { if d1.refusal(sql) is .Some(why) { fail trouble(why) } }
+    if !d.is_whole()? { fail trouble(D1_APART) }
+    let steps: Vec<d1.Step> = [d1.Step {
+        sql: "select case when coalesce(${D1_MADE}, '') = $$1 then 1 else json_extract('{}', 'bloodtable: ' || changes()) end", values: [.Some(made.clone())]
+    }]
+    let rebuilds = structure.rebuilds(statements)
+    // Otherwise a view that reads the table does not let it go.
+    if rebuilds { steps.push(d1.Step { sql: "pragma legacy_alter_table = on" }) }
+    for sql in statements { steps.push(d1.Step { sql: sql.clone() }) }
+    if rebuilds { steps.push(d1.Step { sql: "pragma legacy_alter_table = off" }) }
+    try { let _ = d.send(steps, true)? } catch { e => fail if e.message.contains(D1_GUARDED) { trouble(D1_CHANGED) } else { e } }
+    .Altered
+}
+
+/// Changes what the database is made of. Here foreign keys cannot be turned off while a table goes and comes back.
+pub fn d1_alter(mut db: Lite, statements: [str], kind: Altering, made: str) -> Reply
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails {
+        sqlite.Error
+    } {
+    if structure.rebuilds(statements) || kind is .Match { .. } {
+        let gone = [std.text.lower(sql).replace("\"", "") for sql in statements]
+        for row in sqlite_texts(mut db, D1_LINKS, "")? { if gone.contains("drop table ${row[0].replace("\"", "")}") { return .Failed(D1_LINKED) } }
+    }
+    db.at_cloud({ mut d => try d.alter(statements, made) })?
+}

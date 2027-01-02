@@ -1,0 +1,67 @@
+/// The answers are as https://developers.cloudflare.com/api/resources/d1/ shows them.
+namespace d1.d1_tests
+
+priv fn failed(code: u64, message: str) -> str { "{\"errors\":[{\"code\":${code},\"message\":\"${message}\"}],\"messages\":[],\"result\":null,\"success\":false}" }
+
+priv fn rows(text: str) -> str {
+    "{\"errors\":[],\"messages\":[],\"success\":true,\"result\":[{\"meta\":{\"changes\":2,\"duration\":0.1},\"results\":{\"columns\":[\"a\",\"a\"],\"rows\":${text}},\"success\":true}]}"
+}
+
+test "parameters get the numbers that D1 knows, and NULL is a part of the SQL" {
+    let step = d1.Step { sql: "update t set a = $$1, b = '$$2' where c = $$3 and d = $$2", values: [.None, .Some("x\"y"), .Some("9007199254740993")] }
+    assert d1.batch([step, d1.Step { sql: "select 1" }])
+        == "{\"batch\":[{\"sql\":\"update t set a = null, b = '$$2' where c = ?1 and d = ?2\",\"params\":[\"9007199254740993\",\"x\\\"y\"]},{\"sql\":\"select 1\"}]}"
+}
+
+test "marked values are exact, and keep their kind" {
+    let found = d1.results(rows("[[\"i9007199254740993\",\"ti1\",7,1.5e+300,null,[0,255],\"rInf\",\"t\",0.30000000000000004,1e+22]]"), true)?
+    assert found[0].changes == 2 && found[0].columns == ["a", "a"] && found[0].rows[0] == [
+        .Int("9007199254740993"), .Text("i1"), .Real("7.0"), .Real("1.5e+300"), .Null, .Blob([0, 255]), .Infinite, .Text(""), .Real("0.30000000000000004"), .Real("1e+22")
+    ]
+    assert (try d1.results(rows("[[\"x\"]]"), true)) is .Err(_) && (try d1.results("<html>")) is .Err(_)
+}
+
+test "a large number without a mark is said to be rounded" {
+    let found = d1.results(rows("[[9007199254740992,-9007199254740993,9007199254740991,1.5,\"i1\"]]"))?
+    assert found[0].rows[0] == [
+        .Text("about 9007199254740992"), .Text("about -9007199254740993"), .Int("9007199254740991"), .Real("1.5"), .Text("i1")
+    ]
+}
+
+test "only a query can be asked for its columns" {
+    for sql in ["select 1", "with a as (select 1) select * from a", " /* x */ values (1)"] { assert d1.can_nest(sql) }
+    for sql in ["pragma table_info(t)", "explain select 1", "with a as (select 1) insert into t select * from a", "insert into t values (1) returning a"] {
+        assert !d1.can_nest(sql)
+    }
+    assert d1.marked("select 1 -- x", 1, .Some(5)) is .Some(sql) && sql.starts_with("with bloodtable(c0) as (\nselect 1 -- x\n)") && sql.ends_with(" limit 5")
+    assert d1.marked("x".repeat(100000), 1, .None) is .None && d1.marked("select 1", 0, .None) is .None
+}
+
+test "what D1 refuses is said before it is sent" {
+    for sql in [
+        "begin immediate", "COMMIT", "savepoint a", "/* x */ rollback", "attach 'a' as b", "vacuum", "pragma journal_mode = wal", "pragma main.cache_size",
+        "pragma foreign_keys = off", "create temp table a(b)"
+    ] { assert d1.refusal(sql) is .Some(_) }
+    for sql in ["select 1", "pragma table_info(t)", "pragma main.table_info(t)", "pragma foreign_keys", "create table begin_(a)", "pragma defer_foreign_keys = on", ""] {
+        assert d1.refusal(sql) is .None
+    }
+}
+
+test "only what surely did not run is said so" {
+    assert d1.fault(400, failed(7500, "near \\\"selec\\\": syntax error at offset 0: SQLITE_ERROR")) == d1.Fault { message: "near \"selec\": syntax error" }
+    assert !d1.fault(400, failed(7500, "D1 DB storage operation exceeded timeout which caused object to be reset.")).sure
+    assert !d1.fault(500, failed(7500, "x: SQLITE_ERROR")).sure && !d1.fault(502, "<html>").sure && !d1.fault(503, failed(7429, "D1 DB is overloaded.")).sure
+    assert d1.fault(429, failed(7429, "D1 DB is overloaded.")).sure
+}
+
+test "a login, an account and a limit are told apart" {
+    assert d1.fault(403, failed(10000, "Authentication error")).is_login && d1.fault(401, "").is_login && d1.fault(403, failed(7403, "x")).is_login
+    assert d1.fault(404, failed(7003, "No route for the URI")).message.contains("account") && d1.fault(404, failed(7404, "x")).message.contains("database")
+    assert d1.fault(429, failed(971, "x")).message.contains("1200")
+    assert d1.fault(400, failed(7500, "LIKE or GLOB pattern too complex: SQLITE_ERROR")).message.contains("50 bytes")
+}
+
+test "the databases of a page" {
+    let body = "{\"errors\":[],\"messages\":[],\"success\":true,\"result\":[{\"created_at\":\"2022-11-15T18:25:44.442097Z\",\"name\":\"shop\",\"uuid\":\"u-1\",\"version\":\"production\"}],\"result_info\":{\"count\":1,\"page\":1,\"per_page\":20,\"total_count\":2000}}"
+    assert d1.databases(body)? == [d1.Database { id: "u-1", name: "shop" }] && (try d1.databases("{}")) is .Err(_)
+}

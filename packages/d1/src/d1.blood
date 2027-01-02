@@ -1,0 +1,130 @@
+/// Writes what to send to D1, and reads its answers. See https://developers.cloudflare.com/api/resources/d1/
+namespace d1
+
+/// `values` are for `$1` and so on, and `None` is NULL.
+pub struct Step { pub sql: str, pub values: Vec<Option<str>> = [] }
+
+/// What one statement gave. `changes` also counts rows that triggers changed.
+@derive(Eq, Show) pub struct Result { pub columns: Vec<str> = [], pub rows: Vec<Vec<hrana.Value>> = [], pub changes: i64 = 0 }
+
+@derive(Eq, Show) pub struct Database { pub id: str, pub name: str }
+
+/// Its API has only numbers of JavaScript, which are exact up to here.
+priv const EXACT: f64 = 9007199254740991.0
+priv const MOST_SQL: u64 = 100000
+
+/// The body that runs all of `steps`.
+pub fn batch(steps: [Step]) -> str { "{\"batch\":[${std.text.join([statement(s) for s in steps], ",")}]}" }
+
+/// D1 knows no `$1`, and only takes texts as parameters, so NULL becomes a part of the SQL.
+priv fn statement(s: Step) -> str {
+    let (sql, params, at): (str, Vec<str>, u64) = ("", [], 0)
+    for t in if s.values.is_empty() { [] } else { sqltext.tokens(s.sql, .Sqlite) } {
+        if t.kind != .Param { continue }
+        let number = std.num.parse_u64(s.sql[t.start + 1..t.end]) ?? 0
+        if number == 0 || number > s.values.len() { continue }
+        sql.push(s.sql[at..t.start])
+        at = t.end
+        if s.values[number - 1] is .Some(text) { params.push(quoted(text)); sql.push("?${params.len()}") } else { sql.push("null") }
+    }
+    sql.push(s.sql[at..s.sql.len()])
+    "{\"sql\":${quoted(sql)}${if params.is_empty() { "" } else { ",\"params\":[${std.text.join(params, ",")}]" }}}"
+}
+
+priv fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+/// Whether `sql` can be a part of another query.
+pub fn can_nest(sql: str) -> bool { first_word(sql) is "select" | "with" | "values" && sqltext.effect(sql, .Sqlite) == .Reads }
+
+/// The query that only says which columns `sql` has.
+pub fn columns_of(sql: str) -> str { "select * from (\n${sql}\n) limit 0" }
+
+/// The query for up to `most` rows of `sql`, whose values say what they are: a whole number comes as a text with `i` before it, and a text with `t`.
+/// Other numbers stay numbers, which are exact in JSON, while SQLite before 3.53 writes only 15 digits. JSON has no infinite ones, so these are `rInf`.
+/// `None` if that is too long.
+pub fn marked(sql: str, columns: u64, most: Option<u64>) -> Option<str> {
+    let names = ["c${i}" for i in 0..columns]
+    let values = [
+        "case typeof(${c}) when 'integer' then 'i' || ${c} when 'text' then 't' || ${c} when 'real' then iif(${c} in (9e999, -9e999), 'rInf', ${c}) else ${c} end"
+        for c in names
+    ]
+    let limit = if most is .Some(n) { " limit ${n}" } else { "" }
+    let out = "with bloodtable(${std.text.join(names, ", ")}) as (\n${sql}\n) select ${std.text.join(values, ", ")} from bloodtable${limit}"
+    if columns == 0 || out.len() > MOST_SQL { .None } else { .Some(out) }
+}
+
+/// The results of an answer with the status 200. With `has_marks`, they are those of `marked`.
+pub fn results(body: str, has_marks: bool = false) -> Vec<Result> fails { hrana.Strange } {
+    let v = json(body)?
+    let .Some(.List { items }) = v.get_view("result") else { fail hrana.Strange {} }
+    let out: Vec<Result> = []
+    for i in 0..items.len() {
+        let r = Result {}
+        if items[i].get_view("success") is .Some(.Bool { value: false }) { fail hrana.Strange {} }
+        if items[i].get_view("meta") is .Some(meta) && meta.get_view("changes") is .Some(.Number { value }) { r.changes = std.num.parse_i64(value.text) ?? 0 }
+        let .Some(found) = items[i].get_view("results") else { fail hrana.Strange {} }
+        if found.get_view("columns") is .Some(.List { items: names }) { r.columns = [names[k].as_str() ?? "" for k in 0..names.len()] }
+        if found.get_view("rows") is .Some(.List { items: rows }) { for k in 0..rows.len() { r.rows.push(row(rows[k], has_marks)?) } }
+        out.push(r)
+    }
+    out
+}
+
+priv fn row(v: std.json.Value, has_marks: bool) -> Vec<hrana.Value> fails { hrana.Strange } {
+    let .List { items } = v else { fail hrana.Strange {} }
+    let out: Vec<hrana.Value> = []
+    for i in 0..items.len() { out.push(value(items[i], has_marks)?) }
+    out
+}
+
+priv fn value(v: std.json.Value, has_marks: bool) -> hrana.Value fails { hrana.Strange } {
+    match v {
+        .Null => .Null
+        .Number { value } => number(value.text, has_marks)
+        .Str { value } if !has_marks => .Text(value.clone())
+        .Str { value } => {
+            let rest = if value == "" { "" } else { value[1..value.len()].clone() }
+            if value.starts_with("i") { .Int(rest) }
+                else if value.starts_with("t") { .Text(rest) }
+                else if value == "rInf" { .Infinite }
+                else { fail hrana.Strange {} }
+        }
+        .List { items } => {
+            let bytes: Vec<u8> = []
+            for i in 0..items.len() { bytes.push((items[i].as_u64() ?? fail hrana.Strange {}).to_u8()) }
+            .Blob(bytes)
+        }
+        _ => fail hrana.Strange {}
+    }
+}
+
+/// JavaScript writes 7.0 as 7. Without marks, a whole number is most likely one.
+priv fn number(text: str, is_real: bool) -> hrana.Value {
+    let whole = !(text.contains(".") || text.contains("e") || text.contains("E"))
+    if is_real { return .Real(if whole { "${text}.0" } else { text.clone() }) }
+    let size = std.num.parse_f64(text) ?? 0.0
+    if size > EXACT || size < -EXACT { return if whole { .Text("about ${text}") } else { .Real(text.clone()) } }
+    if whole { .Int(text.clone()) } else { .Real(text.clone()) }
+}
+
+/// Whether an answer says what went wrong.
+pub fn has_error(body: str) -> bool { first_error(body) != (0, "") }
+
+/// Whether the answer about a token says that it works.
+pub fn is_active(body: str) -> bool { (try json(body)) is .Ok(v) && v.get_view("result") is .Some(r) && text(r, "status") == "active" }
+
+/// The databases on a page of the list.
+pub fn databases(body: str) -> Vec<Database> fails { hrana.Strange } {
+    let v = json(body)?
+    let .Some(.List { items }) = v.get_view("result") else { fail hrana.Strange {} }
+    [Database { id: text(items[i], "uuid"), name: text(items[i], "name") } for i in 0..items.len()]
+}
+
+priv fn json(text: str) -> std.json.Value fails { hrana.Strange } { try { std.json.Value.parse(text)? } catch { _ => fail hrana.Strange {} } }
+
+priv fn text(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn first_word(sql: str) -> str { let all = words(sql); if all.is_empty() { "" } else { all[0].clone() } }
+
+/// What is left without spaces and comments, in small letters.
+priv fn words(sql: str) -> Vec<str> { [std.text.lower(sql[t.start..t.end]) for t in sqltext.tokens(sql, .Sqlite) if !(t.kind is .Space | .Comment)] }
