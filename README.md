@@ -109,8 +109,8 @@ on a machine of GitHub with Windows Server 2025, and `tools/windows.sh` takes pi
 - The files of the app are in `%APPDATA%\bloodtable`, and what it can make again is in `%LOCALAPPDATA%\bloodtable`. They have the rights of those folders, so that only
   you, administrators and Windows itself can read them. The app does not check the rights of a `pgpass.conf`
 - SQLite is the one that comes with Windows. DuckDB files cannot be opened yet
-- Not there yet: terminals, the `bloodtable` command, AI apps, Unix sockets, Kerberos, runs by the clock, notifications, updates, the choice of a font, and following
-  light and dark. What only works on a Mac, as **Linux** says, does not work here either
+- Not there yet: terminals, the `bloodtable` command, AI apps, Unix sockets, Kerberos, runs by the clock, notifications, updates, fonts beyond the four that
+  come with Windows, and following light and dark. What only works on a Mac, as **Linux** says, does not work here either
 
 ## Build
 
