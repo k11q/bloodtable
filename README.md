@@ -130,9 +130,9 @@ damaged download. The files themselves are not signed, so that does not protect 
 This is an early version for x86-64, and nobody has used it there for real work. It was only tried by a machine of GitHub with Windows Server 2025, and not by hand
 on Windows 11.
 
-`bloodtable-windows-x86_64-setup.exe` installs the app for you alone, without an administrator, and puts it into the Start menu. Run a newer one in the same way. To
-remove it, close the app, and open **Settings**, **Apps**, **Installed apps**. Your settings and passwords stay. The `.zip` needs no installation: unpack it, and
-start `bloodtable.exe` in its folder.
+`bloodtable-windows-x86_64-setup.exe` installs the app for you alone, without an administrator, and puts it into the Start menu. For a newer one, close the app and run
+it in the same way. To remove it, close the app, and open **Settings**, **Apps**, **Installed apps**. Your settings and passwords stay. The `.zip` needs no
+installation: unpack it, and start `bloodtable.exe` in its folder.
 
 **Windows warns about both.** They have no certificate, which costs money each year, so Windows does not know who made them. It says "Windows protected your PC" and
 "Unknown publisher". If you trust the file, press **More info** and then **Run anyway**. That a file is the one from the releases, you can see by its checksum:
