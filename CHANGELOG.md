@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## Next
 
+- Oracle: tables, views, functions, packages and sequences by schema, rows with filters and pages, SQL and programs, plans, transactions, and changes that are only made if the row is as it was loaded. The app says where an empty text becomes NULL, and asks before a statement that saves everything done before it. Encrypted connections need TLS 1.3, which Oracle has since 23ai; reach older servers through SSH
 - The diagram, boards and the server activity have their buttons in one bar at the bottom. The activity says who waits for whom
 - Export and import use the whole window, with the options at the left and the file or its rows at the right. An import finds values that are no numbers before anything is added, and leaves their rows out, makes them NULL or sends them as they are
 - In a small window, the buttons below the rows keep their size and place when the panel of the row opens
