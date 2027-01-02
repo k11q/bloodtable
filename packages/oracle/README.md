@@ -9,9 +9,9 @@ bytes that are there before memory is set aside for it.
 ## Use
 
 ```blood
-let client = oracle.Client { name: "my app", login: oracle.Login { user: "ann", password } }
+let client = oracle.Client { name: "my app", login: oracle.Login { user: "ann", password }, target: .Service("shop") }
 let server = httpwire.Server { host: "db.example", port: 2484 }
-let c = oracle.Conn.open(server, .None, .Some(tls.TrustStore.system()?), .Service("shop"), client, "") { => true }?
+let c = oracle.Conn.open(server, .None, .Some(tls.TrustStore.system()?), client) { => true }?
 defer c.close()
 let a = c.query("select name from items", 1000, false) { => !stopped() }?
 loop {
@@ -23,7 +23,7 @@ loop {
 
 - **Without TLS, everything can be read on the way** except for the password, and who reads the login can try to guess the password. Only TLS 1.3 is
   known, which Oracle has since 23ai. Oracle's own encryption and client certificates are not known.
-- `Error.Moved` is the listener naming another server. Nothing is asked there until you call `Conn.open` for it with `Moved.about`.
+- `Error.Moved` is the listener naming another server. Nothing is asked there until you call `Conn.open` for it with its text in `Client.about`.
 - What a statement changed is kept only after `commit`, or at once with `keep`. What defines tables is always kept at once.
 - When `going` returns false, the server is told to stop. If it says that it did, the error is `Said` with the code 1013, and the connection is still
   good. Otherwise it is `Stopped`.

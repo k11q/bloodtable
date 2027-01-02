@@ -64,7 +64,12 @@ priv fn hear(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
             h.done = true
         }
         OUTCOME => h.outcome(b, mut at)?
-        STATUS => { let state = int(b, mut at)?; skip(b, mut at, 1)?; h.open = state & 2 != 0; h.done = true }
+        STATUS => {
+            let state = int(b, mut at)?
+            skip(b, mut at, 1)?
+            h.open = state & 2 != 0
+            h.done = true
+        }
         WARNING => {
             let code = int(b, mut at)?
             let size = int(b, mut at)?
@@ -78,18 +83,17 @@ priv fn hear(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
             .Lob(size) => { let _ = take(b, mut at, size)?; let _ = signed(b, mut at)? }
             .Greeting => fail Bad {}
         }
-        LOB_DATA if h.ask is .Lob(_) => { let more = field(b, mut at)? ?? []; if h.data.len() + more.len() > MOST { fail Bad {} }; h.data.push_bytes(more) }
-        COLUMNS if h.ask == .Statement => { let _ = field(b, mut at)?; let found = columns(b, mut at, h.fields)?; h.columns = .Some(found) }
-        ROW_HEADER if h.ask == .Statement => {
-            let _ = byte(b, mut at)?
-            skip(b, mut at, 4)?
-            // The size of the bits comes twice.
-            let size = int(b, mut at)?
-            let sent: Option<Vec<u8>> = .None
-            if size > 0 { let _ = byte(b, mut at)?; sent = .Some(take(b, mut at, size)?.to_vec()) }
-            let _ = sized(b, mut at)?
-            h.sent = sent
+        LOB_DATA if h.ask is .Lob(_) => {
+            let more = field(b, mut at)? ?? []
+            if h.data.len() + more.len() > MOST { fail Bad {} }
+            h.data.push_bytes(more)
         }
+        COLUMNS if h.ask == .Statement => {
+            let _ = field(b, mut at)?
+            let found = columns(b, mut at, h.fields)?
+            h.columns = .Some(found)
+        }
+        ROW_HEADER if h.ask == .Statement => h.row_header(b, mut at)?
         CHANGED if h.ask == .Statement => {
             skip(b, mut at, 1)?
             let .Some(all) = h.columns else { fail Bad {} }
@@ -99,6 +103,21 @@ priv fn hear(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
         ROW if h.ask == .Statement => h.row(b, mut at)?
         _ => fail Bad {}
     }
+}
+
+/// Says which columns of the next row are sent, where the others are as in the row before.
+priv fn Heard.row_header(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
+    let _ = byte(b, mut at)?
+    skip(b, mut at, 4)?
+    // The size of the bits comes twice.
+    let size = int(b, mut at)?
+    let sent: Option<Vec<u8>> = .None
+    if size > 0 {
+        let _ = byte(b, mut at)?
+        sent = .Some(take(b, mut at, size)?.to_vec())
+    }
+    let _ = sized(b, mut at)?
+    h.sent = sent
 }
 
 priv fn Heard.greeting(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
@@ -196,7 +215,13 @@ priv fn news(b: [u8], mut at: u64) fails { Short, Bad } {
             skip(b, mut at, 1)?
         }
         9 => { skip(b, mut at, 1)?; let _ = byte(b, mut at)? }
-        8 => { skip(b, mut at, 1)?; let _ = byte(b, mut at)?; skip(b, mut at, 2)?; let _ = byte(b, mut at)?; let _ = sized(b, mut at)? }
+        8 => {
+            skip(b, mut at, 1)?
+            let _ = byte(b, mut at)?
+            skip(b, mut at, 2)?
+            let _ = byte(b, mut at)?
+            let _ = sized(b, mut at)?
+        }
         4 => {
             skip(b, mut at, 1)?
             let _ = byte(b, mut at)?
@@ -205,7 +230,11 @@ priv fn news(b: [u8], mut at: u64) fails { Short, Bad } {
             session_pairs(b, mut at, count)?
             skip(b, mut at, 3)?
         }
-        10 => { skip(b, mut at, 1)?; let _ = byte(b, mut at)?; skip(b, mut at, 3)? }
+        10 => {
+            skip(b, mut at, 1)?
+            let _ = byte(b, mut at)?
+            skip(b, mut at, 3)?
+        }
         _ => fail Bad {}
     }
 }
@@ -276,7 +305,7 @@ priv fn Heard.row(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
     let size: u64 = 0
     for i in 0..all.len() {
         let same = if h.sent is .Some(bits) { i / 8 >= bits.len() || bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 } else { false }
-        let value = if !same { value_of(all[i], b, mut at, h.fields, h.national, h.early)? } else {
+        let value = if !same { value_of(all[i], b, mut at, h)? } else {
             let before = if h.rows.len() > 0 { h.rows[h.rows.len() - 1] } else { h.before }
             if i >= before.len() { fail Bad {} }
             before[i].clone()
@@ -291,7 +320,30 @@ priv fn Heard.row(mut h: Heard, b: [u8], mut at: u64) fails { Short, Bad } {
     h.sent = .None
 }
 
-priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64, early: bool) -> Value fails { Short, Bad } {
+/// The size and the place of a large object, and its start if it was asked for.
+priv fn large_of(c: Column, b: [u8], mut at: u64, h: Heard) -> Value fails { Short, Bad } {
+    if int(b, mut at)? == 0 { return .Null }
+    let size = int(b, mut at)?
+    skip(b, mut at, 1)?
+    let start: Vec<u8> = []
+    if h.early {
+        // How the text is written, if it is any.
+        let set = match c.form { 0 => UTF8.to_u64(), 2 => h.national, _ => 0 }
+        if c.form != 0 {
+            if byte(b, mut at)? == 1 { set = int(b, mut at)? }
+            let _ = byte(b, mut at)?
+        }
+        start = field(b, mut at)? ?? []
+        if set == UTF16 {
+            start = [one for one in std.bytes.of_str(utf16(whole_units(start, false), false) ?? "")]
+        } else if set != UTF8.to_u64() { start = [] }
+    }
+    let place = field(b, mut at)? ?? []
+    if place.len() < 8 { fail Bad {} }
+    .Large(Lob { size, kind: c.kind, start, place })
+}
+
+priv fn value_of(c: Column, b: [u8], mut at: u64, h: Heard) -> Value fails { Short, Bad } {
     // For these, nothing is sent at all.
     if c.size == 0 && !(c.kind is .Long | .LongRaw | .Urowid) { return .Null }
     match c.kind {
@@ -304,22 +356,7 @@ priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64, ear
         }
         // The first value only tells the size of the second.
         .Urowid => if field(b, mut at)? is .None { .Null } else { .Bytes(urowid(field(b, mut at)? ?? [])?) }
-        .Clob | .Nclob | .Blob | .Json => {
-            if int(b, mut at)? == 0 { return .Null }
-            let size = int(b, mut at)?
-            skip(b, mut at, 1)?
-            let start: Vec<u8> = []
-            if early {
-                // How the text is written, if it is any.
-                let set = match c.form { 0 => UTF8.to_u64(), 2 => national, _ => 0 }
-                if c.form != 0 { if byte(b, mut at)? == 1 { set = int(b, mut at)? }; let _ = byte(b, mut at)? }
-                start = field(b, mut at)? ?? []
-                if set == UTF16 { start = [b for b in std.bytes.of_str(utf16(whole_units(start, false), false) ?? "")] } else if set != UTF8.to_u64() { start = [] }
-            }
-            let place = field(b, mut at)? ?? []
-            if place.len() < 8 { fail Bad {} }
-            .Large(Lob { size, kind: c.kind, start, place })
-        }
+        .Clob | .Nclob | .Blob | .Json => large_of(c, b, mut at, h)?
         .Bfile => if sized(b, mut at)? is .None { .Null } else { .Hidden }
         .Object => {
             for _ in 0..3 { let _ = sized(b, mut at)? }
@@ -332,7 +369,7 @@ priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64, ear
         }
         .Cursor => {
             let _ = byte(b, mut at)?
-            let _ = columns(b, mut at, fields)?
+            let _ = columns(b, mut at, h.fields)?
             skip(b, mut at, 1)?
             .Hidden
         }
@@ -340,7 +377,7 @@ priv fn value_of(c: Column, b: [u8], mut at: u64, fields: u8, national: u64, ear
             let raw = field(b, mut at)?
             if kind is .Long | .LongRaw { let _ = signed(b, mut at)?; skip(b, mut at, 1)? }
             let .Some(all) = raw else { return .Null }
-            if kind != .National || national != UTF16 { return .Bytes(all) }
+            if kind != .National || h.national != UTF16 { return .Bytes(all) }
             if utf16(all, false) is .Some(text) { .Bytes(std.bytes.of_str(text)) } else { .Hidden }
         }
     }

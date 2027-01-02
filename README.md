@@ -1213,6 +1213,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
 | `packages/imports/` | Reads the files of other database apps and of projects |
 | `packages/dynamo/` | Reads and writes the values of DynamoDB, and says what its errors mean |
+| `packages/aescbc/` | AES in CBC mode, for the login of Oracle and the passwords of other apps |
 | `packages/sigv4/` | Signs requests to AWS |
 | `packages/socks/` | Connects through a SOCKS5 proxy |
 | `app/outside/` | The `bloodtable` command: its arguments, its talk with the app, and its output |

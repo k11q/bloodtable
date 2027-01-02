@@ -66,19 +66,18 @@ priv const INTERRUPT: u8 = 3
 priv const CANCELLED: u64 = 1013
 
 /// Connects and logs in. Uses `socket` if there is one, which must lead to `server`. With `roots`, the server must prove with TLS that it is
-/// `server.host` before anything is sent. `about` comes from `Error.Moved`, or is empty. The session is in UTC.
-pub fn Conn.open(
-    server: httpwire.Server, move socket: Option<std.os.Fd>, move roots: Option<tls.TrustStore>, target: Target, client: Client, about: str, going: || -> bool
-) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+/// `server.host` before anything is sent. The session is in UTC.
+pub fn Conn.open(server: httpwire.Server, move socket: Option<std.os.Fd>, move roots: Option<tls.TrustStore>, client: Client, going: || -> bool) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until = std.sys.Clock.now() + server.timeout_ms * 1000000
-    let (text, dice) = try { prepared(server, roots is .Some(_), target, client, about)? } catch {
+    let (text, dice) = try { prepared(server, roots is .Some(_), client)? } catch {
         e => { if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }; fail e }
     }
-    let again = roots.clone()
+    let way = Way { about: text, moved: client.about != "", host: server.host.clone(), roots: roots.clone() }
     let wire = try { httpwire.connect(server, move socket, move roots)? } catch { e => fail wrong(e) }
     let c = Conn { wire, raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
     let late = false
-    let c = greet(move c, text, about != "", server.host, again, until) { => late = std.sys.Clock.now() > until; !late && going() }?
+    let c = greet(move c, way, until) { => late = std.sys.Clock.now() > until; !late && going() }?
     errdefer c.close()
     try { c.login(client, dice) { => late = std.sys.Clock.now() > until; !late && going() }? } catch {
         Error.Said { message, .. } => fail Error.Refused(message)
@@ -88,9 +87,9 @@ pub fn Conn.open(
 }
 
 /// What can fail before anything is sent: what to tell the listener, and the random numbers.
-priv fn prepared(server: httpwire.Server, secure: bool, target: Target, client: Client, about: str) -> (str, Vec<u8>) needs { std.sys.Random } fails { Error } {
+priv fn prepared(server: httpwire.Server, secure: bool, client: Client) -> (str, Vec<u8>) needs { std.sys.Random } fails { Error } {
     if client.login.user == "" { fail Error.Config("Oracle wants a user and a password.") }
-    let text = if about == "" { description(server, secure, target, client.name)? } else { about.clone() }
+    let text = if client.about == "" { description(server, secure, client.target, client.name)? } else { client.about.clone() }
     let dice = try { std.sys.Random.bytes(DICE)? } catch { _ => fail Error.Config("There are no random numbers.") }
     (text, dice)
 }
@@ -112,14 +111,14 @@ priv fn wrong(e: httpwire.Error) -> Error {
 pub fn Conn.query(mut c: Conn, sql: str, most: u32, keep: bool, going: || -> bool) -> Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let (kind, rows) = (sort_of(sql), std.num.max(most, 1).to_u64())
-    let h = c.ask(c.statement(sql, kind, [], rows, keep), c.hearing(.Statement, rows, []), kind == .Block) { => going() }?
+    let h = c.ask(c.statement(sql, [], rows, keep), c.hearing(.Statement, rows, []), kind == .Block) { => going() }?
     let columns: Vec<Column> = h.columns.clone() ?? []
     let lacks = false
     for one in columns { lacks = lacks || needs_define(one) }
     if lacks && h.code != NO_MORE {
         // The statement ran. This only says how its rows should come.
         let next = Heard { columns: .Some(columns.clone()), ..c.hearing(.Statement, rows, []) }
-        h = c.ask(c.statement("", kind, columns, rows, false), next, false) { => going() }?
+        h = c.ask(c.statement("", columns, rows, false), next, false) { => going() }?
     }
     let a = answer_of(h, columns, [])
     // It says 1, whatever the block did.
@@ -131,7 +130,11 @@ pub fn Conn.query(mut c: Conn, sql: str, most: u32, keep: bool, going: || -> boo
 
 /// The next `most` rows of the last statement, which take the place of those in `a`.
 pub fn Conn.more(mut c: Conn, mut a: Answer, most: u32, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if !a.more || a.cursor != c.cursor { a.rows = []; a.more = false; return }
+    if !a.more || a.cursor != c.cursor {
+        a.rows = []
+        a.more = false
+        return
+    }
     let rows = std.num.max(most, 1).to_u64()
     let out = c.call(FETCH)
     push_int(mut out, a.cursor)
@@ -239,18 +242,21 @@ priv fn version_of(n: u64, fields: u8) -> str {
 
 priv const TOO_OLD: str = "This server is older than Oracle 12.1, which is the first that this app can talk to."
 
+/// What the listener is told, whether another one said so, and who must prove to be there if there are `roots`.
+priv struct Way { about: str, moved: bool, host: str, roots: Option<tls.TrustStore> }
+
 /// Agrees with the listener, which can want TLS to begin again when it hands the connection on. Closes the connection if it fails.
-priv fn greet(move c: Conn, about: str, moved: bool, host: str, roots: Option<tls.TrustStore>, until: u64, going: || -> bool) -> Conn
+priv fn greet(move c: Conn, way: Way, until: u64, going: || -> bool) -> Conn
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     // It asks for the first packet again a few times at most.
     loop (c = c, round = 0u64) {
-        let again = try { c.met(about, moved) { => going() }? } catch { e => { c.close(); fail if std.sys.Clock.now() > until { Error.Lost(LATE) } else { e } } }
+        let again = try { c.met(way.about, way.moved) { => going() }? } catch { e => { c.close(); fail if std.sys.Clock.now() > until { Error.Lost(LATE) } else { e } } }
         let .Some(flags) = again else { break c }
         if round > 4 { c.close(); fail Error.Lost(STRANGE) }
         if flags & 8 == 0 { continue(c, round + 1) }
-        let .Some(trusted) = roots else { c.close(); fail Error.Lost(STRANGE) }
+        let .Some(trusted) = way.roots else { c.close(); fail Error.Lost(STRANGE) }
         let Conn { wire, .. } = move c
-        let wire = try { wire.secure(host, trusted.clone(), until)? } catch { e => fail wrong(e) }
+        let wire = try { wire.secure(way.host, trusted.clone(), until)? } catch { e => fail wrong(e) }
         continue(Conn { wire, raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }, round + 1)
     }
 }
@@ -364,7 +370,7 @@ priv fn Conn.call(mut c: Conn, code: u8) -> std.bytes.Bytes {
 }
 
 /// Runs `sql`. With `define`, it is the statement that ran before, and these are its columns.
-priv fn Conn.statement(mut c: Conn, sql: str, sort: Sort, define: [Column], rows: u64, keep: bool) -> std.bytes.Bytes {
+priv fn Conn.statement(mut c: Conn, sql: str, define: [Column], rows: u64, keep: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let again = define.len > 0
     if !again && c.cursor != 0 {
@@ -376,6 +382,8 @@ priv fn Conn.statement(mut c: Conn, sql: str, sort: Sort, define: [Column], rows
         push_int(mut out, c.cursor)
         c.cursor = 0
     }
+    // Only the rows of a query are described.
+    let sort = if again { Sort.Query } else { sort_of(sql) }
     let query = sort == .Query
     let how = (if again { DEFINE } else { RUN | PARSE }) | (if query && !again { ROWS } else { 0 }) | (if sort != .Block { PLAIN } else { 0 }) | (if keep { KEEP } else { 0 })
     let count = if query { rows } else { 1 }
@@ -425,25 +433,29 @@ priv fn Conn.reset(mut c: Conn, first: Packet, until: u64) needs { std.sys.Net, 
 
 priv fn Conn.is_reset(c: Conn, p: Packet) -> bool { p.kind == MARKER && p.end - p.start >= 3 && c.raw.byte(p.start + 2) == RESET }
 
-/// Sends one message and returns what the server says to it. An error of the server is `unsure` if a part of it can have run.
-priv fn Conn.ask(mut c: Conn, out: std.bytes.Bytes, h: Heard, unsure: bool, going: || -> bool) -> Heard
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if out.len() > MOST { fail Error.Said { code: 0, message: "The statement is larger than 64 MB.", at: .None, unsure: false } }
-    if c.broken { fail Error.Lost(CUT) }
-    c.broken = true
+/// Sends one message in as many packets as it needs.
+priv fn Conn.send(mut c: Conn, out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let (sent, room) = (0u64, c.size - 10)
     while sent < out.len() {
         let end = std.num.min(sent + room, out.len())
         c.put(DATA, 0, joined([0, 0], out.view_of()[sent..end]))?
         sent = end
     }
+}
+
+/// Sends one message and returns what the server says to it. An error of the server is `unsure` if a part of it can have run.
+priv fn Conn.ask(mut c: Conn, out: std.bytes.Bytes, h: Heard, unsure: bool, going: || -> bool) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if out.len() > MOST { fail Error.Said { code: 0, message: "The statement is larger than 64 MB.", at: .None, unsure: false } }
+    if c.broken { fail Error.Lost(CUT) }
+    c.broken = true
+    c.send(out)?
     let h = h.clone()
     c.body.clear()
     // When to give up, or 0 until the user stopped it, and whether the server broke off.
     let until: u64 = 0
     let broken = false
-    let at: u64 = 0
-    let total: u64 = 0
+    let (at, total) = (0u64, 0u64)
     while !h.done {
         // shortcut: a value of many MB in one message (LONG) is read again with each packet, upgrade when somebody has such
         let before = at
