@@ -157,11 +157,15 @@ priv fn app_name(stop: Stop) -> str { "bloodtable ${stop.token}" }
 
 priv fn postgres_transaction(conn: pg.Conn) -> Transaction { match conn.tx_status() { .Idle => .None, .Failed => .Failed, _ => .Open } }
 
+priv const NOT_ENDED: str = "CockroachDB could not end the transaction, so the connection is closed. Nothing of the transaction was saved."
+
 priv fn postgres_answer(mut conn: pg.Conn, talk: Talk, manual: bool, request: Request) -> Reply
     needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     within(postgres_transaction(conn), manual, request, .Postgres) { sql =>
         if sql is .Some(text) {
-            try { let _ = conn.simple_query(text)?; .Done(0) } catch { e => postgres_failure(e, true) }
+            let r = try { let _ = conn.simple_query(text)?; Reply.Done(0) } catch { e => postgres_failure(e, true) }
+            // After some errors CockroachDB refuses this for as long as the connection is there. Without the connection it is undone.
+            if text == "rollback" && r is .Failed(_) && is_cockroach(conn) { .Lost(NOT_ENDED) } else { r }
         } else {
             postgres_do(mut conn, talk, request)
         }
@@ -194,7 +198,10 @@ priv fn postgres_do(mut conn: pg.Conn, talk: Talk, request: Request) -> Reply
             .Browse { table, look, offset, rows } => postgres_run(mut conn, bloodtable.look.page_sql(table, look, .Postgres, rows + 1, offset), rows, talk.cut)?
             .Values { column, sql } => {
                 let inside = postgres_aside(mut conn)?
-                let r = try { postgres_run(mut conn, sql, bloodtable.MOST_VALUES)? } catch { e => postgres_failure(e, true) }
+                let first: Result<Reply, pg.Error> = try postgres_run(mut conn, sql, bloodtable.MOST_VALUES)
+                // CockroachDB refuses a read that meets a change of a moment ago, and wants it again. This is no statement of the user.
+                let again = !inside && is_cockroach(conn) && first is .Err(.Server(s)) && s.code == "40001"
+                let r = try { if again { postgres_run(mut conn, sql, bloodtable.MOST_VALUES)? } else { first? } } catch { e => postgres_failure(e, true) }
                 postgres_back(mut conn, inside, r)?
                 values_of(column, r)
             }
@@ -352,11 +359,11 @@ priv fn postgres_export(mut conn: pg.Conn, talk: Talk, e: Export) -> Reply needs
     let out = try { export_out(e, talk)? } catch { problem => return .Failed(problem.message) }
     errdefer out.abort()
     let alone = conn.tx_status() == .Idle
-    if alone { let _ = conn.simple_query("begin")? }
-    errdefer { if alone { let _ = roll_back(mut conn) } }
+    cursor_begin(mut conn, alone)?
+    errdefer cursor_failed(mut conn, alone)
     let outlets = e.outlets(.Postgres)
     for i in 0..outlets.len() { e.each(talk, i); postgres_write(mut conn, outlets[i], mut out)? }
-    if alone { let _ = conn.simple_query("commit")? }
+    cursor_end(mut conn, alone)?
     out.finish()
 }
 
@@ -467,15 +474,15 @@ priv fn postgres_read(mut conn: pg.Conn, sql: str, limit: u64, timed: bool, cut:
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     if !only_reads(sql) { return (last_result(try { conn.simple_query(sql)? } catch { e => fail placed(e, sql, 0) }, limit, cut), .None) }
     let alone = conn.tx_status() == .Idle
-    if alone { let _ = conn.simple_query("begin")? }
-    // Ends our own transaction after an error, so that the next statement can run.
-    errdefer { if alone { let _ = roll_back(mut conn) } }
+    cursor_begin(mut conn, alone)?
+    errdefer cursor_failed(mut conn, alone)
     try { let _ = conn.simple_query("${CURSOR}${sql}")? } catch { e => fail placed(e, sql, CURSOR.len()) }
     let out: (Reply, Option<Timing>) = if timed && limit > 0 {
         postgres_clocked(conn.simple_query("${CLOCK}; fetch 1 from bloodtable_rows; ${CLOCK}; fetch ${limit} from bloodtable_rows; ${CLOCK}")?, limit, cut)
     }
         else { (last_result(conn.simple_query("fetch ${limit + 1} from bloodtable_rows")?, limit, cut), .None) }
-    let _ = conn.simple_query(if alone { "commit" } else { "close bloodtable_rows" })?
+    if !alone { let _ = conn.simple_query("close bloodtable_rows")? }
+    cursor_end(mut conn, alone)?
     out
 }
 
@@ -498,6 +505,28 @@ priv fn postgres_clocked(all: [pg.QueryResult], limit: u64, cut: u64) -> (Reply,
     rows.more = rest.more
     rows.rows.append_move(move rest.rows)
     (.Rows(rows), timing)
+}
+
+/// Begins what a cursor needs: a transaction if it is `alone`, and for CockroachDB a place to go back to.
+priv fn cursor_begin(mut conn: pg.Conn, alone: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if alone { let _ = conn.simple_query("begin")? }
+    if is_cockroach(conn) { let _ = conn.simple_query("savepoint bloodtable_cursor")? }
+}
+
+priv fn cursor_end(mut conn: pg.Conn, alone: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if alone { let _ = conn.simple_query("commit")? }
+    else if is_cockroach(conn) { let _ = conn.simple_query("release savepoint bloodtable_cursor")? }
+}
+
+/// Ends our own transaction after an error, so that the next statement can run.
+priv fn cursor_failed(mut conn: pg.Conn, alone: bool) needs { std.sys.Net, std.sys.Poll } {
+    if is_cockroach(conn) {
+        // A cursor that failed makes each `rollback` fail too, until it is closed. That reports its error once more.
+        for sql in ["rollback to savepoint bloodtable_cursor", "close bloodtable_rows", "rollback to savepoint bloodtable_cursor"] {
+            let _ = (try conn.simple_query(sql)) is .Ok(_)
+        }
+    }
+    if alone { let _ = roll_back(mut conn) }
 }
 
 /// `false` means the connection is lost, which the next request reports.
