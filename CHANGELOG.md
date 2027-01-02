@@ -8,6 +8,7 @@ The newest changes are first. A release has the lines below its version.
 - An early version for Linux: a package for Ubuntu and Debian on x86-64, which says when a newer one is out. **Linux** in the README says how to install it and what does not work there
 - On Linux, the logos, the coloured drawings and the symbols are there. An SVG in a cell is drawn if it has only shapes
 - On Linux, passwords are saved in the keyring of the desktop, tried with GNOME Keyring. Without one, the app says why it asks each time
+- The notes of a new version are shown without the marks around bold words
 
 ## 0.2.1
 
