@@ -17,6 +17,12 @@ wait_for() {
 }
 # SQL Server does not start in every Docker for Apple silicon, so it is not started here. `tools/mssql.sh` can do that.
 if [ -z "${BLOODTABLE_TEST_MSSQL:-}" ] && nc -z 127.0.0.1 21433 2>/dev/null; then export BLOODTABLE_TEST_MSSQL='sqlserver://sa:Test-1234@127.0.0.1:21433/master'; fi
+# Convex needs no Docker. This script starts one, and runs this one again with it.
+convex=${CONVEX_SERVER:-${TMPDIR:-/tmp}/convex-server/convex-local-backend}
+if [ -z "${BLOODTABLE_TEST_CONVEX:-}" ]; then
+    if [ -x "$convex" ]; then CONVEX_SERVER=$convex exec app/testdata/convex.sh ./check.sh "$@"; fi
+    echo "There is no Convex at $convex, so its tests are skipped. app/testdata/convex.sh says where to get it."
+fi
 [ -n "${BLOODTABLE_TEST_MSSQL:-}" ] || echo "There is no SQL Server, so its tests are skipped."
 # The image of PostgreSQL has no debugger. This needs a server with the package pldebugger and the extension pldbgapi.
 [ -n "${BLOODTABLE_TEST_DEBUGGER:-}" ] || echo "There is no PostgreSQL with a debugger, so its tests are skipped."

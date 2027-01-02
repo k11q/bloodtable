@@ -1,0 +1,127 @@
+/// Writes what to send to a deployment of Convex, and reads its answers.
+/// The command line program documents what it does with them (https://docs.convex.dev/cli/reference/run, `--inline-query`), but not how they look. So an answer
+/// that looks different is a failure, and never a value.
+namespace convex
+
+/// Where a query goes that is not a part of the deployment. It can only read.
+pub const PATH: str = "/api/run_test_function"
+priv const IMPORT: str = "import { query } from \"convex:/_system/repl/wrappers.js\";\n"
+priv const STRANGE: str = "The server sent something that is not from Convex, or from a version that this app does not know."
+priv const UPLOADS: str = "Could not analyze the given module:"
+
+@derive(Eq, Show) pub enum Value {
+    Null
+    Bool(bool)
+    /// A whole number of 64 bits.
+    Int(str)
+    /// Any other number, also `NaN`, `Infinity`, `-Infinity` and `-0`.
+    Float(str)
+    Text(str)
+    Bytes(Vec<u8>)
+    /// A list or an object as JSON. What JSON does not have is `{"$int64":"5"}`, `{"$float64":"NaN"}` or `{"$bytes":"AAE="}` there. No field of Convex begins so.
+    Nested(str)
+}
+
+pub struct Answer { pub value: std.json.Value, pub logs: Vec<str> = [] }
+
+/// Why there is no result. With `is_syntax`, nothing ran because the text is no JavaScript. With `passes`, the same can work a moment later.
+@derive(Eq, Show) pub struct Fault { pub message: str, pub is_login: bool = false, pub is_syntax: bool = false, pub passes: bool = false }
+
+/// The modules that `text` can be, one to be tried after the other: an expression, or what is inside a function.
+/// It is always a `query`, so that a server which takes more one day still changes nothing.
+pub fn sources(text: str) -> Vec<str> {
+    let body = std.text.trim(text).clone()
+    let value = body.clone()
+    while value.ends_with(";") { value = std.text.trim(value[0..value.len() - 1]).clone() }
+    [module("return (\n${value}\n)"), module(body)]
+}
+
+priv fn module(body: str) -> str { "${IMPORT}export default query({ handler: async (ctx) => {\n${body}\n} });" }
+
+pub fn request(key: str, source: str) -> str {
+    "{\"adminKey\":${std.json.encode(key.clone())},\"args\":{},\"bundle\":{\"path\":\"testQuery.js\",\"source\":${std.json.encode(source.clone())}},\"format\":\"convex_encoded_json\"}"
+}
+
+pub fn answer(status: u16, body: str) -> Answer fails { Fault } {
+    let read: Option<std.json.Value> = try std.json.Value.parse(body)
+    let v = read ?? .Null
+    if status != 200 { fail refused(status, text(v, "code"), text(v, "message")) }
+    match text(v, "status") {
+        "success" => {
+            let logs: Vec<str> = if v.get_view("logLines") is .Some(.List { items }) { [items[i].as_str() ?? "" for i in 0..items.len()] } else { [] }
+            Answer { value: v.get("value") ?? fail Fault { message: STRANGE }, logs }
+        }
+        "error" => fail Fault { message: plain(text(v, "errorMessage")) }
+        _ => fail Fault { message: STRANGE }
+    }
+}
+
+priv fn refused(status: u16, code: str, said: str) -> Fault {
+    if code == "InvalidModules" { return Fault { message: plain(said), is_syntax: true } }
+    if code == "UnsupportedTestQuery" { return Fault { message: "This app can only read from Convex, and this is no query.\n${said}" } }
+    if status is 401 | 403 {
+        let message = "Convex does not accept this key. It is wrong, was removed, belongs to another deployment, or may not run queries."
+        return Fault { message: if said == "" { message } else { "${message}\n${said}" }, is_login: true }
+    }
+    if status == 404 { return Fault { message: "There is no deployment of Convex at this address, or this server is not Convex, or an older version." } }
+    Fault { message: if said == "" { "Convex answered with the status ${status}." } else { said.clone() }, passes: status is 429 | 500 | 503 }
+}
+
+/// The message without the number of the request, and where in this app's own text it was.
+priv fn plain(said: str) -> str {
+    let lines: Vec<str> = []
+    for line in said.split("\n") {
+        let one = line.replace("Failed to analyze testQuery.js: ", "")
+        let is_noise = one.starts_with("[Request ID: ") && one.ends_with("] Server Error") || one == UPLOADS || one.starts_with("    at ") || one == ""
+        if !is_noise { lines.push(if one.starts_with("Uncaught ") { one["Uncaught ".len()..one.len()].clone() } else { one }) }
+    }
+    if lines.is_empty() { std.text.trim(said).clone() } else { std.text.join(lines, "\n") }
+}
+
+priv fn text(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+pub fn value(v: std.json.Value) -> Value fails { Fault } {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { value } => .Float(if value.text.ends_with(".0") { value.text[0..value.text.len() - 2].clone() } else { value.text.clone() })
+        .Str { value } => .Text(value.clone())
+        .List { items } => .Nested("[${std.text.join([nested(items[i])? for i in 0..items.len()], ",")}]")
+        .Object { keys, .. } => {
+            if keys.len() == 1 && keys[0].starts_with("$$") { return special(keys[0], text(v, keys[0]))? }
+            .Nested("{${std.text.join(["${std.json.encode(keys[i].clone())}:${nested(v.get(keys[i]) ?? .Null)?}" for i in 0..keys.len()], ",")}}")
+        }
+    }
+}
+
+/// A value as a part of JSON.
+priv fn nested(v: std.json.Value) -> str fails { Fault } { json(value(v)?) }
+
+pub fn json(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => "${b}"
+        .Int(n) => "{\"$$int64\":\"${n}\"}"
+        .Float(n) => if n is "NaN" | "Infinity" | "-Infinity" | "-0" { "{\"$$float64\":\"${n}\"}" } else { n.clone() }
+        .Text(t) => std.json.encode(t.clone())
+        .Bytes(b) => "{\"$$bytes\":\"${std.enc.base64_str(b, .Standard)}\"}"
+        .Nested(t) => t.clone()
+    }
+}
+
+/// What the server writes as `{"$integer":"…"}` and the like, with the bytes in base64.
+priv fn special(name: str, text: str) -> Value fails { Fault } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? fail Fault { message: STRANGE }
+    if name == "$$bytes" { return .Bytes(bytes) }
+    if bytes.len() != 8 { fail Fault { message: STRANGE } }
+    let bits: u64 = 0
+    for i in 0u64..8 { bits = bits << 8 | bytes[7 - i].to_u64() }
+    let negative = bits >> 63 == 1
+    if name == "$$integer" { return .Int(if negative { "-${(bits ^ 0xffff_ffff_ffff_ffff) + 1}" } else { "${bits}" }) }
+    if name != "$$float" { fail Fault { message: STRANGE } }
+    let (size, sign) = (bits & 0x7fff_ffff_ffff_ffff, if negative { "-" } else { "" })
+    // The server writes all others as they are.
+    if size == 0 && negative { .Float("-0") } else if size == 0x7ff0_0000_0000_0000 { .Float("${sign}Infinity") } else if size > 0x7ff0_0000_0000_0000 { .Float("NaN") } else {
+        fail Fault { message: STRANGE }
+    }
+}

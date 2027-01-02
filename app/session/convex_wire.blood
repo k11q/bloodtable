@@ -1,0 +1,104 @@
+/// Sends queries to Convex, each over its own connection. The key never leaves this file.
+namespace bloodtable.session
+
+/// The server gives at most 16 MiB, which base64 and the names of fields make longer.
+priv const CVX_MOST: u64 = 64_000_000
+priv const CVX_WAIT_NS: u64 = 60_000_000_000
+/// How often to ask again, and how long to wait before the first time. A server of your own now and then fails for no reason of the query.
+priv const CVX_TRIES: u64 = 5
+priv const CVX_PAUSE_MS: u64 = 50
+priv const CVX_STRANGE: str = "The server sent something that is not from Convex, or from a version that this app does not know."
+
+@derive(Eq, Show) pub enum CvxError { Said(str), Lost(str) }
+
+priv struct Cvx {
+    key: str
+    server: httpwire.Server
+    encrypted: bool
+    ca_file: Option<str>
+    door: bloodtable.route.Door
+    /// In seconds, or 0.
+    limit: u64 = 0
+    /// When the request of the user began, which can take many of the server.
+    started: u64
+    stop: Option<sqlite.Stopper> = .None
+    pages: Option<CvxPages> = .None
+}
+
+/// How to reach the server. Refuses to send the key where others can read it.
+priv fn cvx_config(url: str, door: bloodtable.route.Door) -> Cvx needs { std.sys.Clock } fails { CvxError } {
+    let server = bloodtable.server.server(url, door)
+    let found = try { connections.read_url(server.url)? } catch { e => fail CvxError.Said(e.message) }
+    let c = found.connection
+    let .Host { host, port } = c.place.clone() else { fail CvxError.Said("This is not the address of a server.") }
+    let encrypted = c.tls == .Required
+    if !encrypted && !bloodtable.server.is_private(url, door) {
+        fail CvxError.Said("Others on the network could read the key, so nothing was sent. Turn on the encryption, or connect through SSH.")
+    }
+    Cvx {
+        key: found.password.clone(), encrypted, door: door.clone(), ca_file: server.ca_file.clone(), started: std.sys.Clock.now()
+        server: if c.connect_limit > 0 { httpwire.Server { host, port, timeout_ms: c.connect_limit * 1000 } } else { httpwire.Server { host, port } }
+    }
+}
+
+priv fn cvx_failure(e: CvxError) -> Reply { match e { .Said(m) => .Failed(m.clone()), .Lost(m) => .Lost(m.clone()) } }
+
+/// Why it must end now, or nothing.
+priv fn cvx_why(c: Cvx, until: u64) -> str needs { sqlite.Sys, std.sys.Clock } {
+    if c.stop is .Some(s) && s.is_stopped() { return STOPPED }
+    let now = std.sys.Clock.now()
+    if c.limit > 0 && now - c.started > c.limit * bloodtable.SECOND_NS { TOO_LONG } else if now > until { "Convex did not answer in time." } else { "" }
+}
+
+/// What a query gives. The server reads all of its text before it runs any of it, so what is no expression was not run, and is asked again as a body.
+priv fn cvx_ask(c: Cvx, text: str) -> convex.Answer
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let all = convex.sources(text)
+    let (form, tries): (u64, u64) = (0, 1)
+    loop {
+        let (status, body) = cvx_send(c, convex.request(c.key, all[form]))?
+        match try convex.answer(status, body) {
+            .Ok(a) => return a.clone()
+            .Err(f) if f.is_syntax && form + 1 < all.len() => form += 1
+            // It only reads, so asking twice changes nothing.
+            .Err(f) if f.passes && tries < CVX_TRIES => { std.sys.Clock.sleep(std.time.millis((CVX_PAUSE_MS << tries).to_i64())); tries += 1 }
+            .Err(f) => fail CvxError.Said(f.message)
+        }
+    }
+}
+
+priv fn cvx_send(c: Cvx, body: str) -> (u16, str)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CvxError } {
+    let until = std.sys.Clock.now() + CVX_WAIT_NS
+    let why = cvx_why(c, until)
+    if why != "" { fail CvxError.Said(why) }
+    let request = httpwire.Request { path: convex.PATH, headers: [("Authorization", "Convex ${c.key}"), ("Content-Type", "application/json")],
+        body: body.clone() }
+    let roots: Option<tls.TrustStore> = if !c.encrypted { .None }
+        else if c.ca_file is .Some(file) { .Some(try { bloodtable.server.roots(file)? } catch { p => fail CvxError.Said("${p}") }) }
+        else { .Some(try { tls.TrustStore.system()? } catch { p => fail CvxError.Said("${p}") }) }
+    let socket = try { bloodtable.route.open(c.door)? } catch { p => fail CvxError.Lost("${p}") }
+    let answer = try {
+        httpwire.send_while(c.server, move socket, move roots, request) { => why = cvx_why(c, until); why == "" }?
+    } catch { p => fail cvx_wrong(p, why) }
+    let raw = std.bytes.Bytes.new()
+    let read: Result<(), CvxError> = try {
+        while (try { answer.read_while(mut raw) { => why = cvx_why(c, until); why == "" }? } catch { p => fail cvx_wrong(p, why) }) {
+            if raw.len() > CVX_MOST { fail CvxError.Said("The answer is larger than 64 MB.") }
+        }
+        .Ok(())
+    } catch { p => .Err(p) }
+    let (status, text) = (answer.status, std.text.from_utf8_lossy(raw.view_of()))
+    answer.close()
+    read?
+    (status, text)
+}
+
+priv fn cvx_wrong(e: httpwire.Error, why: str) -> CvxError {
+    match e {
+        .Tls(m) => .Said("${NO_TLS}${m}")
+        .Io(m) | .Protocol(m) => .Lost(m.clone())
+        .Config(m) => .Said(m.clone())
+        .Stopped => .Said(why.clone())
+    }
+}
