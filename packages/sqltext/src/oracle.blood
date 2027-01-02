@@ -1,0 +1,166 @@
+/// What is different in Oracle's SQL, which can also hold whole programs in PL/SQL. Those have semicolons inside, and a line with only `/` ends them.
+namespace sqltext
+
+/// Texts such as `q'[it's]'` and `n'…'`.
+priv fn oracle_next(sql: str, at: u64) -> Option<(Kind, u64)> {
+    let quote = if sql.byte(at) is 'n' | 'N' { at + 1 } else { at }
+    if quote > at && peek(sql, quote) == '\'' { return .Some((.Text, quote_end(sql, quote, '\'', false))) }
+    if !(peek(sql, quote) is 'q' | 'Q') || peek(sql, quote + 1) != '\'' || quote + 2 >= sql.len() { return .None }
+    let open = sql.byte(quote + 2)
+    let close = match open { '[' => ']', '(' => ')', '{' => '}', '<' => '>', _ => open }
+    for i in quote + 3..sql.len() { if sql.byte(i) == close && peek(sql, i + 1) == '\'' { return .Some((.Text, i + 2)) } }
+    .Some((.Text, sql.len()))
+}
+
+/// Programs keep the semicolon at their end, because they need it.
+priv fn oracle_statements(sql: str, tokens: [Token]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let part: Vec<Token> = []
+    for t in tokens {
+        if t.kind == .Space || t.kind == .Comment { continue }
+        if is_slash_line(sql, t) { add_oracle_part(sql, part, mut out); part = [] } else { part.push(t) }
+    }
+    add_oracle_part(sql, part, mut out)
+    out
+}
+
+priv fn add_oracle_part(sql: str, all: [Token], mut out: Vec<Span>) {
+    let at: u64 = 0
+    while at < all.len {
+        if sql.byte(all[at].start) == ';' { at += 1; continue }
+        let end = at
+        if code_start(sql, all, at) is .Some(from) { end = code_end(sql, all, from) } else { while end < all.len && sql.byte(all[end].start) != ';' { end += 1 } }
+        out.push(Span { start: all[at].start, end: all[end - 1].end })
+        at = end
+    }
+}
+
+/// Whether `t` is `/` alone on its line.
+priv fn is_slash_line(sql: str, t: Token) -> bool {
+    if sql.byte(t.start) != '/' || t.end != t.start + 1 { return false }
+    let before = t.start
+    while before > 0 && sql.byte(before - 1) != '\n' { before -= 1; if !is_space(sql.byte(before)) { return false } }
+    let after = t.end
+    while after < sql.len() && sql.byte(after) != '\n' { if !is_space(sql.byte(after)) { return false }; after += 1 }
+    true
+}
+
+priv fn is_at(sql: str, all: [Token], i: u64, words: [str]) -> bool { i < all.len && is_one(sql[all[i].start..all[i].end], words) }
+
+/// Where to begin to look for the end of the program that starts at `at`, if one does.
+priv fn code_start(sql: str, all: [Token], at: u64) -> Option<u64> {
+    let i = at
+    // A label: `<<name>>`.
+    if is_at(sql, all, i, ["<"]) { i += 5 }
+    if is_at(sql, all, i, ["begin", "declare"]) { return .Some(i) }
+    if is_at(sql, all, at, ["with"]) { return if is_at(sql, all, at + 1, ["function", "procedure"]) { .Some(all.len) } else { .None } }
+    if !is_at(sql, all, at, ["create"]) { return .None }
+    i = at + 1
+    while is_at(sql, all, i, ["or", "replace", "and", "compile", "resolve", "noforce", "editionable", "noneditionable"]) { i += 1 }
+    if is_at(sql, all, i, ["procedure", "function", "package", "trigger"]) || is_at(sql, all, i, ["type"]) && is_at(sql, all, i + 1, ["body"]) { return .Some(i) }
+    if is_at(sql, all, i, ["java"]) { .Some(all.len) } else if is_at(sql, all, i, ["type"]) { .Some(i) } else { .None }
+}
+
+/// The place after the semicolon that ends the program at `from`. If that is not found, it is all the rest.
+priv fn code_end(sql: str, all: [Token], from: u64) -> u64 {
+    if is_at(sql, all, from, ["type"]) && !is_at(sql, all, from + 1, ["body"]) { return after_semicolon(sql, all, from) }
+    if !is_at(sql, all, from, ["begin", "declare"]) {
+        // The name is not looked at, which could be any word.
+        let i = from + 2
+        let trigger = is_at(sql, all, from, ["trigger"])
+        while i < all.len {
+            if sql.byte(all[i].start) == ';' { return i + 1 }
+            // It has parts that end by themselves.
+            if trigger && is_at(sql, all, i, ["compound"]) { return all.len }
+            if trigger && is_at(sql, all, i, ["begin", "declare"]) { return unit_end(sql, all, i) }
+            if !trigger && begins_unit(sql, all, i) { return if is_foreign(sql, all, i + 1) { after_semicolon(sql, all, i) } else { unit_end(sql, all, i + 1) } }
+            i += 1
+        }
+        return all.len
+    }
+    unit_end(sql, all, from)
+}
+
+priv fn begins_unit(sql: str, all: [Token], i: u64) -> bool { is_at(sql, all, i, ["is", "as"]) && !is_at(sql, all, i + 1, ["result"]) }
+
+priv fn is_foreign(sql: str, all: [Token], i: u64) -> bool { is_at(sql, all, i, ["language", "external"]) }
+
+priv fn after_semicolon(sql: str, all: [Token], from: u64) -> u64 {
+    for i in from..all.len { if sql.byte(all[i].start) == ';' { return i + 1 } }
+    all.len
+}
+
+/// The end of something with declarations and then `begin`, `end` and a semicolon. Packages can have only `end`.
+priv fn unit_end(sql: str, all: [Token], from: u64) -> u64 {
+    let (i, depth, started) = (from, 0u64, false)
+    while i < all.len {
+        let after_end = i > from && is_at(sql, all, i - 1, ["end"])
+        if !started && is_at(sql, all, i, ["procedure", "function"]) {
+            // One of its own, or only the name of one.
+            while i < all.len && sql.byte(all[i].start) != ';' && !begins_unit(sql, all, i) { i += 1 }
+            i = if begins_unit(sql, all, i) && !is_foreign(sql, all, i + 1) { unit_end(sql, all, i + 1) } else { after_semicolon(sql, all, i) }
+            continue
+        }
+        if is_at(sql, all, i, ["begin"]) { started = true; depth += 1 }
+        else if !after_end && is_at(sql, all, i, ["case", "if", "loop"]) { depth += 1 }
+        else if is_at(sql, all, i, ["end"]) { if depth <= 1 && (started || depth == 0) { return after_semicolon(sql, all, i) }; depth -= 1 }
+        i += 1
+    }
+    all.len
+}
+
+/// Nobody can see what a program calls, so it is at least `Changes`.
+priv fn oracle_effect(words: [Word], assigns: bool) -> Effect {
+    if words.is_empty() { return .Reads }
+    let second = if words.len > 1 { words[1].text.clone() } else { "" }
+    match words[0].text {
+        "begin" | "declare" => if inner(words) == .Destroys { .Destroys } else { .Changes }
+        "with" if second is "function" | "procedure" => .Changes
+        "purge" => .Destroys
+        "alter" if second == "session" => .Reads
+        "create" => .Changes
+        _ => if words.len > 1 && is_label(words) { .Changes } else { effect_of(words, assigns) }
+    }
+}
+
+/// Whether a block comes after the first word, which then is its label.
+priv fn is_label(words: [Word]) -> bool { words[1].text is "begin" | "declare" }
+
+/// Whether a statement ends a transaction, or a program could.
+priv fn oracle_controls(words: [str]) -> bool {
+    if words.is_empty() || words[0] == "create" { return false }
+    if words[0] is "commit" | "rollback" | "savepoint" { return true }
+    if words[0] == "set" { return words.len > 1 && words[1] == "transaction" }
+    if !(words[0] is "begin" | "declare" || words.len > 1 && (words[1] is "begin" | "declare")) { return false }
+    for word in words { if word is "commit" | "rollback" { return true } }
+    false
+}
+
+/// Words that cannot be names there, besides those of `is_keyword` and `is_reserved`.
+priv fn is_oracle_word(word: str) -> bool {
+    match std.text.ascii_lower_str(word) {
+        "access" | "audit" | "char" | "cluster" | "comment" | "compress" | "connect" | "date" | "decimal" | "exclusive" | "file" | "float" | "identified"
+        | "immediate" | "increment" | "initial" | "level" | "maxextents" | "minus" | "mlslabel" | "mode" | "modify" | "noaudit" | "nocompress" | "nowait"
+        | "number" | "offline" | "online" | "pctfree" | "prior" | "public" | "raw" | "resource" | "rowid" | "rownum" | "session" | "share" | "size"
+        | "smallint" | "start" | "successful" | "synonym" | "sysdate" | "uid" | "validate" | "varchar" | "varchar2" | "whenever" => true
+        _ => false
+    }
+}
+
+priv fn oracle_functions() -> Vec<str> {
+    [
+        "count", "sum", "avg", "min", "max", "coalesce", "nvl", "nullif", "decode", "lower", "upper", "length", "trim", "replace", "substr", "instr", "round"
+        "trunc", "abs", "to_char", "to_date", "to_number", "to_timestamp", "listagg", "row_number", "rank", "add_months", "regexp_like"
+    ]
+}
+
+priv fn oracle_words() -> Vec<str> {
+    [
+        "select", "from", "where", "group by", "order by", "having", "offset", "fetch first", "rows only", "join", "left join", "right join", "inner join"
+        "cross join", "full join", "on", "using", "and", "or", "not", "null", "is null", "is not null", "in", "like", "between", "exists", "distinct", "as"
+        "asc", "desc", "case", "when", "then", "else", "end", "union", "union all", "intersect", "minus", "with", "insert into", "values", "update", "set"
+        "delete from", "merge into", "create table", "create index", "create view", "create or replace", "alter table", "drop table", "truncate table"
+        "primary key", "foreign key", "references", "default", "unique", "begin", "declare", "exception", "commit", "rollback", "explain plan for", "dual"
+        "rownum", "sysdate", "systimestamp", "connect by", "start with"
+    ]
+}

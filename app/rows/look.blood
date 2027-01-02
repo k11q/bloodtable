@@ -148,8 +148,9 @@ pub fn page_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Di
     if dialect == .Cypher { return bloodtable.cypherlook.page(table, look, limit, offset) }
     let sql = all_sql(table, look, dialect)
     if dialect == .Trino { return "${sql} offset ${offset} limit ${limit}" }
+    if dialect == .Oracle { return "${sql} offset ${offset} rows fetch next ${limit} rows only" }
     if dialect != .Mssql { return "${sql} limit ${limit} offset ${offset}" }
-    // It has pages only for rows in some order.
+    // SQL Server has pages only for rows in some order.
     let order = if table.key.is_empty() && look.sort.is_empty() { " order by (select null)" } else { "" }
     "${sql}${order} offset ${offset} rows fetch next ${limit} rows only"
 }
@@ -181,6 +182,7 @@ pub fn value_sql(table: bloodtable.session.Table, column: str, move conditions: 
 
 priv fn first_sql(table: bloodtable.session.Table, what: str, move conditions: Vec<Condition>, dialect: sqltext.Dialect) -> str {
     let rest = "${what} from ${table_name(table, dialect)}${where_sql(Look { conditions }, dialect, table)}"
+    if dialect == .Oracle { return "select ${rest} fetch first 1 rows only" }
     if dialect == .Mssql { "select top 1 ${rest}" } else { "select ${rest} limit ${if dialect == .Trino { "2" } else { "1" }}" }
 }
 
@@ -198,7 +200,7 @@ pub fn bytes_sql(table: bloodtable.session.Table, column: str, move conditions: 
 
 /// The statement that reads only these columns, in the order of `look`.
 pub fn some_sql(table: bloodtable.session.Table, columns: [str], look: Look, dialect: sqltext.Dialect, most: u64) -> str {
-    let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
+    let (top, limit) = first_rows(most, dialect)
     let names = [sqltext.quote(c, dialect) for c in columns]
     let filter = where_sql(look, dialect, table)
     let order = std.text.join(["${sqltext.quote(s.column, dialect)}${if s.descending { " desc" } else { "" }}" for s in look.sort], ", ")
@@ -221,7 +223,8 @@ pub fn count_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.D
 pub fn few_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect, most: u64) -> str {
     if dialect == .Mongo { return bloodtable.mongolook.few(table, most) }
     if dialect == .Cypher { return bloodtable.cypherlook.few(table, most) }
-    let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
+    let (top, limit) = first_rows(most, dialect)
+    if dialect == .Oracle { return "select count(*) from (select 1 from ${table_name(table, dialect)}${limit})" }
     "select ${count_word(dialect)} from (select ${top}1 as n from ${table_name(table, dialect)}${limit}) as counted"
 }
 
@@ -231,10 +234,17 @@ pub fn values_sql(table: bloodtable.session.Table, column: str, look: Look, dial
     if dialect == .Elastic { return bloodtable.elasticlook.wish(table, look, column) }
     if dialect == .Cypher { return bloodtable.cypherlook.values(table, column, look, most) }
     let (name, count) = (sqltext.quote(column, dialect), count_word(dialect))
-    let (top, limit) = if dialect == .Mssql { ("top ${most} ", "") } else { ("", " limit ${most}") }
+    let (top, limit) = first_rows(most, dialect)
     let filter = where_sql(look, dialect, table)
+    // Long values cannot be counted there, so their start stands for them.
+    if dialect == .Oracle { name = oracle_order(name, kind_in(table, column)) }
     let first = if dialect == .Trino { trino_order(column, table) } else { name.clone() }
     "select ${top}${name}, ${count} from ${table_name(table, dialect)}${filter} group by ${name} order by ${count} desc, ${first}${limit}"
+}
+
+/// What keeps a statement to `most` rows: a part before the columns, and one at its end.
+priv fn first_rows(most: u64, dialect: sqltext.Dialect) -> (str, str) {
+    match dialect { .Mssql => ("top ${most} ", ""), .Oracle => ("", " fetch first ${most} rows only"), _ => ("", " limit ${most}") }
 }
 
 priv fn count_word(dialect: sqltext.Dialect) -> str { if dialect == .Mssql { "count_big(*)" } else { "count(*)" } }
@@ -252,6 +262,7 @@ pub fn estimate_sql(table: bloodtable.session.Table, dialect: sqltext.Dialect) -
         .Clickhouse => .Some(
             "select total_rows from system.tables where database = ${if table.schema == "" { "currentDatabase()" } else { schema }} and name = ${name}"
         )
+        .Oracle => .Some("select num_rows from all_tables where owner = ${schema} and table_name = ${name}")
         .Mongo => bloodtable.mongolook.estimate(table)
         .DuckDb => .Some(
             "select estimated_size from system.main.duckdb_tables() where database_name = current_database() and schema_name = ${schema} and table_name = ${name}"
@@ -274,11 +285,13 @@ pub fn all_sql(table: bloodtable.session.Table, look: Look, dialect: sqltext.Dia
     let order: Vec<str> = []
     for s in look.sort {
         let name = if dialect == .Trino { trino_order(s.column, table) }
+            else if dialect == .Oracle { oracle_order(sqltext.quote(s.column, dialect), kind_in(table, s.column)) }
             else if table.numbers.contains(s.column) { as_number(s.column, dialect) } else { sqltext.quote(s.column, dialect) }
         order.push(if s.descending { "${name} desc" } else { name })
     }
     for k in table.key { if ![s.column == k for s in look.sort].contains(true) { order.push(sqltext.quote(k, dialect)) } }
     if dialect == .Trino && !look.sort.is_empty() { for name in trino_rest(table, look) { order.push(sqltext.quote(name, dialect)) } }
+    if dialect == .Oracle && !look.sort.is_empty() && table.key.is_empty() && !table.is_view { order.push("rowid") }
     if !order.is_empty() { sql.push(" order by ${std.text.join(order, ", ")}") }
     sql
 }
@@ -317,10 +330,11 @@ priv fn condition_sql(c: Condition, dialect: sqltext.Dialect, table: bloodtable.
     named_condition(sqltext.quote(c.column, dialect), c, dialect, kind_in(table, c.column))
 }
 
-/// The condition for a column that is written like `whole`. Only Trino and CQL need its type, which is `kind`.
+/// The condition for a column that is written like `whole`. Only Trino, CQL and Oracle need its type, which is `kind`.
 pub fn named_condition(whole: str, c: Condition, dialect: sqltext.Dialect, kind: str = "") -> str {
     if dialect == .Trino { return trino_condition(whole, c, kind) }
     if dialect == .Cql { return cql_condition(whole, c, kind) }
+    if dialect == .Oracle { return oracle_condition(whole, c, kind) }
     let (name, is_number) = if c.path == "" { (whole.clone(), false) } else { field_of(c, whole, dialect) }
     // The others turn numbers and dates into text by themselves.
     let text = if dialect == .Postgres {

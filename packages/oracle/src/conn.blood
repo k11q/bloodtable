@@ -1,0 +1,496 @@
+/// One connection to one server. Nothing that may have run is ever sent twice, and no other server is asked, whatever this one says.
+namespace oracle
+
+pub linear struct Conn {
+    priv wire: httpwire.Wire
+    priv raw: std.bytes.Bytes
+    /// What came of the answer, without the headers of its packets.
+    priv body: std.bytes.Bytes
+    /// The most of one packet. Until the server agreed on it, sizes have two bytes.
+    priv size: u64 = 0
+    /// Of the last packet, which is still in `raw`.
+    priv taken: u64 = 0
+    priv turn: u8 = 0
+    priv fields: u8 = FIELDS
+    priv newer: bool = false
+    priv early: u32 = 0
+    priv national: u64 = 0
+    /// The statement that the server still remembers.
+    priv cursor: u64 = 0
+    priv open: bool = false
+    /// The rest of an answer can still come, so that the next one would be taken for another.
+    priv broken: bool = false
+    priv version: str = ""
+}
+
+/// What a statement gave. Without `columns`, it has no rows, and `count` says how many it changed. If there can be `more`, `Conn.more` fetches
+/// them, until the next statement.
+@derive(Eq)
+pub struct Answer {
+    pub columns: Vec<Column> = []
+    pub rows: Vec<Vec<Value>> = []
+    pub more: bool = false
+    pub count: u64 = 0
+    pub warning: Option<str> = .None
+    priv cursor: u64 = 0
+    priv last: Vec<Value> = []
+}
+
+priv struct Packet { kind: u8, flags: u8, start: u64, end: u64 }
+
+/// How long sending one message may take.
+priv const SEND_NS: u64 = 60_000_000_000
+/// How long the server may take to confirm that it stopped.
+priv const STOP_NS: u64 = 5_000_000_000
+/// How much of a large object is asked for at once. A message is read again from its start with each packet, so it should not be long.
+priv const LOB_PART: u64 = 250_000
+priv const CUT: str = "The server closed the connection."
+priv const STRANGE: str = "The server sent something that this app does not understand."
+priv const LATE: str = "The server did not answer in time."
+/// Of a packet. The protocol does not allow larger ones.
+priv const LARGEST: u64 = 2_097_152
+
+priv const CONNECT: u8 = 1
+priv const ACCEPT: u8 = 2
+priv const REFUSE: u8 = 4
+priv const REDIRECT: u8 = 5
+priv const DATA: u8 = 6
+priv const RESEND: u8 = 11
+priv const MARKER: u8 = 12
+priv const CONTROL: u8 = 14
+
+priv const RESET: u8 = 2
+priv const INTERRUPT: u8 = 3
+
+/// The user wanted it to end.
+priv const CANCELLED: u64 = 1013
+
+/// Connects and logs in. Uses `socket` if there is one, which must lead to `server`. With `roots`, the server must prove with TLS that it is
+/// `server.host` before anything is sent. The session is in UTC.
+pub fn Conn.open(server: httpwire.Server, move socket: Option<std.os.Fd>, move roots: Option<tls.TrustStore>, client: Client, going: || -> bool) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = std.sys.Clock.now() + server.timeout_ms * 1000000
+    let (text, dice) = try { prepared(server, roots is .Some(_), client)? } catch {
+        e => { if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }; fail e }
+    }
+    let way = Way { about: text, moved: client.about != "", host: server.host.clone(), roots: roots.clone() }
+    let wire = try { httpwire.connect(server, move socket, move roots)? } catch { e => fail wrong(e) }
+    let c = Conn { wire, raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    let late = false
+    let c = greet(move c, way, until) { => late = std.sys.Clock.now() > until; !late && going() }?
+    errdefer c.close()
+    try { c.login(client, dice) { => late = std.sys.Clock.now() > until; !late && going() }? } catch {
+        Error.Said { message, .. } => fail Error.Refused(message)
+        e => fail if late { Error.Lost(LATE) } else { e }
+    }
+    c
+}
+
+/// What can fail before anything is sent: what to tell the listener, and the random numbers.
+priv fn prepared(server: httpwire.Server, secure: bool, client: Client) -> (str, Vec<u8>) needs { std.sys.Random } fails { Error } {
+    if client.login.user == "" { fail Error.Config("Oracle wants a user and a password.") }
+    let text = if client.about == "" { description(server, secure, client.target, client.name)? } else { client.about.clone() }
+    let dice = try { std.sys.Random.bytes(DICE)? } catch { _ => fail Error.Config("There are no random numbers.") }
+    (text, dice)
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } { let Conn { wire, .. } = move c; wire.close() }
+
+/// Whether something was changed that is neither kept nor taken back.
+pub fn Conn.in_transaction(c: Conn) -> bool { c.open }
+
+/// The version of the server, such as `19.3.0`.
+pub fn Conn.version(c: Conn) -> str { c.version.clone() }
+
+priv fn wrong(e: httpwire.Error) -> Error {
+    match e { .Config(m) => .Config(m.clone()), .Tls(m) => .Tls(m.clone()), .Io(m) | .Protocol(m) => .Lost(m.clone()), .Stopped => .Stopped }
+}
+
+/// Runs one statement, once, and returns up to `most` rows. With `keep`, what it changed is kept at once, and else until `Conn.commit`. What
+/// defines tables and the like is always kept at once, with everything before it. If this fails, `Error.is_unsure` says whether that is certain.
+pub fn Conn.query(mut c: Conn, sql: str, most: u32, keep: bool, going: || -> bool) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (kind, rows) = (sort_of(sql), std.num.max(most, 1).to_u64())
+    let h = c.ask(c.statement(sql, [], rows, keep), c.hearing(.Statement, rows, []), kind == .Block) { => going() }?
+    let columns: Vec<Column> = h.columns.clone() ?? []
+    let lacks = false
+    for one in columns { lacks = lacks || needs_define(one) }
+    if lacks && h.code != NO_MORE {
+        // The statement ran. This only says how its rows should come.
+        let next = Heard { columns: .Some(columns.clone()), ..c.hearing(.Statement, rows, []) }
+        h = c.ask(c.statement("", columns, rows, false), next, false) { => going() }?
+    }
+    let a = answer_of(h, columns, [])
+    // It says 1, whatever the block did.
+    if kind == .Block { a.count = 0 }
+    // The server can wait with the rows until they are asked for.
+    if lacks && a.more && a.rows.is_empty() { c.more(mut a, most) { => going() }? }
+    a
+}
+
+/// The next `most` rows of the last statement, which take the place of those in `a`.
+pub fn Conn.more(mut c: Conn, mut a: Answer, most: u32, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !a.more || a.cursor != c.cursor {
+        a.rows = []
+        a.more = false
+        return
+    }
+    let rows = std.num.max(most, 1).to_u64()
+    let out = c.call(FETCH)
+    push_int(mut out, a.cursor)
+    push_int(mut out, rows)
+    let next = Heard { columns: .Some(a.columns.clone()), ..c.hearing(.Statement, rows, a.last) }
+    let h = c.ask(out, next, false) { => going() }?
+    a = answer_of(h, a.columns, a.last)
+}
+
+/// Up to `most` bytes or characters from the start of a large object, and whether that is all. Characters outside of the basic plane count twice.
+pub fn Conn.read(mut c: Conn, lob: Lob, most: u32, going: || -> bool) -> (Vec<u8>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let count = std.num.min(lob.size, std.num.min(most.to_u64(), MOST / 4))
+    if count == 0 { return ([], lob.size == 0) }
+    let (data, had): (Vec<u8>, u64) = ([], 0)
+    while had < count {
+        let some = std.num.min(count - had, LOB_PART)
+        data.push_bytes(c.part(lob, had + 1, some) { => going() }?)
+        if data.len() > MOST { fail Error.Large }
+        had += some
+    }
+    if lob.kind is .Blob | .Json { return (data, count == lob.size) }
+    // The place says how the text is kept: in UTF-16, which can be turned around, or as UTF-8.
+    if lob.kind != .Nclob && lob.place[6] & 0x80 == 0 { return (data, count == lob.size) }
+    let low = lob.kind != .Nclob && lob.place[7] & 0x40 != 0
+    let .Some(text) = utf16(if count < lob.size { whole_units(data, low) } else { data }, low) else { fail Error.Said { code: 0, message: "The text is damaged.", at: .None, unsure: false } }
+    (std.bytes.of_str(text), count == lob.size)
+}
+
+/// `count` bytes or characters of a large object, from the one at `first`, where 1 is the first of all.
+priv fn Conn.part(mut c: Conn, lob: Lob, first: u64, count: u64, going: || -> bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = c.call(LOB_CALL)
+    out.push_byte(1)
+    push_int(mut out, lob.place.len())
+    for _ in 0..7 { out.push_byte(0) }
+    push_int(mut out, LOB_READ)
+    out.push_u16_be(0)
+    push_int(mut out, first)
+    push_int(mut out, 0)
+    out.push_byte(1)
+    for _ in 0..3 { out.push_u16_be(0) }
+    out.push_bytes(lob.place)
+    push_int(mut out, count)
+    c.ask(out, c.hearing(.Lob(lob.place.len()), 0, []), false) { => going() }?.data.clone()
+}
+
+/// Keeps what was changed. If this fails, it is not certain whether it was kept.
+pub fn Conn.commit(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { c.short(COMMIT, true) { => going() }? }
+
+pub fn Conn.rollback(mut c: Conn, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { c.short(ROLLBACK, false) { => going() }? }
+
+priv fn Conn.short(mut c: Conn, code: u8, unsure: bool, going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.ask(c.call(code), c.hearing(.Statement, 0, []), unsure) { => going() }?
+}
+
+priv fn answer_of(h: Heard, columns: [Column], before: [Value]) -> Answer {
+    Answer {
+        columns: columns.to_vec()
+        last: if h.rows.len() > 0 { h.rows[h.rows.len() - 1].clone() } else { before.to_vec() }
+        rows: h.rows.clone()
+        more: columns.len > 0 && h.code != NO_MORE
+        count: if columns.len > 0 { 0 } else { h.count }
+        warning: h.warning.clone()
+        cursor: h.cursor
+    }
+}
+
+/// These end the session, so the connection is of no use after them.
+priv fn is_end(code: u64) -> bool { code is 28 | 600 | 1012 | 1033 | 1034 | 1041 | 1089 | 1090 | 1092 | 2396 | 2399 | 3113 | 3114 | 3135 | 12153 | 12537 | 12547 | 12570 | 12583 | 27146 | 28511 }
+
+priv fn Conn.hearing(c: Conn, ask: Ask, most: u64, before: [Value]) -> Heard { Heard { ask, fields: c.fields, newer: c.newer, early: c.early > 0, national: c.national, most, before: before.to_vec() } }
+
+priv fn Conn.login(mut c: Conn, client: Client, dice: [u8], going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([GREETING, 6, 0])
+    out.push_str(client.name)
+    out.push_byte(0)
+    c.early = client.early
+    let h = c.ask(out, c.hearing(.Greeting, 0, []), false) { => going() }?
+    if h.fields < FIELDS_12_1 { fail Error.Refused(TOO_OLD) }
+    c.fields = h.fields
+    c.newer = h.newer
+    c.national = h.national
+    let _ = c.ask(capabilities(c.fields), c.hearing(.Greeting, 0, []), false) { => going() }?
+    let login = client.login
+    let first = [("AUTH_TERMINAL", "unknown", 0u64), ("AUTH_PROGRAM_NM", client.name.clone(), 0), ("AUTH_MACHINE", "unknown", 0), ("AUTH_PID", "0", 0), ("AUTH_SID", "unknown", 0)]
+    c.turn += 1
+    let h = c.ask(login_message(118, c.turn, 1, login.user, first), c.hearing(.Login, 0, []), false) { => going() }?
+    let p = prove(login.password, h.asked, dice)?
+    let pairs = [
+        ("AUTH_SESSKEY", p.half.clone(), 1u64), ("AUTH_PBKDF2_SPEEDY_KEY", p.speedy.clone(), 0), ("AUTH_PASSWORD", p.password.clone(), 0), ("SESSION_CLIENT_CHARSET", "${UTF8}", 0)
+        ("SESSION_CLIENT_DRIVER_NAME", client.name.clone(), 0), ("SESSION_CLIENT_VERSION", "318767104", 0), ("AUTH_ALTER_SESSION", "ALTER SESSION SET TIME_ZONE='+00:00'\0", 1)
+    ]
+    let pairs = [pair.clone() for pair in pairs if pair.1 != ""]
+    c.turn += 1
+    let h = c.ask(login_message(115, c.turn, 0x101, login.user, pairs), c.hearing(.Login, 0, []), false) { => going() }?
+    if !is_proven(p.key, bytes_of(h.asked, "AUTH_SVR_RESPONSE")) { fail Error.Refused("The server did not prove that it knows the password, so it may be another one.") }
+    c.version = version_of(std.num.parse_u64(pair_of(h.asked, "AUTH_VERSION_NO")) ?? 0, c.fields)
+}
+
+/// Since 18, the parts of the version have other sizes.
+priv fn version_of(n: u64, fields: u8) -> str {
+    if fields > 10 { "${(n >> 24) & 255}.${(n >> 16) & 255}.${(n >> 12) & 15}" } else { "${(n >> 24) & 255}.${(n >> 20) & 15}.${(n >> 12) & 15}" }
+}
+
+priv const TOO_OLD: str = "This server is older than Oracle 12.1, which is the first that this app can talk to."
+
+/// What the listener is told, whether another one said so, and who must prove to be there if there are `roots`.
+priv struct Way { about: str, moved: bool, host: str, roots: Option<tls.TrustStore> }
+
+/// Agrees with the listener, which can want TLS to begin again when it hands the connection on. Closes the connection if it fails.
+priv fn greet(move c: Conn, way: Way, until: u64, going: || -> bool) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    // It asks for the first packet again a few times at most.
+    loop (c = c, round = 0u64) {
+        let again = try { c.met(way.about, way.moved) { => going() }? } catch { e => { c.close(); fail if std.sys.Clock.now() > until { Error.Lost(LATE) } else { e } } }
+        let .Some(flags) = again else { break c }
+        if round > 4 { c.close(); fail Error.Lost(STRANGE) }
+        if flags & 8 == 0 { continue(c, round + 1) }
+        let .Some(trusted) = way.roots else { c.close(); fail Error.Lost(STRANGE) }
+        let Conn { wire, .. } = move c
+        let wire = try { wire.secure(way.host, trusted.clone(), until)? } catch { e => fail wrong(e) }
+        continue(Conn { wire, raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }, round + 1)
+    }
+}
+
+/// Sends the first packet and hears the answer. If it should be sent again, returns the flags of that packet.
+priv fn Conn.met(mut c: Conn, about: str, moved: bool, going: || -> bool) -> Option<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.put(CONNECT, if moved { 4 } else { 0 }, hello(about).view_of())?
+    if about.len() > FITS { c.put(DATA, 0, joined([0, 0], std.bytes.of_str(about)))? }
+    let p = c.packet() { => going() }?
+    let b = c.raw.view_of()[p.start..p.end]
+    try {
+        match p.kind {
+            RESEND => return .Some(p.flags)
+            ACCEPT => {
+                let at: u64 = 0
+                if number(b, mut at, 2)? < OLDEST { fail Error.Refused(TOO_OLD) }
+                let _ = take(b, mut at, 12)?
+                if byte(b, mut at)? & 0x10 != 0 {
+                    fail Error.Refused("This server only takes connections with Oracle's own encryption, which this app does not have. TLS or SSH can take its place.")
+                }
+                let _ = take(b, mut at, 9)?
+                let size = number(b, mut at, 4)?
+                if size < 512 || size > LARGEST { fail Bad {} }
+                c.size = size
+                .None
+            }
+            REFUSE => {
+                let at: u64 = 2
+                let size = number(b, mut at, 2)?
+                fail refusal(std.text.from_utf8_lossy(take(b, mut at, size)?))
+            }
+            REDIRECT => {
+                let at: u64 = 0
+                let size = number(b, mut at, 2)?
+                let all = b[at..b.len].to_vec()
+                // The address can come in the next packets.
+                while all.len() < size {
+                    let p = c.packet() { => going() }?
+                    all.push_bytes(c.raw.view_of()[if p.kind == DATA { std.num.min(p.start + 2, p.end) } else { p.start }..p.end])
+                }
+                fail Error.Moved(moved_to(std.text.from_utf8_lossy(all[0..size]))?)
+            }
+            _ => fail Bad {}
+        }
+    } catch { Short {} | Bad {} => fail Error.Lost(STRANGE), e => fail e }
+}
+
+priv fn refusal(text: str) -> Error {
+    .Refused(match inside(text, "ERR") {
+        "12514" => "The server does not know this service (ORA-12514)."
+        "12505" => "The server does not know this SID (ORA-12505)."
+        "12528" | "12526" | "12527" => "The database does not take new connections now (ORA-${inside(text, "ERR")})."
+        "12516" | "12519" | "12520" => "The database has no room for another connection (ORA-${inside(text, "ERR")})."
+        "" => "The listener refused the connection."
+        code => "The listener refused the connection (ORA-${padded(std.num.parse_u64(code) ?? 0, 5)})."
+    })
+}
+
+/// What stands after `name=` in the brackets of the protocol.
+priv fn inside(text: str, name: str) -> str {
+    let all = std.text.upper(text)
+    let from = (all.find("(${name}=") ?? return "") + name.len() + 2
+    let to = all.find_from(")", from) ?? return ""
+    if all.len() != text.len() { "" } else { text[from..to].trim().clone() }
+}
+
+/// An address, a zero byte, and what to tell the server there.
+priv fn moved_to(text: str) -> Moved fails { Bad } {
+    let mark = text.find("\0") ?? fail Bad {}
+    let port = std.num.parse_u64(inside(text[0..mark], "PORT")) ?? fail Bad {}
+    let host = inside(text[0..mark], "HOST")
+    if host == "" || mark + 1 == text.len() || text.len() > 4096 { fail Bad {} }
+    if port == 0 || port > 65535 { fail Bad {} }
+    Moved { host, port: port.to_u16(), about: text[mark + 1..text.len()].clone() }
+}
+
+/// Sends one packet.
+priv fn Conn.put(mut c: Conn, kind: u8, flags: u8, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(data.len + 8)
+    let size = data.len + 8
+    if c.size == 0 { out.push_u16_be(size.to_u16()); out.push_u16_be(0) } else { out.push_u32_be(size.to_u32()) }
+    for b in [kind, flags, 0, 0] { out.push_byte(b) }
+    out.push_bytes(data)
+    try { c.wire.send(out, std.sys.Clock.now() + SEND_NS)? } catch { e => fail wrong(e) }
+}
+
+/// Waits for the next packet, which then is at the start of `raw` until this is called again.
+priv fn Conn.packet(mut c: Conn, going: || -> bool) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.raw.consume(c.taken)
+    c.taken = 0
+    loop {
+        if c.raw.len() >= 8 {
+            let at: u64 = 0
+            let size = number(c.raw.view_of(), mut at, if c.size == 0 { 2 } else { 4 }) ?? 0
+            let kind = c.raw.byte(4)
+            // So that a server of another kind is not waited for.
+            if size < 8 || size > LARGEST || !(kind is ACCEPT | REFUSE | REDIRECT | DATA | RESEND | MARKER | CONTROL) { fail Error.Lost(STRANGE) }
+            if c.raw.len() >= size { c.taken = size; return Packet { kind, flags: c.raw.byte(5), start: 8, end: size } }
+        }
+        let some = try { c.wire.receive(mut c.raw, { => going() })? } catch { e => fail wrong(e) }
+        if !some { fail Error.Lost(CUT) }
+    }
+}
+
+/// The start of a message. The number of messages that were sent is in each.
+priv fn Conn.call(mut c: Conn, code: u8) -> std.bytes.Bytes {
+    c.turn = if c.turn == 255 { 1 } else { c.turn + 1 }
+    let out = std.bytes.Bytes.new()
+    for b in [CALL, code, c.turn] { out.push_byte(b) }
+    out
+}
+
+/// Runs `sql`. With `define`, it is the statement that ran before, and these are its columns.
+priv fn Conn.statement(mut c: Conn, sql: str, define: [Column], rows: u64, keep: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let again = define.len > 0
+    if !again && c.cursor != 0 {
+        // The server forgets the statement before.
+        out = c.call(FORGET)
+        out = std.bytes.Bytes.from_vec(joined([ALSO], out.view_of()[1..out.len()]))
+        out.push_byte(1)
+        push_int(mut out, 1)
+        push_int(mut out, c.cursor)
+        c.cursor = 0
+    }
+    // Only the rows of a query are described.
+    let sort = if again { Sort.Query } else { sort_of(sql) }
+    let query = sort == .Query
+    let how = (if again { DEFINE } else { RUN | PARSE }) | (if query && !again { ROWS } else { 0 }) | (if sort != .Block { PLAIN } else { 0 }) | (if keep { KEEP } else { 0 })
+    let count = if query { rows } else { 1 }
+    out.push_bytes(c.call(EXECUTE).view_of())
+    push_int(mut out, how)
+    push_int(mut out, c.cursor)
+    out.push_byte(if again { 0 } else { 1 })
+    push_int(mut out, sql.len())
+    out.push_byte(1)
+    push_int(mut out, 13)
+    for _ in 0..3 { out.push_byte(0) }
+    push_int(mut out, count)
+    push_int(mut out, 0x7fffffff)
+    for _ in 0..7 { out.push_byte(0) }
+    out.push_byte(if again { 1 } else { 0 })
+    push_int(mut out, define.len)
+    for b in [0u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] { out.push_byte(b) }
+    // Fields that 12.2 and 12.2.0.1 added.
+    if c.fields >= FIELDS_12_2 { for _ in 0..5 { out.push_byte(0) } }
+    if c.fields >= FIELDS_12_2_1 { for _ in 0..2 { out.push_byte(0) } }
+    if !again { push_field(mut out, std.bytes.of_str(sql)) }
+    push_int(mut out, if again { 0 } else { 1 })
+    push_int(mut out, if again { count } else if query { 0 } else { 1 })
+    for _ in 0..5 { out.push_byte(0) }
+    push_int(mut out, if query { 1 } else { 0 })
+    for _ in 0..5 { out.push_byte(0) }
+    for one in define { push_define(mut out, one, c.fields, c.early) }
+    out
+}
+
+/// The next packet, or `None` when the user stops. With an `end`, that has happened, and this is how long to wait.
+priv fn Conn.awaited(mut c: Conn, end: u64, going: || -> bool) -> Option<Packet> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if end > 0 { return .Some(c.packet() { => std.sys.Clock.now() < end }?) }
+    try { .Some(c.packet() { => going() }?) } catch { Error.Stopped => .None, e => fail e }
+}
+
+/// Says that this side starts again after the marker `first`, and waits for the server to say so too.
+priv fn Conn.reset(mut c: Conn, first: Packet, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let end = if until > 0 { until } else { std.sys.Clock.now() + STOP_NS }
+    let is_over = c.is_reset(first)
+    c.put(MARKER, 0, [1, 0, RESET])?
+    while !is_over {
+        let next = c.packet() { => std.sys.Clock.now() < end }?
+        is_over = c.is_reset(next)
+    }
+}
+
+priv fn Conn.is_reset(c: Conn, p: Packet) -> bool { p.kind == MARKER && p.end - p.start >= 3 && c.raw.byte(p.start + 2) == RESET }
+
+/// Sends one message in as many packets as it needs.
+priv fn Conn.send(mut c: Conn, out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (sent, room) = (0u64, c.size - 10)
+    while sent < out.len() {
+        let end = std.num.min(sent + room, out.len())
+        c.put(DATA, 0, joined([0, 0], out.view_of()[sent..end]))?
+        sent = end
+    }
+}
+
+/// Sends one message and returns what the server says to it. An error of the server is `unsure` if a part of it can have run.
+priv fn Conn.ask(mut c: Conn, out: std.bytes.Bytes, h: Heard, unsure: bool, going: || -> bool) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if out.len() > MOST { fail Error.Said { code: 0, message: "The statement is larger than 64 MB.", at: .None, unsure: false } }
+    if c.broken { fail Error.Lost(CUT) }
+    c.broken = true
+    c.send(out)?
+    let h = h.clone()
+    c.body.clear()
+    // When to give up, or 0 until the user stopped it, and whether the server broke off.
+    let until: u64 = 0
+    let broken = false
+    let (at, total) = (0u64, 0u64)
+    while !h.done {
+        // shortcut: a value of many MB in one message (LONG) is read again with each packet, upgrade when somebody has such
+        let before = at
+        let lacks = try { hear(mut h, c.body.view_of(), mut at)?; false } catch { Short {} => true, Bad {} => fail Error.Lost("${STRANGE} It is in message ${c.body.byte(before)}, ${at - before} bytes from its start.") }
+        if !lacks { continue }
+        c.body.consume(before)
+        at = 0
+        let .Some(p) = c.awaited(until) { => going() }? else {
+            until = std.sys.Clock.now() + STOP_NS
+            c.put(MARKER, 0, [1, 0, INTERRUPT])?
+            continue
+        }
+        match p.kind {
+            DATA => {
+                if p.end - p.start < 2 { fail Error.Lost(STRANGE) }
+                total += p.end - p.start
+                if total > MOST { fail Error.Large }
+                c.body.push_bytes(c.raw.view_of()[p.start + 2..p.end])
+            }
+            // What came before it is not finished. Both sides say that they start again, and then the error comes.
+            MARKER if !broken => {
+                broken = true
+                c.reset(p, until)?
+                c.body.clear()
+            }
+            MARKER | CONTROL => {}
+            _ => fail Error.Lost(STRANGE)
+        }
+    }
+    c.open = h.open
+    if h.cursor != 0 { c.cursor = h.cursor }
+    // If the server answers as if nothing had happened, it can still say later that it stopped.
+    if until > 0 && !(broken && h.code == CANCELLED) { fail Error.Stopped }
+    if is_end(h.code) { fail Error.Lost(h.message.clone()) }
+    c.broken = false
+    if h.code != 0 && !(h.code == NO_MORE && h.columns is .Some(_)) { fail Error.Said { code: h.code, message: h.message.clone(), at: h.at, unsure } }
+    h
+}
