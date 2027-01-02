@@ -23,15 +23,20 @@ void blood_host_end_after(uint32_t seconds) {
     if (thread) CloseHandle(thread);
 }
 
+// As Windows writes it, to be freed. Ends with two zeros, as a list of files does. NULL if it cannot be written so.
+static wchar_t *widened(const uint8_t *text, uint64_t len) {
+    if (len == 0 || len > INT32_MAX) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, NULL, 0);
+    wchar_t *wide = n > 0 ? calloc((size_t)n + 2, sizeof *wide) : NULL;
+    if (wide) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, wide, n);
+    return wide;
+}
+
 // Into the Recycle Bin. Windows asks before something that does not fit there is gone for good.
 int32_t blood_host_trash(const uint8_t *path, uint64_t len) {
-    if (len == 0 || len > INT32_MAX) return 0;
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, NULL, 0);
-    // The list of files ends with two zeros.
-    wchar_t *wide = n > 0 ? calloc((size_t)n + 2, sizeof *wide) : NULL;
+    wchar_t *wide = widened(path, len);
     if (!wide) return 0;
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, wide, n);
-    for (int i = 0; i < n; i++) if (wide[i] == L'/') wide[i] = L'\\';
+    for (wchar_t *c = wide; *c; c++) if (*c == L'/') *c = L'\\';
     SHFILEOPSTRUCTW op = {
         .wFunc = FO_DELETE, .pFrom = wide, .fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT,
     };
