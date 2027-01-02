@@ -6,6 +6,7 @@ The newest changes are first. A release has the lines below its version.
 
 - Oracle: tables, views, functions, packages and sequences by schema, rows with filters and pages, SQL and programs, plans, transactions, and changes that are only made if the row is as it was loaded. The app says where an empty text becomes NULL, and asks before a statement that saves everything done before it. Encrypted connections need TLS 1.3, which Oracle has since 23ai; reach older servers through SSH
 - In a small window, the buttons below the rows keep their size and place when the panel of the row opens
+- The app can be built for Linux and runs there. There is no download for it yet, and **Linux** in the README says what does not work
 
 ## 0.2.0
 

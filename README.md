@@ -57,6 +57,16 @@ Whoever opens it needs a saved connection with the same name. The app shows all 
 **Copy link that adds it elsewhere** has the address of the server instead, without the password, for a colleague who does not have the connection yet. Such a link, or an
 address like `postgres://` that another app hands over, only fills in the form, or says that the server is saved already. Nothing connects before you press a button.
 
+## Linux
+
+There is no download for Linux yet, but the app can be built there. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
+
+- Control is the key that these pages and the menus call ⌘, and the Super key is ⌃. There is no menu bar: the search finds all commands
+- Passwords are never saved, so the app asks each time. They can also come from a variable, a file or a command. Sentinels with their own password do not work
+- The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
+- Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
+- Updates, runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
+
 ## Build
 
 Needs Blood 0.0.25 and `brew install llvm`. `bin/app` makes `build/bloodtable.app`. For the program alone:
@@ -1208,6 +1218,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `app/shell/keysets.blood` | Keys like those of another app |
 | `app/shell/shortcuts.blood` | Other keys that the user chose for commands |
 | `app/main.blood` | Opens the windows, starts the threads, and connects both to `App` |
+| `app/shell/system.blood`, `app/shell/linux_desktop.blood` | Where the files of the app are on each system, and the dialogs and notifications of Linux |
 | `app/shell/wishes.blood` | Files, dialogs, the Keychain and the clipboard, when `App` wants something from them |
 | `packages/masks/` | Rules that hide values, and what is shown instead |
 | `packages/connections/` | What a connection is, how addresses are read, and what may be saved |
