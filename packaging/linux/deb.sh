@@ -17,10 +17,9 @@ install -Dm644 packaging/linux/bloodtable.png "$root/usr/share/icons/hicolor/512
 install -d "$root/usr/share/doc/bloodtable"
 cat LICENSE THANKS.md > "$root/usr/share/doc/bloodtable/copyright"; chmod 644 "$root/usr/share/doc/bloodtable/copyright"
 # dpkg-shlibdeps wants to run in the folder of a source package.
-mkdir "$work/debian"; printf 'Source: bloodtable\n\nPackage: bloodtable\nArchitecture: amd64\n' > "$work/debian/control"
+mkdir "$work/debian" "$root/DEBIAN"; printf 'Source: bloodtable\n\nPackage: bloodtable\nArchitecture: amd64\n' > "$work/debian/control"
 needs=$(cd "$work"; dpkg-shlibdeps -O --ignore-missing-info -l"$lib" -e"$lib/bloodtable" -e"$lib/libwgpu_native.so")
 needs=${needs#shlibs:Depends=}; [ -n "$needs" ]
-mkdir "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<C
 Package: bloodtable
 Version: $version
