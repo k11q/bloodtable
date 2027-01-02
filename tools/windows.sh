@@ -42,9 +42,11 @@ keeps_passwords() {
     opened; saved; quit; if opened; then exit 1; fi
     start; act keys 127.0 keys '{ENTER}' shot password-again; opened
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Format-List Name, CommandLine" > "$out/programs.txt"
-    act keys '^+w' click 916 688 shot password-form keys '{ESC}'
-    act click 998 136 shot password-menu keys '{ESC}'
-    act click 600 136 keys '^{BACKSPACE}' shot password-remove click 320 408 shot password-removed
+    act keys '^+w' click 916 688 shot password-form
+    powershell -NoProfile -Command "Set-Clipboard ('x' * 2561)"
+    act click 500 330 keys '^v' click 663 630 shot password-long
+    kill $p; start; act keys 127.0 keys '{ENTER}' shot password-kept; opened
+    act keys '^+w' click 998 136 click 832 580 shot password-remove click 320 400 shot password-removed
     if saved; then exit 1; fi
     quit
     # As UTF-8, and as Windows writes text.
