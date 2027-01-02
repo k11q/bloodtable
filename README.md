@@ -16,7 +16,18 @@ servers that matter.
 
 ## Install
 
-Needs macOS 15 or later on Apple silicon. This installs the newest release, and can also update it:
+The [releases](https://github.com/k11q/bloodtable/releases) have these files, each with its checksum:
+
+| File | For |
+| --- | --- |
+| `bloodtable-macos-arm64.dmg` | A Mac with Apple silicon. Open it, and drag the app to **Applications** |
+| `bloodtable-macos-arm64.zip` | The same app, for the line below, Homebrew and updates |
+| `bloodtable-linux-x86_64.deb` | Ubuntu 24.04 or later, Debian 13 or later |
+| `bloodtable-linux-x86_64.rpm` | Fedora, and others with `.rpm` and glibc 2.38 or later, such as openSUSE Tumbleweed |
+| `bloodtable-linux-x86_64.AppImage` | Any other Linux with glibc 2.38 or later, such as Arch. One file that starts without being installed |
+| `bloodtable-linux-x86_64.tar.gz` | The same as a folder |
+
+On a Mac, it needs macOS 15 or later on Apple silicon. This installs the newest release, and can also update it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/k11q/bloodtable/main/packaging/install.sh | sh
@@ -26,7 +37,7 @@ It checks the download, puts the app into `/Applications`, or `~/Applications` i
 
 With Homebrew, it is `brew install k11q/tap/bloodtable`, and `brew upgrade bloodtable` for a newer one.
 
-You can also download the zip from the [releases](https://github.com/k11q/bloodtable/releases). The app has no certificate from Apple, so macOS blocks
+You can also download the `.dmg`. The app has no certificate from Apple, so macOS blocks
 such a copy the first time: open **System Settings**, **Privacy & Security**, and press **Open Anyway**. The line above avoids that.
 
 Once a day, the app in Applications asks GitHub for the newest version. It sends nothing about you, and you can turn that off in the settings.
@@ -59,7 +70,7 @@ address like `postgres://` that another app hands over, only fills in the form, 
 
 ## Linux
 
-This is an early version for Ubuntu 24.04 or later and Debian 13 or later, on x86-64. Only Ubuntu 24.04 was tried. The releases have the package:
+This is an early version for x86-64 and glibc 2.38 or later. Ubuntu 24.04 and Fedora 45 were tried. On Ubuntu and Debian:
 
 ```sh
 curl -fLO https://github.com/k11q/bloodtable/releases/latest/download/bloodtable-linux-x86_64.deb
@@ -68,10 +79,22 @@ sudo apt install ./bloodtable-linux-x86_64.deb             # the same again for 
 sudo apt remove bloodtable                                 # keeps your settings and passwords
 ```
 
-Once a day, the app looks for a newer version, if **Updates** in Settings, General, allows it, and shows its page. It does not install it. The checksum finds a
-damaged download. The package itself is not signed, so it does not protect you from somebody who takes over the GitHub account.
+On Fedora, download the `.rpm` in the same way. Then it is `sudo dnf install ./bloodtable-linux-x86_64.rpm`, and `sudo dnf remove bloodtable`.
 
-`.github/workflows/linux.yml` has all that is needed to build it, and `packaging/linux/deb.sh` makes the package.
+The AppImage and the `.tar.gz` need no installation. They use libraries that a desktop has, and bring only the one for drawing:
+
+```sh
+chmod +x bloodtable-linux-x86_64.AppImage && ./bloodtable-linux-x86_64.AppImage
+tar -xf bloodtable-linux-x86_64.tar.gz && bloodtable/bloodtable
+```
+
+The AppImage needs `fusermount3`, from the package `fuse3`, but not FUSE 2. Without it, start it with `--appimage-extract-and-run`.
+The folder has an entry for the menu, `bloodtable.desktop`, which expects `bloodtable` in your `PATH`.
+
+Once a day, the app looks for a newer version, if **Updates** in Settings, General, allows it, and shows its page. It does not install it. The checksum finds a
+damaged download. The files themselves are not signed, so that does not protect you from somebody who takes over the GitHub account.
+
+`.github/workflows/linux.yml` has all that is needed to build it, and `packaging/linux/packages.sh` makes the files.
 
 - The keys are written as words there, and Control and Alt take the place of ⌘ and ⌥: ⇧⌘O is Ctrl+Shift+O. No shortcut needs the Super key. There is no menu bar: the search finds all commands, and **Keyboard Shortcuts** lists them
 - These have another key, because the desktop has theirs, or other apps use one that people know:
@@ -95,7 +118,7 @@ damaged download. The package itself is not signed, so it does not protect you f
 - Without a keyring, the app says so and asks for passwords each time. They are never written into a file, but can come from a variable, a file or a command. Sentinels with their own password then do not work
 - The files of the app are in `~/.config/bloodtable`, or where `XDG_CONFIG_HOME` says
 - On GNOME, the window opens through X11, because it would have no title bar with Wayland yet. On a screen that is scaled by a fraction, such as 150%, it can look a little blurred. With `BLOODTABLE_WAYLAND=1` it uses Wayland anyway
-- Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
+- Choosing files needs `zenity`, which Fedora does not have from the start and the `.rpm` brings along, opening pages `xdg-open`, and notifications `notify-send`
 - Symbols are drawings of our own font, which the app writes to `~/.cache/bloodtable`, or where `XDG_CACHE_HOME` says. An SVG in a cell is drawn if it
   has only shapes: one with text, pictures, styles or filters stays text
 - Runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
@@ -1157,6 +1180,7 @@ an SSH server that leads to a socket, because there is only one server at the en
   **Account, D1, Edit** is made at `dash.cloudflare.com/profile/api-tokens`. It is only sent to `api.cloudflare.com`, always encrypted.
   - Tables, views, pages, filters, sorting, structure, indexes and triggers are as for SQLite. **Only the app makes a connection read-only**; a token with D1 Read is safer.
   - Whole numbers of any size are shown and saved exactly. Only what a statement such as `insert … returning` gives back is rounded by D1 above 9007199254740991, and then it says **about**.
+    Numbers with a fraction keep all of their digits too. One above 1e100 or below 1e-80 can be refused as changed when you edit it, if D1 runs a SQLite before 3.53, which does not read each of them exactly.
   - A save goes as one batch: all changes or none, and only if each row is as it was loaded. Cloudflare promises that a batch is one transaction only for its Workers, so the app
     checks it first. If it cannot see that, it only saves one row at a time and changes no structure. If Cloudflare fails after a change may have run, the app says that it does not know, and sends nothing again.
   - There are no transactions that stay open, so **Commit** and `begin` do not exist; several statements can still run in one transaction. `attach`, `vacuum`, temporary tables and

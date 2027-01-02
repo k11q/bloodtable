@@ -10,7 +10,7 @@ export BLOODTABLE_SIGN="$t/sign --test" T="$t"
 key=$("$t/sign" --test public)
 
 mkdir -p "$t/bin" "$t/repo/app/shell" "$t/repo/packaging" "$t/draft"
-cp sign.sh notes.sh "$t/repo/packaging/"
+cp sign.sh notes.sh same.sh "$t/repo/packaging/"
 printf 'pub const VERSION: str = "1.2.0"\n' > "$t/repo/app/shell/update.blood"
 printf '## 1.2.0\n\n- New\n' > "$t/repo/CHANGELOG.md"
 cd "$t/repo"
@@ -42,7 +42,14 @@ draft() {
     codesign --force --sign - --options "$4" "$t/make/bloodtable.app" 2>/dev/null
     ditto -c -k --keepParent "$t/make/bloodtable.app" "$t/draft/bloodtable-macos-arm64.zip"
     (cd "$t/draft" && shasum -a 256 bloodtable-macos-arm64.zip > bloodtable-macos-arm64.zip.sha256)
+    image
     git rev-parse HEAD > "$t/commit"; echo true > "$t/is-draft"
+}
+# The image of what is in $t/make, which a test can change before.
+image() {
+    ln -sfn /Applications "$t/make/Applications"
+    hdiutil create -quiet -ov -fs APFS -volname bloodtable -srcfolder "$t/make" -format ULMO "$t/draft/bloodtable-macos-arm64.dmg"
+    (cd "$t/draft" && shasum -a 256 bloodtable-macos-arm64.dmg > bloodtable-macos-arm64.dmg.sha256)
 }
 sign() { rm -f "$t/uploaded" "$t/published"; echo "$1" | packaging/sign.sh v1.2.0 > "$t/said" 2>&1; }
 wrong() { echo "sign.sh: $1"; cat "$t/said"; exit 1; }
@@ -71,6 +78,16 @@ draft 1.1.0 $id "$key" runtime; refuses "another version"
 draft 1.2.0 com.example.other "$key" runtime; refuses "damaged"
 draft 1.2.0 $id "NO KEY YET" runtime; refuses "does not know this key"
 draft 1.2.0 $id "$key" library; refuses "no hardened runtime"
+good; echo 0000 > "$t/draft/bloodtable-macos-arm64.dmg.sha256"; refuses "checksum of the image is wrong"
+other="app in the image is not the one in the zip"
+good; echo x > "$t/make/Read me"; image; refuses "$other"
+good; ln -sfn /tmp "$t/make/Applications"; rm "$t/draft/bloodtable-macos-arm64.dmg"
+hdiutil create -quiet -fs APFS -srcfolder "$t/make" -format ULMO "$t/draft/bloodtable-macos-arm64.dmg"
+(cd "$t/draft" && shasum -a 256 bloodtable-macos-arm64.dmg > bloodtable-macos-arm64.dmg.sha256); refuses "$other"
+good; echo x > "$t/make/bloodtable.app/Contents/new"; image; refuses "$other"
+good; chmod -x "$t/make/bloodtable.app/Contents/MacOS/bloodtable"; image; refuses "$other"
+# An app that is whole by itself, but another one.
+good; codesign --force --sign - --options runtime,library "$t/make/bloodtable.app" 2>/dev/null; image; refuses "$other"
 good; echo x > new; refuses "not committed"; rm new
 git commit -q --allow-empty -m "Later"; git rev-parse HEAD > "$t/commit"; refuses "not what is checked out"
 echo "sign.sh is right."
