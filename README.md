@@ -59,7 +59,16 @@ address like `postgres://` that another app hands over, only fills in the form, 
 
 ## Linux
 
-There is no download for Linux yet, but the app can be built there. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
+There is no download for Linux yet, but a package for Ubuntu 24.04 or later and Debian 13 or later, on x86-64, can be built there. Ubuntu 24.04 was tried. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
+
+```sh
+blood pkg fetch && blood build bloodtable.main -o build/bloodtable --release
+packaging/linux/deb.sh build/bloodtable ~/.local/wgpu-native/lib/libwgpu_native.so
+sudo apt install ./build/bloodtable-linux-x86_64.deb       # and to remove it: sudo apt remove bloodtable
+```
+
+Removing it keeps your settings and passwords.
+
 
 - Control is the key that these pages and the menus call ⌘, and the Super key is ⌃. There is no menu bar: the search finds all commands
 - Passwords are kept by the keyring of the desktop, where these pages say Keychain. GNOME Keyring was tried. KWallet and KeePassXC offer the same service, and were not. If it is locked, the desktop asks you to unlock it. If you do not, the app asks for the password
