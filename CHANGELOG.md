@@ -4,6 +4,7 @@ The newest changes are first. A release has the lines below its version.
 
 ## Next
 
+- More files to download: a `.rpm`, an AppImage and a `.tar.gz` for Linux, and a `.dmg` for the Mac. Those for Linux say when a newer version is out. The README says which one is for whom
 - The app starts on Windows, where it is built and tried by a machine. There is no download yet, and it asks for passwords each time. **Windows** in the README says what is missing
 - etcd 3.4 and later: keys by prefix and page by page at one revision, values as text, JSON or hex with their revisions and the rest of their lease, changes that are only saved if nobody else changed the key since, commands such as `get`, `put`, `del` and `lease list`, and the members of the cluster in the server activity. There are no certificates of your own yet, so most clusters of Kubernetes cannot be reached
 
