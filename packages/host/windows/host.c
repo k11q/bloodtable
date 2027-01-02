@@ -3,6 +3,8 @@
 #include <shellapi.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <wincred.h>
 
 // `ui` watches no files here, and only other programs wake the window, which cannot reach it yet.
 int32_t blood_host_fd(void) { return -1; }
@@ -43,4 +45,52 @@ int32_t blood_host_trash(const uint8_t *path, uint64_t len) {
     int32_t done = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted && GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES;
     free(wide);
     return done;
+}
+
+// The numbers of `refusal` in credentials.blood.
+enum { NOT_FOUND = 1, MISSING, DENIED, TOO_LONG, FAILED };
+
+static int32_t refusal(void) {
+    switch (GetLastError()) {
+    case ERROR_NOT_FOUND: return NOT_FOUND;
+    case ERROR_NO_SUCH_LOGON_SESSION: return MISSING;
+    case ERROR_ACCESS_DENIED: return DENIED;
+    default: return FAILED;
+    }
+}
+
+int32_t blood_host_keep_credential(const uint8_t *name, uint64_t name_len, const uint8_t *secret, uint64_t len) {
+    if (len > CRED_MAX_CREDENTIAL_BLOB_SIZE) return TOO_LONG;
+    wchar_t *wide = widened(name, name_len);
+    if (!wide) return FAILED;
+    CREDENTIALW entry = {
+        .Type = CRED_TYPE_GENERIC, .TargetName = wide, .CredentialBlobSize = (DWORD)len, .CredentialBlob = (BYTE *)secret,
+        .Persist = CRED_PERSIST_LOCAL_MACHINE,
+    };
+    int32_t why = CredWriteW(&entry, 0) ? 0 : refusal();
+    free(wide);
+    return why;
+}
+
+// How long it is, or a number below zero that says why there is none.
+int64_t blood_host_credential(const uint8_t *name, uint64_t name_len, uint8_t *out, uint64_t room) {
+    wchar_t *wide = widened(name, name_len);
+    if (!wide) return -FAILED;
+    CREDENTIALW *entry = NULL;
+    int64_t len = CredReadW(wide, CRED_TYPE_GENERIC, 0, &entry) ? 0 : -refusal();
+    free(wide);
+    if (!entry) return len;
+    len = entry->CredentialBlobSize <= room ? (int64_t)entry->CredentialBlobSize : -FAILED;
+    if (len > 0) memcpy(out, entry->CredentialBlob, (size_t)len);
+    SecureZeroMemory(entry->CredentialBlob, entry->CredentialBlobSize);
+    CredFree(entry);
+    return len;
+}
+
+int32_t blood_host_forget_credential(const uint8_t *name, uint64_t name_len) {
+    wchar_t *wide = widened(name, name_len);
+    if (!wide) return FAILED;
+    int32_t why = CredDeleteW(wide, CRED_TYPE_GENERIC, 0) ? 0 : refusal();
+    free(wide);
+    return why;
 }
