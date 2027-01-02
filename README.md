@@ -1295,7 +1295,7 @@ is kept in `~/Library/Application Support/bloodtable`, and is only loaded if it 
 | `packages/cql/` | Speaks the protocol of Cassandra and ScyllaDB, and writes their values as text and back |
 | `packages/oracle/` | Speaks the protocol of Oracle Database, and writes its values as text and back |
 | `packages/dbus/` | Speaks with the session bus of Linux, and with the keyring of the desktop on it |
-| `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C |
+| `packages/host/` | The menu bar and the Dock icon of macOS, whether it is light or dark, and drags from and to other apps, with a little Objective-C. What Linux and Windows have of it is in C |
 | `packages/bolt/` | Speaks Bolt, the protocol of Neo4j, and writes its values as text |
 | `packages/passwordfield/` | A text field that shows dots |
 | `packages/codeedit/` | The code editor widget |
