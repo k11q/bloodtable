@@ -1,0 +1,65 @@
+/// Tests against a real CockroachDB. `check.sh` starts it; without it these are skipped.
+namespace bloodtable.session_cockroach_tests
+
+priv fn words(r: bloodtable.session.Reply) -> Vec<str> { if r is .Values { rows, .. } { [bloodtable.cell_words(row[0]) for row in rows.rows] } else { [] } }
+
+priv fn alone(sql: Vec<str>) -> bloodtable.session.Request { .Alter { statements: sql.clone(), kind: .Alone } }
+
+/// The replies of a connection of its own.
+priv fn heard(requests: [bloodtable.session.Request]) -> Option<Vec<bloodtable.session.Reply>>
+    needs {
+        std.tasks.Tasks, sqlite.Sys, duckdb.Sys, gss.Sys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails {
+        sqlite.Error
+    } {
+    let .Some(url) = std.sys.Env.var("BLOODTABLE_TEST_COCKROACH") else { return .None }
+    let target = bloodtable.session.Target.Postgres(bloodtable.session.Address { url: url.clone() })
+    .Some(bloodtable.session_tests.ask(.Open { target, writable: true, start: bloodtable.session.Start { quiet: true } }, requests.to_vec())?)
+}
+
+priv fn values(sql: str) -> bloodtable.session.Request { .Values { column: "", sql: sql.clone() } }
+
+priv fn failures(all: [bloodtable.session.Reply]) -> Vec<bool> { [x is .Failed(_) for x in all] }
+
+/// This fails while rows are fetched. With the other one, the server also wants the whole transaction again.
+priv const BROKEN: str = "select 1 / (g - 1) from generate_series(1, 3) g"
+priv const AGAIN: str = "select crdb_internal.force_retry('1h')"
+
+@tag("local") test "CockroachDB: a read that fails leaves no transaction open" {
+    provide { bloodtable.session.Machine } {
+        let all = [
+            values(BROKEN), values("select 'one'"), .Run([BROKEN]), values(AGAIN), values("select 'two'"), .Run([AGAIN])
+            alone(["drop table if exists bt_none"])
+        ]
+        let .Some(r) = heard(all)? else { std.r#test.skip("no test server"); return }
+        assert failures(r) == [false, true, false, true, true, false, true, false]
+        assert words(r[2]) == ["one"] && words(r[5]) == ["two"]
+    }
+}
+
+@tag("local") test "CockroachDB: a read that fails keeps the transaction of the user" {
+    provide { bloodtable.session.Machine } {
+        let all = [
+            alone(["drop table if exists bt_kept", "create table bt_kept (n int)"])
+            .Run(["begin", "insert into bt_kept values (7)"]), values(BROKEN), .Run([BROKEN]), .EndTransaction { commit: true }
+            values("select n::text from bt_kept"), alone(["drop table bt_kept"])
+        ]
+        let .Some(r) = heard(all)? else { std.r#test.skip("no test server"); return }
+        assert failures(r) == [false, false, false, true, true, false, false, false]
+        assert words(r[6]) == ["7"]
+    }
+}
+
+@tag("local") test "CockroachDB: a transaction that the server does not end is over with its connection" {
+    provide { bloodtable.session.Machine } {
+        let all = [
+            alone(["drop table if exists bt_gone", "create table bt_gone (n int)"])
+            .Run(["begin", "insert into bt_gone values (8)"]), .Run([AGAIN]), .EndTransaction { commit: false }
+        ]
+        let .Some(r) = heard(all)? else { std.r#test.skip("no test server"); return }
+        assert r.len() == 5 && r[3] is .Failed(_) && r[4] is .Lost(why) && why.contains("Nothing of the transaction was saved")
+        let .Some(later) = heard([values("select count(*)::text from bt_gone"), alone(["drop table bt_gone"])])? else { return }
+        assert words(later[1]) == ["0"] && later[2] is .Altered
+    }
+}
