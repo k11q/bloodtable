@@ -1142,6 +1142,7 @@ an SSH server that leads to a socket, because there is only one server at the en
   **Account, D1, Edit** is made at `dash.cloudflare.com/profile/api-tokens`. It is only sent to `api.cloudflare.com`, always encrypted.
   - Tables, views, pages, filters, sorting, structure, indexes and triggers are as for SQLite. **Only the app makes a connection read-only**; a token with D1 Read is safer.
   - Whole numbers of any size are shown and saved exactly. Only what a statement such as `insert … returning` gives back is rounded by D1 above 9007199254740991, and then it says **about**.
+    Numbers with a fraction keep all of their digits too. One above 1e100 or below 1e-80 can be refused as changed when you edit it, if D1 runs a SQLite before 3.53, which does not read each of them exactly.
   - A save goes as one batch: all changes or none, and only if each row is as it was loaded. Cloudflare promises that a batch is one transaction only for its Workers, so the app
     checks it first. If it cannot see that, it only saves one row at a time and changes no structure. If Cloudflare fails after a change may have run, the app says that it does not know, and sends nothing again.
   - There are no transactions that stay open, so **Commit** and `begin` do not exist; several statements can still run in one transaction. `attach`, `vacuum`, temporary tables and
