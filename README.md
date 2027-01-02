@@ -59,16 +59,19 @@ address like `postgres://` that another app hands over, only fills in the form, 
 
 ## Linux
 
-There is no download for Linux yet, but a package for Ubuntu 24.04 or later and Debian 13 or later, on x86-64, can be built there. Ubuntu 24.04 was tried. `.github/workflows/linux.yml` has all that is needed, and `tools/linux.sh` what is checked.
+This is an early version for Ubuntu 24.04 or later and Debian 13 or later, on x86-64. Only Ubuntu 24.04 was tried. The releases have the package:
 
 ```sh
-blood pkg fetch && blood build bloodtable.main -o build/bloodtable --release
-packaging/linux/deb.sh build/bloodtable ~/.local/wgpu-native/lib/libwgpu_native.so
-sudo apt install ./build/bloodtable-linux-x86_64.deb       # and to remove it: sudo apt remove bloodtable
+curl -fLO https://github.com/k11q/bloodtable/releases/latest/download/bloodtable-linux-x86_64.deb
+curl -fL https://github.com/k11q/bloodtable/releases/latest/download/bloodtable-linux-x86_64.deb.sha256 | sha256sum -c
+sudo apt install ./bloodtable-linux-x86_64.deb             # the same again for a newer one
+sudo apt remove bloodtable                                 # keeps your settings and passwords
 ```
 
-Removing it keeps your settings and passwords.
+Once a day, the app looks for a newer version, if **Updates** in Settings, General, allows it, and shows its page. It does not install it. The checksum finds a
+damaged download. The package itself is not signed, so it does not protect you from somebody who takes over the GitHub account.
 
+`.github/workflows/linux.yml` has all that is needed to build it, and `packaging/linux/deb.sh` makes the package.
 
 - The keys are written as words there, and Control and Alt take the place of ⌘ and ⌥: ⇧⌘O is Ctrl+Shift+O. No shortcut needs the Super key. There is no menu bar: the search finds all commands, and **Keyboard Shortcuts** lists them
 - These have another key, because the desktop has theirs, or other apps use one that people know:
@@ -95,7 +98,7 @@ Removing it keeps your settings and passwords.
 - Choosing files needs `zenity`, opening pages `xdg-open`, and notifications `notify-send`
 - Symbols are drawings of our own font, which the app writes to `~/.cache/bloodtable`, or where `XDG_CACHE_HOME` says. An SVG in a cell is drawn if it
   has only shapes: one with text, pictures, styles or filters stays text
-- Updates, runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
+- Runs by the clock, the lock, the `bloodtable` command, Kerberos, PNG and PDF of pictures, and dragging to and from other apps only work on a Mac
 
 ## Build
 
