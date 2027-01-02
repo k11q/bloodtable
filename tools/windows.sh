@@ -78,6 +78,12 @@ installs() {
     starts installed "$programs/bloodtable"
     find "$own" -type f | sort > "$work/mine"; [ -s "$work/mine" ]
     old=$(reg query "$key" //v QuietUninstallString | sed -n 's/.*REG_SZ *"\(.*\)".*/\1/p')
+    # While the app is open, it is neither replaced nor removed.
+    start; ls -l "$programs/bloodtable" > "$work/files"
+    if "$file-setup.exe" //VERYSILENT //SUPPRESSMSGBOXES; then exit 1; fi
+    "$old" //VERYSILENT //SUPPRESSMSGBOXES || true; sleep 5
+    kill -0 $p; ls -l "$programs/bloodtable" | diff "$work/files" -; reg query "$key" > /dev/null
+    quit
     "$old" //VERYSILENT //SUPPRESSMSGBOXES
     # It goes on as a copy of itself, which can also remove itself.
     for _ in $(seq 30); do [ -e "$programs/bloodtable" ] || break; sleep 1; done
